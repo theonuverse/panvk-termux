@@ -79,7 +79,7 @@ fn popup_is_placed_hit_tested_and_dismissed() {
     c.pump();
     let _popup = c.popup(&parent, 30, 30, 0xFFFFFFFF);
     // anchor rect (10,10,20,20), bottom-right anchor, bottom-right gravity: top-left at (30,30)
-    assert!(c.app.has("popup.configure 30 30 30 30"));
+    assert!(c.app.log.iter().any(|l| l.starts_with("popup.configure") && l.ends_with(" 30 30 30 30")));
     tx.send(Input::PointerMotion { time: 1, x: 60.0, y: 46.0 }).unwrap();
     c.wait("pointer on the popup", |a| a.has("ptr.enter 5 6"));
     // a click outside the popup dismisses the grab

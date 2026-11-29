@@ -394,14 +394,25 @@ impl State {
     }
 
     fn remove_from_lists(&mut self, surface: &WlSurface) {
+        let was_toplevel = self.toplevels.contains(surface);
         self.toplevels.retain(|s| s != surface);
+        if was_toplevel {
+            // popups cannot outlive their toplevel: newest first
+            for p in std::mem::take(&mut self.popups).into_iter().rev() {
+                let mut s = surf(&p);
+                if let Role::Popup(pp) = &s.xdg.role {
+                    pp.res.popup_done();
+                }
+                s.xdg.mapped = false;
+            }
+        }
         self.popups.retain(|s| s != surface);
         let top = self.toplevels.last().cloned();
         if self.seat.keyboard_focus().is_some_and(|f| *f == *surface) {
             crate::seat::set_keyboard_focus(self, top.clone());
         }
         // the toplevel that shows again may have missed an output resize while it was hidden
-        if let Some(top) = top.filter(|t| t != surface) {
+        if let Some(top) = top.filter(|_| was_toplevel) {
             send_configure(self, &top);
         }
         self.dirty = true;
@@ -424,7 +435,8 @@ impl State {
         }
         let (grabbed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.popups).into_iter().partition(|p| matches!(&surf(p).xdg.role, Role::Popup(pp) if pp.grab));
         self.popups = kept;
-        for p in grabbed {
+        // topmost (newest) first, as the protocol recommends for nested grabs
+        for p in grabbed.into_iter().rev() {
             let mut s = surf(&p);
             if let Role::Popup(pp) = &s.xdg.role {
                 pp.res.popup_done();

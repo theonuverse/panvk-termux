@@ -7,6 +7,7 @@ use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_callback::WlCallback, wl_compositor::WlCompositor, wl_keyboard::{self, WlKeyboard}, wl_pointer::{self, WlPointer}, wl_registry::WlRegistry,
     wl_seat::{self, WlSeat}, wl_shm::{Format, WlShm}, wl_shm_pool::WlShmPool, wl_surface::WlSurface, wl_touch::{self, WlTouch},
 };
+use wayland_client::Proxy;
 use wayland_client::{delegate_noop, globals::{registry_queue_init, GlobalListContents}, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
@@ -78,10 +79,11 @@ impl Dispatch<XdgToplevel, ()> for App {
     }
 }
 impl Dispatch<XdgPopup, ()> for App {
-    fn event(app: &mut Self, _: &XdgPopup, e: xdg_popup::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(app: &mut Self, popup: &XdgPopup, e: xdg_popup::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match e {
-            xdg_popup::Event::Configure { x, y, width, height } => app.log.push(format!("popup.configure {x} {y} {width} {height}")),
-            xdg_popup::Event::PopupDone => app.log.push("popup.done".into()),
+            xdg_popup::Event::Configure { x, y, width, height } => app.log.push(format!("popup.configure {} {x} {y} {width} {height}", popup.id().protocol_id())),
+            xdg_popup::Event::PopupDone => app.log.push(format!("popup.done {}", popup.id().protocol_id())),
+            xdg_popup::Event::Repositioned { token } => app.log.push(format!("popup.repositioned {token}")),
             _ => {}
         }
     }
@@ -304,6 +306,24 @@ pub struct Window {
     pub surface: WlSurface,
     pub xdg: XdgSurface,
     pub toplevel: Option<XdgToplevel>,
+    pub popup: Option<XdgPopup>,
+}
+
+/// Positioner settings for `Client::popup_with`.
+#[derive(Clone, Copy)]
+pub struct PopupOpts {
+    pub size: (i32, i32),
+    pub anchor_rect: (i32, i32, i32, i32),
+    pub anchor: Anchor,
+    pub gravity: Gravity,
+    pub adjust: u32,
+    pub grab: bool,
+}
+
+impl Default for PopupOpts {
+    fn default() -> Self {
+        PopupOpts { size: (30, 30), anchor_rect: (10, 10, 20, 20), anchor: Anchor::BottomRight, gravity: Gravity::BottomRight, adjust: 0, grab: true }
+    }
 }
 
 impl Client {
@@ -442,7 +462,7 @@ impl Client {
         surface.commit();
         self.wait("first configure", |a| a.has("xdg.configure"));
         self.attach(&surface, w, h, argb);
-        Window { surface, xdg, toplevel: Some(tl) }
+        Window { surface, xdg, toplevel: Some(tl), popup: None }
     }
 
     /// Attaches a buffer with differently coloured halves and waits for the frame callback.
@@ -455,7 +475,7 @@ impl Client {
         let seen = self.count("xdg.configure");
         surface.commit();
         self.wait("first configure", |a| a.log.iter().filter(|l| *l == "xdg.configure").count() > seen);
-        Window { surface, xdg, toplevel: Some(tl) }
+        Window { surface, xdg, toplevel: Some(tl), popup: None }
     }
 
     /// Attaches a solid buffer and commits, without waiting for anything.
@@ -528,6 +548,34 @@ impl Client {
         params.create_immed(w, h, format, zwp_linux_buffer_params_v1::Flags::empty(), &self.qh, ())
     }
 
+    /// A positioner built from `o`.
+    pub fn positioner(&mut self, o: PopupOpts) -> XdgPositioner {
+        let pos = self.wm.create_positioner(&self.qh, ());
+        pos.set_size(o.size.0, o.size.1);
+        pos.set_anchor_rect(o.anchor_rect.0, o.anchor_rect.1, o.anchor_rect.2, o.anchor_rect.3);
+        pos.set_anchor(o.anchor);
+        pos.set_gravity(o.gravity);
+        pos.set_constraint_adjustment(wayland_protocols::xdg::shell::client::xdg_positioner::ConstraintAdjustment::from_bits_truncate(o.adjust));
+        pos
+    }
+
+    /// Creates a popup of `parent` (a toplevel's or another popup's xdg_surface), waits for its configure and maps it
+    /// with a solid buffer. Returns the window; `popup` holds the xdg_popup.
+    pub fn popup_with(&mut self, parent: &XdgSurface, o: PopupOpts, argb: u32) -> Window {
+        let pos = self.positioner(o);
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let xdg = self.wm.get_xdg_surface(&surface, &self.qh, ());
+        let popup = xdg.get_popup(Some(parent), &pos, &self.qh, ());
+        if o.grab {
+            popup.grab(&self.seat, 1);
+        }
+        let seen = self.count("popup.configure");
+        surface.commit();
+        self.wait("popup configure", |a| a.log.iter().filter(|l| l.starts_with("popup.configure")).count() > seen);
+        self.attach(&surface, o.size.0, o.size.1, argb);
+        Window { surface, xdg, toplevel: None, popup: Some(popup) }
+    }
+
     /// Popup of `parent`: anchor rect (10,10,20,20), BottomRight/BottomRight, size w x h, grabbing.
     pub fn popup(&mut self, parent: &Window, w: i32, h: i32, argb: u32) -> Window {
         let pos = self.wm.create_positioner(&self.qh, ());
@@ -543,7 +591,7 @@ impl Client {
         self.wait("popup configure", |a| a.has("popup.configure"));
         self.attach(&surface, w, h, argb);
         self.keep.push(Box::new(popup));
-        Window { surface, xdg, toplevel: None }
+        Window { surface, xdg, toplevel: None, popup: None }
     }
 }
 
