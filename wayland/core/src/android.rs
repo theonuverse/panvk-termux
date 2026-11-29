@@ -43,6 +43,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
     let _ = std::fs::remove_file(&path);
     let clipboard_out = clipboard_callback(&mut env);
     let ime_out = ime_callback(&mut env);
+    let capture_out = capture_callback(&mut env);
     let (tx, rx) = crate::channel();
     *slot = Some(tx);
     std::thread::Builder::new()
@@ -56,6 +57,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
             state.output_scale120 = scale.clamp(120, 480);
             state.clipboard_out = clipboard_out;
             state.ime_out = ime_out;
+            state.capture_out = capture_out;
             log::info!("serving {}", path.display());
             if let Err(e) = crate::run(&path, state, display, rx) {
                 log::error!("compositor stopped: {e}");
@@ -202,4 +204,23 @@ pub extern "system" fn Java_com_termux_wayland_Native_imeDelete(_: JNIEnv, _: JC
 #[no_mangle]
 pub extern "system" fn Java_com_termux_wayland_Native_imeFinish(_: JNIEnv, _: JClass) {
     send(Input::ImeFinish);
+}
+
+/// A lock/confine became active or ended: `ImeBridge.onCapture(on)` (the view requests/releases pointer capture).
+fn capture_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>> {
+    let vm = env.get_java_vm().ok()?;
+    let class: GlobalRef = env.find_class("com/termux/wayland/ImeBridge").ok().and_then(|c| env.new_global_ref(c).ok())?;
+    Some(std::sync::Arc::new(move |on: bool| {
+        let Ok(mut env) = vm.attach_current_thread() else { return };
+        let class = unsafe { JClass::from_raw(class.as_raw()) };
+        if env.call_static_method(&class, "onCapture", "(Z)V", &[JValue::Bool(on as u8)]).is_err() {
+            let _ = env.exception_clear();
+        }
+    }))
+}
+
+/// Motion of the captured pointer in pixels (`MotionEvent.getX/getY` of a captured event are deltas).
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_pointerRelative(_: JNIEnv, _: JClass, dx: jfloat, dy: jfloat) {
+    send(Input::PointerRelative { time: now(), dx: dx as f64, dy: dy as f64 });
 }

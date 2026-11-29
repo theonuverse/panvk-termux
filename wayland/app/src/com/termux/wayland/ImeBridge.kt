@@ -11,7 +11,16 @@ object ImeBridge {
     @Volatile var state = ImeState(false, 0, 0, "", 0, 0)
         private set
     @Volatile var view: ImeSurfaceView? = null
+    /** a pointer lock/confine is active: the view captures the pointer (unbounded relative motion) */
+    @Volatile var wantCapture = false
+        private set
     private val main = Handler(Looper.getMainLooper())
+
+    @JvmStatic
+    fun onCapture(on: Boolean) {
+        wantCapture = on
+        main.post { view?.applyCapture() }
+    }
 
     @JvmStatic
     fun onState(enabled: Boolean, purpose: Int, hint: Int, text: String, cursor: Int, anchor: Int) {

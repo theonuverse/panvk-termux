@@ -32,6 +32,8 @@ pub enum Input {
     WindowLost(std::sync::mpsc::Sender<()>),
     /// The Android clipboard changed: this text becomes the Wayland selection.
     Clipboard(String),
+    /// Android's captured pointer (View.requestPointerCapture): unbounded motion in output pixels
+    PointerRelative { time: u32, dx: f64, dy: f64 },
     /// Android's input method: committed text, composing text (cursor -1 = none), deleted text around the cursor, composition finished.
     ImeCommit(String),
     ImePreedit { text: String, cursor_begin: i32, cursor_end: i32 },
@@ -47,7 +49,7 @@ pub struct SeatState {
     touches: Vec<WlTouch>,
     kb_focus: Option<WlSurface>,
     ptr_focus: Option<WlSurface>,
-    pos: (f64, f64),
+    pub(crate) pos: (f64, f64),
     mods: Mods,
     pressed: Vec<u32>,
     /// touch id -> (surface, surface position) for touches that are delivered as wl_touch
@@ -200,6 +202,7 @@ pub fn forget_surface(state: &mut State, surface: &WlSurface) {
     state.seat.touch_targets.retain(|_, (s, _)| s != surface);
     if state.constraint.as_ref().is_some_and(|c| c.surface == *surface) {
         state.constraint = None;
+        state.emit_capture();
     }
 }
 
@@ -248,6 +251,7 @@ impl State {
                 let _ = ack.send(());
             }
             Input::Clipboard(text) => self.set_android_text(text),
+            Input::PointerRelative { time, dx, dy } => self.pointer_relative(time, dx / self.scale_f(), dy / self.scale_f()),
             Input::ImeCommit(text) => self.ime_commit(text),
             Input::ImePreedit { text, cursor_begin, cursor_end } => self.ime_preedit(text, cursor_begin, cursor_end),
             Input::ImeDelete { before, after } => self.ime_delete(before, after),
@@ -256,7 +260,7 @@ impl State {
         }
     }
 
-    fn pointer_motion(&mut self, time: u32, x: f64, y: f64) {
+    pub(crate) fn pointer_motion(&mut self, time: u32, x: f64, y: f64) {
         let (dx, dy) = (x - self.seat.pos.0, y - self.seat.pos.1);
         // a lock keeps the pointer where it is, a confine keeps it inside its region; relative motion still flows
         if !matches!(self.constraint_allows(x, y), crate::pointer::Allowed::Yes) {

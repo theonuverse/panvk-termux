@@ -315,6 +315,35 @@ ime_case("ime-foot", "foot", argv=None)
 ime_case("ime-mousepad", "mousepad", env=("CLEAN_XDG=1", "GDK_BACKEND=wayland"))
 
 
+@case("pointer-capture", "lifecycle", "a pointer lock captures Android's pointer: relative motion goes past the screen edges; capture ends with the client")
+def pointer_capture(ctx):
+    ctx.start_compositor()
+    ctx.termux_run("sh", f"{DEV}/run_lock.sh")
+    ctx.wait_marker("lock", "ready", 20)
+    ctx.front()
+    time.sleep(3)
+    # a mouse appears and moves a little: the Android pointer hovers the (centred) window, the client locks it on enter
+    ctx.adb.sh(f"{DEV}/uimouse 2 2 5", timeout=30)
+    ctx.check("the client locked the pointer", ctx.wait_marker("lock", "locked", 10) is not None, "; ".join(ctx.lines("lock")[-4:]))
+    state = ime_state(ctx)[0]
+    ctx.check("the app captures the pointer while it is locked", "wantCapture=true" in state and "captured=true" in state, state)
+
+    # 200 events of 30 px = 6000 px, nearly five screen widths: only a captured pointer reports all of it
+    before = ctx.lines("lock")
+    ctx.adb.sh(f"{DEV}/uimouse 30 0 200 500", timeout=40)
+    time.sleep(1)
+    sums = [l for l in ctx.lines("lock") if l.startswith("lock: rel ")]
+    total = float(sums[-1].split()[2]) if sums else 0.0
+    ctx.metric("captured_dx_logical", round(total))
+    # the scale is about 1.9 here, so about 3200 logical units; the screen is about 680 wide
+    ctx.check("relative motion is not limited by the screen edges", total > 1500, f"sum {total} (last lines: {ctx.lines('lock')[-3:]})")
+    ctx.termux_run("pkill", "lock_client")
+    time.sleep(3)
+    state = ime_state(ctx)[0]
+    ctx.check("capture is released when the client goes away", "wantCapture=false" in state and "captured=false" in state, state)
+    ctx.kill_clients("lock_client")
+
+
 @case("rotation-fps", "wsi", "vkmark mailbox, 8 images: landscape keeps at least 80 % of portrait fps")
 def rotation_fps(ctx):
     port = run_vkmark(ctx, "rot-portrait", "mailbox", 8, 15, take_shots=False)

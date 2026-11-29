@@ -35,6 +35,7 @@ rotation settings at the end.
 | `background-foot` | foot keeps its content over a HOME round trip and typing still reaches it |
 | `clipboard-bridge` | a client's copy reaches Android's clipboard and an Android copy is offered to the focused client (via `clip_client` and the app's `DebugReceiver`), no echo |
 | `ime-foot`, `ime-mousepad` | text committed through the app's `InputConnection` (`IME_COMMIT`, a composition replaced and finished, `IME_DELETE`, characters outside the keymap) shows up in the client; the keyboard toggle (the code path of the notification button) shows and hides the soft keyboard |
+| `pointer-capture` | a client (`lock_client`) locks the pointer, the app captures it (`wantCapture`/`hasPointerCapture`), a virtual mouse (`uimouse`, /dev/uinput) moves nearly five screen widths and the client's relative total exceeds the screen; capture is released when the client exits |
 | `rotation-fps` | landscape fps >= 50 % of portrait (hard), >= 80 % (warning) |
 | every case | logcat has no `FATAL EXCEPTION`, native crash, `twl` error line, driver error; hangs are caught (duration + 25 s), the threads are saved and the compositor app is restarted so the next case starts clean |
 

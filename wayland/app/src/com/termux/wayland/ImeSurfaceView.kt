@@ -54,6 +54,15 @@ class ImeSurfaceView(context: Context) : SurfaceView(context) {
         }
     }
 
+    /** Capture the pointer while a lock/confine is active (needs window focus: MainActivity calls this again when it returns). */
+    fun applyCapture() {
+        if (ImeBridge.wantCapture) {
+            if (hasWindowFocus()) requestPointerCapture()
+        } else {
+            releasePointerCapture()
+        }
+    }
+
     fun keyboardShown() = rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
 
     fun showKeyboard() {

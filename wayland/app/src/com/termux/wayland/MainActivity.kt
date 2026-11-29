@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -39,6 +40,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         view.holder.addCallback(this)
         view.setOnTouchListener { _, e -> onTouch(e); true }
         view.setOnGenericMotionListener { _, e -> onGenericMotion(e) }
+        view.setOnCapturedPointerListener { _, e -> onCaptured(e) }
         ImeBridge.view = view
         // the soft keyboard shrinks the compositor's window instead of covering it: the output follows (apps reflow)
         window.setDecorFitsSystemWindows(false)
@@ -68,6 +70,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     @Suppress("DEPRECATION")
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) view.applyCapture()
         if (hasFocus) ClipboardBridge.pushToWayland() // only the focused app may read the clipboard
         if (hasFocus) window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
             or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
@@ -140,6 +143,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun mouse(e: MotionEvent) {
         Native.pointerMotion(e.x, e.y)
+        buttons(e)
+    }
+
+    /** Captured pointer (a Wayland client locked it): x/y are deltas, unbounded by the screen edges. */
+    private fun onCaptured(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_MOVE -> if (e.source and InputDevice.SOURCE_MOUSE_RELATIVE == InputDevice.SOURCE_MOUSE_RELATIVE) {
+                // Android batches captured motion: every historical sample is a delta too, so all of them are summed
+                var dx = e.x
+                var dy = e.y
+                for (i in 0 until e.historySize) { dx += e.getHistoricalX(i); dy += e.getHistoricalY(i) }
+                Native.pointerRelative(dx, dy)
+            }
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP, MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> buttons(e)
+            MotionEvent.ACTION_SCROLL -> Native.pointerAxis(e.getAxisValue(MotionEvent.AXIS_HSCROLL) * 10f, -e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 10f)
+            else -> return false
+        }
+        return true
+    }
+
+    private fun buttons(e: MotionEvent) {
         // MotionEvent reports the set of pressed buttons; send the bits that changed
         val changed = buttons xor e.buttonState
         for (bit in intArrayOf(MotionEvent.BUTTON_PRIMARY, MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_TERTIARY)) {

@@ -765,6 +765,14 @@ pub fn spawn_ime_server(name: &'static str, output: (i32, i32)) -> (Server, Arc<
     (server, states)
 }
 
+/// A server that records every capture request it makes to Android (true = capture the pointer).
+pub fn spawn_capture_server(name: &'static str, output: (i32, i32)) -> (Server, Arc<Mutex<Vec<bool>>>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let c = calls.clone();
+    let server = spawn_inner(name, output, false, false, Some(Box::new(move |st| st.capture_out = Some(Arc::new(move |on| c.lock().unwrap().push(on))))));
+    (server, calls)
+}
+
 /// Like `spawn_server` without a renderer, but with the dma-buf global (protocol tests).
 pub fn spawn_dmabuf_server(name: &'static str, output: (i32, i32)) -> Server {
     spawn(name, output, false, true)

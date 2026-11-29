@@ -9,3 +9,4 @@ out/
 wayland/smoke-out/
 wayland/smoke/device/uihold
 __pycache__/
+wayland/smoke/device/uimouse

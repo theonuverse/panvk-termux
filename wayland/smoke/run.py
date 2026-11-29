@@ -160,8 +160,8 @@ def preflight(adb):
         if remote != local:
             problems.append("the driver staged on the phone differs from dist/termux-wl (use --push-driver)")
     adb.sh(f"pm grant {adblib.APP} android.permission.POST_NOTIFICATIONS")  # the foreground service notification must be visible
-    for f in ("run_vk.sh", "run_app.sh", "run_pc.sh", "run_clip.sh", "check.sh"):
-        adb.push(str(HERE / "device" / f), f"{adblib.DEVICE_DIR}/{f}", "755")
+    for script in sorted((HERE / "device").glob("*.sh")):  # every Termux-side script of the suite
+        adb.push(str(script), f"{adblib.DEVICE_DIR}/{script.name}", "755")
     problems += ensure_artifacts(adb)
     adb.logcat_clear()
     adb.start(adblib.APP_ACTIVITY)
@@ -199,29 +199,27 @@ def preflight(adb):
 
 
 def ensure_artifacts(adb):
-    """uihold (held-key injector, built from device/uihold.c with the NDK) and phone_client (from wayland/build.sh) must be on the phone."""
+    """uihold / uimouse (input injectors, built from device/*.c with the NDK) and the example clients (from wayland/build.sh) must be on the phone."""
     problems = []
-    if not adb.sh(f"ls {adblib.DEVICE_DIR}/uihold 2>/dev/null"):
+    for tool in ("uihold", "uimouse"):  # input injectors through /dev/uinput, built with the NDK
+        if adb.sh(f"ls {adblib.DEVICE_DIR}/{tool} 2>/dev/null"):
+            continue
         ndk = os.environ.get("ANDROID_NDK_ROOT", "/opt/android-sdk/ndk/android-ndk-r30")
         cc = Path(ndk) / "toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
-        out = HERE / "device" / "uihold"
+        out = HERE / "device" / tool
         if cc.exists():
-            subprocess.run([str(cc), "-O2", "-Wno-deprecated-declarations", "-o", str(out), str(HERE / "device" / "uihold.c")], check=True)
-            adb.push(str(out), f"{adblib.DEVICE_DIR}/uihold", "755")
+            subprocess.run([str(cc), "-O2", "-Wno-deprecated-declarations", "-o", str(out), str(HERE / "device" / f"{tool}.c")], check=True)
+            adb.push(str(out), f"{adblib.DEVICE_DIR}/{tool}", "755")
         else:
-            problems.append("uihold is missing on the phone and no NDK was found to build it (set ANDROID_NDK_ROOT)")
-    if not adb.sh(f"ls {adblib.DEVICE_DIR}/clip_client 2>/dev/null"):
-        local = REPO / "wayland" / "out" / "clip_client"
+            problems.append(f"{tool} is missing on the phone and no NDK was found to build it (set ANDROID_NDK_ROOT)")
+    for tool in ("clip_client", "lock_client", "phone_client"):
+        if adb.sh(f"ls {adblib.DEVICE_DIR}/{tool} 2>/dev/null"):
+            continue
+        local = REPO / "wayland" / "out" / tool
         if local.exists():
-            adb.push(str(local), f"{adblib.DEVICE_DIR}/clip_client", "755")
+            adb.push(str(local), f"{adblib.DEVICE_DIR}/{tool}", "755")
         else:
-            problems.append("clip_client is missing on the phone (run wayland/build.sh)")
-    if not adb.sh(f"ls {adblib.DEVICE_DIR}/phone_client 2>/dev/null"):
-        local = REPO / "wayland" / "out" / "phone_client"
-        if local.exists():
-            adb.push(str(local), f"{adblib.DEVICE_DIR}/phone_client", "755")
-        else:
-            problems.append("phone_client is missing on the phone (run wayland/build.sh)")
+            problems.append(f"{tool} is missing on the phone (run wayland/build.sh)")
     return problems
 
 

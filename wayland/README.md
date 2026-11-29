@@ -18,7 +18,7 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | wp_viewporter | done (crop + scale, validated at commit) |
 | wp_presentation | presented / discarded feedback; the timestamp is the submit time, refresh is reported as unknown |
 | wl_data_device_manager | clipboard selection between clients, bridged to Android's clipboard as text (no drag and drop) |
-| zwp_relative_pointer, zwp_pointer_constraints (lock, confine) | done; relative motion is derived from absolute deltas (no Android pointer capture yet) |
+| zwp_relative_pointer, zwp_pointer_constraints (lock, confine) | done; while a constraint is active the app captures Android's pointer (`View.requestPointerCapture`) and its unbounded deltas become relative motion; without capture (touch, or capture refused) deltas of the absolute position are used |
 | zwp_text_input_v3 | done: enter/leave with the keyboard focus, double-buffered state, content type, surrounding text, preedit/commit/delete with the commit serial; wired to Android's input method (below) |
 | layer-shell, foreign-toplevel | not yet |
 
@@ -46,6 +46,7 @@ Keyboard: the keymap is embedded (`core/data/us.xkb`, fully expanded, no `includ
   surrounding text, like foot) get ordinary `wl_keyboard` events: US-layout characters (with Shift), Enter, Tab, backspace/Delete, a composition emulated by retyping it, and any other
   character through a one-key keymap swap (`<I255>` is bound to the character, tapped, the original keymap is sent again). Toggle the keyboard yourself with a **three-finger tap** or the
   notification's **Keyboard** button; the window shrinks above the keyboard so apps reflow.
+- **Pointer capture.** While a client's lock or confine is active the compositor asks the app to capture the pointer (`ImeBridge.onCapture` -> `requestPointerCapture`; re-requested when the window regains focus). Captured events carry deltas (batched: the history samples are summed), which become `zwp_relative_pointer_v1` motion divided by the output scale; a lock never moves the pointer, a confine moves it inside its region. Capture ends with the constraint, with the pointer focus, and with the client.
 - `DebugReceiver` (permission `android.permission.DUMP`, i.e. adb shell only) has test hooks: `CLIP_SET`, `CLIP_GET`, `STOP_SERVICE`, `KEYBOARD_TOGGLE`, `IME_STATE`,
   `IME_COMMIT` / `IME_COMPOSE` / `IME_DELETE` / `IME_FINISH` (through the same `InputConnection` a keyboard uses; see `smoke/README.md`).
 

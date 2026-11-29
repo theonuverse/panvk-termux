@@ -21,6 +21,8 @@ object Native {
     external fun windowLost()
     external fun pointerMotion(x: Float, y: Float)
     external fun pointerButton(androidButton: Int, pressed: Boolean)
+    /** Motion of the captured pointer (View.requestPointerCapture), in pixels */
+    external fun pointerRelative(dx: Float, dy: Float)
     external fun pointerAxis(dx: Float, dy: Float)
     external fun key(androidKeyCode: Int, pressed: Boolean)
     /** action: 0 down, 1 move, 2 up */

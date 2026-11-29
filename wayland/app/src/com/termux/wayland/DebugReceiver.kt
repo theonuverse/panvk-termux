@@ -23,7 +23,7 @@ class DebugReceiver : BroadcastReceiver() {
             "com.termux.wayland.KEYBOARD_TOGGLE" -> ImeBridge.view?.toggleKeyboard()
             "com.termux.wayland.IME_STATE" -> {
                 val s = ImeBridge.state
-                Log.i("twl-ime", "shown=${ImeBridge.view?.keyboardShown()} enabled=${s.enabled} purpose=${s.purpose} conn=${ImeBridge.view?.connection != null}")
+                Log.i("twl-ime", "shown=${ImeBridge.view?.keyboardShown()} enabled=${s.enabled} purpose=${s.purpose} conn=${ImeBridge.view?.connection != null} wantCapture=${ImeBridge.wantCapture} captured=${ImeBridge.view?.hasPointerCapture()}")
             }
             // go through the view's InputConnection when a session exists: the same code a real keyboard reaches
             "com.termux.wayland.IME_COMMIT" -> intent.getStringExtra("text").orEmpty().let { t -> ImeBridge.view?.connection?.commitText(t, 1) ?: Native.imeCommit(t) }

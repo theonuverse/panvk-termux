@@ -134,6 +134,7 @@ impl State {
         if self.constraint.as_ref().is_some_and(|c| c.id() == id) {
             self.deactivate_constraint(false);
             self.constraint = None;
+            self.emit_capture();
         }
     }
 
@@ -152,6 +153,7 @@ impl State {
             (true, false) => self.deactivate_constraint(true),
             _ => {}
         }
+        self.emit_capture();
     }
 
     /// Sends unlocked/unconfined (when `notify`), applies the position hint and drops a oneshot constraint.
@@ -173,6 +175,7 @@ impl State {
         if oneshot {
             self.constraint = None;
         }
+        self.emit_capture();
     }
 
     /// Where the pointer may go, given the active constraint: `None` = nowhere (locked), else a check on the new
@@ -196,6 +199,28 @@ impl State {
 
     fn surface_origin(&self, surface: &WlSurface) -> Option<(i32, i32)> {
         self.scene().into_iter().find(|p| &p.surface == surface).map(|p| p.pos)
+    }
+
+    /// Unbounded motion of Android's captured pointer, in logical units. A lock only reports it; otherwise the pointer moves (kept on
+    /// the output), so a confine still applies and nothing is lost at the edges of the screen.
+    pub fn pointer_relative(&mut self, time: u32, dx: f64, dy: f64) {
+        let (x, y) = self.seat.pos;
+        if matches!(self.constraint_allows(x, y), Allowed::Locked) {
+            return self.send_relative(time, dx, dy);
+        }
+        let (w, h) = self.logical_output();
+        self.pointer_motion(time, (x + dx).clamp(0.0, (w - 1).max(0) as f64), (y + dy).clamp(0.0, (h - 1).max(0) as f64));
+    }
+
+    /// Tells Android whether the pointer should be captured (a lock or confine is active), when that changed.
+    pub fn emit_capture(&mut self) {
+        let on = self.constraint.as_ref().is_some_and(|c| c.active);
+        if self.last_capture != on {
+            self.last_capture = on;
+            if let Some(out) = &self.capture_out {
+                out(on);
+            }
+        }
     }
 
     /// relative_motion to the client that has pointer focus.
