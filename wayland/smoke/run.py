@@ -2,7 +2,7 @@
 """On-device smoke runner for the Termux:Wayland compositor and the PanVK driver.
 
   python3 wayland/smoke/run.py --list
-  python3 wayland/smoke/run.py [--cases vkmark-*,foot] [--out DIR] [--baseline report.json] [--soak] [--push-driver]
+  python3 wayland/smoke/run.py [--cases vkmark-*,foot] [--out DIR] [--baseline report.json] [--soak] [--experimental] [--push-driver]
 
 Needs the phone connected over adb, unlocked, with the Termux:Wayland app installed. Environment: see adb.py.
 Exit code 1 when any hard check fails. Report: <out>/report.json and summary.txt."""
@@ -296,6 +296,7 @@ def main():
     ap.add_argument("--out", default=None, help="output folder (default: wayland/smoke-out/<timestamp>)")
     ap.add_argument("--baseline", default=None, help="an earlier report.json to compare fps with")
     ap.add_argument("--soak", action="store_true", help="include the long soak case")
+    ap.add_argument("--experimental", action="store_true", help="include cases for features that are not stable yet (they may hang the GPU)")
     ap.add_argument("--push-driver", action="store_true", help="push dist/termux-wl/libvulkan_panfrost_wl.so to the phone first")
     args = ap.parse_args()
 
@@ -305,7 +306,7 @@ def main():
             print(f"{name:34} {c['tags']:14} {c['doc']}")
         return 0
     patterns = args.cases.split(",")
-    names = [n for n in table if any(fnmatch.fnmatch(n, p) for p in patterns) and (args.soak or "soak" not in table[n]["tags"])]
+    names = [n for n in table if any(fnmatch.fnmatch(n, p) for p in patterns) and (args.soak or "soak" not in table[n]["tags"]) and (args.experimental or "experimental" not in table[n]["tags"])]
     if not names:
         print("no case matches", args.cases, file=sys.stderr)
         return 2

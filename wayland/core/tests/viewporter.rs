@@ -143,3 +143,26 @@ fn gpu_destination_is_in_logical_units_so_the_output_scale_multiplies_it() {
     assert_eq!(at(30, 90), [0x00, 0x00, 0x00, 0xFF], "below it: black");
     server.alive();
 }
+
+/// Chromium resizes its buffer and its source rectangle in one commit: the source is checked against the NEW buffer.
+#[test]
+fn a_larger_source_with_a_larger_buffer_in_the_same_commit_is_valid() {
+    let server = common::spawn_server("twl-vp-resize", (200, 100), false);
+    let mut c = common::Client::connect(&server, false);
+    let win = c.toplevel(100, 50, 0xFF404040);
+    let vp = viewport_for(&mut c, &win.surface);
+    vp.set_source(0.0, 0.0, 100.0, 50.0);
+    vp.set_destination(100, 50);
+    win.surface.commit();
+    c.pump();
+    // a bigger buffer and a source that only fits it, together
+    vp.set_source(0.0, 0.0, 180.0, 90.0);
+    c.attach(&win.surface, 200, 100, 0xFF404040);
+    c.pump();
+    assert!(c.queue.roundtrip(&mut c.app).is_ok(), "no protocol error");
+    // and the check still holds: a source beyond the new buffer is an error
+    vp.set_source(0.0, 0.0, 250.0, 90.0);
+    win.surface.commit();
+    assert!(c.queue.roundtrip(&mut c.app).is_err(), "out_of_buffer");
+    server.alive();
+}

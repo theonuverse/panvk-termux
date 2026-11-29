@@ -352,6 +352,47 @@ def drm_shim(ctx):
     ctx.check("shimtest passes", any(l.endswith("all ok") for l in lines), "; ".join(lines[-5:]) or "no output (is wayland/out/shim/bionic built?)")
 
 
+def chromium_case(name, gpu):
+    tags = "experimental" if gpu else "browser"
+    doc = ("Chromium with the render-node shim and Zink on PanVK: dma-bufs reach the compositor (experimental: the GPU path can still hang kbase)" if gpu
+           else "Chromium (ozone-wayland, software rendering, shm): starts, draws an animated page")
+
+    @case(name, tags, doc)
+    def fn(ctx):
+        ctx.need_tool("chromium-browser")
+        ctx.start_compositor()
+        ctx.adb.logcat_clear()
+        env = ["WAIT=12"] if gpu else ["WAIT=12", "SHIM=0", "ZINK=0", "CHR_FLAGS=--disable-gpu"]
+        ctx.termux_run(*env, "sh", f"{DEV}/run_chromium.sh", "chromium", "testpage")
+        ctx.wait_marker("chromium", "started", 20)
+        ctx.front()
+        time.sleep(8)
+        img0 = ctx.shot("page")
+        time.sleep(1.1)
+        img1 = ctx.shot("page-later")
+        bg = shots.dominant_color(img0, (0, 600, img0.size[0], img0.size[1] - 200))
+        ctx.check("the page is drawn (blue background)", bg[2] > bg[0] + 40 and bg[2] > 100, f"dominant colour {bg}")
+        ctx.check("the page animates", ImageChops.difference(img0, img1).getbbox() is not None, "two frames 1 s apart are identical")
+        rows = logs.parse_stats(ctx.adb.logcat("-s", "twl"))
+        imports = sum(r["imports"] for r in rows)
+        commits = sum(r["commits"] for r in rows)
+        ctx.metric("dmabuf_imports", imports)
+        ctx.metric("commits", commits)
+        if gpu:
+            ctx.check("Chromium hands over dma-bufs (zero copy through the shim)", imports > 0, f"{imports} dma-buf imports in the compositor log")
+            failed = ctx.adb.logcat("-s", "twl").count("dma-buf import failed")
+            ctx.check("no dma-buf import failed", failed == 0, f"{failed} failed imports")
+        # a clean shutdown: SIGKILL of a process with GPU jobs in flight makes kbase report fatal group errors and Android reinitialise every Vulkan queue
+        ctx.termux_run("pkill", "chromium")
+        time.sleep(5)
+        ctx.termux_run("pkill", "-9", "chromium")
+    return fn
+
+
+chromium_case("chromium", gpu=False)
+chromium_case("chromium-gpu", gpu=True)
+
+
 @case("rotation-fps", "wsi", "vkmark mailbox, 8 images: landscape keeps at least 80 % of portrait fps")
 def rotation_fps(ctx):
     port = run_vkmark(ctx, "rot-portrait", "mailbox", 8, 15, take_shots=False)

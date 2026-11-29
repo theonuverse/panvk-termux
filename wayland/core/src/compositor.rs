@@ -253,8 +253,6 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
         let k = s.scale.max(1) as f64;
         if s.vp_dst.is_none() && (src[2].fract() != 0.0 || src[3].fract() != 0.0) {
             vp.post_error(Error::BadSize, "source size must be an integer without a destination");
-        } else if s.size.0 > 0 && (src[0] + src[2] > s.size.0 as f64 / k + 1e-9 || src[1] + src[3] > s.size.1 as f64 / k + 1e-9) {
-            vp.post_error(Error::OutOfBuffer, "source rectangle is outside the buffer");
         }
     }
     s.frames.extend(p.frames);
@@ -306,6 +304,13 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
                 log::warn!("unknown buffer type");
                 buf.release();
             }
+        }
+    }
+    // the source rectangle must fit the buffer this commit leaves the surface with (a client resizes both in one commit)
+    if let (Some(vp), Some(src)) = (s.viewport.clone(), s.vp_src) {
+        let k = s.scale.max(1) as f64;
+        if s.size.0 > 0 && (src[0] + src[2] > s.size.0 as f64 / k + 1e-9 || src[1] + src[3] > s.size.1 as f64 / k + 1e-9) {
+            vp.post_error(wayland_protocols::wp::viewporter::server::wp_viewport::Error::OutOfBuffer, "source rectangle is outside the buffer");
         }
     }
     crate::xdg::on_commit(state, surface, s);
