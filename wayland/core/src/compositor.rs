@@ -324,6 +324,7 @@ impl State {
     /// and the event loop polls again in a millisecond.
     pub fn tick(&mut self) {
         self.stats.ticks += 1;
+        self.idle_tick();
         self.log_stats();
         self.poll_releases();
         // no window to draw into (the app is in the background): keep the clients alive with timer driven frame callbacks

@@ -80,6 +80,9 @@ fn every_global_binds_at_every_version() {
     bind_every_version::<common::small::XdgWmDialogV1>(&mut c, &mut app, 1);
     bind_every_version::<common::small::XdgSystemBellV1>(&mut c, &mut app, 1);
     bind_every_version::<common::small::XdgToplevelIconManagerV1>(&mut c, &mut app, 1);
+    bind_every_version::<common::small::ZwpIdleInhibitManagerV1>(&mut c, &mut app, 1);
+    bind_every_version::<common::small::ExtIdleNotifierV1>(&mut c, &mut app, 2);
+    bind_every_version::<common::small::ZwpPrimarySelectionDeviceManagerV1>(&mut c, &mut app, 1);
     bind_every_version::<common::small::XdgActivationV1>(&mut c, &mut app, 1);
     bind_every_version::<common::small::WpCursorShapeManagerV1>(&mut c, &mut app, 2);
     bind_every_version::<common::small::ZwpKeyboardShortcutsInhibitManagerV1>(&mut c, &mut app, 1);

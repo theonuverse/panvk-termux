@@ -38,6 +38,15 @@ pub struct State {
     pub xdg_outputs: Vec<(wayland_protocols::xdg::xdg_output::zv1::server::zxdg_output_v1::ZxdgOutputV1, WlOutput)>,
     /// xdg_system_bell: the app vibrates
     pub bell_out: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    pub idle_inhibitors: Vec<(wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1, WlSurface)>,
+    /// the screen must stay on while an idle inhibitor's surface shows content (Android: FLAG_KEEP_SCREEN_ON)
+    pub idle_inhibit_out: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
+    pub last_idle_inhibited: bool,
+    pub idle_notifications: Vec<crate::idle::Notification>,
+    pub last_activity: Instant,
+    /// primary selection (select to copy, middle click to paste)
+    pub primary: Option<wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1>,
+    pub primary_devices: Vec<wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
     pub shortcut_inhibitors: Vec<(wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1, WlSurface, bool)>,
     /// a shortcuts inhibitor is active: Android's key capture lets every key through
     pub shortcuts_out: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
@@ -110,7 +119,53 @@ impl State {
         crate::activation::init(dh);
         crate::cursor::init(dh);
         crate::shortcuts_inhibit::init(dh);
-        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale120: 120, fractional: Vec::new(), activation_tokens: Vec::new(), shortcut_inhibitors: Vec::new(), shortcuts_out: None, last_shortcuts_inhibited: false, xdg_outputs: Vec::new(), bell_out: None, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, text_inputs: Vec::new(), ime_out: None, last_ime: None, capture_out: None, last_capture: false, ime_composed: 0, bg_last: Instant::now(), constraint: None, relative_pointers: Vec::new(), selection: None, clipboard_out: None, data_devices: Vec::new(), present_seq: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
+        crate::idle::init(dh);
+        crate::primary_selection::init(dh);
+        State {
+            dh: dh.clone(),
+            stats: Stats { trace: 40, ..Default::default() },
+            quit: false,
+            output_size,
+            output_scale120: 120,
+            fractional: Vec::new(),
+            activation_tokens: Vec::new(),
+            idle_inhibitors: Vec::new(),
+            idle_inhibit_out: None,
+            last_idle_inhibited: false,
+            idle_notifications: Vec::new(),
+            last_activity: Instant::now(),
+            primary: None,
+            primary_devices: Vec::new(),
+            shortcut_inhibitors: Vec::new(),
+            shortcuts_out: None,
+            last_shortcuts_inhibited: false,
+            xdg_outputs: Vec::new(),
+            bell_out: None,
+            outputs: Vec::new(),
+            surfaces: Vec::new(),
+            toplevels: Vec::new(),
+            popups: Vec::new(),
+            seat: crate::seat::SeatState::new().expect("keymap memfd"),
+            serial: 0,
+            text_inputs: Vec::new(),
+            ime_out: None,
+            last_ime: None,
+            capture_out: None,
+            last_capture: false,
+            ime_composed: 0,
+            bg_last: Instant::now(),
+            constraint: None,
+            relative_pointers: Vec::new(),
+            selection: None,
+            clipboard_out: None,
+            data_devices: Vec::new(),
+            present_seq: 0,
+            renderer: None,
+            dirty: false,
+            releases: Vec::new(),
+            start: Instant::now(),
+            snapshot: None,
+        }
     }
 }
 

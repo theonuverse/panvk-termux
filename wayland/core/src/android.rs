@@ -44,6 +44,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
     let clipboard_out = clipboard_callback(&mut env);
     let ime_out = ime_callback(&mut env);
     let capture_out = capture_callback(&mut env);
+    let (idle_inhibit_out, bell_out) = display_callbacks(&mut env);
     let (tx, rx) = crate::channel();
     *slot = Some(tx);
     std::thread::Builder::new()
@@ -58,6 +59,8 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
             state.clipboard_out = clipboard_out;
             state.ime_out = ime_out;
             state.capture_out = capture_out;
+            state.idle_inhibit_out = idle_inhibit_out;
+            state.bell_out = bell_out;
             log::info!("serving {}", path.display());
             if let Err(e) = crate::run(&path, state, display, rx) {
                 log::error!("compositor stopped: {e}");
@@ -141,18 +144,44 @@ fn forward_stderr() {
     });
 }
 
-/// Texts a Wayland client copies go to `ClipboardBridge.fromWayland(String)`. The class is looked up here, on a Java
-/// thread: a thread started from native code cannot find application classes by name.
-fn clipboard_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(String) + Send + Sync>> {
-    let vm = env.get_java_vm().ok()?;
-    let class: GlobalRef = env.find_class("com/termux/wayland/ClipboardBridge").ok().and_then(|c| env.new_global_ref(c).ok())?;
-    Some(std::sync::Arc::new(move |text: String| {
-        let Ok(mut env) = vm.attach_current_thread() else { return };
-        let Ok(js) = env.new_string(&text) else { return };
-        let class = unsafe { JClass::from_raw(class.as_raw()) };
-        if env.call_static_method(&class, "fromWayland", "(Ljava/lang/String;)V", &[JValue::Object(&js)]).is_err() {
+/// A Kotlin object whose static methods the compositor thread calls. The class is looked up here, on a Java thread: a thread started
+/// from native code cannot find application classes by name.
+#[derive(Clone)]
+struct Bridge {
+    vm: std::sync::Arc<jni::JavaVM>,
+    class: std::sync::Arc<GlobalRef>,
+}
+
+impl Bridge {
+    fn new(env: &mut JNIEnv, class: &str) -> Option<Bridge> {
+        let vm = std::sync::Arc::new(env.get_java_vm().ok()?);
+        let class = env.find_class(class).ok().and_then(|c| env.new_global_ref(c).ok())?;
+        Some(Bridge { vm, class: std::sync::Arc::new(class) })
+    }
+
+    /// Runs `f` on the compositor thread attached to the JVM; a Java exception is cleared (it must never reach the event loop).
+    fn with(&self, f: impl FnOnce(&mut JNIEnv, &JClass) -> jni::errors::Result<()>) {
+        let Ok(mut env) = self.vm.attach_current_thread() else { return };
+        let class = unsafe { JClass::from_raw(self.class.as_raw()) };
+        if f(&mut env, &class).is_err() {
             let _ = env.exception_clear();
         }
+    }
+
+    /// `static void method(boolean)`.
+    fn flag(&self, method: &'static str, on: bool) {
+        self.with(|env, class| env.call_static_method(class, method, "(Z)V", &[JValue::Bool(on as u8)]).map(|_| ()));
+    }
+}
+
+/// Texts a Wayland client copies go to `ClipboardBridge.fromWayland(String)`.
+fn clipboard_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(String) + Send + Sync>> {
+    let bridge = Bridge::new(env, "com/termux/wayland/ClipboardBridge")?;
+    Some(std::sync::Arc::new(move |text: String| {
+        bridge.with(|env, class| {
+            let js = env.new_string(&text)?;
+            env.call_static_method(class, "fromWayland", "(Ljava/lang/String;)V", &[JValue::Object(&js)]).map(|_| ())
+        })
     }))
 }
 
@@ -164,19 +193,15 @@ pub extern "system" fn Java_com_termux_wayland_Native_clipboardFromAndroid(mut e
     }
 }
 
-/// The active text input's state goes to `ImeBridge.onState(enabled, purpose, hint, text, cursor, anchor)` (class cached like the
-/// clipboard one: native threads cannot look up application classes).
+/// The active text input's state goes to `ImeBridge.onState(enabled, purpose, hint, text, cursor, anchor)`.
 fn ime_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(crate::text_input::ImeState) + Send + Sync>> {
-    let vm = env.get_java_vm().ok()?;
-    let class: GlobalRef = env.find_class("com/termux/wayland/ImeBridge").ok().and_then(|c| env.new_global_ref(c).ok())?;
+    let bridge = Bridge::new(env, "com/termux/wayland/ImeBridge")?;
     Some(std::sync::Arc::new(move |st: crate::text_input::ImeState| {
-        let Ok(mut env) = vm.attach_current_thread() else { return };
-        let Ok(text) = env.new_string(&st.text) else { return };
-        let class = unsafe { JClass::from_raw(class.as_raw()) };
-        let args = [JValue::Bool(st.enabled as u8), JValue::Int(st.purpose as i32), JValue::Int(st.hint as i32), JValue::Object(&text), JValue::Int(st.cursor), JValue::Int(st.anchor)];
-        if env.call_static_method(&class, "onState", "(ZIILjava/lang/String;II)V", &args).is_err() {
-            let _ = env.exception_clear();
-        }
+        bridge.with(|env, class| {
+            let text = env.new_string(&st.text)?;
+            let args = [JValue::Bool(st.enabled as u8), JValue::Int(st.purpose as i32), JValue::Int(st.hint as i32), JValue::Object(&text), JValue::Int(st.cursor), JValue::Int(st.anchor)];
+            env.call_static_method(class, "onState", "(ZIILjava/lang/String;II)V", &args).map(|_| ())
+        })
     }))
 }
 
@@ -208,15 +233,17 @@ pub extern "system" fn Java_com_termux_wayland_Native_imeFinish(_: JNIEnv, _: JC
 
 /// A lock/confine became active or ended: `ImeBridge.onCapture(on)` (the view requests/releases pointer capture).
 fn capture_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>> {
-    let vm = env.get_java_vm().ok()?;
-    let class: GlobalRef = env.find_class("com/termux/wayland/ImeBridge").ok().and_then(|c| env.new_global_ref(c).ok())?;
-    Some(std::sync::Arc::new(move |on: bool| {
-        let Ok(mut env) = vm.attach_current_thread() else { return };
-        let class = unsafe { JClass::from_raw(class.as_raw()) };
-        if env.call_static_method(&class, "onCapture", "(Z)V", &[JValue::Bool(on as u8)]).is_err() {
-            let _ = env.exception_clear();
-        }
-    }))
+    let bridge = Bridge::new(env, "com/termux/wayland/ImeBridge")?;
+    Some(std::sync::Arc::new(move |on| bridge.flag("onCapture", on)))
+}
+
+/// Display behaviour clients ask for: the screen stays on while an idle inhibitor shows content, the system bell vibrates.
+fn display_callbacks(env: &mut JNIEnv) -> (Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>, Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    let Some(bridge) = Bridge::new(env, "com/termux/wayland/DisplayBridge") else { return (None, None) };
+    let b = bridge.clone();
+    let idle: std::sync::Arc<dyn Fn(bool) + Send + Sync> = std::sync::Arc::new(move |on| b.flag("onIdleInhibit", on));
+    let bell: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || bridge.with(|env, class| env.call_static_method(class, "onBell", "()V", &[]).map(|_| ())));
+    (Some(idle), Some(bell))
 }
 
 /// Motion of the captured pointer in pixels (`MotionEvent.getX/getY` of a captured event are deltas).

@@ -11,11 +11,13 @@ pub mod decoration;
 pub mod dmabuf;
 pub mod keymap;
 pub mod fractional;
+pub mod idle;
 pub mod ime;
 pub mod memfd;
 pub mod output;
 pub mod pointer;
 pub mod presentation;
+pub mod primary_selection;
 pub mod render;
 pub mod seat;
 pub mod shell_hints;
@@ -78,6 +80,11 @@ pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, 
             Some(std::time::Duration::from_millis(16))
         } else {
             data.0.busy().then_some(std::time::Duration::from_millis(1))
+        };
+        // an idle notification that comes due wakes the loop up exactly then (no polling)
+        let timeout = match (timeout, data.0.idle_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         ev.dispatch(timeout, &mut data)?;
         // releases of replaced buffers go out before any (slow) rendering work

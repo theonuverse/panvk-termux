@@ -24,6 +24,9 @@ pub struct App {
     pub keymap: Option<String>,
     /// every keymap the compositor sent, in order
     pub keymaps: Vec<String>,
+    /// primary selection: the current offer and the mime types it offers
+    pub primary: Option<small::ZwpPrimarySelectionOfferV1>,
+    pub primary_offered: Vec<String>,
     /// dma-buf feedback: the format table (16-byte entries) and the indices of the tranche
     pub format_table: Vec<u8>,
     pub tranche_indices: Vec<u16>,
@@ -300,6 +303,58 @@ pub mod small {
     pub use wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
     pub use wayland_protocols::xdg::toplevel_icon::v1::client::{xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1, xdg_toplevel_icon_v1::XdgToplevelIconV1};
     pub use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::ZxdgOutputV1};
+    pub use wayland_protocols::ext::idle_notify::v1::client::{ext_idle_notification_v1::ExtIdleNotificationV1, ext_idle_notifier_v1::ExtIdleNotifierV1};
+    pub use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1};
+    pub use wayland_protocols::wp::primary_selection::zv1::client::{
+        zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1, zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+        zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+    };
+}
+delegate_noop!(App: small::ZwpIdleInhibitManagerV1);
+delegate_noop!(App: small::ZwpIdleInhibitorV1);
+delegate_noop!(App: small::ExtIdleNotifierV1);
+delegate_noop!(App: small::ZwpPrimarySelectionDeviceManagerV1);
+impl Dispatch<small::ExtIdleNotificationV1, ()> for App {
+    fn event(app: &mut Self, _: &small::ExtIdleNotificationV1, e: wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::Event;
+        app.log.push(match e { Event::Idled => "idle.idled".into(), Event::Resumed => "idle.resumed".into(), _ => "idle.other".into() });
+    }
+}
+impl Dispatch<small::ZwpPrimarySelectionDeviceV1, ()> for App {
+    fn event(app: &mut Self, _: &small::ZwpPrimarySelectionDeviceV1, e: wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::Event;
+        match e {
+            Event::DataOffer { .. } => app.primary_offered.clear(),
+            Event::Selection { id } => {
+                app.log.push(format!("primary.selection {}", id.is_some()));
+                app.primary = id;
+            }
+            _ => {}
+        }
+    }
+    wayland_client::event_created_child!(App, small::ZwpPrimarySelectionDeviceV1, [
+        wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (small::ZwpPrimarySelectionOfferV1, ())
+    ]);
+}
+impl Dispatch<small::ZwpPrimarySelectionOfferV1, ()> for App {
+    fn event(app: &mut Self, _: &small::ZwpPrimarySelectionOfferV1, e: wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::Event::Offer { mime_type } = e {
+            app.primary_offered.push(mime_type);
+        }
+    }
+}
+impl Dispatch<small::ZwpPrimarySelectionSourceV1, ()> for App {
+    fn event(app: &mut Self, _: &small::ZwpPrimarySelectionSourceV1, e: wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use std::io::Write;
+        use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::Event;
+        match e {
+            Event::Send { fd, .. } => {
+                let _ = std::fs::File::from(fd).write_all(app.clip_payload.as_bytes());
+            }
+            Event::Cancelled => app.log.push("primary.cancelled".into()),
+            _ => {}
+        }
+    }
 }
 delegate_noop!(App: small::WpContentTypeManagerV1);
 delegate_noop!(App: small::WpContentTypeV1);
@@ -420,6 +475,10 @@ pub struct Client {
     pub presentation: Option<wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation>,
     pub subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
     pub viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
+    pub idle_inhibit_mgr: Option<small::ZwpIdleInhibitManagerV1>,
+    pub idle_notifier: Option<small::ExtIdleNotifierV1>,
+    pub primary_mgr: Option<small::ZwpPrimarySelectionDeviceManagerV1>,
+    pub primary_device: Option<small::ZwpPrimarySelectionDeviceV1>,
     pub xdg_output_mgr: Option<small::ZxdgOutputManagerV1>,
     pub content_type_mgr: Option<small::WpContentTypeManagerV1>,
     pub dialog_mgr: Option<small::XdgWmDialogV1>,
@@ -482,6 +541,10 @@ impl Client {
             dmabuf_v4: globals.bind(&qh, 4..=4, ()).ok(),
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
             fractional_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            idle_inhibit_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            idle_notifier: globals.bind(&qh, 1..=2, ()).ok(),
+            primary_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            primary_device: None,
             xdg_output_mgr: globals.bind(&qh, 1..=3, ()).ok(),
             content_type_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             dialog_mgr: globals.bind(&qh, 1..=1, ()).ok(),
@@ -508,6 +571,9 @@ impl Client {
         };
         if let Some(m) = c.ti_mgr.clone() {
             c.text_input = Some(m.get_text_input(&c.seat, &c.qh, ()));
+        }
+        if let Some(m) = c.primary_mgr.clone() {
+            c.primary_device = Some(m.get_device(&c.seat, &c.qh, ()));
         }
         if let Some(m) = c.data_mgr.clone() {
             c.data_device = Some(m.get_data_device(&c.seat, &c.qh, ()));
@@ -554,6 +620,32 @@ impl Client {
     pub fn read_clipboard(&mut self, owner: &mut Client) -> String {
         use std::io::Read;
         let offer = self.app.selection.clone().expect("a selection offer");
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        offer.receive("text/plain".into(), w.as_fd());
+        drop(w);
+        self.pump();
+        owner.pump();
+        let mut out = String::new();
+        std::fs::File::from(r).read_to_string(&mut out).unwrap();
+        out
+    }
+
+    /// Becomes the owner of the primary selection offering `text`.
+    pub fn set_primary(&mut self, text: &str) {
+        self.app.clip_payload = text.to_string();
+        let src = self.primary_mgr.as_ref().unwrap().create_source(&self.qh, ());
+        src.offer("text/plain".into());
+        self.primary_device.as_ref().unwrap().set_selection(Some(&src), 1);
+        self.keep.push(Box::new(src));
+        self.pump();
+    }
+
+    /// Reads the current primary selection offer; `owner` answers.
+    pub fn read_primary(&mut self, owner: &mut Client) -> String {
+        use std::io::Read;
+        let offer = self.app.primary.clone().expect("a primary selection offer");
         let mut fds = [0i32; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
@@ -881,6 +973,9 @@ pub const EXPECTED_GLOBALS: &[(&str, u32)] = &[
     ("xdg_activation_v1", 1),
     ("wp_cursor_shape_manager_v1", 2),
     ("zwp_keyboard_shortcuts_inhibit_manager_v1", 1),
+    ("zwp_idle_inhibit_manager_v1", 1),
+    ("ext_idle_notifier_v1", 2),
+    ("zwp_primary_selection_device_manager_v1", 1),
     ("wp_fractional_scale_manager_v1", 1),
 ];
 

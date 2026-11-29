@@ -33,7 +33,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         startForegroundService(Intent(this, CompositorService::class.java))
         ClipboardBridge.init(this)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        DisplayBridge.activity = this
+        applyKeepScreenOn()
         // draw into the camera cutout area too (otherwise a black strip stays at the top)
         window.attributes = window.attributes.also { it.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS }
         view = ImeSurfaceView(this)
@@ -62,7 +63,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (intent.action == ACTION_TOGGLE_KEYBOARD) view.toggleKeyboard()
     }
 
+    fun applyKeepScreenOn() = DisplayBridge.apply(this)
+
     override fun onDestroy() {
+        if (DisplayBridge.activity === this) DisplayBridge.activity = null
         if (ImeBridge.view === view) ImeBridge.view = null
         super.onDestroy()
     }

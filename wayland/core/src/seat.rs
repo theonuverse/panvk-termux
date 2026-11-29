@@ -212,6 +212,7 @@ pub fn set_keyboard_focus(state: &mut State, new: Option<WlSurface>) {
             enter_keyboard(state, &kb, &s);
         }
         state.broadcast_selection();
+        state.broadcast_primary();
     }
     state.text_input_focus_changed(old_focus.as_ref(), state.seat.keyboard_focus().cloned().as_ref());
     state.update_shortcut_inhibitors();
@@ -248,6 +249,10 @@ impl State {
     }
 
     pub fn input(&mut self, ev: Input) {
+        // anything a person does (not the compositor's own bookkeeping) ends idleness
+        if !matches!(ev, Input::Window { .. } | Input::WindowLost(_) | Input::Clipboard(_) | Input::Inspect(_) | Input::Quit) {
+            self.note_activity();
+        }
         match ev {
             // positions arrive in output pixels, everything inside works in logical units
             Input::PointerMotion { time, x, y } => self.pointer_motion(time, x / self.scale_f(), y / self.scale_f()),

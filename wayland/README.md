@@ -25,6 +25,8 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | wp_cursor_shape_v1, wl_pointer.set_cursor | the focused client's cursor (surface, hidden or named shape) is stored and reset on focus change; drawing it comes with the cursor work |
 | wp_content_type_v1, xdg_dialog_v1, xdg_toplevel_icon_v1, xdg_system_bell_v1 | hints stored per surface (the bell is a callback for Android) |
 | zwp_keyboard_shortcuts_inhibit_v1 | active while the surface has the keyboard focus; Android is told through a callback |
+| zwp_idle_inhibit_v1, ext_idle_notifier_v1 (v2) | an inhibitor on a surface that shows content keeps Android's screen on; idled/resumed notifications with an event-loop timer (no polling) |
+| zwp_primary_selection_v1 | select-to-copy selection between clients, follows the keyboard focus (no Android counterpart) |
 | layer-shell, foreign-toplevel | not yet |
 
 Every event newer than version 1 is sent only to clients that bound a version that has it (toolkits abort on unknown opcodes);
