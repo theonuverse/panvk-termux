@@ -34,6 +34,16 @@ impl App {
     pub fn has(&self, s: &str) -> bool {
         self.log.iter().any(|l| l.contains(s))
     }
+
+    /// Number of log entries that start with `prefix`.
+    pub fn count(&self, prefix: &str) -> usize {
+        self.log.iter().filter(|l| l.starts_with(prefix)).count()
+    }
+
+    /// At least `n` entries contain `s`.
+    pub fn count_prefix_after(&self, s: &str, n: usize) -> bool {
+        self.log.iter().filter(|l| l.contains(s)).count() >= n
+    }
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for App {
@@ -436,6 +446,26 @@ impl Client {
     }
 
     /// Attaches a buffer with differently coloured halves and waits for the frame callback.
+    /// Creates xdg_surface + toplevel, commits (no buffer) and waits for the first configure, which the client acks.
+    /// Nothing is attached: tests drive mapping themselves.
+    pub fn bare_toplevel(&mut self) -> Window {
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let xdg = self.wm.get_xdg_surface(&surface, &self.qh, ());
+        let tl = xdg.get_toplevel(&self.qh, ());
+        let seen = self.count("xdg.configure");
+        surface.commit();
+        self.wait("first configure", |a| a.log.iter().filter(|l| *l == "xdg.configure").count() > seen);
+        Window { surface, xdg, toplevel: Some(tl) }
+    }
+
+    /// Attaches a solid buffer and commits, without waiting for anything.
+    pub fn commit_buffer(&mut self, surface: &WlSurface, w: i32, h: i32, argb: u32) {
+        let b = self.buffer(w, h, argb);
+        surface.attach(Some(&b), 0, 0);
+        surface.commit();
+        self.pump();
+    }
+
     pub fn attach_halves(&mut self, surface: &WlSurface, w: i32, h: i32, left: u32, right: u32) {
         let b = self.buffer_halves(w, h, left, right);
         self.app.frame_done = false;
@@ -455,6 +485,19 @@ impl Client {
         let r = self.compositor.create_region(&self.qh, ());
         r.add(x, y, w, h);
         r
+    }
+
+    /// An xdg_surface for a plain wl_surface (no role object yet).
+    pub fn xdg_surface_for(&mut self, surface: &WlSurface) -> XdgSurface {
+        self.wm.get_xdg_surface(surface, &self.qh, ())
+    }
+
+    /// get_popup with a null parent: a protocol error.
+    pub fn popup_without_parent(&mut self, xdg: &XdgSurface) {
+        let pos = self.wm.create_positioner(&self.qh, ());
+        pos.set_size(10, 10);
+        pos.set_anchor_rect(0, 0, 1, 1);
+        let _ = xdg.get_popup(None, &pos, &self.qh, ());
     }
 
     pub fn qh(&self) -> QueueHandle<App> {

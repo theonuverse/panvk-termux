@@ -45,6 +45,8 @@ pub struct XdgState {
     pub pending_geometry: Option<Rect>,
     pub initial_sent: bool,
     pub acked: bool,
+    /// configure serials sent and not acked yet (oldest first)
+    pub sent_serials: Vec<u32>,
     pub mapped: bool,
     pub fullscreen: bool,
     pub title: String,
@@ -177,7 +179,17 @@ impl Dispatch<XdgSurface, XdgSurfaceData> for State {
                     surf(surface).xdg.pending_geometry = Some((x, y, width, height));
                 }
             }
-            xdg_surface::Request::AckConfigure { .. } => surf(surface).xdg.acked = true,
+            xdg_surface::Request::AckConfigure { serial } => {
+                let mut s = surf(surface);
+                // acking a serial also acks every older configure; a serial never sent is a protocol error
+                match s.xdg.sent_serials.iter().position(|v| *v == serial) {
+                    Some(i) => {
+                        s.xdg.sent_serials.drain(..=i);
+                        s.xdg.acked = true;
+                    }
+                    None => xs.post_error(xdg_surface::Error::InvalidSerial, "ack_configure of a serial that was not sent"),
+                }
+            }
             _ => {}
         }
     }
@@ -247,6 +259,10 @@ fn emit_configure(s: &mut Surf, size: (i32, i32), serial: u32) {
         }
         Role::Popup(p) => p.res.configure(p.rect.0, p.rect.1, p.rect.2, p.rect.3),
         Role::None => return,
+    }
+    s.xdg.sent_serials.push(serial);
+    if s.xdg.sent_serials.len() > 64 {
+        s.xdg.sent_serials.remove(0);
     }
     xs.configure(serial);
 }
@@ -328,7 +344,10 @@ pub fn on_commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
             Role::None => {}
         }
     } else if s.xdg.mapped && !has_buffer {
+        // a null attach unmaps; the surface is back in its initial state and needs a new configure cycle to map again
         s.xdg.mapped = false;
+        s.xdg.initial_sent = false;
+        s.xdg.acked = false;
         state.remove_from_lists(surface);
     }
 }
@@ -379,7 +398,11 @@ impl State {
         self.popups.retain(|s| s != surface);
         let top = self.toplevels.last().cloned();
         if self.seat.keyboard_focus().is_some_and(|f| *f == *surface) {
-            crate::seat::set_keyboard_focus(self, top);
+            crate::seat::set_keyboard_focus(self, top.clone());
+        }
+        // the toplevel that shows again may have missed an output resize while it was hidden
+        if let Some(top) = top.filter(|t| t != surface) {
+            send_configure(self, &top);
         }
         self.dirty = true;
     }
