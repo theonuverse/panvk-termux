@@ -35,6 +35,8 @@ pub struct State {
     /// output size in pixels and the scale between it and the logical coordinates clients see, in 120ths (wp_fractional_scale: 240 = 2.0)
     pub output_size: (i32, i32),
     pub output_scale120: i32,
+    /// refresh rate of the display in millihertz (wl_output.mode, presentation feedback)
+    pub output_refresh_mhz: i32,
     pub xdg_outputs: Vec<(wayland_protocols::xdg::xdg_output::zv1::server::zxdg_output_v1::ZxdgOutputV1, WlOutput)>,
     /// xdg_system_bell: the app vibrates
     pub bell_out: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -121,12 +123,15 @@ impl State {
         crate::shortcuts_inhibit::init(dh);
         crate::idle::init(dh);
         crate::primary_selection::init(dh);
+        crate::single_pixel::init(dh);
+        crate::alpha_modifier::init(dh);
         State {
             dh: dh.clone(),
             stats: Stats { trace: 40, ..Default::default() },
             quit: false,
             output_size,
             output_scale120: 120,
+            output_refresh_mhz: 60_000,
             fractional: Vec::new(),
             activation_tokens: Vec::new(),
             idle_inhibitors: Vec::new(),
@@ -181,6 +186,25 @@ impl State {
         self.output_scale120 as f64 / 120.0
     }
 
+    /// The display's refresh rate (millihertz) became known or changed: outputs announce it, presentation feedback reports it.
+    pub fn set_refresh(&mut self, mhz: i32) {
+        use wayland_server::protocol::wl_output::Mode;
+        use wayland_server::Resource;
+        let mhz = mhz.clamp(10_000, 1_000_000);
+        if mhz == self.output_refresh_mhz {
+            return;
+        }
+        self.output_refresh_mhz = mhz;
+        self.outputs.retain(|o| o.is_alive());
+        let (w, h) = self.output_size;
+        for o in &self.outputs {
+            o.mode(Mode::Current | Mode::Preferred, w, h, mhz);
+            if o.version() >= 2 {
+                o.done();
+            }
+        }
+    }
+
     /// The output changed size or scale: tell the outputs and re-configure the visible toplevel.
     pub fn set_output(&mut self, w: i32, h: i32, scale120: i32) {
         use wayland_server::protocol::wl_output::Mode;
@@ -194,7 +218,7 @@ impl State {
         self.outputs.retain(|o| o.is_alive());
         self.xdg_outputs.retain(|(x, o)| x.is_alive() && o.is_alive());
         for o in &self.outputs {
-            o.mode(Mode::Current | Mode::Preferred, w, h, 60_000);
+            o.mode(Mode::Current | Mode::Preferred, w, h, self.output_refresh_mhz);
             if o.version() >= 2 {
                 o.scale((scale + 119) / 120);
             }

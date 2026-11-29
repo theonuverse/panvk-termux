@@ -29,6 +29,8 @@ pub struct Draw {
     pub tex: TexId,
     pub rect: [f32; 4],
     pub uv: [f32; 4],
+    /// surface opacity, 1.0 = as drawn (wp_alpha_modifier)
+    pub alpha: f32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -307,7 +309,7 @@ impl Renderer {
             .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET).max_sets(1024).pool_sizes(&sizes), None)
             .map_err(e("descriptor pool"))?;
         let dsls = [dsl];
-        let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).offset(0).size(40)];
+        let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT).offset(0).size(48)];
         let layout = dev
             .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None)
             .map_err(e("pipeline layout"))?;
@@ -781,9 +783,9 @@ impl Renderer {
         dev.cmd_set_scissor(cb, 0, &[vk::Rect2D { offset: vk::Offset2D::default(), extent: ext }]);
         for d in draws {
             let Some(t) = self.texs.get(&d.tex).filter(|t| t.has_data) else { continue };
-            let pc: [f32; 10] = [d.rect[0], d.rect[1], d.rect[2], d.rect[3], d.uv[0], d.uv[1], d.uv[2], d.uv[3], dest.w as f32, dest.h as f32];
+            let pc: [f32; 12] = [d.rect[0], d.rect[1], d.rect[2], d.rect[3], d.uv[0], d.uv[1], d.uv[2], d.uv[3], dest.w as f32, dest.h as f32, d.alpha, 0.0];
             dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[t.set], &[]);
-            dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::VERTEX, 0, std::slice::from_raw_parts(pc.as_ptr().cast(), 40));
+            dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, std::slice::from_raw_parts(pc.as_ptr().cast(), 48));
             dev.cmd_draw(cb, 4, 1, 0, 0);
         }
         self.dr.cmd_end_rendering(cb);

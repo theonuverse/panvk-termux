@@ -13,7 +13,7 @@ impl GlobalDispatch<WlOutput, ()> for State {
         let o = init.init(res, ());
         let (w, h) = state.output_size;
         o.geometry(0, 0, 0, 0, Subpixel::Unknown, "panvk-termux".into(), "output".into(), Transform::Normal);
-        o.mode(Mode::Current | Mode::Preferred, w, h, 60_000);
+        o.mode(Mode::Current | Mode::Preferred, w, h, state.output_refresh_mhz);
         // only events the bound version has: a client with an older listener table aborts on unknown opcodes
         let v = o.version();
         if v >= 2 {

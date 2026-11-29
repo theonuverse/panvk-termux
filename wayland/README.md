@@ -8,7 +8,7 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | wl_display, wl_registry, wl_compositor, wl_surface, wl_region, wl_callback | done |
 | wl_subcompositor | done; `set_position` and commits apply immediately, sync mode is treated as desync |
 | wl_shm, wl_shm_pool, wl_buffer | done |
-| wl_output | one output, follows the Android window size; scale = display density / 1.5 in steps of 1/8 (`wl_output.scale` is its ceiling), windows smaller than the output are centred |
+| wl_output | one output, follows the Android window size and its real refresh rate (also reported in presentation feedback); scale = display density / 1.5 in steps of 1/8 (`wl_output.scale` is its ceiling), windows smaller than the output are centred |
 | wp_fractional_scale_v1 | `preferred_scale` in 120ths on creation and on every change; clients render at the exact scale and show it through wp_viewport |
 | wl_seat: wl_pointer, wl_keyboard, wl_touch | done; touch falls back to pointer emulation for clients without wl_touch |
 | xdg-shell: wm_base, positioner, surface, toplevel, popup (with grab) | done; newest toplevel fills the output |
@@ -27,6 +27,7 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | zwp_keyboard_shortcuts_inhibit_v1 | active while the surface has the keyboard focus; Android is told through a callback |
 | zwp_idle_inhibit_v1, ext_idle_notifier_v1 (v2) | an inhibitor on a surface that shows content keeps Android's screen on; idled/resumed notifications with an event-loop timer (no polling) |
 | zwp_primary_selection_v1 | select-to-copy selection between clients, follows the keyboard focus (no Android counterpart) |
+| wp_single_pixel_buffer_v1, wp_alpha_modifier_v1 | 1x1 colour buffers (premultiplied) and surface opacity (applied at commit, drawn through a push constant) |
 | layer-shell, foreign-toplevel | not yet |
 
 Every event newer than version 1 is sent only to clients that bound a version that has it (toolkits abort on unknown opcodes);

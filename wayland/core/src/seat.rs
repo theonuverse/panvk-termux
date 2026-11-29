@@ -44,6 +44,8 @@ pub enum Input {
     /// The Android window (`ANativeWindow*`, one reference handed over) or its size changed.
     /// scale in 120ths
     Window { ptr: usize, width: i32, height: i32, scale: i32 },
+    /// The display's refresh rate in millihertz (sent before the window).
+    Refresh(i32),
     /// The window is going away; the sender is signalled once the swapchain is destroyed.
     WindowLost(std::sync::mpsc::Sender<()>),
     /// The Android clipboard changed: this text becomes the Wayland selection.
@@ -275,6 +277,7 @@ impl State {
             Input::TouchDown { time, id, x, y } => self.touch_down(time, id, x / self.scale_f(), y / self.scale_f()),
             Input::TouchMotion { time, id, x, y } => self.touch_motion(time, id, x / self.scale_f(), y / self.scale_f()),
             Input::TouchUp { time, id } => self.touch_up(time, id),
+            Input::Refresh(mhz) => self.set_refresh(mhz),
             Input::Window { ptr, width, height, scale } => self.window_changed(ptr, width, height, scale),
             Input::WindowLost(ack) => {
                 if let Some(r) = self.renderer.as_mut() {

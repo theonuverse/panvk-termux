@@ -76,6 +76,12 @@ pub extern "system" fn Java_com_termux_wayland_Native_stop(_: JNIEnv, _: JClass)
     send(Input::Quit);
 }
 
+/// The display's refresh rate in millihertz.
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_refreshRate(_: JNIEnv, _: JClass, mhz: jint) {
+    send(Input::Refresh(mhz));
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_termux_wayland_Native_windowChanged(env: JNIEnv, _: JClass, surface: JObject, width: jint, height: jint, scale: jint) {
     let win = unsafe { ndk_sys::ANativeWindow_fromSurface(env.get_raw() as *mut _, surface.as_raw() as *mut _) };

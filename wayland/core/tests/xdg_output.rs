@@ -40,3 +40,16 @@ fn version_one_and_two_get_their_own_done() {
         server.alive();
     }
 }
+
+#[test]
+fn the_refresh_rate_reaches_wl_output_and_presentation_feedback() {
+    let server = common::spawn_server("twl-refresh", (200, 100), false);
+    let mut c = common::Client::connect(&server, false);
+    assert!(c.app.log.iter().any(|l| l == "output.mode 200 100 60000"), "60 Hz until Android says otherwise");
+    server.tx.send(Input::Refresh(120_000)).unwrap();
+    c.wait("a new mode event", |a| a.log.iter().any(|l| l == "output.mode 200 100 120000"));
+    // an unknown / absurd rate is clamped, not trusted
+    server.tx.send(Input::Refresh(5)).unwrap();
+    c.wait("clamped", |a| a.log.iter().any(|l| l == "output.mode 200 100 10000"));
+    server.alive();
+}

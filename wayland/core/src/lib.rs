@@ -4,6 +4,7 @@
 #[cfg(target_os = "android")]
 mod android;
 pub mod activation;
+pub mod alpha_modifier;
 pub mod compositor;
 pub mod cursor;
 pub mod data;
@@ -21,6 +22,7 @@ pub mod primary_selection;
 pub mod render;
 pub mod seat;
 pub mod shell_hints;
+pub mod single_pixel;
 pub mod shortcuts_inhibit;
 pub mod shm;
 pub mod state;

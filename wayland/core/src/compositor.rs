@@ -52,6 +52,7 @@ pub(crate) struct Pending {
     input: Option<Option<Ops>>,
     pub vp_src: Option<Option<[f64; 4]>>,
     pub vp_dst: Option<Option<(i32, i32)>>,
+    pub alpha: Option<f32>,
 }
 
 #[derive(Default)]
@@ -70,6 +71,9 @@ pub struct Surf {
     pub xdg: crate::xdg::XdgState,
     pub has_tearing_control: bool,
     /// wp_content_type_v1: an object exists, and what it says (0 none, 1 photo, 2 video, 3 game)
+    pub has_alpha_modifier: bool,
+    /// wp_alpha_modifier_v1 multiplier (1.0 = opaque), applied at commit
+    pub alpha: f32,
     pub has_content_type: bool,
     pub content_type: u32,
     /// wp_viewport state (applied at commit): source rectangle in surface units, destination size
@@ -139,7 +143,7 @@ impl Dispatch<WlCompositor, ()> for State {
     fn request(state: &mut Self, _: &Client, _: &WlCompositor, req: wl_compositor::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
         match req {
             wl_compositor::Request::CreateSurface { id } => {
-                let s = init.init(id, SurfaceData(Mutex::new(Surf { scale: 1, ..Default::default() })));
+                let s = init.init(id, SurfaceData(Mutex::new(Surf { scale: 1, alpha: 1.0, ..Default::default() })));
                 state.surfaces.push(s);
             }
             wl_compositor::Request::CreateRegion { id } => {
@@ -241,6 +245,9 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
     if let Some(v) = p.vp_dst {
         s.vp_dst = v;
     }
+    if let Some(a) = p.alpha {
+        s.alpha = a;
+    }
     if let (Some(vp), Some(src)) = (s.viewport.clone(), s.vp_src) {
         use wayland_protocols::wp::viewporter::server::wp_viewport::Error;
         let k = s.scale.max(1) as f64;
@@ -275,6 +282,15 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
                 }
                 // the pixels are copied into a staging buffer: the client can have its buffer back right away
                 buf.release();
+            } else if let Some(px) = buf.data::<crate::single_pixel::SinglePixel>() {
+                drop_dma(state, s);
+                s.size = (1, 1);
+                if let Some(r) = state.renderer.as_mut() {
+                    if let Err(e) = upload_pixels(r, s, 1, 1, px.opaque, 4, &px.bgra) {
+                        log::warn!("single pixel upload failed: {e}");
+                    }
+                }
+                buf.release();
             } else if let Some(dma) = buf.data::<DmabufBuffer>() {
                 s.size = (dma.width, dma.height);
                 if state.renderer.is_some() {
@@ -304,8 +320,12 @@ fn drop_dma(state: &mut State, s: &mut Surf) {
 }
 
 fn upload(r: &mut Renderer, s: &mut Surf, shm: &ShmBuffer) -> Result<(), String> {
-    let (w, h) = (shm.width as u32, shm.height as u32);
     let opaque = shm.format == wayland_server::protocol::wl_shm::Format::Xrgb8888;
+    shm.with_data(|d| upload_pixels(r, s, shm.width as u32, shm.height as u32, opaque, shm.stride as usize, d)).ok_or("pool shrank")?
+}
+
+/// Puts `w` x `h` premultiplied BGRA pixels into the surface's texture (created or resized as needed).
+fn upload_pixels(r: &mut Renderer, s: &mut Surf, w: u32, h: u32, opaque: bool, stride: usize, data: &[u8]) -> Result<(), String> {
     if let Some(t) = s.tex {
         if r.tex_size(t) != Some((w, h)) {
             r.destroy_tex(t);
@@ -316,7 +336,7 @@ fn upload(r: &mut Renderer, s: &mut Surf, shm: &ShmBuffer) -> Result<(), String>
         Some(t) => t,
         None => *s.tex.insert(r.create_tex(w, h, opaque)?),
     };
-    shm.with_data(|d| r.upload(t, shm.stride as usize, d)).ok_or("pool shrank")?
+    r.upload(t, stride, data)
 }
 
 impl State {
@@ -350,7 +370,7 @@ impl State {
             let s = p.surface.data::<SurfaceData>().unwrap().0.lock().unwrap();
             if let Some(tex) = s.tex {
                 let (w, h) = s.logical_size();
-                draws.push(Draw { tex, rect: [p.pos.0 as f32 * k, p.pos.1 as f32 * k, w as f32 * k, h as f32 * k], uv: s.uv() });
+                draws.push(Draw { tex, rect: [p.pos.0 as f32 * k, p.pos.1 as f32 * k, w as f32 * k, h as f32 * k], uv: s.uv(), alpha: s.alpha });
             }
         }
         if let Some(r) = self.renderer.as_mut() {

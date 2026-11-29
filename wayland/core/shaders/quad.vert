@@ -1,5 +1,5 @@
 #version 450
-layout(push_constant) uniform PC { vec4 rect; vec4 uv; vec2 scr; } pc;
+layout(push_constant) uniform PC { vec4 rect; vec4 uv; vec2 scr; float alpha; } pc;
 layout(location = 0) out vec2 vuv;
 void main() {
    vec2 p = vec2(float(gl_VertexIndex & 1), float(gl_VertexIndex >> 1));

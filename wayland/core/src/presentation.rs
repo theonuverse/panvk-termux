@@ -41,8 +41,9 @@ pub fn now_monotonic() -> (u64, u32) {
     (ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
-pub fn presented(fb: &WpPresentationFeedback, (sec, nsec): (u64, u32), seq: u64) {
-    fb.presented((sec >> 32) as u32, sec as u32, nsec, 0, (seq >> 32) as u32, seq as u32, Kind::empty());
+/// `refresh_ns` is the time between two refreshes of the display.
+pub fn presented(fb: &WpPresentationFeedback, (sec, nsec): (u64, u32), refresh_ns: u32, seq: u64) {
+    fb.presented((sec >> 32) as u32, sec as u32, nsec, refresh_ns, (seq >> 32) as u32, seq as u32, Kind::empty());
 }
 
 pub fn discard_all(list: Vec<WpPresentationFeedback>) {
@@ -60,7 +61,7 @@ impl State {
             let mut s = p.surface.data::<SurfaceData>().unwrap().0.lock().unwrap();
             if s.size.0 > 0 {
                 for fb in std::mem::take(&mut s.fb_waiting) {
-                    presented(&fb, now, self.present_seq);
+                    presented(&fb, now, (1_000_000_000_000u64 / self.output_refresh_mhz.max(1) as u64) as u32, self.present_seq);
                 }
             }
         }

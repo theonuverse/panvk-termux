@@ -115,7 +115,7 @@ impl Dispatch<wayland_client::protocol::wl_output::WlOutput, ()> for App {
         match e {
             Event::Scale { factor } => app.log.push(format!("output.scale {factor}")),
             Event::Geometry { .. } => app.log.push("output.geometry".into()),
-            Event::Mode { .. } => app.log.push("output.mode".into()),
+            Event::Mode { width, height, refresh, .. } => app.log.push(format!("output.mode {width} {height} {refresh}")),
             Event::Done => app.log.push("output.done".into()),
             Event::Name { .. } => app.log.push("output.name".into()),
             Event::Description { .. } => app.log.push("output.description".into()),
@@ -303,6 +303,8 @@ pub mod small {
     pub use wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
     pub use wayland_protocols::xdg::toplevel_icon::v1::client::{xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1, xdg_toplevel_icon_v1::XdgToplevelIconV1};
     pub use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::ZxdgOutputV1};
+    pub use wayland_protocols::wp::alpha_modifier::v1::client::{wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1, wp_alpha_modifier_v1::WpAlphaModifierV1};
+    pub use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
     pub use wayland_protocols::ext::idle_notify::v1::client::{ext_idle_notification_v1::ExtIdleNotificationV1, ext_idle_notifier_v1::ExtIdleNotifierV1};
     pub use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1};
     pub use wayland_protocols::wp::primary_selection::zv1::client::{
@@ -310,6 +312,9 @@ pub mod small {
         zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
     };
 }
+delegate_noop!(App: small::WpAlphaModifierV1);
+delegate_noop!(App: small::WpAlphaModifierSurfaceV1);
+delegate_noop!(App: small::WpSinglePixelBufferManagerV1);
 delegate_noop!(App: small::ZwpIdleInhibitManagerV1);
 delegate_noop!(App: small::ZwpIdleInhibitorV1);
 delegate_noop!(App: small::ExtIdleNotifierV1);
@@ -475,6 +480,8 @@ pub struct Client {
     pub presentation: Option<wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation>,
     pub subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
     pub viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
+    pub alpha_mgr: Option<small::WpAlphaModifierV1>,
+    pub single_pixel_mgr: Option<small::WpSinglePixelBufferManagerV1>,
     pub idle_inhibit_mgr: Option<small::ZwpIdleInhibitManagerV1>,
     pub idle_notifier: Option<small::ExtIdleNotifierV1>,
     pub primary_mgr: Option<small::ZwpPrimarySelectionDeviceManagerV1>,
@@ -541,6 +548,8 @@ impl Client {
             dmabuf_v4: globals.bind(&qh, 4..=4, ()).ok(),
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
             fractional_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            alpha_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            single_pixel_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             idle_inhibit_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             idle_notifier: globals.bind(&qh, 1..=2, ()).ok(),
             primary_mgr: globals.bind(&qh, 1..=1, ()).ok(),
@@ -977,6 +986,8 @@ pub const EXPECTED_GLOBALS: &[(&str, u32)] = &[
     ("ext_idle_notifier_v1", 2),
     ("zwp_primary_selection_device_manager_v1", 1),
     ("wp_fractional_scale_manager_v1", 1),
+    ("wp_single_pixel_buffer_manager_v1", 1),
+    ("wp_alpha_modifier_v1", 1),
 ];
 
 /// A server that records every `ImeState` it hands to Android.

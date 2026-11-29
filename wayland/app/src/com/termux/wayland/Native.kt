@@ -16,6 +16,8 @@ object Native {
     external fun imeFinish()
     /** The Android clipboard text changed: it becomes the Wayland selection. */
     external fun clipboardFromAndroid(text: String)
+    /** The display's refresh rate in millihertz (wl_output.mode, presentation feedback) */
+    external fun refreshRate(mhz: Int)
     external fun windowChanged(surface: Surface, width: Int, height: Int, scale: Int)
     /** Blocks until the swapchain is destroyed. */
     external fun windowLost()
