@@ -2,7 +2,7 @@
 
 use crate::state::State;
 use wayland_server::protocol::wl_output::{self, Mode, Subpixel, Transform, WlOutput};
-use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New};
+use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
 pub fn init(dh: &DisplayHandle) {
     dh.create_global::<State, WlOutput, ()>(4, ());
@@ -14,10 +14,18 @@ impl GlobalDispatch<WlOutput, ()> for State {
         let (w, h) = state.output_size;
         o.geometry(0, 0, 0, 0, Subpixel::Unknown, "panvk-termux".into(), "output".into(), Transform::Normal);
         o.mode(Mode::Current | Mode::Preferred, w, h, 60_000);
-        o.scale(1);
-        o.name("TWL-1".into());
-        o.description("Termux Wayland output".into());
-        o.done();
+        // only events the bound version has: a client with an older listener table aborts on unknown opcodes
+        let v = o.version();
+        if v >= 2 {
+            o.scale(1);
+        }
+        if v >= 4 {
+            o.name("TWL-1".into());
+            o.description("Termux Wayland output".into());
+        }
+        if v >= 2 {
+            o.done();
+        }
         state.outputs.push(o);
     }
 }
