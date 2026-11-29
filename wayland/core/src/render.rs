@@ -1,0 +1,673 @@
+//! Vulkan renderer. Never blocks: one frame in flight, acquire with timeout 0, `render` returns `Busy`
+//! while the previous frame is still on the GPU. shm pixels are copied into a staging buffer at commit,
+//! so the client buffer can be released at once; the copy to the texture is recorded in the next frame.
+//!
+//! Targets: an offscreen image with CPU readback (host tests, lavapipe) or, on Android, a swapchain.
+
+use ash::{khr, vk, Device, Entry, Instance};
+use std::collections::HashMap;
+
+pub type R<T> = Result<T, String>;
+fn e<E: std::fmt::Debug>(ctx: &'static str) -> impl FnOnce(E) -> String {
+    move |x| format!("{ctx}: {x:?}")
+}
+
+const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
+const VERT: &[u8] = include_bytes!("../shaders/quad.vert.spv");
+const FRAG: &[u8] = include_bytes!("../shaders/quad.frag.spv");
+
+fn spv(b: &[u8]) -> Vec<u32> {
+    b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct TexId(pub u32);
+
+/// One textured rectangle: `rect` = x, y, w, h in output pixels; `uv` = u0, v0, du, dv.
+pub struct Draw {
+    pub tex: TexId,
+    pub rect: [f32; 4],
+    pub uv: [f32; 4],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Frame {
+    /// the previous frame is still on the GPU
+    Busy,
+    /// no target image available right now (swapchain not ready); try again
+    Skipped,
+    Submitted,
+}
+
+struct Tex {
+    image: vk::Image,
+    view: vk::ImageView,
+    mem: vk::DeviceMemory,
+    set: vk::DescriptorSet,
+    w: u32,
+    h: u32,
+    has_data: bool,
+}
+
+struct Staging {
+    buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    tex: TexId,
+}
+
+struct Offscreen {
+    image: vk::Image,
+    view: vk::ImageView,
+    mem: vk::DeviceMemory,
+    readback: vk::Buffer,
+    rmem: vk::DeviceMemory,
+    w: u32,
+    h: u32,
+}
+
+#[cfg(target_os = "android")]
+struct Swap {
+    surface: vk::SurfaceKHR,
+    chain: vk::SwapchainKHR,
+    views: Vec<vk::ImageView>,
+    images: Vec<vk::Image>,
+    done: Vec<vk::Semaphore>,
+    extent: vk::Extent2D,
+}
+
+enum Target {
+    None,
+    Offscreen(Offscreen),
+    #[cfg(target_os = "android")]
+    Swap(Swap),
+}
+
+/// The image a frame renders into.
+struct Dest {
+    image: vk::Image,
+    view: vk::ImageView,
+    w: u32,
+    h: u32,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    index: u32,
+}
+
+pub struct Renderer {
+    _entry: Entry,
+    instance: Instance,
+    dev: Device,
+    queue: vk::Queue,
+    mem_props: vk::PhysicalDeviceMemoryProperties,
+    dr: khr::dynamic_rendering::Device,
+    #[cfg(target_os = "android")]
+    surf_i: khr::surface::Instance,
+    #[cfg(target_os = "android")]
+    android_i: khr::android_surface::Instance,
+    #[cfg(target_os = "android")]
+    sc: khr::swapchain::Device,
+    #[cfg(target_os = "android")]
+    pd: vk::PhysicalDevice,
+    cmd_pool: vk::CommandPool,
+    cb: vk::CommandBuffer,
+    fence: vk::Fence,
+    acquire: vk::Semaphore,
+    sampler: vk::Sampler,
+    dsl: vk::DescriptorSetLayout,
+    dpool: vk::DescriptorPool,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    texs: HashMap<TexId, Tex>,
+    next_id: u32,
+    pending: Vec<Staging>,
+    inflight: Vec<Staging>,
+    zombies: Vec<Tex>,
+    in_flight: bool,
+    target: Target,
+}
+
+impl Renderer {
+    /// A renderer drawing into an offscreen `w` x `h` image (host tests).
+    pub fn offscreen(w: u32, h: u32) -> R<Self> {
+        let mut r = unsafe { Self::new_inner()? };
+        unsafe { r.create_offscreen(w, h)? };
+        Ok(r)
+    }
+
+    /// A renderer drawing into an Android window (`ANativeWindow*`).
+    #[cfg(target_os = "android")]
+    pub fn for_window(window: *mut std::ffi::c_void) -> R<Self> {
+        let mut r = unsafe { Self::new_inner()? };
+        unsafe { r.create_swapchain(window)? };
+        Ok(r)
+    }
+
+    unsafe fn new_inner() -> R<Self> {
+        let entry = Entry::load().map_err(e("load libvulkan"))?;
+        let app = vk::ApplicationInfo::default().application_name(c"twl").api_version(vk::API_VERSION_1_1);
+        #[allow(unused_mut)]
+        let mut iexts: Vec<*const std::ffi::c_char> = vec![];
+        #[cfg(target_os = "android")]
+        iexts.extend([khr::surface::NAME.as_ptr(), khr::android_surface::NAME.as_ptr()]);
+        let instance = entry
+            .create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None)
+            .map_err(e("vkCreateInstance"))?;
+        let pd = *instance.enumerate_physical_devices().map_err(e("devices"))?.first().ok_or("no vulkan device")?;
+        let qf = instance
+            .get_physical_device_queue_family_properties(pd)
+            .iter()
+            .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .ok_or("no graphics queue")? as u32;
+
+        let avail = instance.enumerate_device_extension_properties(pd).map_err(e("device extensions"))?;
+        let has = |n: &std::ffi::CStr| avail.iter().any(|x| x.extension_name_as_c_str().map(|c| c == n).unwrap_or(false));
+        if !has(khr::dynamic_rendering::NAME) {
+            return Err("VK_KHR_dynamic_rendering missing".into());
+        }
+        let mut dexts: Vec<*const std::ffi::c_char> = vec![khr::dynamic_rendering::NAME.as_ptr()];
+        #[cfg(target_os = "android")]
+        dexts.push(khr::swapchain::NAME.as_ptr());
+        // dependencies of dynamic rendering on a 1.1 device
+        for n in [c"VK_KHR_depth_stencil_resolve", c"VK_KHR_create_renderpass2", c"VK_KHR_multiview", c"VK_KHR_maintenance2"] {
+            if has(n) {
+                dexts.push(n.as_ptr());
+            }
+        }
+        let mut dr_feat = vk::PhysicalDeviceDynamicRenderingFeaturesKHR::default().dynamic_rendering(true);
+        let prio = [1.0f32];
+        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+        let dev = instance
+            .create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&dexts).push_next(&mut dr_feat), None)
+            .map_err(e("vkCreateDevice"))?;
+        let queue = dev.get_device_queue(qf, 0);
+
+        let cmd_pool = dev
+            .create_command_pool(&vk::CommandPoolCreateInfo::default().flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER).queue_family_index(qf), None)
+            .map_err(e("command pool"))?;
+        let cb = dev
+            .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cmd_pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))
+            .map_err(e("command buffer"))?[0];
+        let fence = dev.create_fence(&vk::FenceCreateInfo::default(), None).map_err(e("fence"))?;
+        let acquire = dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(e("semaphore"))?;
+
+        let sampler = dev
+            .create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )
+            .map_err(e("sampler"))?;
+        let samplers = [sampler];
+        let binding = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            .immutable_samplers(&samplers)];
+        let dsl = dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None).map_err(e("set layout"))?;
+        let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(1024)];
+        let dpool = dev
+            .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET).max_sets(1024).pool_sizes(&sizes), None)
+            .map_err(e("descriptor pool"))?;
+        let dsls = [dsl];
+        let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).offset(0).size(40)];
+        let layout = dev
+            .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None)
+            .map_err(e("pipeline layout"))?;
+        let pipeline = Self::make_pipeline(&dev, layout)?;
+
+        Ok(Renderer {
+            dr: khr::dynamic_rendering::Device::new(&instance, &dev),
+            #[cfg(target_os = "android")]
+            surf_i: khr::surface::Instance::new(&entry, &instance),
+            #[cfg(target_os = "android")]
+            android_i: khr::android_surface::Instance::new(&entry, &instance),
+            #[cfg(target_os = "android")]
+            sc: khr::swapchain::Device::new(&instance, &dev),
+            #[cfg(target_os = "android")]
+            pd,
+            mem_props: instance.get_physical_device_memory_properties(pd),
+            _entry: entry,
+            instance,
+            dev,
+            queue,
+            cmd_pool,
+            cb,
+            fence,
+            acquire,
+            sampler,
+            dsl,
+            dpool,
+            layout,
+            pipeline,
+            texs: HashMap::new(),
+            next_id: 1,
+            pending: vec![],
+            inflight: vec![],
+            zombies: vec![],
+            in_flight: false,
+            target: Target::None,
+        })
+    }
+
+    unsafe fn make_pipeline(dev: &Device, layout: vk::PipelineLayout) -> R<vk::Pipeline> {
+        let (vc, fc) = (spv(VERT), spv(FRAG));
+        let vs = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vc), None).map_err(e("vertex shader"))?;
+        let fs = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&fc), None).map_err(e("fragment shader"))?;
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
+        ];
+        let vi = vk::PipelineVertexInputStateCreateInfo::default();
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+        let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let rs = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).cull_mode(vk::CullModeFlags::NONE).line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        // Wayland ARGB buffers are premultiplied
+        let att = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let cbs = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
+        let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+        let fmts = [FORMAT];
+        let mut pr = vk::PipelineRenderingCreateInfoKHR::default().color_attachment_formats(&fmts);
+        let info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vi)
+            .input_assembly_state(&ia)
+            .viewport_state(&vp)
+            .rasterization_state(&rs)
+            .multisample_state(&ms)
+            .color_blend_state(&cbs)
+            .dynamic_state(&ds)
+            .layout(layout)
+            .push_next(&mut pr);
+        let p = dev.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, x)| format!("pipeline: {x:?}"))?;
+        dev.destroy_shader_module(vs, None);
+        dev.destroy_shader_module(fs, None);
+        Ok(p[0])
+    }
+
+    fn find_mem(&self, bits: u32, want: vk::MemoryPropertyFlags) -> R<u32> {
+        (0..self.mem_props.memory_type_count)
+            .find(|&i| bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(want))
+            .ok_or_else(|| "no suitable memory type".into())
+    }
+
+    unsafe fn buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> R<(vk::Buffer, vk::DeviceMemory)> {
+        let buf = self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None).map_err(e("buffer"))?;
+        let req = self.dev.get_buffer_memory_requirements(buf);
+        let ty = self.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+        let mem = self.dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None).map_err(e("buffer memory"))?;
+        self.dev.bind_buffer_memory(buf, mem, 0).map_err(e("bind buffer"))?;
+        Ok((buf, mem))
+    }
+
+    unsafe fn image(&self, w: u32, h: u32, usage: vk::ImageUsageFlags) -> R<(vk::Image, vk::DeviceMemory)> {
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(FORMAT)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = self.dev.create_image(&info, None).map_err(e("image"))?;
+        let req = self.dev.get_image_memory_requirements(image);
+        let ty = self.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let mem = self.dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None).map_err(e("image memory"))?;
+        self.dev.bind_image_memory(image, mem, 0).map_err(e("bind image"))?;
+        Ok((image, mem))
+    }
+
+    unsafe fn view(&self, image: vk::Image, opaque: bool) -> R<vk::ImageView> {
+        let mut comp = vk::ComponentMapping::default();
+        if opaque {
+            comp.a = vk::ComponentSwizzle::ONE;
+        }
+        self.dev
+            .create_image_view(
+                &vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(FORMAT).components(comp).subresource_range(color_range()),
+                None,
+            )
+            .map_err(e("image view"))
+    }
+
+    unsafe fn create_offscreen(&mut self, w: u32, h: u32) -> R<()> {
+        let (image, mem) = self.image(w, h, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)?;
+        let view = self.view(image, false)?;
+        let (readback, rmem) = self.buffer(w as u64 * h as u64 * 4, vk::BufferUsageFlags::TRANSFER_DST)?;
+        self.target = Target::Offscreen(Offscreen { image, view, mem, readback, rmem, w, h });
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    unsafe fn create_swapchain(&mut self, window: *mut std::ffi::c_void) -> R<()> {
+        let surface = self.android_i.create_android_surface(&vk::AndroidSurfaceCreateInfoKHR::default().window(window), None).map_err(e("android surface"))?;
+        let caps = self.surf_i.get_physical_device_surface_capabilities(self.pd, surface).map_err(e("surface caps"))?;
+        let formats = self.surf_i.get_physical_device_surface_formats(self.pd, surface).map_err(e("surface formats"))?;
+        let color_space = formats.iter().find(|f| f.format == FORMAT).ok_or("surface lacks B8G8R8A8_UNORM")?.color_space;
+        let modes = self.surf_i.get_physical_device_surface_present_modes(self.pd, surface).map_err(e("present modes"))?;
+        let mode = if modes.contains(&vk::PresentModeKHR::MAILBOX) { vk::PresentModeKHR::MAILBOX } else { vk::PresentModeKHR::FIFO };
+        let count = (caps.min_image_count + 1).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
+        let chain = self
+            .sc
+            .create_swapchain(
+                &vk::SwapchainCreateInfoKHR::default()
+                    .surface(surface)
+                    .min_image_count(count)
+                    .image_format(FORMAT)
+                    .image_color_space(color_space)
+                    .image_extent(caps.current_extent)
+                    .image_array_layers(1)
+                    .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                    .pre_transform(caps.current_transform)
+                    .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                    .present_mode(mode)
+                    .clipped(true),
+                None,
+            )
+            .map_err(e("swapchain"))?;
+        let images = self.sc.get_swapchain_images(chain).map_err(e("swapchain images"))?;
+        let mut views = vec![];
+        let mut done = vec![];
+        for &i in &images {
+            views.push(self.view(i, false)?);
+            done.push(self.dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(e("semaphore"))?);
+        }
+        self.target = Target::Swap(Swap { surface, chain, views, images, done, extent: caps.current_extent });
+        Ok(())
+    }
+
+    // ---- textures -------------------------------------------------------------------------------
+
+    /// Creates an empty `w` x `h` texture. `opaque` forces alpha to 1 (XRGB buffers).
+    pub fn create_tex(&mut self, w: u32, h: u32, opaque: bool) -> R<TexId> {
+        unsafe {
+            let (image, mem) = self.image(w, h, vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)?;
+            let view = self.view(image, opaque)?;
+            let layouts = [self.dsl];
+            let set = self.dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.dpool).set_layouts(&layouts)).map_err(e("descriptor set"))?[0];
+            let info = [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            self.dev.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&info)],
+                &[],
+            );
+            let id = TexId(self.next_id);
+            self.next_id += 1;
+            self.texs.insert(id, Tex { image, view, mem, set, w, h, has_data: false });
+            Ok(id)
+        }
+    }
+
+    pub fn tex_size(&self, id: TexId) -> Option<(u32, u32)> {
+        self.texs.get(&id).map(|t| (t.w, t.h))
+    }
+
+    /// Queues the whole texture content (`data` has `stride` bytes per row, 4 bytes per pixel). The copy is
+    /// recorded in the next frame; the caller may reuse `data` immediately.
+    pub fn upload(&mut self, id: TexId, stride: usize, data: &[u8]) -> R<()> {
+        let (w, h) = self.tex_size(id).ok_or("unknown texture")?;
+        let (w, h) = (w as usize, h as usize);
+        if stride < w * 4 || data.len() < stride * (h - 1) + w * 4 {
+            return Err("upload: buffer too small".into());
+        }
+        unsafe {
+            if let Some(i) = self.pending.iter().position(|s| s.tex == id) {
+                let s = self.pending.remove(i);
+                self.free_staging(s); // superseded before it was ever submitted
+            }
+            let (buf, mem) = self.buffer((w * h * 4) as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let ptr = self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(e("map staging"))? as *mut u8;
+            for y in 0..h {
+                std::ptr::copy_nonoverlapping(data.as_ptr().add(y * stride), ptr.add(y * w * 4), w * 4);
+            }
+            self.dev.unmap_memory(mem);
+            self.pending.push(Staging { buf, mem, tex: id });
+        }
+        Ok(())
+    }
+
+    /// Frees the texture once the GPU is done with it.
+    pub fn destroy_tex(&mut self, id: TexId) {
+        if let Some(i) = self.pending.iter().position(|s| s.tex == id) {
+            let s = self.pending.remove(i);
+            unsafe { self.free_staging(s) };
+        }
+        if let Some(t) = self.texs.remove(&id) {
+            if self.in_flight {
+                self.zombies.push(t);
+            } else {
+                unsafe { self.free_tex(t) };
+            }
+        }
+    }
+
+    unsafe fn free_tex(&self, t: Tex) {
+        let _ = self.dev.free_descriptor_sets(self.dpool, &[t.set]);
+        self.dev.destroy_image_view(t.view, None);
+        self.dev.destroy_image(t.image, None);
+        self.dev.free_memory(t.mem, None);
+    }
+
+    unsafe fn free_staging(&self, s: Staging) {
+        self.dev.destroy_buffer(s.buf, None);
+        self.dev.free_memory(s.mem, None);
+    }
+
+    /// The submitted frame finished: release what only it used.
+    unsafe fn reap(&mut self) {
+        self.in_flight = false;
+        for s in std::mem::take(&mut self.inflight) {
+            self.free_staging(s);
+        }
+        for t in std::mem::take(&mut self.zombies) {
+            self.free_tex(t);
+        }
+    }
+
+    // ---- frames ---------------------------------------------------------------------------------
+
+    /// Records and submits one frame. Returns immediately.
+    pub fn render(&mut self, draws: &[Draw]) -> R<Frame> {
+        unsafe { self.render_inner(draws) }
+    }
+
+    unsafe fn render_inner(&mut self, draws: &[Draw]) -> R<Frame> {
+        if self.in_flight {
+            if !self.dev.get_fence_status(self.fence).map_err(e("fence status"))? {
+                return Ok(Frame::Busy);
+            }
+            self.reap();
+        }
+        let Some(dest) = self.acquire_dest()? else { return Ok(Frame::Skipped) };
+        let (dev, cb) = (&self.dev, self.cb);
+        dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(e("reset cb"))?;
+        dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(e("begin cb"))?;
+
+        for s in &self.pending {
+            let Some(t) = self.texs.get_mut(&s.tex) else { continue };
+            let old = if t.has_data { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL } else { vk::ImageLayout::UNDEFINED };
+            barrier(dev, cb, t.image, old, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::SHADER_READ, vk::AccessFlags::TRANSFER_WRITE);
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                .image_extent(vk::Extent3D { width: t.w, height: t.h, depth: 1 });
+            dev.cmd_copy_buffer_to_image(cb, s.buf, t.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+            barrier(dev, cb, t.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ);
+            t.has_data = true;
+        }
+
+        barrier(dev, cb, dest.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags::empty(), vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
+        let ext = vk::Extent2D { width: dest.w, height: dest.h };
+        let att = [vk::RenderingAttachmentInfoKHR::default()
+            .image_view(dest.view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } })];
+        self.dr.cmd_begin_rendering(cb, &vk::RenderingInfoKHR::default().render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: ext }).layer_count(1).color_attachments(&att));
+        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+        dev.cmd_set_viewport(cb, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: dest.w as f32, height: dest.h as f32, min_depth: 0.0, max_depth: 1.0 }]);
+        dev.cmd_set_scissor(cb, 0, &[vk::Rect2D { offset: vk::Offset2D::default(), extent: ext }]);
+        for d in draws {
+            let Some(t) = self.texs.get(&d.tex).filter(|t| t.has_data) else { continue };
+            let pc: [f32; 10] = [d.rect[0], d.rect[1], d.rect[2], d.rect[3], d.uv[0], d.uv[1], d.uv[2], d.uv[3], dest.w as f32, dest.h as f32];
+            dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[t.set], &[]);
+            dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::VERTEX, 0, std::slice::from_raw_parts(pc.as_ptr().cast(), 40));
+            dev.cmd_draw(cb, 4, 1, 0, 0);
+        }
+        self.dr.cmd_end_rendering(cb);
+
+        match &self.target {
+            Target::Offscreen(o) => {
+                barrier(dev, cb, dest.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::COLOR_ATTACHMENT_WRITE, vk::AccessFlags::TRANSFER_READ);
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                    .image_extent(vk::Extent3D { width: o.w, height: o.h, depth: 1 });
+                dev.cmd_copy_image_to_buffer(cb, dest.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, o.readback, &[region]);
+            }
+            #[cfg(target_os = "android")]
+            Target::Swap(_) => barrier(dev, cb, dest.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::AccessFlags::COLOR_ATTACHMENT_WRITE, vk::AccessFlags::empty()),
+            Target::None => {}
+        }
+        dev.end_command_buffer(cb).map_err(e("end cb"))?;
+
+        dev.reset_fences(&[self.fence]).map_err(e("reset fence"))?;
+        let cbs = [cb];
+        #[allow(unused_mut)]
+        let mut submit = vk::SubmitInfo::default().command_buffers(&cbs);
+        #[cfg(target_os = "android")]
+        let (wait, wait_stage, signal);
+        #[cfg(target_os = "android")]
+        if let Target::Swap(s) = &self.target {
+            wait = [self.acquire];
+            wait_stage = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+            signal = [s.done[dest.index as usize]];
+            submit = submit.wait_semaphores(&wait).wait_dst_stage_mask(&wait_stage).signal_semaphores(&signal);
+        }
+        dev.queue_submit(self.queue, &[submit], self.fence).map_err(e("queue submit"))?;
+        self.in_flight = true;
+        self.inflight = std::mem::take(&mut self.pending);
+
+        #[cfg(target_os = "android")]
+        if let Target::Swap(s) = &self.target {
+            let (sems, chains, idx) = ([s.done[dest.index as usize]], [s.chain], [dest.index]);
+            match self.sc.queue_present(self.queue, &vk::PresentInfoKHR::default().wait_semaphores(&sems).swapchains(&chains).image_indices(&idx)) {
+                Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {}
+                Err(x) => return Err(format!("present: {x:?}")),
+            }
+        }
+        Ok(Frame::Submitted)
+    }
+
+    unsafe fn acquire_dest(&mut self) -> R<Option<Dest>> {
+        match &self.target {
+            Target::None => Err("renderer has no target".into()),
+            Target::Offscreen(o) => Ok(Some(Dest { image: o.image, view: o.view, w: o.w, h: o.h, index: 0 })),
+            #[cfg(target_os = "android")]
+            Target::Swap(s) => match self.sc.acquire_next_image(s.chain, 0, self.acquire, vk::Fence::null()) {
+                Ok((i, _)) => Ok(Some(Dest { image: s.images[i as usize], view: s.views[i as usize], w: s.extent.width, h: s.extent.height, index: i })),
+                // not ready yet, or the window changed (swapchain rebuild on resize comes with the app step)
+                Err(vk::Result::NOT_READY | vk::Result::TIMEOUT | vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(None),
+                Err(x) => Err(format!("acquire: {x:?}")),
+            },
+        }
+    }
+
+    /// Blocks until the GPU is idle. Tests only.
+    pub fn wait_idle(&mut self) {
+        unsafe {
+            let _ = self.dev.device_wait_idle();
+            if self.in_flight {
+                self.reap();
+            }
+        }
+    }
+
+    /// Offscreen target: the pixels of the last finished frame, BGRA, tightly packed. Call `wait_idle` first.
+    pub fn offscreen_pixels(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let Target::Offscreen(o) = &self.target else { return None };
+        unsafe {
+            let n = o.w as usize * o.h as usize * 4;
+            let p = self.dev.map_memory(o.rmem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).ok()? as *const u8;
+            let v = std::slice::from_raw_parts(p, n).to_vec();
+            self.dev.unmap_memory(o.rmem);
+            Some((o.w, o.h, v))
+        }
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.dev.device_wait_idle();
+            if self.in_flight {
+                self.reap();
+            }
+            for s in std::mem::take(&mut self.pending) {
+                self.free_staging(s);
+            }
+            for (_, t) in std::mem::take(&mut self.texs) {
+                self.free_tex(t);
+            }
+            if let Target::Offscreen(o) = &self.target {
+                self.dev.destroy_buffer(o.readback, None);
+                self.dev.free_memory(o.rmem, None);
+                self.dev.destroy_image_view(o.view, None);
+                self.dev.destroy_image(o.image, None);
+                self.dev.free_memory(o.mem, None);
+            }
+            #[cfg(target_os = "android")]
+            if let Target::Swap(s) = &self.target {
+                for &v in &s.views {
+                    self.dev.destroy_image_view(v, None);
+                }
+                for &d in &s.done {
+                    self.dev.destroy_semaphore(d, None);
+                }
+                self.sc.destroy_swapchain(s.chain, None);
+                self.surf_i.destroy_surface(s.surface, None);
+            }
+            self.dev.destroy_pipeline(self.pipeline, None);
+            self.dev.destroy_pipeline_layout(self.layout, None);
+            self.dev.destroy_descriptor_pool(self.dpool, None);
+            self.dev.destroy_descriptor_set_layout(self.dsl, None);
+            self.dev.destroy_sampler(self.sampler, None);
+            self.dev.destroy_semaphore(self.acquire, None);
+            self.dev.destroy_fence(self.fence, None);
+            self.dev.destroy_command_pool(self.cmd_pool, None);
+            self.dev.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+fn color_range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn barrier(dev: &Device, cb: vk::CommandBuffer, image: vk::Image, old: vk::ImageLayout, new: vk::ImageLayout, src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags, sa: vk::AccessFlags, da: vk::AccessFlags) {
+    let b = vk::ImageMemoryBarrier::default()
+        .old_layout(old)
+        .new_layout(new)
+        .src_access_mask(sa)
+        .dst_access_mask(da)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(color_range());
+    dev.cmd_pipeline_barrier(cb, src, dst, vk::DependencyFlags::empty(), &[], &[], &[b]);
+}

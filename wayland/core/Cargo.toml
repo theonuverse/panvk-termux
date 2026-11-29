@@ -1,0 +1,28 @@
+[package]
+name = "twl-core"
+version = "0.1.0"
+edition = "2021"
+description = "Wayland compositor core for panvk-termux"
+
+[lib]
+name = "twl_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["server", "staging", "unstable"] }
+calloop = "0.14"
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+libc = "0.2"
+log = "0.4"
+memmap2 = "0.9"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[dev-dependencies]
+wayland-client = "0.31"
