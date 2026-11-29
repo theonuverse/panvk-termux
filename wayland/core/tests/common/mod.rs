@@ -84,8 +84,15 @@ impl Dispatch<ZxdgToplevelDecorationV1, ()> for App {
 }
 impl Dispatch<wayland_client::protocol::wl_output::WlOutput, ()> for App {
     fn event(app: &mut Self, _: &wayland_client::protocol::wl_output::WlOutput, e: wayland_client::protocol::wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wayland_client::protocol::wl_output::Event::Scale { factor } = e {
-            app.log.push(format!("output.scale {factor}"));
+        use wayland_client::protocol::wl_output::Event;
+        match e {
+            Event::Scale { factor } => app.log.push(format!("output.scale {factor}")),
+            Event::Geometry { .. } => app.log.push("output.geometry".into()),
+            Event::Mode { .. } => app.log.push("output.mode".into()),
+            Event::Done => app.log.push("output.done".into()),
+            Event::Name { .. } => app.log.push("output.name".into()),
+            Event::Description { .. } => app.log.push("output.description".into()),
+            _ => {}
         }
     }
 }
@@ -224,6 +231,7 @@ impl Dispatch<wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confi
 delegate_noop!(App: wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1);
 delegate_noop!(App: wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
 delegate_noop!(App: wayland_client::protocol::wl_region::WlRegion);
+delegate_noop!(App: wayland_protocols::wp::tearing_control::v1::client::wp_tearing_control_manager_v1::WpTearingControlManagerV1);
 delegate_noop!(App: WlCompositor);
 delegate_noop!(App: wayland_client::protocol::wl_subcompositor::WlSubcompositor);
 delegate_noop!(App: wayland_client::protocol::wl_subsurface::WlSubsurface);
@@ -241,8 +249,10 @@ impl Dispatch<WlBuffer, ()> for App {
 }
 impl Dispatch<ZwpLinuxDmabufV1, ()> for App {
     fn event(app: &mut Self, _: &ZwpLinuxDmabufV1, e: zwp_linux_dmabuf_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let zwp_linux_dmabuf_v1::Event::Modifier { format, modifier_hi, modifier_lo } = e {
-            app.log.push(format!("dmabuf.modifier {format:08x} {:x}", ((modifier_hi as u64) << 32) | modifier_lo as u64));
+        match e {
+            zwp_linux_dmabuf_v1::Event::Modifier { format, modifier_hi, modifier_lo } => app.log.push(format!("dmabuf.modifier {format:08x} {:x}", ((modifier_hi as u64) << 32) | modifier_lo as u64)),
+            zwp_linux_dmabuf_v1::Event::Format { format } => app.log.push(format!("dmabuf.format {format:08x}")),
+            _ => {}
         }
     }
 }
