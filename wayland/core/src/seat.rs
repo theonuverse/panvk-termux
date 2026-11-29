@@ -68,6 +68,15 @@ impl SeatState {
     pub fn keyboard_focus(&self) -> Option<&WlSurface> {
         self.kb_focus.as_ref()
     }
+
+    pub fn pointer_focus(&self) -> Option<&WlSurface> {
+        self.ptr_focus.as_ref()
+    }
+
+    /// Moves the pointer without sending events (used for a lock's position hint).
+    pub fn set_pos(&mut self, pos: (f64, f64)) {
+        self.pos = pos;
+    }
 }
 
 pub fn init(dh: &DisplayHandle) {
@@ -173,6 +182,9 @@ pub fn forget_surface(state: &mut State, surface: &WlSurface) {
         state.seat.ptr_focus = None;
     }
     state.seat.touch_targets.retain(|_, (s, _)| s != surface);
+    if state.constraint.as_ref().is_some_and(|c| c.surface == *surface) {
+        state.constraint = None;
+    }
 }
 
 impl State {
@@ -224,9 +236,21 @@ impl State {
     }
 
     fn pointer_motion(&mut self, time: u32, x: f64, y: f64) {
+        let (dx, dy) = (x - self.seat.pos.0, y - self.seat.pos.1);
+        // a lock keeps the pointer where it is, a confine keeps it inside its region; relative motion still flows
+        if !matches!(self.constraint_allows(x, y), crate::pointer::Allowed::Yes) {
+            if self.seat.ptr_focus.is_some() {
+                self.send_relative(time, dx, dy);
+            }
+            return;
+        }
         self.seat.pos = (x, y);
         let hit = self.surface_at(x, y);
         let new_focus = hit.as_ref().map(|h| h.0.clone());
+        let stayed = new_focus.is_some() && new_focus == self.seat.ptr_focus;
+        if stayed {
+            self.send_relative(time, dx, dy);
+        }
         if new_focus != self.seat.ptr_focus {
             if let Some(old) = self.seat.ptr_focus.take() {
                 let serial = self.next_serial();
@@ -244,6 +268,7 @@ impl State {
                 }
                 self.seat.ptr_focus = Some(s.clone());
             }
+            self.update_constraint();
         }
         if let Some((s, lx, ly)) = hit {
             for p in self.seat.pointers.iter().filter(|p| p.is_alive() && same_client(*p, &s)) {

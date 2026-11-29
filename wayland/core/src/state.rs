@@ -42,6 +42,8 @@ pub struct State {
     pub popups: Vec<WlSurface>,
     pub seat: crate::seat::SeatState,
     pub serial: u32,
+    pub constraint: Option<crate::pointer::Constraint>,
+    pub relative_pointers: Vec<wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1::ZwpRelativePointerV1>,
     pub selection: Option<wayland_server::protocol::wl_data_source::WlDataSource>,
     pub data_devices: Vec<wayland_server::protocol::wl_data_device::WlDataDevice>,
     pub present_seq: u64,
@@ -78,7 +80,8 @@ impl State {
         crate::subsurface::init(dh);
         crate::presentation::init(dh);
         crate::data::init(dh);
-        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale: 1, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, selection: None, data_devices: Vec::new(), present_seq: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
+        crate::pointer::init(dh);
+        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale: 1, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, constraint: None, relative_pointers: Vec::new(), selection: None, data_devices: Vec::new(), present_seq: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
     }
 }
 

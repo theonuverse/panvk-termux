@@ -25,6 +25,12 @@ pub type Ops = Vec<(bool, i32, i32, i32, i32)>;
 
 pub struct RegionData(Mutex<Ops>);
 
+impl RegionData {
+    pub fn ops(&self) -> Ops {
+        self.0.lock().unwrap().clone()
+    }
+}
+
 /// Does the region contain the point? `None` = no region set = the whole surface.
 pub fn region_contains(r: &Option<Ops>, x: f64, y: f64) -> bool {
     let Some(ops) = r else { return true };
@@ -97,6 +103,14 @@ impl Surf {
 
 #[derive(Default)]
 pub struct SurfaceData(pub Mutex<Surf>);
+
+impl SurfaceData {
+    /// Is the surface-local point inside the surface?
+    pub fn logical_contains(surface: &WlSurface, x: f64, y: f64) -> bool {
+        let (w, h) = surface.data::<SurfaceData>().unwrap().0.lock().unwrap().logical_size();
+        x >= 0.0 && y >= 0.0 && x < w as f64 && y < h as f64
+    }
+}
 
 impl GlobalDispatch<WlCompositor, ()> for State {
     fn bind(_: &mut Self, _: &DisplayHandle, _: &Client, res: New<WlCompositor>, _: &(), init: &mut DataInit<'_, Self>) {

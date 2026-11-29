@@ -9,6 +9,7 @@ pub mod decoration;
 pub mod dmabuf;
 pub mod keymap;
 pub mod output;
+pub mod pointer;
 pub mod presentation;
 pub mod render;
 pub mod seat;

@@ -24,6 +24,7 @@ pub struct App {
     pub frame_done: bool,
     want_touch: bool,
     seat_max: u32,
+    pub pointer: Option<WlPointer>,
     pub selection: Option<wayland_client::protocol::wl_data_offer::WlDataOffer>,
     pub offered: Vec<String>,
     pub clip_payload: String,
@@ -94,7 +95,7 @@ impl Dispatch<WlSeat, ()> for App {
             app.log.push("seat.name".into());
         }
         if let wl_seat::Event::Capabilities { .. } = e {
-            seat.get_pointer(qh, ());
+            app.pointer = Some(seat.get_pointer(qh, ()));
             seat.get_keyboard(qh, ());
             if app.want_touch {
                 seat.get_touch(qh, ());
@@ -202,6 +203,27 @@ impl Dispatch<wayland_client::protocol::wl_data_source::WlDataSource, ()> for Ap
     }
 }
 delegate_noop!(App: wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager);
+impl Dispatch<wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for App {
+    fn event(app: &mut Self, _: &wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1, e: wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        let wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = e else { return };
+        app.log.push(format!("rel {dx} {dy}"));
+    }
+}
+impl Dispatch<wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for App {
+    fn event(app: &mut Self, _: &wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1, e: wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::Event;
+        app.log.push(match e { Event::Locked => "lock.locked", Event::Unlocked => "lock.unlocked", _ => "lock.other" }.into());
+    }
+}
+impl Dispatch<wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1, ()> for App {
+    fn event(app: &mut Self, _: &wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1, e: wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::Event;
+        app.log.push(match e { Event::Confined => "confine.confined", Event::Unconfined => "confine.unconfined", _ => "confine.other" }.into());
+    }
+}
+delegate_noop!(App: wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1);
+delegate_noop!(App: wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
+delegate_noop!(App: wayland_client::protocol::wl_region::WlRegion);
 delegate_noop!(App: WlCompositor);
 delegate_noop!(App: wayland_client::protocol::wl_subcompositor::WlSubcompositor);
 delegate_noop!(App: wayland_client::protocol::wl_subsurface::WlSubsurface);
@@ -248,6 +270,8 @@ pub struct Client {
     dmabuf: Option<ZwpLinuxDmabufV1>,
     data_device: Option<wayland_client::protocol::wl_data_device::WlDataDevice>,
     data_mgr: Option<wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager>,
+    pub rel_mgr: Option<wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
+    pub constraints: Option<wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     pub presentation: Option<wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation>,
     pub subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
     pub viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
@@ -283,6 +307,8 @@ impl Client {
             subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
             presentation: globals.bind(&qh, 1..=1, ()).ok(),
             data_mgr: globals.bind(&qh, 1..=3, ()).ok(),
+            rel_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            constraints: globals.bind(&qh, 1..=1, ()).ok(),
             data_device: None,
             seat,
             app: App { want_touch: touch, seat_max, ..Default::default() },
@@ -388,6 +414,13 @@ impl Client {
     /// A plain wl_surface (no role yet) for subsurfaces.
     pub fn plain_surface(&mut self) -> WlSurface {
         self.compositor.create_surface(&self.qh, ())
+    }
+
+    /// A wl_region with one rectangle.
+    pub fn compositor_create_region(&mut self, x: i32, y: i32, w: i32, h: i32) -> wayland_client::protocol::wl_region::WlRegion {
+        let r = self.compositor.create_region(&self.qh, ());
+        r.add(x, y, w, h);
+        r
     }
 
     pub fn qh(&self) -> QueueHandle<App> {
