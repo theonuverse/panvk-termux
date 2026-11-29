@@ -393,6 +393,41 @@ chromium_case("chromium", gpu=False)
 chromium_case("chromium-gpu", gpu=True)
 
 
+def gl_case(name, tool, argv=(), seconds=22, animated=True, fps_floor=None):
+    @case(name, "gl", f"{tool} through Zink on PanVK (OpenGL ES on the GPU, dma-bufs to the compositor)")
+    def fn(ctx):
+        ctx.need_tool(tool)
+        ctx.start_compositor()
+        ctx.adb.logcat_clear()
+        ctx.termux_run("sh", f"{DEV}/run_gl.sh", name, str(seconds), tool, *argv)
+        ctx.wait_marker(name, "started", 20)
+        ctx.front()
+        time.sleep(9)
+        img0 = ctx.shot("a")
+        time.sleep(1.2)
+        img1 = ctx.shot("b")
+        ctx.check("the window is drawn (not blank)", shots.color_count(img0) > 40, f"{shots.color_count(img0)} colours")
+        if animated:
+            ctx.check("the picture moves", ImageChops.difference(img0, img1).getbbox() is not None, "two frames 1.2 s apart are identical")
+        ctx.wait_marker(name, "logdone", seconds + 10)
+        lines = ctx.lines(name)
+        rows = logs.parse_stats(ctx.adb.logcat("-s", "twl"))
+        ctx.metric("dmabuf_imports", sum(r["imports"] for r in rows))
+        fps = [float(m.group(1)) for l in lines for m in [re.search(r"= ([\d.]+) FPS", l)] if m]
+        if fps:
+            ctx.metric("fps", round(max(fps), 1))
+            if fps_floor:
+                ctx.check(f"at least {fps_floor} fps", max(fps) >= fps_floor, f"{fps}")
+        bad = [l for l in lines if re.search(r"ZINK|failed to|VK_ERROR|DEVICE_LOST|Segmentation|Aborted", l)]
+        ctx.check("no Zink/EGL errors in the program's output", not bad, "; ".join(bad[:3]))
+    return fn
+
+
+gl_case("egl-gears", "eglgears_wayland", fps_floor=30)
+gl_case("es2-gears", "es2gears_wayland", fps_floor=30)
+gl_case("gtk4-widget-factory", "gtk4-widget-factory", animated=False, seconds=25)
+
+
 @case("rotation-fps", "wsi", "vkmark mailbox, 8 images: landscape keeps at least 80 % of portrait fps")
 def rotation_fps(ctx):
     port = run_vkmark(ctx, "rot-portrait", "mailbox", 8, 15, take_shots=False)

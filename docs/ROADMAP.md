@@ -42,7 +42,7 @@ Out of scope: HDR/color-management, DRM lease, gamma control, wp_security_contex
 - Screen capture: `zwlr_screencopy_manager_v1` and `ext_image_copy_capture_v1` + `ext_image_capture_source_v1` (grim, wf-recorder, OBS) using the renderer's existing offscreen path (`Renderer::set_offscreen`) with CPU readback; `zwlr_output_management_v1` (wlr-randr: scale/mode/transform) wired to the Android window; `zwlr_gamma_control` explicitly not.
 - Tests: transfer/ordering/disconnect cases as in `clipboard_bridge.rs`; pixel-exact screencopy of a known scene (GPU test); device: `dnd-two-clients`, `screencopy-grim`.
 
-### M6. OpenGL through Zink (GTK4, Firefox WebRender, Qt Quick, games)
+### M6. OpenGL through Zink (GTK4, Firefox WebRender, Qt Quick, games) — **done**: patch 0187 + 0188, cases egl-gears, es2-gears, gtk4-widget-factory (GL renderer) pass with zero-copy dma-bufs; Firefox WebRender open
 - Carry over archive driver patch 0002 (PanVK reports a CPU device type only for `LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=zink`) as `patches/mesa/0187`, plus the ring guard (0005) only if device-lost reappears in soaks; wrapper env in `twl-run`. Rebuild with `scripts/prepare-tree.sh` + `scripts/build-driver.sh`.
 - Smoke: `egl-zink` (eglgears/es2gears or glmark2-es2-wayland), `gtk4` (gtk4-widget-factory/gtk4-demo with GL renderer), `firefox-webrender` (when installed). Check: non-blank, fps floor, no Zink/EGL error lines.
 
