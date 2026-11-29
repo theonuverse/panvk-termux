@@ -3,7 +3,7 @@ mod common;
 use twl_core::Input;
 
 #[test]
-fn subsurface_is_drawn_at_its_position_and_can_go_below() {
+fn gpu_subsurface_is_drawn_at_its_position_and_can_go_below() {
     let server = common::spawn_server("twl-sub-gpu", (128, 128), true);
     let mut c = common::Client::connect(&server, false);
     let win = c.toplevel(100, 50, 0xFF0000FF); // blue parent, centred: origin (14, 39)
@@ -26,6 +26,7 @@ fn subsurface_is_drawn_at_its_position_and_can_go_below() {
     rel.place_below(&win.surface);
     c.attach(&win.surface, 100, 50, 0xFF0000FF);
     assert_eq!(pixel(&mut c, 30, 50), [0xFF, 0x00, 0x00, 0xFF], "subsurface below the parent: blue shows");
+    server.alive();
 }
 
 #[test]
@@ -42,6 +43,7 @@ fn pointer_enters_the_subsurface_with_its_own_coordinates() {
     // logical (63, 34) = parent-local (13, 9) = subsurface-local (3, 4)
     server.tx.send(Input::PointerMotion { time: 1, x: 63.0, y: 34.0 }).unwrap();
     c.wait("enter on the subsurface", |a| a.has("ptr.enter 3 4"));
+    server.alive();
 }
 
 #[test]
@@ -51,4 +53,5 @@ fn bad_subsurface_requests_are_protocol_errors() {
     let s = c.plain_surface();
     let _ = c.subcompositor.clone().unwrap().get_subsurface(&s, &s, &c.qh(), ()); // its own parent
     assert!(c.queue.roundtrip(&mut c.app).is_err());
+    server.alive();
 }

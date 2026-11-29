@@ -13,6 +13,7 @@ fn advertises_formats_with_linear_and_invalid_modifiers() {
     assert_eq!(n, 8, "4 formats x 2 modifiers: {:?}", c.app.log);
     assert!(c.app.has("dmabuf.modifier 34325241 0"));
     assert!(c.app.has("dmabuf.modifier 34325258 ffffffffffffff"));
+    server.alive();
 }
 
 #[test]
@@ -27,6 +28,7 @@ fn immed_buffer_is_shown_and_released() {
     win.surface.commit();
     // no renderer: nothing samples the buffer, so it comes back at once
     c.wait("release", |a| a.has("buffer.release"));
+    server.alive();
 }
 
 #[test]
@@ -41,6 +43,7 @@ fn async_create_succeeds_and_rejects_unsupported_modifiers() {
     let p = c.fake_dmabuf_params(64 * 32 * 4, 64 * 4, afbc);
     p.create(64, 32, ARGB8888, wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::Flags::empty());
     c.wait("failed", |a| a.has("params.failed"));
+    server.alive();
 }
 
 #[test]
@@ -55,13 +58,14 @@ fn protocol_errors_kill_the_client() {
         let p = c.fake_dmabuf_params(size, stride, 0);
         p.create_immed(w, h, format, wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::Flags::empty(), &c.queue.handle(), ());
         assert!(c.queue.roundtrip(&mut c.app).is_err(), "{name} must be a protocol error");
+        server.alive();
     }
 }
 
 /// With a renderer, commits are imported lazily when a frame is drawn: a buffer replaced before that is never
 /// imported, and every buffer still comes back to the client (here every import fails on lavapipe).
 #[test]
-fn lazy_import_releases_replaced_and_failed_buffers() {
+fn gpu_lazy_import_releases_replaced_and_failed_buffers() {
     let server = common::spawn_gpu_dmabuf_server("twl-dma-lazy", (200, 100));
     let mut c = common::Client::connect(&server, false);
     let win = c.toplevel(10, 10, 0xFF000000);
@@ -73,4 +77,5 @@ fn lazy_import_releases_replaced_and_failed_buffers() {
         win.surface.commit();
     }
     c.wait("all three released", |a| a.log.iter().filter(|l| *l == "buffer.release").count() == 3);
+    server.alive();
 }

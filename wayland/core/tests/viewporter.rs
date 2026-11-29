@@ -14,10 +14,11 @@ fn destination_size_scales_the_hit_area() {
     // without the viewport a 100x50 window would end at x=150
     server.tx.send(Input::PointerMotion { time: 1, x: 190.0, y: 90.0 }).unwrap();
     c.wait("pointer inside the scaled surface", |a| a.has("ptr.enter 190 90"));
+    server.alive();
 }
 
 #[test]
-fn crop_and_scale_reach_the_framebuffer() {
+fn gpu_crop_and_scale_reach_the_framebuffer() {
     let server = common::spawn_server("twl-vp-gpu", (128, 128), true);
     let mut c = common::Client::connect(&server, false);
     let win = c.toplevel(100, 50, 0xFF000000);
@@ -33,4 +34,5 @@ fn crop_and_scale_reach_the_framebuffer() {
     assert_eq!(at(40, 60), [0x00, 0x00, 0xFF, 0xFF], "left of the scaled window: red (BGRA)");
     assert_eq!(at(90, 60), [0x00, 0x00, 0xFF, 0xFF], "right of the scaled window: red, not the cropped blue");
     assert_eq!(at(10, 10), [0x00, 0x00, 0x00, 0xFF], "outside: black");
+    server.alive();
 }

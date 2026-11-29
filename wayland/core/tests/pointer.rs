@@ -46,6 +46,7 @@ fn relative_motion_lock_and_confine() {
     motion(&server.tx, 58.0, 32.0); // surface-local (8, 7): inside
     c.wait("inside the region", |a| a.has("ptr.motion 8 7"));
     assert_eq!(count(&c, "ptr.motion"), motions + 1, "the motion outside the region was dropped");
+    server.alive();
 }
 
 #[test]
@@ -59,4 +60,5 @@ fn a_second_constraint_on_the_same_surface_is_an_error() {
     let _first = pc.lock_pointer(&win.surface, &pointer, None, Lifetime::Persistent, &c.qh(), ());
     let _second = pc.confine_pointer(&win.surface, &pointer, None, Lifetime::Persistent, &c.qh(), ());
     assert!(c.queue.roundtrip(&mut c.app).is_err(), "already_constrained must be a protocol error");
+    server.alive();
 }

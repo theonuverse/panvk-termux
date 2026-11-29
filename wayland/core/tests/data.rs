@@ -20,4 +20,5 @@ fn selection_is_offered_to_the_focused_client_and_data_is_forwarded() {
     // b takes over the clipboard: a's source is cancelled
     b.set_clipboard("from b");
     a.wait("cancelled", |x| x.has("data.cancelled"));
+    server.alive();
 }

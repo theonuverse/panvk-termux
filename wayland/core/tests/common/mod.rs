@@ -277,6 +277,7 @@ pub struct Client {
     pub viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
     seat: WlSeat,
     keep: Vec<Box<dyn std::any::Any>>,
+    sock: std::os::unix::net::UnixStream,
 }
 
 pub struct Window {
@@ -292,7 +293,9 @@ impl Client {
 
     /// Binds wl_seat at most at `seat_max` (older toolkits bind old versions and abort on unknown events).
     pub fn connect_seat_version(server: &Server, touch: bool, seat_max: u32) -> Client {
-        let conn = Connection::from_socket(std::os::unix::net::UnixStream::connect(&server.socket).unwrap()).unwrap();
+        let stream = std::os::unix::net::UnixStream::connect(&server.socket).unwrap();
+        let sock = stream.try_clone().unwrap();
+        let conn = Connection::from_socket(stream).unwrap();
         let (globals, queue) = registry_queue_init::<App>(&conn).unwrap();
         let qh = queue.handle();
         let seat: WlSeat = globals.bind(&qh, 1..=seat_max, ()).unwrap();
@@ -315,6 +318,7 @@ impl Client {
             queue,
             qh,
             keep: vec![Box::new(output)],
+            sock,
         };
         if let Some(m) = c.data_mgr.clone() {
             c.data_device = Some(m.get_data_device(&c.seat, &c.qh, ()));
@@ -347,6 +351,26 @@ impl Client {
         let mut out = String::new();
         std::fs::File::from(r).read_to_string(&mut out).unwrap();
         out
+    }
+
+    /// Number of log entries that start with `prefix`.
+    pub fn count(&self, prefix: &str) -> usize {
+        self.app.log.iter().filter(|l| l.starts_with(prefix)).count()
+    }
+
+    /// Kills the connection the way a crashing client does: no destroy requests, the socket just closes.
+    pub fn disconnect(self) {
+        let _ = self.sock.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// Pumps for `ms` milliseconds and fails if `pred` becomes true (an event that must NOT arrive).
+    pub fn wait_absent(&mut self, what: &str, ms: u64, pred: impl Fn(&App) -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < end {
+            self.pump();
+            assert!(!pred(&self.app), "{what} arrived but must not; log: {:#?}", self.app.log);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     /// One round trip: delivers everything the compositor has sent so far.
@@ -474,7 +498,41 @@ pub struct Server {
     pub tx: twl_core::Sender<Input>,
     pub snapshot: Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>,
     pub socket: std::path::PathBuf,
+    /// set when the compositor thread ends; the message is the panic text if it panicked
+    ended: Arc<Mutex<Option<String>>>,
 }
+
+impl Server {
+    /// A handle to a compositor somebody else runs (`cargo run --example headless`): only the socket is known.
+    pub fn external(socket: std::path::PathBuf) -> Server {
+        Server { tx: channel().0, snapshot: Default::default(), socket, ended: Default::default() }
+    }
+
+    /// Fails the test if the compositor thread panicked or stopped: call it at the end of every test.
+    pub fn alive(&self) {
+        if let Some(why) = self.ended.lock().unwrap().as_ref() {
+            panic!("the compositor thread ended: {why}");
+        }
+    }
+}
+
+/// Protocol globals every compositor must advertise, with their maximum versions.
+/// (zwp_linux_dmabuf_v1 3 is only advertised when the renderer can import dma-bufs.)
+pub const EXPECTED_GLOBALS: &[(&str, u32)] = &[
+    ("wl_compositor", 6),
+    ("wl_shm", 1),
+    ("wl_output", 4),
+    ("wl_seat", 7),
+    ("wl_data_device_manager", 3),
+    ("wl_subcompositor", 1),
+    ("xdg_wm_base", 5),
+    ("zxdg_decoration_manager_v1", 1),
+    ("wp_viewporter", 1),
+    ("wp_presentation", 1),
+    ("wp_tearing_control_manager_v1", 1),
+    ("zwp_relative_pointer_manager_v1", 1),
+    ("zwp_pointer_constraints_v1", 1),
+];
 
 /// Like `spawn_server` without a renderer, but with the dma-buf global (protocol tests).
 pub fn spawn_dmabuf_server(name: &'static str, output: (i32, i32)) -> Server {
@@ -501,7 +559,10 @@ fn spawn(name: &'static str, output: (i32, i32), gpu: bool, dmabuf: bool) -> Ser
     let snap = snapshot.clone();
     let (tx, rx) = channel();
     let path = socket.clone();
+    let ended = Arc::new(Mutex::new(None));
+    let ended_in_thread = ended.clone();
     std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let display = wayland_server::Display::<State>::new().unwrap();
         let mut state = State::new(&display.handle(), output);
         if gpu {
@@ -512,6 +573,12 @@ fn spawn(name: &'static str, output: (i32, i32), gpu: bool, dmabuf: bool) -> Ser
             twl_core::dmabuf::init(&display.handle());
         }
         twl_core::run(&path, state, display, rx).unwrap();
+        }));
+        let why = match result {
+            Ok(()) => "run() returned".to_string(),
+            Err(e) => e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "panic".into()),
+        };
+        *ended_in_thread.lock().unwrap() = Some(why);
     });
     for _ in 0..500 {
         if socket.exists() {
@@ -519,5 +586,16 @@ fn spawn(name: &'static str, output: (i32, i32), gpu: bool, dmabuf: bool) -> Ser
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    Server { tx, snapshot, socket }
+    Server { tx, snapshot, socket, ended }
+}
+
+/// The log contains `wanted` as an ordered subsequence (other entries may be in between).
+pub fn assert_order(log: &[String], wanted: &[&str]) {
+    let mut at = 0;
+    for w in wanted {
+        match log[at..].iter().position(|l| l.contains(w)) {
+            Some(i) => at += i + 1,
+            None => panic!("{w:?} not found (in order) after position {at}; wanted {wanted:?}; log: {log:#?}"),
+        }
+    }
 }

@@ -20,4 +20,5 @@ fn feedback_is_presented_or_discarded() {
     win.surface.commit();
     c.wait("discarded", |a| a.has("pres.discarded"));
     assert!(!c.app.has("pres.presented"));
+    server.alive();
 }

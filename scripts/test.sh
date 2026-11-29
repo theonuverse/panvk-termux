@@ -1,0 +1,49 @@
+#!/bin/bash
+# Runs the Wayland test suite.
+#   scripts/test.sh            host protocol tests (lavapipe) + Android cross-check
+#   scripts/test.sh --quick    skip the tests that need the Vulkan renderer (names start with gpu_)
+#   scripts/test.sh --device   also run the on-device smoke runner (wayland/smoke/run.py, needs the phone)
+# Exit code 1 if anything failed.
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+quick=0; device=0
+for a in "$@"; do
+  case "$a" in
+    --quick) quick=1 ;;
+    --device) device=1 ;;
+    *) echo "usage: $0 [--quick] [--device]" >&2; exit 2 ;;
+  esac
+done
+fail=0
+cd "$ROOT/wayland/core" || exit 2
+LOG="$(mktemp)"; trap 'rm -f "$LOG"' EXIT
+
+echo "== host tests"
+if [ $quick = 1 ]; then cargo test -- --skip gpu_ >"$LOG" 2>&1; else cargo test >"$LOG" 2>&1; fi
+rc=$?
+read -r passed failed ignored < <(awk '/^test result:/ {p+=$4; f+=$6; i+=$8} END {print p+0, f+0, i+0}' "$LOG")
+echo "   passed $passed, failed $failed, ignored $ignored"
+if [ $rc -ne 0 ] || [ "$failed" != 0 ]; then
+  grep -E "^test .*FAILED|^error|panicked at|^failures:" -A3 "$LOG" | head -40
+  fail=1
+fi
+
+echo "== android cross-check (aarch64-linux-android, must be warning free)"
+if out="$(cargo check --target aarch64-linux-android --lib --examples 2>&1)" && ! grep -qE '^(warning|error)' <<<"$out"; then
+  echo "   clean"
+else
+  echo "$out" | grep -E '^(warning|error)' -A6 | head -30
+  fail=1
+fi
+
+echo "== clippy (informational)"
+n=$(cargo clippy --target aarch64-linux-android --lib 2>&1 | grep -c '^warning')
+echo "   $n warning(s)"
+
+if [ $device = 1 ]; then
+  echo "== on-device smoke"
+  python3 "$ROOT/wayland/smoke/run.py" || fail=1
+fi
+
+[ $fail = 0 ] && echo "ALL OK" || echo "FAILED"
+exit $fail

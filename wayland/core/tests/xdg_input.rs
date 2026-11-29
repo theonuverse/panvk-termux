@@ -18,6 +18,7 @@ fn toplevel_configure_decoration_keymap_and_focus() {
     assert_eq!(km, KEYMAP);
     assert!(!km.contains("include"), "keymap must be self-contained");
     assert!(km.contains("xkb_keycodes") && km.contains("xkb_symbols") && km.contains("xkb_types") && km.contains("xkb_compat"));
+    server.alive();
 }
 
 #[test]
@@ -43,6 +44,7 @@ fn keyboard_and_pointer_events() {
     // outside the 100x50 surface: leave
     tx.send(Input::PointerMotion { time: 13, x: 150.0, y: 80.0 }).unwrap();
     c.wait("leave", |a| a.has("ptr.leave"));
+    server.alive();
 }
 
 #[test]
@@ -65,6 +67,7 @@ fn touch_goes_to_wl_touch_or_emulates_the_pointer() {
     tx.send(Input::TouchDown { time: 4, id: 1, x: 90.0, y: 55.0 }).unwrap();
     tx.send(Input::TouchUp { time: 5, id: 1 }).unwrap();
     without.wait("emulated pointer", |a| a.has("ptr.enter 40 30") && a.has(&format!("ptr.button {BTN_LEFT} down")) && a.has(&format!("ptr.button {BTN_LEFT} up")));
+    server.alive();
 }
 
 #[test]
@@ -83,6 +86,7 @@ fn popup_is_placed_hit_tested_and_dismissed() {
     tx.send(Input::PointerMotion { time: 2, x: 120.0, y: 70.0 }).unwrap();
     tx.send(Input::PointerButton { time: 3, button: BTN_LEFT, pressed: true }).unwrap();
     c.wait("popup_done", |a| a.has("popup.done"));
+    server.alive();
 }
 
 #[test]
@@ -93,6 +97,7 @@ fn output_resize_reconfigures_the_toplevel() {
     c.wait("first configure", |a| a.has("tl.configure 200 100"));
     server.tx.send(Input::Window { ptr: 0, width: 300, height: 150, scale: 1 }).unwrap();
     c.wait("resized configure", |a| a.has("tl.configure 300 150"));
+    server.alive();
 }
 
 /// Events newer than the bound wl_seat version must not be sent (toolkits with old listener tables abort on them).
@@ -109,6 +114,7 @@ fn seat_events_follow_the_bound_version() {
         for ev in ["ptr.frame", "kb.repeat", "seat.name"] {
             assert_eq!(c.app.has(ev), newer_expected, "{ev} at wl_seat v{ver}: {:?}", c.app.log);
         }
+        server.alive();
     }
 }
 
@@ -127,4 +133,5 @@ fn output_scale_and_centering() {
     // pixel (140, 70) = logical (70, 35) = window-local (20, 10)
     server.tx.send(Input::PointerMotion { time: 1, x: 140.0, y: 70.0 }).unwrap();
     c.wait("pointer", |a| a.has("ptr.enter 20 10"));
+    server.alive();
 }

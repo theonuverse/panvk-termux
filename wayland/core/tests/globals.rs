@@ -16,6 +16,7 @@ fn advertises_globals() {
     for want in ["wl_compositor", "wl_shm", "wl_output", "wl_seat", "xdg_wm_base", "zxdg_decoration_manager_v1", "wp_tearing_control_manager_v1"] {
         assert!(names.iter().any(|n| n == want), "missing {want}: {names:?}");
     }
+    server.alive();
 }
 
 /// A client that binds wl_output at version 2 must never receive the version-4 `name`/`description` events
@@ -48,4 +49,5 @@ fn old_wl_output_version_gets_only_its_events() {
     let mut log = Log(vec![]);
     q.roundtrip(&mut log).unwrap();
     assert_eq!(log.0, ["geometry", "mode", "scale", "done"]);
+    server.alive();
 }
