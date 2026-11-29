@@ -21,9 +21,11 @@ Keyboard: the keymap is embedded (`core/data/us.xkb`, fully expanded, no `includ
 
 ```sh
 ./setup.sh                          # once: Android SDK + Kotlin into $HOME (accepts the SDK licenses)
-KEY=/path/to/termux-test-key.jks TWL_KS_PASS=... ./build.sh   # -> out/termux-wayland.apk, out/phone_client
+KEY=testkey.jks TWL_KS_PASS=<password> ./build.sh   # -> out/termux-wayland.apk, out/phone_client
 ```
 
+The signing key is Termux's public test key: download `app/testkey_untrusted.jks` from github.com/termux/termux-app
+(its password is in that repo's `app/build.gradle`, `signingConfigs`) and save it as `wayland/testkey.jks` (git-ignored).
 The APK is signed with the same key as Termux and shares its uid (`sharedUserId com.termux`), so it can create the socket in
 `$PREFIX/tmp`. Install it (`adb install -r out/termux-wayland.apk`), copy `out/phone_client` into Termux, then:
 
