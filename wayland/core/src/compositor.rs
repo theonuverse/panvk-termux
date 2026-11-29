@@ -2,6 +2,7 @@
 //! Roles and positions arrive with xdg-shell (step 3); until then every surface is drawn at 0,0 in creation order.
 
 use crate::render::{Draw, Frame, Renderer};
+use crate::dmabuf::DmabufBuffer;
 use crate::shm::ShmBuffer;
 use crate::state::State;
 use std::sync::Mutex;
@@ -48,6 +49,8 @@ struct Pending {
 pub struct Surf {
     pending: Pending,
     tex: Option<crate::render::TexId>,
+    /// dma-buf shown right now: held until the GPU frame that may sample it has finished
+    held: Option<WlBuffer>,
     /// frame callbacks waiting for the next submitted frame
     frames: Vec<WlCallback>,
     pub scale: i32,
@@ -120,15 +123,25 @@ impl Dispatch<WlSurface, SurfaceData> for State {
     }
 
     fn destroyed(state: &mut Self, _: wayland_server::backend::ClientId, surface: &WlSurface, data: &SurfaceData) {
-        if let Some(t) = data.0.lock().unwrap().tex.take() {
-            if let Some(r) = state.renderer.as_mut() {
-                r.destroy_tex(t);
-            }
-        }
+        drop_content(state, &mut data.0.lock().unwrap());
         state.surfaces.retain(|s| s.id() != surface.id());
         state.unmap(surface);
         crate::seat::forget_surface(state, surface);
         state.dirty = true;
+    }
+}
+
+/// Forgets the surface's texture and gives its dma-buf back once the GPU is done with it.
+fn drop_content(state: &mut State, s: &mut Surf) {
+    let busy = match (s.tex.take(), state.renderer.as_mut()) {
+        (Some(t), Some(r)) => {
+            r.destroy_tex(t);
+            r.busy_serial()
+        }
+        _ => 0,
+    };
+    if let Some(b) = s.held.take() {
+        state.release_after(busy, b);
     }
 }
 
@@ -144,31 +157,54 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
     match p.buffer {
         None => {}
         Some(None) => {
-            if let Some(t) = s.tex.take() {
-                if let Some(r) = state.renderer.as_mut() {
-                    r.destroy_tex(t);
-                }
-            }
+            drop_content(state, s);
             s.size = (0, 0);
         }
         Some(Some(buf)) => {
-            match buf.data::<ShmBuffer>() {
-                Some(shm) => {
-                    s.size = (shm.width, shm.height);
-                    if let Some(r) = state.renderer.as_mut() {
-                        if let Err(e) = upload(r, s, shm) {
-                            log::warn!("shm upload failed: {e}");
-                        }
+            if let Some(shm) = buf.data::<ShmBuffer>() {
+                drop_dma(state, s);
+                s.size = (shm.width, shm.height);
+                if let Some(r) = state.renderer.as_mut() {
+                    if let Err(e) = upload(r, s, shm) {
+                        log::warn!("shm upload failed: {e}");
                     }
                 }
-                None => log::warn!("non-shm buffer not supported yet"),
+                // the pixels are copied into a staging buffer: the client can have its buffer back right away
+                buf.release();
+            } else if let Some(dma) = buf.data::<DmabufBuffer>() {
+                let imported = state.renderer.as_mut().map(|r| r.import_dmabuf(std::os::fd::AsFd::as_fd(&dma.fd), dma.width as u32, dma.height as u32, dma.format, dma.offset, dma.stride, dma.modifier));
+                match imported {
+                    Some(Ok(tex)) => {
+                        drop_content(state, s);
+                        s.tex = Some(tex);
+                        s.held = Some(buf.clone());
+                        s.size = (dma.width, dma.height);
+                    }
+                    other => {
+                        if let Some(Err(e)) = &other {
+                            log::warn!("dma-buf import failed: {e}");
+                        }
+                        if other.is_none() {
+                            s.size = (dma.width, dma.height); // headless without a renderer: shown, nothing to draw
+                        }
+                        buf.release(); // nothing to hold: no GPU, or the import failed (the old content stays)
+                    }
+                }
+            } else {
+                log::warn!("unknown buffer type");
+                buf.release();
             }
-            // the pixels are copied into a staging buffer: the client can have its buffer back right away
-            buf.release();
         }
     }
     crate::xdg::on_commit(state, surface, s);
     state.dirty = true;
+}
+
+/// A shm commit replaces a dma-buf the surface showed.
+fn drop_dma(state: &mut State, s: &mut Surf) {
+    if s.held.is_some() {
+        drop_content(state, s);
+    }
 }
 
 fn upload(r: &mut Renderer, s: &mut Surf, shm: &ShmBuffer) -> Result<(), String> {
@@ -191,6 +227,7 @@ impl State {
     /// Renders one frame if something changed. Never blocks: when the GPU is still busy the work stays `dirty`
     /// and the event loop polls again in a millisecond.
     pub fn tick(&mut self) {
+        self.poll_releases();
         if !self.dirty {
             return;
         }
@@ -220,5 +257,38 @@ impl State {
                 cb.done(ms);
             }
         }
+    }
+}
+
+impl State {
+    /// Gives `buf` back to its client once frame `serial` has finished on the GPU (0 = now).
+    pub fn release_after(&mut self, serial: u64, buf: WlBuffer) {
+        if serial == 0 {
+            buf.release();
+        } else {
+            self.releases.push((serial, buf));
+        }
+    }
+
+    fn poll_releases(&mut self) {
+        let Some(r) = self.renderer.as_mut() else { return };
+        if self.releases.is_empty() {
+            return;
+        }
+        r.poll();
+        let done = r.completed();
+        self.releases.retain(|(serial, buf)| {
+            if *serial <= done {
+                buf.release();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Work is waiting for the GPU: the event loop must poll instead of sleeping.
+    pub fn busy(&self) -> bool {
+        self.dirty || !self.releases.is_empty()
     }
 }

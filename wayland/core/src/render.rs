@@ -6,6 +6,7 @@
 
 use ash::{khr, vk, Device, Entry, Instance};
 use std::collections::HashMap;
+use std::os::fd::{AsRawFd, BorrowedFd};
 
 pub type R<T> = Result<T, String>;
 fn e<E: std::fmt::Debug>(ctx: &'static str) -> impl FnOnce(E) -> String {
@@ -47,7 +48,17 @@ struct Tex {
     w: u32,
     h: u32,
     has_data: bool,
+    /// imported dma-buf: owned by a foreign queue family between frames
+    external: bool,
+    ext_layout: vk::ImageLayout,
 }
+
+pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
+pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+pub const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241;
+pub const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258;
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 struct Staging {
     buf: vk::Buffer,
@@ -97,6 +108,10 @@ pub struct Renderer {
     instance: Instance,
     dev: Device,
     queue: vk::Queue,
+    qf: u32,
+    fd_d: Option<khr::external_memory_fd::Device>,
+    submitted: u64,
+    completed: u64,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     dr: khr::dynamic_rendering::Device,
     #[cfg(target_os = "android")]
@@ -175,6 +190,21 @@ impl Renderer {
                 dexts.push(n.as_ptr());
             }
         }
+        let dmabuf_names = [
+            c"VK_KHR_external_memory",
+            c"VK_KHR_external_memory_fd",
+            c"VK_EXT_external_memory_dma_buf",
+            c"VK_EXT_image_drm_format_modifier",
+            c"VK_EXT_queue_family_foreign",
+        ];
+        let dmabuf_ok = dmabuf_names.iter().all(|n| has(n));
+        if dmabuf_ok {
+            for n in dmabuf_names.iter().chain([c"VK_KHR_image_format_list", c"VK_KHR_bind_memory2", c"VK_KHR_sampler_ycbcr_conversion", c"VK_KHR_get_memory_requirements2", c"VK_KHR_maintenance1"].iter()) {
+                if has(n) && !dexts.contains(&n.as_ptr()) {
+                    dexts.push(n.as_ptr());
+                }
+            }
+        }
         let mut dr_feat = vk::PhysicalDeviceDynamicRenderingFeaturesKHR::default().dynamic_rendering(true);
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
@@ -222,6 +252,7 @@ impl Renderer {
             .map_err(e("pipeline layout"))?;
         let pipeline = Self::make_pipeline(&dev, layout)?;
 
+        let fd_d = dmabuf_ok.then(|| khr::external_memory_fd::Device::new(&instance, &dev));
         Ok(Renderer {
             dr: khr::dynamic_rendering::Device::new(&instance, &dev),
             #[cfg(target_os = "android")]
@@ -237,6 +268,10 @@ impl Renderer {
             instance,
             dev,
             queue,
+            qf,
+            fd_d,
+            submitted: 0,
+            completed: 0,
             cmd_pool,
             cb,
             fence,
@@ -335,14 +370,14 @@ impl Renderer {
         Ok((image, mem))
     }
 
-    unsafe fn view(&self, image: vk::Image, opaque: bool) -> R<vk::ImageView> {
+    unsafe fn view(&self, image: vk::Image, fmt: vk::Format, opaque: bool) -> R<vk::ImageView> {
         let mut comp = vk::ComponentMapping::default();
         if opaque {
             comp.a = vk::ComponentSwizzle::ONE;
         }
         self.dev
             .create_image_view(
-                &vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(FORMAT).components(comp).subresource_range(color_range()),
+                &vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(fmt).components(comp).subresource_range(color_range()),
                 None,
             )
             .map_err(e("image view"))
@@ -350,7 +385,7 @@ impl Renderer {
 
     unsafe fn create_offscreen(&mut self, w: u32, h: u32) -> R<()> {
         let (image, mem) = self.image(w, h, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)?;
-        let view = self.view(image, false)?;
+        let view = self.view(image, FORMAT, false)?;
         let (readback, rmem) = self.buffer(w as u64 * h as u64 * 4, vk::BufferUsageFlags::TRANSFER_DST)?;
         self.target = Target::Offscreen(Offscreen { image, view, mem, readback, rmem, w, h });
         Ok(())
@@ -387,7 +422,7 @@ impl Renderer {
         let mut views = vec![];
         let mut done = vec![];
         for &i in &images {
-            views.push(self.view(i, false)?);
+            views.push(self.view(i, FORMAT, false)?);
             done.push(self.dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(e("semaphore"))?);
         }
         self.target = Target::Swap(Swap { surface, chain, views, images, done, extent: caps.current_extent });
@@ -400,7 +435,7 @@ impl Renderer {
     pub fn create_tex(&mut self, w: u32, h: u32, opaque: bool) -> R<TexId> {
         unsafe {
             let (image, mem) = self.image(w, h, vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)?;
-            let view = self.view(image, opaque)?;
+            let view = self.view(image, FORMAT, opaque)?;
             let layouts = [self.dsl];
             let set = self.dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.dpool).set_layouts(&layouts)).map_err(e("descriptor set"))?[0];
             let info = [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
@@ -410,7 +445,109 @@ impl Renderer {
             );
             let id = TexId(self.next_id);
             self.next_id += 1;
-            self.texs.insert(id, Tex { image, view, mem, set, w, h, has_data: false });
+            self.texs.insert(id, Tex { image, view, mem, set, w, h, has_data: false, external: false, ext_layout: vk::ImageLayout::UNDEFINED });
+            Ok(id)
+        }
+    }
+
+    pub fn dmabuf_supported(&self) -> bool {
+        self.fd_d.is_some()
+    }
+
+    /// Serial of the frame still on the GPU, or 0 when idle: anything used so far is safe once `completed()` reaches it.
+    pub fn busy_serial(&self) -> u64 {
+        if self.in_flight { self.submitted } else { 0 }
+    }
+
+    pub fn completed(&self) -> u64 {
+        self.completed
+    }
+
+    /// Notices a finished frame without waiting.
+    pub fn poll(&mut self) {
+        if self.in_flight && matches!(unsafe { self.dev.get_fence_status(self.fence) }, Ok(true)) {
+            unsafe { self.reap() };
+        }
+    }
+
+    /// Imports a client dma-buf (single plane, explicit LINEAR layout) as a sampled texture. `fd` is duplicated.
+    /// A fresh import per committed buffer is deliberate: the Mali driver keeps stale cache lines for a re-sampled image.
+    pub fn import_dmabuf(&mut self, fd: BorrowedFd<'_>, w: u32, h: u32, fourcc: u32, offset: u32, stride: u32, modifier: u64) -> R<TexId> {
+        let fd_d = self.fd_d.as_ref().ok_or("dma-buf import not supported by this device")?;
+        let (fmt, opaque) = match fourcc {
+            DRM_FORMAT_ARGB8888 => (vk::Format::B8G8R8A8_UNORM, false),
+            DRM_FORMAT_XRGB8888 => (vk::Format::B8G8R8A8_UNORM, true),
+            DRM_FORMAT_ABGR8888 => (vk::Format::R8G8B8A8_UNORM, false),
+            DRM_FORMAT_XBGR8888 => (vk::Format::R8G8B8A8_UNORM, true),
+            _ => return Err(format!("unsupported fourcc {fourcc:#x}")),
+        };
+        let modifier = if modifier == DRM_FORMAT_MOD_INVALID { DRM_FORMAT_MOD_LINEAR } else { modifier };
+        unsafe {
+            let layouts = [vk::SubresourceLayout { offset: offset as u64, size: 0, row_pitch: stride as u64, array_pitch: 0, depth_pitch: 0 }];
+            let mut mi = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default().drm_format_modifier(modifier).plane_layouts(&layouts);
+            let mut ei = vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let image = self
+                .dev
+                .create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(fmt)
+                        .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                        .usage(vk::ImageUsageFlags::SAMPLED)
+                        .initial_layout(vk::ImageLayout::UNDEFINED)
+                        .push_next(&mut ei)
+                        .push_next(&mut mi),
+                    None,
+                )
+                .map_err(e("dmabuf image"))?;
+            let fail = |s: &Self, err: String| -> String {
+                s.dev.destroy_image(image, None);
+                err
+            };
+            let req = self.dev.get_image_memory_requirements(image);
+            let mut fp = vk::MemoryFdPropertiesKHR::default();
+            if let Err(x) = fd_d.get_memory_fd_properties(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, fd.as_raw_fd(), &mut fp) {
+                return Err(fail(self, format!("memory fd properties: {x:?}")));
+            }
+            let ty = match self.find_mem(req.memory_type_bits & fp.memory_type_bits, vk::MemoryPropertyFlags::empty()) {
+                Ok(t) => t,
+                Err(x) => return Err(fail(self, x)),
+            };
+            let dfd = libc::dup(fd.as_raw_fd());
+            if dfd < 0 {
+                return Err(fail(self, "dup failed".into()));
+            }
+            let mut imp = vk::ImportMemoryFdInfoKHR::default().handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT).fd(dfd);
+            let mut ded = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let mem = match self.dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut ded).push_next(&mut imp), None) {
+                Ok(m) => m,
+                Err(x) => {
+                    libc::close(dfd); // ownership only moves to Vulkan on success
+                    return Err(fail(self, format!("import memory: {x:?}")));
+                }
+            };
+            if let Err(x) = self.dev.bind_image_memory(image, mem, 0) {
+                self.dev.free_memory(mem, None);
+                return Err(fail(self, format!("bind dmabuf image: {x:?}")));
+            }
+            let view = match self.view(image, fmt, opaque) {
+                Ok(v) => v,
+                Err(x) => {
+                    self.dev.free_memory(mem, None);
+                    return Err(fail(self, x));
+                }
+            };
+            let layouts = [self.dsl];
+            let set = self.dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.dpool).set_layouts(&layouts)).map_err(e("descriptor set"))?[0];
+            let info = [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            self.dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&info)], &[]);
+            let id = TexId(self.next_id);
+            self.next_id += 1;
+            self.texs.insert(id, Tex { image, view, mem, set, w, h, has_data: true, external: true, ext_layout: vk::ImageLayout::UNDEFINED });
             Ok(id)
         }
     }
@@ -473,6 +610,7 @@ impl Renderer {
     /// The submitted frame finished: release what only it used.
     unsafe fn reap(&mut self) {
         self.in_flight = false;
+        self.completed = self.submitted;
         for s in std::mem::take(&mut self.inflight) {
             self.free_staging(s);
         }
@@ -512,6 +650,14 @@ impl Renderer {
             t.has_data = true;
         }
 
+        // dma-bufs come from a foreign owner; declare a write so the driver invalidates its caches before sampling
+        for d in draws {
+            if let Some(t) = self.texs.get(&d.tex).filter(|t| t.external) {
+                qbarrier(dev, cb, t.image, t.ext_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_WRITE, vk::AccessFlags::SHADER_READ | vk::AccessFlags::MEMORY_READ,
+                    vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::QUEUE_FAMILY_FOREIGN_EXT, self.qf);
+            }
+        }
         barrier(dev, cb, dest.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags::empty(), vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
         let ext = vk::Extent2D { width: dest.w, height: dest.h };
         let att = [vk::RenderingAttachmentInfoKHR::default()
@@ -532,6 +678,13 @@ impl Renderer {
             dev.cmd_draw(cb, 4, 1, 0, 0);
         }
         self.dr.cmd_end_rendering(cb);
+        for d in draws {
+            if let Some(t) = self.texs.get_mut(&d.tex).filter(|t| t.external) {
+                qbarrier(dev, cb, t.image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::SHADER_READ, vk::AccessFlags::empty(), vk::PipelineStageFlags::FRAGMENT_SHADER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.qf, vk::QUEUE_FAMILY_FOREIGN_EXT);
+                t.ext_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            }
+        }
 
         match &self.target {
             Target::Offscreen(o) => {
@@ -562,6 +715,7 @@ impl Renderer {
         }
         dev.queue_submit(self.queue, &[submit], self.fence).map_err(e("queue submit"))?;
         self.in_flight = true;
+        self.submitted += 1;
         self.inflight = std::mem::take(&mut self.pending);
 
         #[cfg(target_os = "android")]
@@ -670,6 +824,20 @@ unsafe fn barrier(dev: &Device, cb: vk::CommandBuffer, image: vk::Image, old: vk
         .dst_access_mask(da)
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(color_range());
+    dev.cmd_pipeline_barrier(cb, src, dst, vk::DependencyFlags::empty(), &[], &[], &[b]);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn qbarrier(dev: &Device, cb: vk::CommandBuffer, image: vk::Image, old: vk::ImageLayout, new: vk::ImageLayout, sa: vk::AccessFlags, da: vk::AccessFlags, src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags, sq: u32, dq: u32) {
+    let b = vk::ImageMemoryBarrier::default()
+        .old_layout(old)
+        .new_layout(new)
+        .src_access_mask(sa)
+        .dst_access_mask(da)
+        .src_queue_family_index(sq)
+        .dst_queue_family_index(dq)
         .image(image)
         .subresource_range(color_range());
     dev.cmd_pipeline_barrier(cb, src, dst, vk::DependencyFlags::empty(), &[], &[], &[b]);

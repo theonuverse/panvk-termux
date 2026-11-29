@@ -8,6 +8,10 @@ use wayland_client::protocol::{
     wl_seat::{self, WlSeat}, wl_shm::{Format, WlShm}, wl_shm_pool::WlShmPool, wl_surface::WlSurface, wl_touch::{self, WlTouch},
 };
 use wayland_client::{delegate_noop, globals::{registry_queue_init, GlobalListContents}, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
+    zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
+};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1}};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup::{self, XdgPopup}, xdg_positioner::{Anchor, Gravity, XdgPositioner}, xdg_surface::{self, XdgSurface}, xdg_toplevel::{self, XdgToplevel}, xdg_wm_base::{self, XdgWmBase},
@@ -131,7 +135,30 @@ delegate_noop!(App: WlCompositor);
 delegate_noop!(App: ignore WlShm);
 delegate_noop!(App: WlShmPool);
 delegate_noop!(App: ignore WlSurface);
-delegate_noop!(App: ignore WlBuffer);
+impl Dispatch<WlBuffer, ()> for App {
+    fn event(app: &mut Self, _: &WlBuffer, e: wayland_client::protocol::wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wayland_client::protocol::wl_buffer::Event::Release = e {
+            app.log.push("buffer.release".into());
+        }
+    }
+}
+impl Dispatch<ZwpLinuxDmabufV1, ()> for App {
+    fn event(app: &mut Self, _: &ZwpLinuxDmabufV1, e: zwp_linux_dmabuf_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let zwp_linux_dmabuf_v1::Event::Modifier { format, modifier_hi, modifier_lo } = e {
+            app.log.push(format!("dmabuf.modifier {format:08x} {:x}", ((modifier_hi as u64) << 32) | modifier_lo as u64));
+        }
+    }
+}
+impl Dispatch<ZwpLinuxBufferParamsV1, ()> for App {
+    fn event(app: &mut Self, _: &ZwpLinuxBufferParamsV1, e: zwp_linux_buffer_params_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            zwp_linux_buffer_params_v1::Event::Created { .. } => app.log.push("params.created".into()),
+            zwp_linux_buffer_params_v1::Event::Failed => app.log.push("params.failed".into()),
+            _ => {}
+        }
+    }
+    wayland_client::event_created_child!(App, ZwpLinuxBufferParamsV1, [zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (WlBuffer, ())]);
+}
 delegate_noop!(App: XdgPositioner);
 delegate_noop!(App: ZxdgDecorationManagerV1);
 
@@ -143,6 +170,7 @@ pub struct Client {
     shm: WlShm,
     wm: XdgWmBase,
     deco: Option<ZxdgDecorationManagerV1>,
+    dmabuf: Option<ZwpLinuxDmabufV1>,
     seat: WlSeat,
     keep: Vec<Box<dyn std::any::Any>>,
 }
@@ -164,6 +192,7 @@ impl Client {
             shm: globals.bind(&qh, 1..=1, ()).unwrap(),
             wm: globals.bind(&qh, 1..=5, ()).unwrap(),
             deco: globals.bind(&qh, 1..=1, ()).ok(),
+            dmabuf: globals.bind(&qh, 3..=3, ()).ok(),
             seat,
             app: App { want_touch: touch, ..Default::default() },
             queue,
@@ -229,6 +258,21 @@ impl Client {
         self.wait("frame callback", |a| a.frame_done);
     }
 
+    /// A fake dma-buf (memfd of `size` bytes) described to the compositor as one plane.
+    pub fn fake_dmabuf_params(&mut self, size: u64, stride: u32, modifier: u64) -> ZwpLinuxBufferParamsV1 {
+        let raw = unsafe { libc::memfd_create(c"twl-dmabuf".as_ptr(), 0) };
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        std::fs::File::from(fd.try_clone().unwrap()).set_len(size).unwrap();
+        let params = self.dmabuf.as_ref().expect("dmabuf global").create_params(&self.qh, ());
+        params.add(fd.as_fd(), 0, 0, stride, (modifier >> 32) as u32, modifier as u32);
+        params
+    }
+
+    pub fn dmabuf_immed(&mut self, w: i32, h: i32, format: u32) -> WlBuffer {
+        let params = self.fake_dmabuf_params((w * h * 4) as u64, (w * 4) as u32, 0);
+        params.create_immed(w, h, format, zwp_linux_buffer_params_v1::Flags::empty(), &self.qh, ())
+    }
+
     /// Popup of `parent`: anchor rect (10,10,20,20), BottomRight/BottomRight, size w x h, grabbing.
     pub fn popup(&mut self, parent: &Window, w: i32, h: i32, argb: u32) -> Window {
         let pos = self.wm.create_positioner(&self.qh, ());
@@ -254,9 +298,18 @@ pub struct Server {
     pub socket: std::path::PathBuf,
 }
 
+/// Like `spawn_server` without a renderer, but with the dma-buf global (protocol tests).
+pub fn spawn_dmabuf_server(name: &'static str, output: (i32, i32)) -> Server {
+    spawn(name, output, false, true)
+}
+
 /// Starts a compositor on its own socket in a thread. `gpu` adds an offscreen Vulkan renderer (lavapipe).
 /// No environment variables are touched, so tests can run in parallel.
 pub fn spawn_server(name: &'static str, output: (i32, i32), gpu: bool) -> Server {
+    spawn(name, output, gpu, false)
+}
+
+fn spawn(name: &'static str, output: (i32, i32), gpu: bool, dmabuf: bool) -> Server {
     let dir = std::env::temp_dir().join(format!("twl-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let socket = dir.join(name);
@@ -268,8 +321,11 @@ pub fn spawn_server(name: &'static str, output: (i32, i32), gpu: bool) -> Server
         let display = wayland_server::Display::<State>::new().unwrap();
         let mut state = State::new(&display.handle(), output);
         if gpu {
-            state.renderer = Some(twl_core::render::Renderer::offscreen(output.0 as u32, output.1 as u32).expect("vulkan renderer"));
+            state.set_renderer(&display.handle(), twl_core::render::Renderer::offscreen(output.0 as u32, output.1 as u32).expect("vulkan renderer"));
             state.snapshot = Some(snap);
+        }
+        if dmabuf {
+            twl_core::dmabuf::init(&display.handle());
         }
         twl_core::run(&path, state, display, rx).unwrap();
     });
