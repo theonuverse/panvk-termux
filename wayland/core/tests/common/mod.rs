@@ -647,6 +647,18 @@ impl Server {
         Server { tx: channel().0, snapshot: Default::default(), socket, ended: Default::default() }
     }
 
+    /// The Android window goes away (the app moved to the background). Returns once the compositor has dropped its target.
+    pub fn lose_window(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tx.send(Input::WindowLost(tx)).unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(2)).expect("the compositor acknowledges the lost window");
+    }
+
+    /// A window of `w` x `h` is back (the app returned to the foreground).
+    pub fn window_back(&self, w: i32, h: i32) {
+        self.tx.send(Input::Window { ptr: 0, width: w, height: h, scale: 1 }).unwrap();
+    }
+
     /// Fails the test if the compositor thread panicked or stopped: call it at the end of every test.
     pub fn alive(&self) {
         if let Some(why) = self.ended.lock().unwrap().as_ref() {

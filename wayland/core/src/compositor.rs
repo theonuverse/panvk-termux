@@ -309,6 +309,11 @@ impl State {
         self.stats.ticks += 1;
         self.log_stats();
         self.poll_releases();
+        // no window to draw into (the app is in the background): keep the clients alive with timer driven frame callbacks
+        if self.renderer.as_ref().is_some_and(|r| !r.has_target()) {
+            self.background_frame();
+            return;
+        }
         if !self.dirty {
             return;
         }
@@ -417,6 +422,32 @@ impl State {
                 true
             }
         });
+    }
+
+    /// Without a window the compositor has nothing to draw, but clients still wait for frame callbacks: answer them
+    /// from a timer (about 60 Hz) so they neither stall nor spin. Nothing is shown, so presentation feedback is discarded
+    /// and dma-bufs stay pending (a newer commit releases the older one at once).
+    fn background_frame(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.bg_last) < std::time::Duration::from_millis(15) {
+            return;
+        }
+        self.bg_last = now;
+        let ms = self.start.elapsed().as_millis() as u32;
+        for surf in &self.surfaces {
+            let mut s = surf.data::<SurfaceData>().unwrap().0.lock().unwrap();
+            crate::presentation::discard_all(std::mem::take(&mut s.fb_waiting));
+            for cb in std::mem::take(&mut s.frames) {
+                cb.done(ms);
+                self.stats.cb_done += 1;
+            }
+        }
+    }
+
+    /// True while a window-less compositor still owes frame callbacks: the event loop wakes up for the timer.
+    pub fn background_waiting(&self) -> bool {
+        self.renderer.as_ref().is_some_and(|r| !r.has_target())
+            && self.surfaces.iter().any(|s| s.data::<SurfaceData>().is_some_and(|d| d.0.lock().is_ok_and(|s| !s.frames.is_empty())))
     }
 
     /// Work is waiting for the GPU: the event loop must poll instead of sleeping.

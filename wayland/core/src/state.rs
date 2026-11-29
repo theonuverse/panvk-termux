@@ -42,6 +42,8 @@ pub struct State {
     pub popups: Vec<WlSurface>,
     pub seat: crate::seat::SeatState,
     pub serial: u32,
+    /// last timer driven frame callback while there is no window
+    pub bg_last: Instant,
     pub constraint: Option<crate::pointer::Constraint>,
     pub relative_pointers: Vec<wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1::ZwpRelativePointerV1>,
     pub selection: Option<wayland_server::protocol::wl_data_source::WlDataSource>,
@@ -81,7 +83,7 @@ impl State {
         crate::presentation::init(dh);
         crate::data::init(dh);
         crate::pointer::init(dh);
-        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale: 1, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, constraint: None, relative_pointers: Vec::new(), selection: None, data_devices: Vec::new(), present_seq: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
+        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale: 1, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, bg_last: Instant::now(), constraint: None, relative_pointers: Vec::new(), selection: None, data_devices: Vec::new(), present_seq: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
     }
 }
 
@@ -141,6 +143,11 @@ impl State {
 
     #[cfg(not(target_os = "android"))]
     pub fn window_changed(&mut self, _ptr: usize, width: i32, height: i32, scale: i32) {
+        // host: a window coming back is a new offscreen target
+        if let Some(r) = self.renderer.as_mut().filter(|r| !r.has_target()) {
+            let _ = r.set_offscreen(width as u32, height as u32);
+        }
         self.set_output(width, height, scale);
+        self.dirty = true;
     }
 }

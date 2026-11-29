@@ -177,6 +177,14 @@ impl Renderer {
         unsafe { self.destroy_target() };
     }
 
+    /// An offscreen target of `w` x `h` (host tests: the stand-in for a window coming back).
+    pub fn set_offscreen(&mut self, w: u32, h: u32) -> R<()> {
+        unsafe {
+            self.destroy_target();
+            self.create_offscreen(w, h)
+        }
+    }
+
     pub fn has_target(&self) -> bool {
         !matches!(self.target, Target::None)
     }

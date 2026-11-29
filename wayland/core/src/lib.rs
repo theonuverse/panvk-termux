@@ -64,7 +64,12 @@ pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, 
     let mut data = (state, display);
     while !data.0.quit {
         // poll every millisecond only while a frame is waiting for the GPU; idle = no wakeups
-        let timeout = data.0.busy().then_some(std::time::Duration::from_millis(1));
+        // poll every millisecond only while a frame waits for the GPU; every 16 ms while window-less clients wait for callbacks
+        let timeout = if data.0.background_waiting() {
+            Some(std::time::Duration::from_millis(16))
+        } else {
+            data.0.busy().then_some(std::time::Duration::from_millis(1))
+        };
         ev.dispatch(timeout, &mut data)?;
         // releases of replaced buffers go out before any (slow) rendering work
         data.1.flush_clients()?;
