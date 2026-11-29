@@ -145,6 +145,8 @@ impl Dispatch<WlTouch, ()> for App {
     }
 }
 delegate_noop!(App: WlCompositor);
+delegate_noop!(App: wayland_client::protocol::wl_subcompositor::WlSubcompositor);
+delegate_noop!(App: wayland_client::protocol::wl_subsurface::WlSubsurface);
 delegate_noop!(App: wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter);
 delegate_noop!(App: wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport);
 delegate_noop!(App: ignore WlShm);
@@ -186,6 +188,7 @@ pub struct Client {
     wm: XdgWmBase,
     deco: Option<ZxdgDecorationManagerV1>,
     dmabuf: Option<ZwpLinuxDmabufV1>,
+    pub subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
     pub viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
     seat: WlSeat,
     keep: Vec<Box<dyn std::any::Any>>,
@@ -216,6 +219,7 @@ impl Client {
             deco: globals.bind(&qh, 1..=1, ()).ok(),
             dmabuf: globals.bind(&qh, 3..=3, ()).ok(),
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+            subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
             seat,
             app: App { want_touch: touch, seat_max, ..Default::default() },
             queue,
@@ -286,6 +290,11 @@ impl Client {
         surface.frame(&self.qh, ());
         surface.commit();
         self.wait("frame callback", |a| a.frame_done);
+    }
+
+    /// A plain wl_surface (no role yet) for subsurfaces.
+    pub fn plain_surface(&mut self) -> WlSurface {
+        self.compositor.create_surface(&self.qh, ())
     }
 
     pub fn qh(&self) -> QueueHandle<App> {

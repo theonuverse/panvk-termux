@@ -12,6 +12,7 @@ pub mod render;
 pub mod seat;
 pub mod shm;
 pub mod state;
+pub mod subsurface;
 pub mod tearing;
 pub mod viewporter;
 pub mod xdg;

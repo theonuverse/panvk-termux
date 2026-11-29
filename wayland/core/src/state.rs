@@ -72,6 +72,7 @@ impl State {
         crate::decoration::init(dh);
         crate::tearing::init(dh);
         crate::viewporter::init(dh);
+        crate::subsurface::init(dh);
         State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale: 1, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
     }
 }

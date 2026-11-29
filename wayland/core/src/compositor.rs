@@ -67,6 +67,9 @@ pub struct Surf {
     pub vp_src: Option<[f64; 4]>,
     pub vp_dst: Option<(i32, i32)>,
     pub viewport: Option<wayland_protocols::wp::viewporter::server::wp_viewport::WpViewport>,
+    /// subsurface role (position, parent) and, for a parent, its back-to-front stack including itself
+    pub sub: Option<crate::subsurface::SubInfo>,
+    pub stack: Vec<WlSurface>,
 }
 
 impl Surf {
@@ -154,6 +157,7 @@ impl Dispatch<WlSurface, SurfaceData> for State {
 
     fn destroyed(state: &mut Self, _: wayland_server::backend::ClientId, surface: &WlSurface, data: &SurfaceData) {
         drop_content(state, &mut data.0.lock().unwrap());
+        crate::subsurface::detach(surface);
         state.surfaces.retain(|s| s.id() != surface.id());
         state.unmap(surface);
         crate::seat::forget_surface(state, surface);

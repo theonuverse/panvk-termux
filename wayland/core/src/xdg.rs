@@ -360,7 +360,7 @@ impl State {
         // a window smaller than the output (clients that ignore the configure size) is centred
         let (lw, lh) = self.logical_output();
         let origin = (((lw - size.0) / 2).max(0), ((lh - size.1) / 2).max(0));
-        out.push(Placed { surface: top.clone(), pos: (origin.0 - g.0, origin.1 - g.1), origin });
+        crate::subsurface::expand(top, (origin.0 - g.0, origin.1 - g.1), origin, &mut out);
         for p in &self.popups {
             let (parent, rect) = match &surf(p).xdg.role {
                 Role::Popup(pp) => (pp.parent.clone(), pp.rect),
@@ -369,7 +369,7 @@ impl State {
             let Some(po) = out.iter().find(|q| q.surface == parent).map(|q| q.origin) else { continue };
             let origin = (po.0 + rect.0, po.1 + rect.1);
             let g = geo_of(p);
-            out.push(Placed { surface: p.clone(), pos: (origin.0 - g.0, origin.1 - g.1), origin });
+            crate::subsurface::expand(p, (origin.0 - g.0, origin.1 - g.1), origin, &mut out);
         }
         out
     }
