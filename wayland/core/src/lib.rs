@@ -13,6 +13,7 @@ pub mod seat;
 pub mod shm;
 pub mod state;
 pub mod tearing;
+pub mod viewporter;
 pub mod xdg;
 
 pub use seat::Input;

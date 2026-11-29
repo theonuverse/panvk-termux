@@ -145,6 +145,8 @@ impl Dispatch<WlTouch, ()> for App {
     }
 }
 delegate_noop!(App: WlCompositor);
+delegate_noop!(App: wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter);
+delegate_noop!(App: wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport);
 delegate_noop!(App: ignore WlShm);
 delegate_noop!(App: WlShmPool);
 delegate_noop!(App: ignore WlSurface);
@@ -184,6 +186,7 @@ pub struct Client {
     wm: XdgWmBase,
     deco: Option<ZxdgDecorationManagerV1>,
     dmabuf: Option<ZwpLinuxDmabufV1>,
+    pub viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
     seat: WlSeat,
     keep: Vec<Box<dyn std::any::Any>>,
 }
@@ -212,6 +215,7 @@ impl Client {
             wm: globals.bind(&qh, 1..=5, ()).unwrap(),
             deco: globals.bind(&qh, 1..=1, ()).ok(),
             dmabuf: globals.bind(&qh, 3..=3, ()).ok(),
+            viewporter: globals.bind(&qh, 1..=1, ()).ok(),
             seat,
             app: App { want_touch: touch, seat_max, ..Default::default() },
             queue,
@@ -240,14 +244,20 @@ impl Client {
     }
 
     fn buffer(&mut self, w: i32, h: i32, argb: u32) -> WlBuffer {
+        self.buffer_halves(w, h, argb, argb)
+    }
+
+    /// Left half `left`, right half `right`.
+    pub fn buffer_halves(&mut self, w: i32, h: i32, left: u32, right: u32) -> WlBuffer {
         let size = (w * h * 4) as usize;
         let raw = unsafe { libc::memfd_create(c"twl-test".as_ptr(), 0) };
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         let file = std::fs::File::from(fd.try_clone().unwrap());
         file.set_len(size as u64).unwrap();
         let mut map = unsafe { memmap2::MmapMut::map_mut(&file).unwrap() };
-        for px in map.chunks_exact_mut(4) {
-            px.copy_from_slice(&argb.to_le_bytes());
+        for (i, px) in map.chunks_exact_mut(4).enumerate() {
+            let c = if (i as i32 % w) < w / 2 { left } else { right };
+            px.copy_from_slice(&c.to_le_bytes());
         }
         let pool = self.shm.create_pool(fd.as_fd(), size as i32, &self.qh, ());
         pool.create_buffer(0, w, h, w * 4, Format::Argb8888, &self.qh, ())
@@ -266,6 +276,20 @@ impl Client {
         self.wait("first configure", |a| a.has("xdg.configure"));
         self.attach(&surface, w, h, argb);
         Window { surface, xdg, toplevel: Some(tl) }
+    }
+
+    /// Attaches a buffer with differently coloured halves and waits for the frame callback.
+    pub fn attach_halves(&mut self, surface: &WlSurface, w: i32, h: i32, left: u32, right: u32) {
+        let b = self.buffer_halves(w, h, left, right);
+        self.app.frame_done = false;
+        surface.attach(Some(&b), 0, 0);
+        surface.frame(&self.qh, ());
+        surface.commit();
+        self.wait("frame callback", |a| a.frame_done);
+    }
+
+    pub fn qh(&self) -> QueueHandle<App> {
+        self.qh.clone()
     }
 
     pub fn attach(&mut self, surface: &WlSurface, w: i32, h: i32, argb: u32) {

@@ -38,17 +38,19 @@ pub fn region_contains(r: &Option<Ops>, x: f64, y: f64) -> bool {
 }
 
 #[derive(Default)]
-struct Pending {
+pub(crate) struct Pending {
     /// `Some(None)` = attach(NULL)
     buffer: Option<Option<WlBuffer>>,
     frames: Vec<WlCallback>,
     scale: Option<i32>,
     input: Option<Option<Ops>>,
+    pub vp_src: Option<Option<[f64; 4]>>,
+    pub vp_dst: Option<Option<(i32, i32)>>,
 }
 
 #[derive(Default)]
 pub struct Surf {
-    pending: Pending,
+    pub(crate) pending: Pending,
     tex: Option<crate::render::TexId>,
     /// dma-buf shown right now: held until the GPU frame that may sample it has finished
     held: Option<WlBuffer>,
@@ -61,12 +63,29 @@ pub struct Surf {
     pub input: Option<Ops>,
     pub xdg: crate::xdg::XdgState,
     pub has_tearing_control: bool,
+    /// wp_viewport state (applied at commit): source rectangle in surface units, destination size
+    pub vp_src: Option<[f64; 4]>,
+    pub vp_dst: Option<(i32, i32)>,
+    pub viewport: Option<wayland_protocols::wp::viewporter::server::wp_viewport::WpViewport>,
 }
 
 impl Surf {
     /// Size in logical units: the buffer divided by its scale.
     pub fn logical_size(&self) -> (i32, i32) {
+        if let Some(d) = self.vp_dst {
+            return d;
+        }
+        if let Some(s) = self.vp_src {
+            return (s[2].round() as i32, s[3].round() as i32);
+        }
         (self.size.0 / self.scale.max(1), self.size.1 / self.scale.max(1))
+    }
+
+    /// Part of the texture that is shown: u0, v0, du, dv.
+    pub fn uv(&self) -> [f32; 4] {
+        let Some(s) = self.vp_src else { return [0.0, 0.0, 1.0, 1.0] };
+        let (k, bw, bh) = (self.scale.max(1) as f64, self.size.0.max(1) as f64, self.size.1.max(1) as f64);
+        [(s[0] * k / bw) as f32, (s[1] * k / bh) as f32, (s[2] * k / bw) as f32, (s[3] * k / bh) as f32]
     }
 }
 
@@ -173,6 +192,21 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
     if let Some(i) = p.input {
         s.input = i;
     }
+    if let Some(v) = p.vp_src {
+        s.vp_src = v;
+    }
+    if let Some(v) = p.vp_dst {
+        s.vp_dst = v;
+    }
+    if let (Some(vp), Some(src)) = (s.viewport.clone(), s.vp_src) {
+        use wayland_protocols::wp::viewporter::server::wp_viewport::Error;
+        let k = s.scale.max(1) as f64;
+        if s.vp_dst.is_none() && (src[2].fract() != 0.0 || src[3].fract() != 0.0) {
+            vp.post_error(Error::BadSize, "source size must be an integer without a destination");
+        } else if s.size.0 > 0 && (src[0] + src[2] > s.size.0 as f64 / k + 1e-9 || src[1] + src[3] > s.size.1 as f64 / k + 1e-9) {
+            vp.post_error(Error::OutOfBuffer, "source rectangle is outside the buffer");
+        }
+    }
     s.frames.extend(p.frames);
     match p.buffer {
         None => {}
@@ -260,7 +294,7 @@ impl State {
             let s = p.surface.data::<SurfaceData>().unwrap().0.lock().unwrap();
             if let Some(tex) = s.tex {
                 let (w, h) = s.logical_size();
-                draws.push(Draw { tex, rect: [p.pos.0 as f32 * k, p.pos.1 as f32 * k, w as f32 * k, h as f32 * k], uv: [0.0, 0.0, 1.0, 1.0] });
+                draws.push(Draw { tex, rect: [p.pos.0 as f32 * k, p.pos.1 as f32 * k, w as f32 * k, h as f32 * k], uv: s.uv() });
             }
         }
         if let Some(r) = self.renderer.as_mut() {
