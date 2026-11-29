@@ -1,0 +1,114 @@
+From: panvk-kbase-android worker <panvk-worker@localhost>
+Subject: [PATCH] kbase/csf: spin before blocking in the seqno wait, never block in the event read
+Generated-by: LLM
+Purpose: kbase_subqueue_wait_seqno() polls the seqno cell for up to
+ PANVK_KBASE_WAIT_SPIN_US (default 500, 0 = off, max 5000) before the
+ ppoll() on /dev/mali0. kbase_kmod_csf_wait_event_raw() re-checks POLLIN
+ under csf_event_lock before read(), so a second waiter woken by the same
+ notification does not block in read() on the blocking fd.
+ Mali-G1-Ultra, Termux:X11 raw DRI3, vkmark cube, with jm-v7-wip/0180:
+ X11 immediate spin 0 / 100 / 200 / 500 / 1000 us: 2780 / 3071 / 3157 /
+ 3733 / 3936 fps; headless 3680 (0) vs 5323 (200). Full vkmark: 2888
+ (200), 3279 (500), 3396 (1000). Before 0180 the spin changed nothing:
+ every wait was already done. biblioklept
+Source/Reference: local change
+Tested GPU: Mali-G1-Ultra MC12 (v14, Dimensity 9500, Xiaomi 17T Pro), Termux:X11 raw DRI3
+Tested Kbase UAPI: CSF
+Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
+Dependencies: jm-v7-wip/0177
+Validation test: Termux:X11, vkmark -b cube, PANVK_KBASE_WAIT_SPIN_US=0 vs default
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -237,6 +237,7 @@
+ 
+    simple_mtx_t atoms_lock;
+    simple_mtx_t atoms_read_lock;
++   simple_mtx_t csf_event_lock;
+    /* JM GPU stats (kbase_kmod_jm_busy_ns()), under atoms_lock: time with at
+     * least one atom of this context submitted and not yet completed. */
+    bool busy_track;
+@@ -1366,12 +1367,24 @@
+     * trying to drain it until EAGAIN would block forever after the final
+     * pending record.  Another queued record will make the next poll return
+     * immediately. */
++   struct kbase_kmod_dev *kd = container_of(dev, struct kbase_kmod_dev, base);
+    struct base_csf_notification event;
+    ssize_t rd;
+ 
++   simple_mtx_lock(&kd->csf_event_lock);
++   pfd.revents = 0;
++   do {
++      ret = poll(&pfd, 1, 0);
++   } while (ret < 0 && errno == EINTR);
++   if (ret <= 0 || !(pfd.revents & POLLIN)) {
++      simple_mtx_unlock(&kd->csf_event_lock);
++      return 0;
++   }
++
+    do {
+       rd = read(dev->fd, &event, sizeof(event));
+    } while (rd < 0 && errno == EINTR);
++   simple_mtx_unlock(&kd->csf_event_lock);
+ 
+    if (rd < 0)
+       return -1;
+@@ -2200,6 +2213,7 @@
+    simple_mtx_init(&kbase_dev->kcpu.lock, mtx_plain);
+    simple_mtx_init(&kbase_dev->kcpu_export.lock, mtx_plain);
+    simple_mtx_init(&kbase_dev->nc_lock, mtx_plain);
++   simple_mtx_init(&kbase_dev->csf_event_lock, mtx_plain);
+    list_inithead(&kbase_dev->nc_bos);
+    if (!is_csf) {
+       kbase_dev->atom_stride = atom_stride;
+@@ -2380,6 +2394,7 @@
+    }
+    simple_mtx_destroy(&kbase_dev->kcpu_export.lock);
+    simple_mtx_destroy(&kbase_dev->nc_lock);
++   simple_mtx_destroy(&kbase_dev->csf_event_lock);
+ 
+    if (!kbase_dev->is_csf) {
+       simple_mtx_destroy(&kbase_dev->atoms_read_lock);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -836,6 +836,17 @@
+    kbase_kmod_csf_queue_kick(dev->kmod.dev, subq->kbase.ringbuf_dev);
+ }
+ 
++static int64_t
++kbase_wait_spin_ns(void)
++{
++   static int64_t spin_ns = -1;
++   if (unlikely(spin_ns < 0)) {
++      int64_t us = debug_get_num_option("PANVK_KBASE_WAIT_SPIN_US", 500);
++      spin_ns = CLAMP(us, 0, 5000) * 1000;
++   }
++   return spin_ns;
++}
++
+ static VkResult
+ kbase_subqueue_wait_seqno(struct panvk_gpu_queue *queue, uint32_t subqueue,
+                           uint64_t target_seqno, uint32_t rekick_mask,
+@@ -866,6 +877,7 @@
+    uint64_t seqno_addr = kbase_subqueue_seqno_dev_addr(queue, subqueue);
+    int64_t start = os_time_get_nano();
+    int64_t last_kick = start;
++   const int64_t spin_until = start + kbase_wait_spin_ns();
+    uint64_t watchdog = (uint64_t)start + KBASE_WAIT_TIMEOUT_NS;
+    uint64_t deadline = MIN2(abs_timeout_ns, watchdog);
+    uint32_t last_job_offset = subq->kbase.last_job_offset;
+@@ -1033,6 +1045,13 @@
+        * group scheduling — while we wait.  A pure spin starves that path.
+        * Cap the blocking wait so the re-kick timer and overall timeout
+        * still fire. */
++      if (now < spin_until && (uint64_t)now < deadline) {
++#if defined(__aarch64__) || defined(__arm__)
++         __asm__ volatile("yield" ::: "memory");
++#endif
++         continue;
++      }
++
+       int64_t remaining = deadline > (uint64_t)now
+                              ? MIN2(deadline - (uint64_t)now,
+                                     20ull * 1000000ull)

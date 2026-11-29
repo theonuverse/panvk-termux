@@ -1,0 +1,68 @@
+From: panvk-kbase-android worker <panvk-worker@localhost>
+Subject: [PATCH] wsi, panvk: on kbase, AcquireNextImage does not wait on a sync_file from the image's dma-buf
+Generated-by: LLM
+Purpose: Without explicit sync the WSI exports the image's dma-buf fences as a
+ sync_file at acquire and imports it into the acquire semaphore and
+ fence. kbase cannot wait on a sync_file on the GPU, so the next
+ vkQueueSubmit poll()ed on it on the CPU, once per frame, for our own
+ earlier rendering into that image (150-280 us). The acquire semaphore
+ and fence are now signalled at once on kbase (the X11 WSI only hands
+ back images the server released); the present side still attaches the
+ render fence to the dma-buf. PANVK_KBASE_WSI_ACQUIRE_WAIT=1 restores
+ the wait. Mali-G1-Ultra vkmark cube: headless 2936 -> 5271 fps, submit
+ 110 -> 4 us. Dropping the present-side fence too and making the X11
+ present thread wait instead halved X11 (2050 -> 1000); dropping only the
+ present fence changed nothing (3247/3436 vs 3238/3165). biblioklept
+Source/Reference: local change
+Tested GPU: Mali-G1-Ultra MC12 (v14, Dimensity 9500, Xiaomi 17T Pro), Termux:X11 raw DRI3
+Tested Kbase UAPI: CSF
+Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
+Dependencies: jm-v7-wip/0179
+Validation test: vkmark -b cube, X11 immediate and --winsys headless, PANVK_KBASE_WSI_ACQUIRE_WAIT=1 vs default
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -115,6 +115,11 @@
+ 
+    bool disable_unordered_submits;
+ 
++   /* AcquireNextImage signals its semaphore and fence at once instead of
++    * through a sync_file exported from the image's dma-buf.
++    */
++   bool no_dma_buf_acquire_wait;
++
+    struct {
+       /* Override the minimum number of images on the swapchain.
+        * 0 = no override */
+diff --git a/src/vulkan/wsi/wsi_common_drm.c b/src/vulkan/wsi/wsi_common_drm.c
+--- a/src/vulkan/wsi/wsi_common_drm.c
++++ b/src/vulkan/wsi/wsi_common_drm.c
+@@ -237,7 +237,7 @@
+    VK_FROM_HANDLE(vk_device, device, chain->device);
+    VkResult result;
+ 
+-   if (image->dma_buf_fd < 0)
++   if (image->dma_buf_fd < 0 || chain->wsi->no_dma_buf_acquire_wait)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+ 
+    /* First, check if we even have the feature */
+diff --git a/src/panfrost/vulkan/panvk_wsi.c b/src/panfrost/vulkan/panvk_wsi.c
+--- a/src/panfrost/vulkan/panvk_wsi.c
++++ b/src/panfrost/vulkan/panvk_wsi.c
+@@ -747,6 +747,16 @@
+     */
+    physical_device->wsi_device.disable_unordered_submits = uses_kbase;
+ 
++   /* The dma-buf acquire wait imports a sync_file that kbase can only wait
++    * on with the CPU, which blocked the next vkQueueSubmit once per frame
++    * on our own earlier rendering into the image.  The present side still
++    * attaches the render fence to the dma-buf.
++    * PANVK_KBASE_WSI_ACQUIRE_WAIT=1 restores the acquire wait.
++    */
++   physical_device->wsi_device.no_dma_buf_acquire_wait =
++      uses_kbase && !debug_get_bool_option("PANVK_KBASE_WSI_ACQUIRE_WAIT",
++                                           false);
++
+    /* kbase is not a DRM fd.  The default CPU WSI path presents through
+     * MIT-SHM.  Android dma-heaps can also provide shareable
+     * allocations, but some Android X servers advertise DRI3 while rejecting

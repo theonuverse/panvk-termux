@@ -1,0 +1,73 @@
+From: panvk-kbase-android worker <panvk-worker@localhost>
+Subject: [PATCH] kbase/csf: queue group priority MEDIUM by default on v12+
+Generated-by: LLM
+Purpose: With HIGH (0, the default since 0177) vkmark on a Mali-G1-Ultra
+ (v14, Dimensity 9500) ran fastest (cube 5717 fps vs 4152 at MEDIUM) but
+ the phone UI lagged badly during the run: the compositor's and the X
+ server's GPU work waited behind ours. MEDIUM is what the vendor driver
+ gives apps. v12+ now defaults to 1 (MEDIUM); v9-v11 keep HIGH for the
+ Pixel off-slot heap-reclaim shrinker (Pixel 6-9 are v9-v11).
+ PANVK_KBASE_GROUP_PRIORITY=0/1/2 still overrides, e.g. 0 for a
+ benchmark run. biblioklept
+Source/Reference: local change
+Tested GPU: Mali-G1-Ultra MC12 (v14), build only for this patch; priority A/B measured with 0177's env
+Tested Kbase UAPI: CSF
+Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
+Dependencies: jm-v7-wip/0177, jm-v7-wip/0183
+Validation test: Termux:X11 vkmark, phone UI responsive during the run; PANVK_KBASE_GROUP_PRIORITY=0 for the old behaviour
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -972,24 +972,30 @@
+  * rendering handler (jm-v7-wip 0161: the fragment CS, same group as the
+  * vertex/tiler CS).  The 1_6 layout has no csi_handlers. */
+ static uint8_t
+-kbase_group_priority(void)
++kbase_group_priority(unsigned arch)
+ {
+-   static int priority = -1;
+-   if (priority < 0) {
+-      const char *env = getenv("PANVK_KBASE_GROUP_PRIORITY");
+-      long value = env ? strtol(env, NULL, 10) : 0;
+-      priority = value >= 0 && value <= 2 ? (int)value : 0;
+-   }
+-   return (uint8_t)priority;
++   /* v12+ defaults to 1 (MEDIUM), what the vendor driver gives apps: at
++    * HIGH, vkmark on a Mali-G1-Ultra (v14) ran 5717 vs 4152 fps but the
++    * phone UI lagged badly, since the compositor's GPU work queued behind
++    * ours.  v9-v11 keep HIGH for the Pixel shrinker case above (Pixel 6-9
++    * are v9-v11).  PANVK_KBASE_GROUP_PRIORITY=0/1/2 overrides.
++    */
++   const uint8_t def = arch >= 12 ? 1 : 0;
++   const char *env = getenv("PANVK_KBASE_GROUP_PRIORITY");
++   if (!env)
++      return def;
++   long value = strtol(env, NULL, 10);
++   return value >= 0 && value <= 2 ? (uint8_t)value : def;
+ }
+ 
+ #define KBASE_GROUP_CREATE_IN(cs_count)                                        \
+    .tiler_mask = 1, .fragment_mask = ~0ull, .compute_mask = ~0ull,            \
+-   .cs_min = (cs_count), .priority = kbase_group_priority(), .tiler_max = 1,  \
++   .cs_min = (cs_count), .priority = (priority), .tiler_max = 1,               \
+    .fragment_max = 64, .compute_max = 64
+ 
+ static int
+-kbase_csf_group_create_ioctl(int fd, unsigned layout, bool fault_report,
++kbase_csf_group_create_ioctl(int fd, uint8_t priority, unsigned layout,
++                             bool fault_report,
+                              uint32_t cs_queue_count, uint8_t csi_handlers,
+                              uint32_t *group_handle)
+ {
+@@ -1056,7 +1062,10 @@
+    }
+ 
+    for (unsigned i = 0; i < n; i++) {
+-      if (kbase_csf_group_create_ioctl(dev->fd, layouts[i], fault_report,
++      if (kbase_csf_group_create_ioctl(dev->fd,
++                                       kbase_group_priority(
++                                          pan_arch(dev->props.gpu_id)),
++                                       layouts[i], fault_report,
+                                        cs_queue_count, csi_handlers,
+                                        group_handle) == 0) {
+          if (p_atomic_cmpxchg(&kbase_dev->group_create_layout, 0,

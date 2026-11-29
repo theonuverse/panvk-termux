@@ -1,0 +1,8 @@
+*.o
+*.so
+*.apk
+*.idsig
+*.jks
+build/
+target/
+out/

@@ -1,0 +1,62 @@
+From: panvk-kbase-android worker <panvk-worker@localhost>
+Subject: [PATCH android 017] vk_android: pick the dma-buf fd of a VkNativeBufferANDROID handle instead of data[0]
+Generated-by: LLM
+
+Purpose: vk_android_import_anb_memory() took anb->handle->data[0] as the
+ dma-buf. The AHB import path (panvk_android_find_dma_buf_fd) and the
+ linear probe in android/014 already scan the handle, because gralloc4
+ handles do not always put the dma-buf at data[0]. For an ANB handle with
+ another fd order, GetMemoryFdPropertiesKHR fails on that fd and the
+ swapchain image import returns VK_ERROR_INVALID_EXTERNAL_HANDLE
+ (-1000072003). Take the first fd that has a size and passes
+ GetMemoryFdPropertiesKHR, and fall back to data[0] so handles that worked
+ before behave exactly as before. biblioklept
+Source/Reference: local fix, same rule as panvk_android_find_dma_buf_fd
+Tested GPU: none; build only (aarch64-linux-android29, r30 NDK, vk_android.c.o)
+Tested Kbase UAPI: n/a
+Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
+Dependencies: android/014
+Validation test: swapchain_lifecycle on a stock ROM with a gralloc4 handle whose
+ first fd is not the buffer; logcat shows no "GetMemoryFdPropertiesKHR failed"
+
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+index 97637ed..f256d5c 100644
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -211,6 +211,27 @@ vk_gralloc_to_drm_explicit_layout(
+    return VK_SUCCESS;
+ }
+ 
++static int
++vk_android_anb_find_dma_buf_fd(struct vk_device *device,
++                               const native_handle_t *handle)
++{
++   for (int i = 0; i < handle->numFds; i++) {
++      int fd = handle->data[i];
++      if (fd < 0 || lseek(fd, 0, SEEK_END) <= 0)
++         continue;
++
++      VkMemoryFdPropertiesKHR fd_props = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
++      };
++      if (device->dispatch_table.GetMemoryFdPropertiesKHR(
++             (VkDevice)device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++             fd, &fd_props) == VK_SUCCESS)
++         return fd;
++   }
++
++   return handle->data[0];
++}
++
+ VkResult
+ vk_android_import_anb_memory(struct vk_device *device,
+                              struct vk_image *image,
+@@ -219,7 +240,7 @@ vk_android_import_anb_memory(struct vk_device *device,
+ {
+    assert(anb && anb->handle && anb->handle->numFds > 0);
+ 
+-   int dma_buf_fd = anb->handle->data[0];
++   int dma_buf_fd = vk_android_anb_find_dma_buf_fd(device, anb->handle);
+ 
+    /* Query image memory requirements for size and supported memory types */
+    VkMemoryRequirements mem_reqs;

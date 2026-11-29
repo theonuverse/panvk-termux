@@ -1,0 +1,24 @@
+# Lessons from the first Wayland attempt
+
+Distilled from the archived prototype (Rust compositor + Kotlin app, not in this repo). Do not re-learn these.
+
+## Device
+- Mali-G1-Ultra MC12 (Dimensity 9500), Android 16. `/dev/mali0` and `/dev/dma_heap/system` are usable; `/dev/dri` is empty (no render node, no GBM).
+- Android's EGL cannot import dma-buf; the system Vulkan can (`VK_EXT_external_memory_dma_buf` + `VK_EXT_image_drm_format_modifier`, LINEAR works).
+- Termux, Termux:X11 and any companion app must share a uid (`sharedUserId com.termux`) to reach each other's sockets.
+
+## Wayland compositor
+- Zero-copy import of client dma-bufs works, but the system Mali driver keeps stale cache lines for a re-sampled buffer. Fix: fresh import each time a buffer is drawn, destroy the old one after its frame. Stronger barriers and L2 flushes did not help.
+- Throughput went from 181 to about 4800 fps by never blocking in the compositor: non-blocking acquire, release buffers as soon as the GPU frame that sampled them is done, client-side present thread, 8 images in non-FIFO modes.
+- Honour `wl_surface.set_input_region` (Firefox) and refresh the whole buffer on damage through a viewport (Chromium).
+- A native Wayland XFCE needs wlr-layer-shell, wlr-foreign-toplevel and ext-workspace. Termux has no `kwin_wayland`; Plasma only ran as an X11 session in Xwayland or in a proot distro.
+- GL on the GPU through Zink needs PanVK to report a CPU device type for the Zink/kopper path when there is no render node.
+- Chromium needs `--no-sandbox`; Firefox needs `MOZ_ENABLE_WAYLAND=1`.
+
+## Process
+- Thermal noise is about ±25 %: always A/B back to back.
+- Keep `PANVK_KBASE_DRI3=raw` for X11; it overrides the Wayland env if exported in `~/.bashrc`.
+- Never store credentials in the repo (the old notes held a keystore password, LAN IP and username).
+
+## Where the old work is
+`~/panvk-termux-archive/` (outside the repo): `termux-wayland/` (compositor, app, CLI, docs), `panvk-kbase-android/` and `jimvulkan-mali-panvk/` (upstream driver clones), `wl-src/`, `ref/`.

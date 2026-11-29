@@ -1,0 +1,131 @@
+From: panvk-kbase-android worker <panvk-worker@localhost>
+Subject: [PATCH] wsi/x11, panvk: MAILBOX on kbase raw DRI3 drops superseded frames instead of queueing each at the X server
+Generated-by: LLM
+Purpose: Mesa's X11 MAILBOX sends every frame and relies on the server to replace
+ queued ones; Termux:X11 processes each, so MAILBOX ran like IMMEDIATE,
+ limited by the server thread (~60% CPU, ~4k presents/s). With
+ wsi_device.x11.mailbox_max_inflight the present thread keeps at most N
+ presents outstanding; while it waits, a newer queued image replaces the
+ current one, which goes back to the acquire queue with its present id
+ completed (no present timing, no explicit sync, not sw). IdleNotify now
+ signals thread_state_cond for the waiter. Default 1 on kbase raw DRI3,
+ PANVK_KBASE_X11_MAILBOX_INFLIGHT=N (0 = off). vkmark cube, Mali-G1-Ultra,
+ group priority 0: off 4645 fps, 1 5399, 2 4901, 3 4670; X server thread
+ ~60% -> ~4% CPU. biblioklept
+Source/Reference: local change
+Tested GPU: Mali-G1-Ultra MC12 (v14, Dimensity 9500, Xiaomi 17T Pro), Termux:X11 raw DRI3
+Tested Kbase UAPI: CSF
+Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
+Dependencies: jm-v7-wip/0181
+Validation test: vkmark -b cube, MESA_VK_WSI_PRESENT_MODE=mailbox, PANVK_KBASE_X11_MAILBOX_INFLIGHT=0 vs default
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -135,6 +135,11 @@
+        */
+       uint32_t nonfifo_min_images;
+ 
++      /* MAILBOX keeps at most this many presents outstanding at the X
++       * server and replaces a waiting image by a newer one (0 = off).
++       */
++      uint32_t mailbox_max_inflight;
++
+       /* Ensures to create at least the number of image specified by the
+        * driver in VkSurfaceCapabilitiesKHR::minImageCount.
+        */
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -1746,6 +1746,7 @@
+             chain->sent_image_count--;
+             assert(chain->sent_image_count >= 0);
+             wsi_queue_push(&chain->acquire_queue, i);
++            u_cnd_monotonic_signal(&chain->thread_state_cond);
+             break;
+          }
+       }
+@@ -2997,6 +2998,54 @@
+  * - WaitForFence workaround:
+  *     In some cases, we need to wait for image to complete rendering before submitting it to X.
+  */
++static void
++x11_mailbox_drop(struct x11_swapchain *chain, uint32_t image_index)
++{
++   struct x11_image *image = &chain->images[image_index];
++
++   mtx_lock(&chain->present_progress_mutex);
++   if (image->present_id > chain->present_id) {
++      chain->present_id = image->present_id;
++      u_cnd_monotonic_broadcast(&chain->present_progress_cond);
++   }
++   mtx_unlock(&chain->present_progress_mutex);
++
++   wsi_queue_push(&chain->acquire_queue, image_index);
++}
++
++/* Returns false when the swapchain is going away. */
++static bool
++x11_mailbox_select(struct x11_swapchain *chain, uint32_t *image_index)
++{
++   const uint32_t max_inflight =
++      ((struct wsi_device *)chain->base.wsi)->x11.mailbox_max_inflight;
++
++   while (true) {
++      uint32_t newer;
++      while (wsi_queue_pull(&chain->present_queue, &newer, 0) == VK_SUCCESS) {
++         if (newer == UINT32_MAX)
++            return false;
++         x11_mailbox_drop(chain, *image_index);
++         *image_index = newer;
++      }
++
++      mtx_lock(&chain->thread_state_lock);
++      if (chain->status < 0) {
++         mtx_unlock(&chain->thread_state_lock);
++         return false;
++      }
++      if (chain->sent_image_count < max_inflight) {
++         mtx_unlock(&chain->thread_state_lock);
++         return true;
++      }
++      struct timespec ts;
++      timespec_from_nsec(&ts, os_time_get_absolute_timeout(100000));
++      u_cnd_monotonic_timedwait(&chain->thread_state_cond,
++                                &chain->thread_state_lock, &ts);
++      mtx_unlock(&chain->thread_state_lock);
++   }
++}
++
+ static int
+ x11_manage_present_queue(void *state)
+ {
+@@ -3024,6 +3073,13 @@
+       if (result < 0)
+          break;
+ 
++      if (chain->images[image_index].present_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
++          ((struct wsi_device *)chain->base.wsi)->x11.mailbox_max_inflight &&
++          !chain->base.image_info.explicit_sync && !chain->base.wsi->sw &&
++          !chain->base.present_timing.active &&
++          !x11_mailbox_select(chain, &image_index))
++         break;
++
+       uint64_t t_stage = 0;
+       if (chain->sw_timing) {
+          x11_sw_t_add(chain, X11_SW_T_QUEUE,
+diff --git a/src/panfrost/vulkan/panvk_wsi.c b/src/panfrost/vulkan/panvk_wsi.c
+--- a/src/panfrost/vulkan/panvk_wsi.c
++++ b/src/panfrost/vulkan/panvk_wsi.c
+@@ -761,6 +761,12 @@
+    if (kbase_raw_dri3) {
+       physical_device->wsi_device.x11.nonfifo_min_images =
+          CLAMP(debug_get_num_option("PANVK_KBASE_X11_NONFIFO_IMAGES", 8), 0, 32);
++      /* MAILBOX drops superseded frames instead of queueing every one at
++       * the X server.  vkmark cube, Mali-G1-Ultra: 0 (off) 4645 fps,
++       * 1 5399, 2 4901, 3 4670.  PANVK_KBASE_X11_MAILBOX_INFLIGHT=N.
++       */
++      physical_device->wsi_device.x11.mailbox_max_inflight =
++         CLAMP(debug_get_num_option("PANVK_KBASE_X11_MAILBOX_INFLIGHT", 1), 0, 8);
+    }
+ 
+    physical_device->wsi_device.no_dma_buf_acquire_wait =

@@ -1,0 +1,69 @@
+From: panvk-kbase-android worker <panvk-worker@localhost>
+Subject: [PATCH csf-v11 234] panvk/kbase: free the dup()ed sync_file fd of kbase CPU syncs
+Generated-by: LLM
+
+Purpose: kbase_cpu_sync_import_sync_file() dup()s the incoming sync_file fd biblioklept
+ into a heap kbase_sync_file_waiter. Only kbase_cpu_sync_finish() and the
+ next import freed it; signal, reset, a successful wait, set_pending and
+ move cleared pending_data/pending_wait without closing the fd. Every
+ presented frame of the Termux:X11 DRI3 path (PANVK_KBASE_DRI3=raw|termux,
+ implicit-sync export -> import) leaked one fd, so vkmark with
+ MESA_VK_WSI_PRESENT_MODE=immediate (about 3500 fps) hit RLIMIT_NOFILE
+ (4096) after about 1 s and acquireNextImageKHR returned
+ VK_ERROR_OUT_OF_HOST_MEMORY. The leaked fds were only closed in bulk at
+ vkDestroySwapchainKHR. Call kbase_sync_file_waiter_free() wherever the
+ payload is dropped or replaced; it only acts on sync_file waiters, is
+ idempotent (clears pending_data/pending_wait) and is cheap.
+Source/Reference: local fix, found from strace (dup(14)=200,201,... never closed)
+Tested GPU: Mali-G1-Ultra MC12 (0xe8800010, PAN_ARCH 14), Xiaomi 17T Pro,
+ Termux:X11, build p0175 (strace/diagnosis); this patch itself: build only
+Tested Kbase UAPI: CSF 1.38 (MTK SLC layout)
+Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
+Dependencies: kbase-common/004
+Validation test: ls /proc/<pid>/fd | wc -l stays flat during vkmark
+ (immediate, PANVK_KBASE_DRI3=termux); no EMFILE / OUT_OF_HOST_MEMORY
+
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 06c661e..b706224 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -715,6 +715,7 @@ kbase_cpu_sync_signal(UNUSED struct vk_device *device, struct vk_sync *sync,
+ {
+    struct kbase_cpu_sync *ks = container_of(sync, struct kbase_cpu_sync, sync);
+    mtx_lock(&ks->mutex);
++   kbase_sync_file_waiter_free(ks);
+    ks->state = KBASE_CPU_SYNC_SIGNALED;
+    ks->result = VK_SUCCESS;
+    ks->pending_data = NULL;
+@@ -730,6 +731,7 @@ kbase_cpu_sync_reset(UNUSED struct vk_device *device, struct vk_sync *sync)
+    struct kbase_cpu_sync *ks = container_of(sync, struct kbase_cpu_sync, sync);
+    mtx_lock(&ks->mutex);
+    assert(ks->state != KBASE_CPU_SYNC_WAITING);
++   kbase_sync_file_waiter_free(ks);
+    ks->state = KBASE_CPU_SYNC_RESET;
+    ks->result = VK_SUCCESS;
+    ks->pending_data = NULL;
+@@ -761,6 +763,7 @@ panvk_kbase_sync_set_pending(
+     * (e.g. a reused WSI semaphore that was CPU-waited) is legal.  Only an
+     * in-progress wait on the old payload would be a genuine bug. */
+    assert(ks->state != KBASE_CPU_SYNC_WAITING);
++   kbase_sync_file_waiter_free(ks);
+    ks->pending_data = data;
+    ks->pending_wait = wait;
+    memcpy(ks->targets, targets, sizeof(ks->targets));
+@@ -871,6 +874,7 @@ kbase_cpu_sync_wait_one(struct vk_device *device, struct kbase_cpu_sync *ks,
+ 
+          mtx_lock(&ks->mutex);
+          if (result == VK_SUCCESS) {
++            kbase_sync_file_waiter_free(ks);
+             ks->state = KBASE_CPU_SYNC_SIGNALED;
+             ks->pending_data = NULL;
+             ks->pending_wait = NULL;
+@@ -963,6 +967,7 @@ kbase_cpu_sync_move(UNUSED struct vk_device *device, struct vk_sync *dst,
+    mtx_lock(&second->mutex);
+    assert(ks_src->state != KBASE_CPU_SYNC_WAITING);
+    assert(ks_dst->state != KBASE_CPU_SYNC_WAITING);
++   kbase_sync_file_waiter_free(ks_dst);
+ 
+    ks_dst->state = ks_src->state;
+    ks_dst->result = ks_src->result;

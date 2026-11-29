@@ -1,0 +1,65 @@
+From: panvk-kbase-android worker <panvk-worker@localhost>
+Subject: [PATCH] wsi/x11: MESA_VK_X11_MAX_PRESENT_HZ caps the present rate in every present mode
+Generated-by: LLM
+
+Purpose: With MESA_VK_WSI_PRESENT_MODE=mailbox or immediate, vkmark on
+ Termux:X11 presents 2000 to 5000 frames per second. Nothing paces those
+ modes (MESA_VK_X11_SW_REFRESH_HZ only paces FIFO on the sw path), the X
+ server cannot take that many presents, and the whole phone lags to about
+ 1 fps. The present thread now sleeps to a per-swapchain deadline before
+ each present when MESA_VK_X11_MAX_PRESENT_HZ is set (1 to 100000 Hz, any
+ present mode, sw and DRI3 paths). The acquire queue backs up behind the
+ slower thread, so the application is throttled to the same rate. Unset =
+ unchanged behaviour. biblioklept
+Source/Reference: local change; reuses the deadline scheme of csf-v11/117
+Tested GPU: none; build only (wsi_common_x11.c.o, r30 NDK)
+Tested Kbase UAPI: n/a
+Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
+Dependencies: csf-v11/117, jm-v7-wip/0175
+Validation test: Termux:X11, PANVK_KBASE_DRI3=raw, MESA_VK_WSI_PRESENT_MODE=mailbox
+ MESA_VK_X11_MAX_PRESENT_HZ=240 vkmark: about 240 fps, no UI lag
+
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+index c4f1bfa..da2c400 100644
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -1319,6 +1319,8 @@ struct x11_swapchain {
+    /* sw present: FIFO cadence (0 = unpaced) and next present deadline */
+    uint64_t                                     sw_fifo_interval_ns;
+    uint64_t                                     sw_next_present_ns;
++   uint64_t                                     present_cap_interval_ns;
++   uint64_t                                     present_cap_next_ns;
+    /* sw MIT-SHM present: the event thread collects the GetGeometry
+     * replies (wsi_device::x11.sw_defer_reply); puts sent so far and
+     * replies outstanding.  Protected by thread_state_lock. */
+@@ -3075,6 +3077,18 @@ x11_manage_present_queue(void *state)
+             x11_sw_t_add(chain, X11_SW_T_PACE, t_stage);
+       }
+ 
++      if (chain->present_cap_interval_ns) {
++         MESA_TRACE_SCOPE("present cap");
++         uint64_t now = os_time_get_nano();
++         if (now < chain->present_cap_next_ns) {
++            os_time_nanosleep_until(chain->present_cap_next_ns);
++            now = os_time_get_nano();
++         }
++         uint64_t next = chain->present_cap_next_ns + chain->present_cap_interval_ns;
++         chain->present_cap_next_ns =
++            next > now ? next : now + chain->present_cap_interval_ns;
++      }
++
+       mtx_lock(&chain->thread_state_lock);
+ 
+       /* In IMMEDIATE and MAILBOX modes, there is a risk that we have exhausted the presentation queue,
+@@ -3890,6 +3904,11 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;
+    chain->has_reliable_msc = !wsi_conn->is_xwayland;
+ 
++   const char *cap_str = getenv("MESA_VK_X11_MAX_PRESENT_HZ");
++   double cap_hz = cap_str ? strtod(cap_str, NULL) : 0.0;
++   if (cap_hz >= 1.0 && cap_hz <= 100000.0)
++      chain->present_cap_interval_ns = (uint64_t)(1000000000.0 / cap_hz);
++
+    if (wsi_device->sw && !chain->has_mit_shm) {
+       chain->sw_shm = x11_sw_shm_supported(conn);
+       /* The X server's Present (if any) gives no real vblank here; the

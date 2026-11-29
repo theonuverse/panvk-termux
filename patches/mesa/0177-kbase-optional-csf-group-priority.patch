@@ -1,0 +1,48 @@
+From: panvk-kbase-android worker <panvk-worker@localhost>
+Subject: [PATCH] pan/kmod/kbase: PANVK_KBASE_GROUP_PRIORITY selects the CSF queue group priority
+Generated-by: LLM
+
+Purpose: Every CSF queue group is created with priority 0
+ (BASE_QUEUE_GROUP_PRIORITY_HIGH) so the Pixel kbase shrinker does not empty
+ the tiler heaps. A benchmark that submits thousands of frames per second at
+ that priority may starve the Android compositor and Termux:X11 on the same
+ GPU. PANVK_KBASE_GROUP_PRIORITY=1 (MEDIUM) or 2 (LOW) selects another
+ level for A/B tests. Unset or any other value keeps 0, so default
+ behaviour is unchanged. biblioklept
+Source/Reference: local change
+Tested GPU: none; build only (kbase_kmod.c.o, r30 NDK)
+Tested Kbase UAPI: n/a
+Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
+Dependencies: csf-v11/110
+Validation test: Termux:X11, mailbox, vkmark with PANVK_KBASE_GROUP_PRIORITY=0,1,2:
+ compare phone lag; logcat/MESA shows the queue_group_create line
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index aad56a3..6dfe2b2 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -970,10 +970,22 @@ kbase_kmod_get_flush_id(const struct pan_kmod_dev *dev)
+  * the firmware raises TILER_OOM on the CS that registered the incremental
+  * rendering handler (jm-v7-wip 0161: the fragment CS, same group as the
+  * vertex/tiler CS).  The 1_6 layout has no csi_handlers. */
++static uint8_t
++kbase_group_priority(void)
++{
++   static int priority = -1;
++   if (priority < 0) {
++      const char *env = getenv("PANVK_KBASE_GROUP_PRIORITY");
++      long value = env ? strtol(env, NULL, 10) : 0;
++      priority = value >= 0 && value <= 2 ? (int)value : 0;
++   }
++   return (uint8_t)priority;
++}
++
+ #define KBASE_GROUP_CREATE_IN(cs_count)                                        \
+    .tiler_mask = 1, .fragment_mask = ~0ull, .compute_mask = ~0ull,            \
+-   .cs_min = (cs_count), .priority = 0, .tiler_max = 1, .fragment_max = 64,   \
+-   .compute_max = 64
++   .cs_min = (cs_count), .priority = kbase_group_priority(), .tiler_max = 1,  \
++   .fragment_max = 64, .compute_max = 64
+ 
+ static int
+ kbase_csf_group_create_ioctl(int fd, unsigned layout, bool fault_report,

@@ -1,0 +1,80 @@
+From: panvk-kbase-android worker <panvk-worker@localhost>
+Subject: [PATCH] panvk/csf/kbase: a ring entry that waits on other work flushes the LSC, not the whole L2
+Generated-by: LLM
+Purpose: csf-v11/059 forced LATEST_FLUSH id 0 on every ring entry with a GPU
+ semaphore or cross-subqueue wait, so each such entry ran a full L2+LSC
+ clean+invalidate. The L2 is the GPU's coherence point: a GPU-to-GPU
+ dependency needs the LSC cleaned and the read-only caches invalidated,
+ which is now an always-run L2-NONE flush after the waits; the full flush
+ for CPU-written streams keeps the job's flush id, so the GPU skips it
+ when a full flush already ran after the CPU writes (as for entries
+ without waits). Mali-G1-Ultra, vkmark headless cube: 6000 / 6327 fps
+ with the forced flush vs 6794 / 6657 (fragment subqueue busy 121 ->
+ ~108 us per frame). PANVK_KBASE_RING_FLUSH=full restores the old flush.
+ Needs PanProbe and game validation (GPU-to-GPU visibility). biblioklept
+Source/Reference: local change
+Tested GPU: Mali-G1-Ultra MC12 (v14, Dimensity 9500, Xiaomi 17T Pro), Termux:X11 raw DRI3
+Tested Kbase UAPI: CSF
+Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
+Dependencies: jm-v7-wip/0182
+Validation test: PanProbe 41 tests; vkmark --winsys headless, PANVK_KBASE_RING_FLUSH=full vs default
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -513,6 +513,15 @@
+           queue->kbase_heap_slot * KBASE_HEAP_DESC_SLOT_STRIDE;
+ }
+ 
++DEBUG_GET_ONCE_OPTION(kbase_ring_flush, "PANVK_KBASE_RING_FLUSH", NULL)
++
++static bool
++kbase_ring_flush_full(void)
++{
++   const char *mode = debug_get_option_kbase_ring_flush();
++   return mode && !strcmp(mode, "full");
++}
++
+ static VkResult
+ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
+                         uint64_t stream_addr, uint32_t stream_size,
+@@ -617,10 +626,23 @@
+       queue->kbase_seqnos.dev + KBASE_STATS_TS_OFFSET(subqueue) +
+       (target_seqno % KBASE_STATS_TS_JOBS) * 16;
+ 
++   /* A ring entry that waits on other work needs that work's shader-core
++    * writes before it starts.  The L2 is the GPU's coherence point, so a
++    * GPU-to-GPU dependency only needs the LSC cleaned and the read-only
++    * caches invalidated; the full L2 clean+invalidate (for CPU-written
++    * streams and descriptors) keeps the job's LATEST_FLUSH id, so the GPU
++    * skips it when a full flush already ran after the CPU writes.  Forcing
++    * that full flush on every waiting entry cost the fragment subqueue
++    * ~13 us per frame on a Mali-G1-Ultra (vkmark headless cube 5713 ->
++    * 6635 fps without it).  PANVK_KBASE_RING_FLUSH=full restores it.
++    */
++   bool gpu_dep = false;
+    for (uint32_t i = 0; wait_seqnos && i < PANVK_SUBQUEUE_COUNT; i++) {
+       if (!wait_seqnos[i])
+          continue;
+-      flush_id = 0;
++      gpu_dep = true;
++      if (kbase_ring_flush_full())
++         flush_id = 0;
+       if (i == subqueue)
+          continue;
+       cs_move64_to(&b, addr64, kbase_subqueue_seqno_dev_addr(queue, i));
+@@ -676,6 +698,15 @@
+       cs_wait_slot(&b, SB_ID(LS));
+    }
+ 
++   if (stream_size && gpu_dep && !kbase_ring_flush_full()) {
++      cs_move32_to(&b, val32, 0);
++      cs_flush_caches(&b, MALI_CS_FLUSH_MODE_NONE,
++                      MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
++                      MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, val32,
++                      cs_defer(0, SB_ID(IMM_FLUSH)));
++      cs_wait_slot(&b, SB_ID(IMM_FLUSH));
++   }
++
+    if (stream_size) {
+       /* Make CPU-written command-stream/descriptor memory visible to the
+        * GPU before calling into it (0x233 flush, same as the panthor

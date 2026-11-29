@@ -1,0 +1,65 @@
+From: panvk-kbase-android worker <panvk-worker@localhost>
+Subject: [PATCH] wsi/x11, panvk: raw-FD DRI3 on kbase uses at least 8 images in IMMEDIATE and MAILBOX
+Generated-by: LLM
+Purpose: After 0180, X11 IMMEDIATE on Termux:X11 waits on the server returning
+ images. vkmark cube, Mali-G1-Ultra: 3 images 2090 fps, 4 2489, 6 3153,
+ 8 3665, 12 3594, 16 4047, 24 3788; mailbox 2450 (default) vs 3002 (6).
+ wsi_device.x11.nonfifo_min_images raises the count of IMMEDIATE and
+ MAILBOX swapchains (not with vk_x11_strict_image_count); FIFO keeps the
+ application's count, so no added latency there. Default 8 on kbase raw
+ DRI3, PANVK_KBASE_X11_NONFIFO_IMAGES=N overrides (0 = off). Full vkmark
+ with 0180+0181 vs both off: 3066 / 3000 vs 2271 / 2187. biblioklept
+Source/Reference: local change
+Tested GPU: Mali-G1-Ultra MC12 (v14, Dimensity 9500, Xiaomi 17T Pro), Termux:X11 raw DRI3
+Tested Kbase UAPI: CSF
+Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
+Dependencies: jm-v7-wip/0180
+Validation test: vkmark, X11 immediate, PANVK_KBASE_X11_NONFIFO_IMAGES=0 vs default
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -130,6 +130,11 @@
+        */
+       bool strict_imageCount;
+ 
++      /* Swapchains in IMMEDIATE or MAILBOX mode get at least this many
++       * images (0 = no minimum).
++       */
++      uint32_t nonfifo_min_images;
++
+       /* Ensures to create at least the number of image specified by the
+        * driver in VkSurfaceCapabilitiesKHR::minImageCount.
+        */
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -3757,6 +3757,9 @@
+                wsi_device, wsi_conn, pCreateInfo->presentMode);
+          num_images = MAX2(num_images, present_mode_images);
+       }
++      if (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
++          present_mode == VK_PRESENT_MODE_MAILBOX_KHR)
++         num_images = MAX2(num_images, wsi_device->x11.nonfifo_min_images);
+    }
+ 
+    /* Check that we have a window up-front. It is an error to not have one. */
+diff --git a/src/panfrost/vulkan/panvk_wsi.c b/src/panfrost/vulkan/panvk_wsi.c
+--- a/src/panfrost/vulkan/panvk_wsi.c
++++ b/src/panfrost/vulkan/panvk_wsi.c
+@@ -753,6 +753,16 @@
+     * attaches the render fence to the dma-buf.
+     * PANVK_KBASE_WSI_ACQUIRE_WAIT=1 restores the acquire wait.
+     */
++   /* Raw-FD DRI3 (Termux:X11): with 3 images, IMMEDIATE waits on the X
++    * server returning images.  vkmark cube on a Mali-G1-Ultra: 3 images
++    * 2090 fps, 4 2489, 6 3153, 8 3665, 12 3594, 16 4047.  FIFO keeps the
++    * application's count.  PANVK_KBASE_X11_NONFIFO_IMAGES=N (0 = off).
++    */
++   if (kbase_raw_dri3) {
++      physical_device->wsi_device.x11.nonfifo_min_images =
++         CLAMP(debug_get_num_option("PANVK_KBASE_X11_NONFIFO_IMAGES", 8), 0, 32);
++   }
++
+    physical_device->wsi_device.no_dma_buf_acquire_wait =
+       uses_kbase && !debug_get_bool_option("PANVK_KBASE_WSI_ACQUIRE_WAIT",
+                                            false);

@@ -1,0 +1,371 @@
+From: panvk-kbase-android worker <panvk-worker@localhost>
+Subject: [PATCH] panvk/csf: PANVK_KBASE_FRAME_STATS per-second submit, kick, wait and sync_file stats on stderr
+Generated-by: LLM
+Purpose: PANVK_KBASE_FRAME_STATS=1 prints, once a second, to stderr (Termux
+ cannot read logcat): submits/s and the mean submit time split into CPU
+ semaphore wait / cache flush / ring emit / publish / tiler heap tail;
+ doorbell vs KBASE_IOCTL_CS_QUEUE_KICK publishes; seqno waits done at
+ entry, in the spin, or after sleeping; and the CPU semaphore waits by
+ cause with the kbase sync_file imports and exports. This found the
+ per-frame CPU stall fixed by jm-v7-wip/0180 (imported_sync_file, one per
+ frame, 150-280 us). Off = one predicted branch per submit, wait and
+ publish. biblioklept
+Source/Reference: local change
+Tested GPU: Mali-G1-Ultra MC12 (v14, Dimensity 9500, Xiaomi 17T Pro), Termux:X11 raw DRI3
+Tested Kbase UAPI: CSF
+Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
+Dependencies: jm-v7-wip/0178
+Validation test: Termux:X11, PANVK_KBASE_FRAME_STATS=1 vkmark -b cube
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -803,6 +803,113 @@
+ 
+ /* Publish the new insert offset in the USER_IO input page and kick the
+  * scheduler. */
++static struct {
++   simple_mtx_t lock;
++   int on;
++   uint64_t start_ns;
++   uint64_t submits, submit_ns;
++   uint64_t doorbells, ioctl_kicks;
++   uint64_t waits, wait_ns, wait_max_ns, at_entry, in_spin, blocked;
++   uint64_t cpu_waits, ph_ns[5];
++   uint64_t cw_n[6], cw_ns[6];
++} kbase_frame_stats = { .lock = SIMPLE_MTX_INITIALIZER, .on = -1 };
++
++static inline bool
++kbase_frame_stats_on(void)
++{
++   if (unlikely(kbase_frame_stats.on < 0))
++      kbase_frame_stats.on =
++         debug_get_bool_option("PANVK_KBASE_FRAME_STATS", false);
++   return kbase_frame_stats.on;
++}
++
++static void
++kbase_frame_stats_flush_locked(uint64_t now)
++{
++   if (!kbase_frame_stats.start_ns) {
++      kbase_frame_stats.start_ns = now;
++      return;
++   }
++   if (now - kbase_frame_stats.start_ns < 1000000000ull)
++      return;
++
++   const double s = (now - kbase_frame_stats.start_ns) / 1e9;
++   fprintf(stderr,
++           "panvk-frame-stats(p0179): submits/s=%.0f submit_avg_us=%.1f "
++           "doorbell=%" PRIu64 " ioctl_kick=%" PRIu64 " waits/s=%.0f "
++           "wait_avg_us=%.1f wait_max_us=%.1f done_at_entry=%" PRIu64
++           " done_in_spin=%" PRIu64 " slept=%" PRIu64 "\n",
++           kbase_frame_stats.submits / s,
++           kbase_frame_stats.submits
++              ? kbase_frame_stats.submit_ns / 1e3 / kbase_frame_stats.submits
++              : 0.0,
++           kbase_frame_stats.doorbells, kbase_frame_stats.ioctl_kicks,
++           kbase_frame_stats.waits / s,
++           kbase_frame_stats.waits
++              ? kbase_frame_stats.wait_ns / 1e3 / kbase_frame_stats.waits
++              : 0.0,
++           kbase_frame_stats.wait_max_ns / 1e3, kbase_frame_stats.at_entry,
++           kbase_frame_stats.in_spin, kbase_frame_stats.blocked);
++   const double n = MAX2(kbase_frame_stats.submits, 1);
++   fprintf(stderr,
++           "panvk-frame-stats(p0179): submit phases avg_us: "
++           "semaphore_wait=%.1f (cpu_waits=%" PRIu64 ") cache_flush=%.1f "
++           "emit=%.1f publish=%.1f heap=%.1f\n",
++           kbase_frame_stats.ph_ns[0] / 1e3 / n, kbase_frame_stats.cpu_waits,
++           kbase_frame_stats.ph_ns[1] / 1e3 / n,
++           kbase_frame_stats.ph_ns[2] / 1e3 / n,
++           kbase_frame_stats.ph_ns[3] / 1e3 / n,
++           kbase_frame_stats.ph_ns[4] / 1e3 / n);
++   static const char *const cw_names[6] = {
++      "gpu_waits_off", "timeline_value", "other_sync_type", "reset_or_no_owner",
++      "other_queue", "imported_sync_file",
++   };
++   uint64_t sf_imports, sf_exports;
++   panvk_kbase_sync_file_counts(&sf_imports, &sf_exports);
++   fprintf(stderr, "panvk-frame-stats(p0179): sync_file imports=%" PRIu64
++           " exports=%" PRIu64 "; cpu_wait causes:", sf_imports, sf_exports);
++   for (unsigned i = 0; i < 6; i++) {
++      fprintf(stderr, " %s=%" PRIu64 "/%.1fus", cw_names[i],
++              kbase_frame_stats.cw_n[i],
++              kbase_frame_stats.cw_n[i]
++                 ? kbase_frame_stats.cw_ns[i] / 1e3 / kbase_frame_stats.cw_n[i]
++                 : 0.0);
++   }
++   fprintf(stderr, "\n");
++   fflush(stderr);
++   uint64_t start = now;
++   memset(&kbase_frame_stats.start_ns, 0,
++          sizeof(kbase_frame_stats) -
++             offsetof(__typeof__(kbase_frame_stats), start_ns));
++   kbase_frame_stats.start_ns = start;
++}
++
++static __thread uint64_t kbase_ph_ns[5];
++static __thread uint64_t kbase_ph_t;
++static __thread uint32_t kbase_ph_cpu_waits;
++static __thread uint64_t kbase_cw_n[6], kbase_cw_ns[6];
++
++static inline void
++kbase_ph(unsigned i)
++{
++   if (likely(!kbase_frame_stats.on))
++      return;
++   uint64_t now = os_time_get_nano();
++   kbase_ph_ns[i] += now - kbase_ph_t;
++   kbase_ph_t = now;
++}
++
++static void
++kbase_frame_stats_kick(bool doorbell)
++{
++   simple_mtx_lock(&kbase_frame_stats.lock);
++   if (doorbell)
++      kbase_frame_stats.doorbells++;
++   else
++      kbase_frame_stats.ioctl_kicks++;
++   simple_mtx_unlock(&kbase_frame_stats.lock);
++}
++
+ static void
+ kbase_subqueue_publish(struct panvk_gpu_queue *queue, uint32_t subqueue)
+ {
+@@ -829,10 +936,15 @@
+    if (*active) {
+       *(volatile uint32_t *)subq->kbase.user_io = 1;
+       kbase_gpu_wmb();
+-      if (*active)
++      if (*active) {
++         if (unlikely(kbase_frame_stats_on()))
++            kbase_frame_stats_kick(true);
+          return;
++      }
+    }
+ 
++   if (unlikely(kbase_frame_stats_on()))
++      kbase_frame_stats_kick(false);
+    kbase_kmod_csf_queue_kick(dev->kmod.dev, subq->kbase.ringbuf_dev);
+ }
+ 
+@@ -848,9 +960,10 @@
+ }
+ 
+ static VkResult
+-kbase_subqueue_wait_seqno(struct panvk_gpu_queue *queue, uint32_t subqueue,
+-                          uint64_t target_seqno, uint32_t rekick_mask,
+-                          bool allow_ring_drain, uint64_t abs_timeout_ns)
++kbase_subqueue_wait_seqno_impl(struct panvk_gpu_queue *queue,
++                               uint32_t subqueue, uint64_t target_seqno,
++                               uint32_t rekick_mask, bool allow_ring_drain,
++                               uint64_t abs_timeout_ns)
+ {
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    struct panvk_subqueue *subq = &queue->subqueues[subqueue];
+@@ -1102,6 +1215,41 @@
+ }
+ 
+ static VkResult
++kbase_subqueue_wait_seqno(struct panvk_gpu_queue *queue, uint32_t subqueue,
++                          uint64_t target_seqno, uint32_t rekick_mask,
++                          bool allow_ring_drain, uint64_t abs_timeout_ns)
++{
++   if (likely(!kbase_frame_stats_on()))
++      return kbase_subqueue_wait_seqno_impl(queue, subqueue, target_seqno,
++                                            rekick_mask, allow_ring_drain,
++                                            abs_timeout_ns);
++
++   volatile struct panvk_cs_sync64 *cell =
++      kbase_subqueue_seqno_cell(queue, subqueue);
++   kbase_cache_invalidate_range((const void *)cell, kbase_seqno_stride());
++   const bool at_entry = cell->seqno >= target_seqno;
++   const uint64_t t0 = os_time_get_nano();
++   VkResult result = kbase_subqueue_wait_seqno_impl(
++      queue, subqueue, target_seqno, rekick_mask, allow_ring_drain,
++      abs_timeout_ns);
++   const uint64_t now = os_time_get_nano(), d = now - t0;
++
++   simple_mtx_lock(&kbase_frame_stats.lock);
++   kbase_frame_stats.waits++;
++   kbase_frame_stats.wait_ns += d;
++   kbase_frame_stats.wait_max_ns = MAX2(kbase_frame_stats.wait_max_ns, d);
++   if (at_entry)
++      kbase_frame_stats.at_entry++;
++   else if (d <= (uint64_t)kbase_wait_spin_ns())
++      kbase_frame_stats.in_spin++;
++   else
++      kbase_frame_stats.blocked++;
++   kbase_frame_stats_flush_locked(now);
++   simple_mtx_unlock(&kbase_frame_stats.lock);
++   return result;
++}
++
++static VkResult
+ kbase_queue_wait_current(struct panvk_gpu_queue *queue,
+                          uint64_t abs_timeout_ns)
+ {
+@@ -3234,9 +3382,45 @@
+  * only published here; completion is represented by the seqno snapshot and
+  * consumed later by fence/semaphore waits. */
+ static VkResult
++panvk_queue_submit_ioctl_kbase_impl(struct panvk_queue_submit *submit,
++                                    const struct vk_queue_submit *vk_submit);
++
++static VkResult
+ panvk_queue_submit_ioctl_kbase(struct panvk_queue_submit *submit,
+                                const struct vk_queue_submit *vk_submit)
+ {
++   if (likely(!kbase_frame_stats_on()))
++      return panvk_queue_submit_ioctl_kbase_impl(submit, vk_submit);
++
++   memset(kbase_ph_ns, 0, sizeof(kbase_ph_ns));
++   memset(kbase_cw_n, 0, sizeof(kbase_cw_n));
++   memset(kbase_cw_ns, 0, sizeof(kbase_cw_ns));
++   kbase_ph_cpu_waits = 0;
++   const uint64_t t0 = os_time_get_nano();
++   kbase_ph_t = t0;
++   VkResult result = panvk_queue_submit_ioctl_kbase_impl(submit, vk_submit);
++   kbase_ph(4);
++   const uint64_t now = os_time_get_nano();
++
++   simple_mtx_lock(&kbase_frame_stats.lock);
++   kbase_frame_stats.submits++;
++   kbase_frame_stats.submit_ns += now - t0;
++   kbase_frame_stats.cpu_waits += kbase_ph_cpu_waits;
++   for (unsigned i = 0; i < 5; i++)
++      kbase_frame_stats.ph_ns[i] += kbase_ph_ns[i];
++   for (unsigned i = 0; i < 6; i++) {
++      kbase_frame_stats.cw_n[i] += kbase_cw_n[i];
++      kbase_frame_stats.cw_ns[i] += kbase_cw_ns[i];
++   }
++   kbase_frame_stats_flush_locked(now);
++   simple_mtx_unlock(&kbase_frame_stats.lock);
++   return result;
++}
++
++static VkResult
++panvk_queue_submit_ioctl_kbase_impl(struct panvk_queue_submit *submit,
++                                    const struct vk_queue_submit *vk_submit)
++{
+    struct panvk_device *dev = submit->dev;
+    struct panvk_gpu_queue *queue = submit->queue;
+    VkResult result;
+@@ -3279,17 +3463,43 @@
+          continue;
+       }
+ 
++      kbase_ph_cpu_waits++;
++      unsigned cw_cause = 0;
++      uint64_t cw_t0 = 0;
++      if (unlikely(kbase_frame_stats.on)) {
++         void *o = NULL;
++         uint64_t tg[PANVK_KBASE_SYNC_TARGET_COUNT];
++         if (kbase_gpu_waits_disabled())
++            cw_cause = 0;
++         else if (wait->wait_value != 0)
++            cw_cause = 1;
++         else if (wait->sync->type != &submit->phys_dev->drm_syncobj_type)
++            cw_cause = 2;
++         else if (!panvk_kbase_sync_peek(wait->sync, &o, tg))
++            cw_cause = 3;
++         else if (panvk_kbase_sync_is_sync_file(wait->sync))
++            cw_cause = 5;
++         else
++            cw_cause = 4;
++         cw_t0 = os_time_get_nano();
++      }
+       result = vk_sync_wait(&dev->vk, wait->sync, wait->wait_value,
+                             VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
++      if (unlikely(kbase_frame_stats.on)) {
++         kbase_cw_n[cw_cause]++;
++         kbase_cw_ns[cw_cause] += os_time_get_nano() - cw_t0;
++      }
+       if (result != VK_SUCCESS)
+          return result;
+    }
++   kbase_ph(0);
+ 
+    reset_trace_bufs(queue);
+ 
+    /* Flush pending synchronization requests before submitting the job, to
+     * make sure things are GPU-visible. */
+    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
++   kbase_ph(1);
+ 
+    uint32_t touched = 0;
+    for (uint32_t i = 0; i < submit->qsubmit_count; i++) {
+@@ -3312,9 +3522,11 @@
+ 
+       touched |= BITFIELD_BIT(qsubmit->queue_index);
+    }
++   kbase_ph(2);
+ 
+    u_foreach_bit(i, touched)
+       kbase_subqueue_publish(queue, i);
++   kbase_ph(3);
+ 
+    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
+       submit->kbase_target_seqnos[i] = queue->subqueues[i].kbase.emitted_jobs;
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -1045,12 +1045,35 @@
+    }
+ }
+ 
++static uint64_t kbase_sync_file_imports, kbase_sync_file_exports;
++
++void
++panvk_kbase_sync_file_counts(uint64_t *imports, uint64_t *exports)
++{
++   *imports = p_atomic_xchg(&kbase_sync_file_imports, 0);
++   *exports = p_atomic_xchg(&kbase_sync_file_exports, 0);
++}
++
++bool
++panvk_kbase_sync_is_sync_file(struct vk_sync *sync)
++{
++   if (sync->type->wait_many != kbase_cpu_sync_wait_many)
++      return false;
++
++   struct kbase_cpu_sync *ks = container_of(sync, struct kbase_cpu_sync, sync);
++   mtx_lock(&ks->mutex);
++   bool ret = ks->pending_wait == kbase_sync_file_wait_func;
++   mtx_unlock(&ks->mutex);
++   return ret;
++}
++
+ static VkResult
+ kbase_cpu_sync_import_sync_file(struct vk_device *device,
+                                 struct vk_sync *sync,
+                                 int sync_file)
+ {
+    struct kbase_cpu_sync *ks = container_of(sync, struct kbase_cpu_sync, sync);
++   p_atomic_inc(&kbase_sync_file_imports);
+ 
+    if (sync_file < 0) {
+       return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+@@ -1092,6 +1115,7 @@
+    unsigned count = 0;
+    int fd;
+ 
++   p_atomic_inc(&kbase_sync_file_exports);
+    VkResult result =
+       kbase_cpu_sync_wait_one(device, ks, VK_SYNC_WAIT_PENDING, UINT64_MAX);
+    if (result != VK_SUCCESS)
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -132,6 +132,10 @@
+ 
+ int panvk_kbase_sync_gpu_wait_targets(
+    struct vk_sync *sync, uint64_t out[PANVK_KBASE_SYNC_TARGET_COUNT]);
++
++bool panvk_kbase_sync_is_sync_file(struct vk_sync *sync);
++
++void panvk_kbase_sync_file_counts(uint64_t *imports, uint64_t *exports);
+ #endif
+ 
+ void panvk_physical_device_finish(struct panvk_physical_device *device);
