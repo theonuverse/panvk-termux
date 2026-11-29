@@ -31,7 +31,7 @@ fn evdev_button(android: i32) -> u32 {
 
 /// Starts the compositor thread serving the socket at `path`. Returns false if it cannot start.
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: JClass, path: JString, width: jint, height: jint) -> jboolean {
+pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: JClass, path: JString, width: jint, height: jint, scale: jint) -> jboolean {
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("twl"));
     forward_stderr();
     let Ok(path) = env.get_string(&path).map(String::from) else { return JNI_FALSE };
@@ -50,7 +50,8 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
                 Ok(d) => d,
                 Err(e) => return log::error!("display: {e}"),
             };
-            let state = State::new(&display.handle(), (width, height));
+            let mut state = State::new(&display.handle(), (width, height));
+            state.output_scale = scale.clamp(1, 4);
             log::info!("serving {}", path.display());
             if let Err(e) = crate::run(&path, state, display, rx) {
                 log::error!("compositor stopped: {e}");
@@ -67,10 +68,10 @@ pub extern "system" fn Java_com_termux_wayland_Native_stop(_: JNIEnv, _: JClass)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_windowChanged(env: JNIEnv, _: JClass, surface: JObject, width: jint, height: jint) {
+pub extern "system" fn Java_com_termux_wayland_Native_windowChanged(env: JNIEnv, _: JClass, surface: JObject, width: jint, height: jint, scale: jint) {
     let win = unsafe { ndk_sys::ANativeWindow_fromSurface(env.get_raw() as *mut _, surface.as_raw() as *mut _) };
     if !win.is_null() {
-        send(Input::Window { ptr: win as usize, width, height });
+        send(Input::Window { ptr: win as usize, width, height, scale });
     }
 }
 

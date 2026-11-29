@@ -26,7 +26,7 @@ pub enum Input {
     TouchMotion { time: u32, id: i32, x: f64, y: f64 },
     TouchUp { time: u32, id: i32 },
     /// The Android window (`ANativeWindow*`, one reference handed over) or its size changed.
-    Window { ptr: usize, width: i32, height: i32 },
+    Window { ptr: usize, width: i32, height: i32, scale: i32 },
     /// The window is going away; the sender is signalled once the swapchain is destroyed.
     WindowLost(std::sync::mpsc::Sender<()>),
     Quit,
@@ -180,7 +180,7 @@ impl State {
         for p in self.scene().into_iter().rev() {
             let s = p.surface.data::<SurfaceData>().unwrap().0.lock().unwrap();
             let (lx, ly) = (x - p.pos.0 as f64, y - p.pos.1 as f64);
-            let (w, h) = (s.size.0 / s.scale.max(1), s.size.1 / s.scale.max(1));
+            let (w, h) = s.logical_size();
             if lx >= 0.0 && ly >= 0.0 && lx < w as f64 && ly < h as f64 && region_contains(&s.input, lx, ly) {
                 return Some((p.surface.clone(), lx, ly));
             }
@@ -190,7 +190,8 @@ impl State {
 
     pub fn input(&mut self, ev: Input) {
         match ev {
-            Input::PointerMotion { time, x, y } => self.pointer_motion(time, x, y),
+            // positions arrive in output pixels, everything inside works in logical units
+            Input::PointerMotion { time, x, y } => self.pointer_motion(time, x / self.output_scale as f64, y / self.output_scale as f64),
             Input::PointerButton { time, button, pressed } => self.pointer_button(time, button, pressed),
             Input::PointerAxis { time, dx, dy } => {
                 let Some(f) = self.seat.ptr_focus.clone() else { return };
@@ -207,10 +208,10 @@ impl State {
                 }
             }
             Input::Key { time, key, pressed } => self.key(time, key, pressed),
-            Input::TouchDown { time, id, x, y } => self.touch_down(time, id, x, y),
-            Input::TouchMotion { time, id, x, y } => self.touch_motion(time, id, x, y),
+            Input::TouchDown { time, id, x, y } => self.touch_down(time, id, x / self.output_scale as f64, y / self.output_scale as f64),
+            Input::TouchMotion { time, id, x, y } => self.touch_motion(time, id, x / self.output_scale as f64, y / self.output_scale as f64),
             Input::TouchUp { time, id } => self.touch_up(time, id),
-            Input::Window { ptr, width, height } => self.window_changed(ptr, width, height),
+            Input::Window { ptr, width, height, scale } => self.window_changed(ptr, width, height, scale),
             Input::WindowLost(ack) => {
                 if let Some(r) = self.renderer.as_mut() {
                     r.clear_window();

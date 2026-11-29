@@ -78,6 +78,13 @@ impl Dispatch<ZxdgToplevelDecorationV1, ()> for App {
         app.log.push(format!("deco {mode:?}"));
     }
 }
+impl Dispatch<wayland_client::protocol::wl_output::WlOutput, ()> for App {
+    fn event(app: &mut Self, _: &wayland_client::protocol::wl_output::WlOutput, e: wayland_client::protocol::wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wayland_client::protocol::wl_output::Event::Scale { factor } = e {
+            app.log.push(format!("output.scale {factor}"));
+        }
+    }
+}
 impl Dispatch<WlSeat, ()> for App {
     fn event(app: &mut Self, seat: &WlSeat, e: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         if let wl_seat::Event::Name { .. } = e {
@@ -198,6 +205,7 @@ impl Client {
         let (globals, queue) = registry_queue_init::<App>(&conn).unwrap();
         let qh = queue.handle();
         let seat: WlSeat = globals.bind(&qh, 1..=seat_max, ()).unwrap();
+        let output: wayland_client::protocol::wl_output::WlOutput = globals.bind(&qh, 2..=4, ()).unwrap();
         let mut c = Client {
             compositor: globals.bind(&qh, 1..=6, ()).unwrap(),
             shm: globals.bind(&qh, 1..=1, ()).unwrap(),
@@ -208,7 +216,7 @@ impl Client {
             app: App { want_touch: touch, seat_max, ..Default::default() },
             queue,
             qh,
-            keep: vec![],
+            keep: vec![Box::new(output)],
         };
         c.pump();
         c

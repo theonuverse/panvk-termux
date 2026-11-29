@@ -6,9 +6,10 @@ import android.view.Surface
 object Native {
     init { System.loadLibrary("twl_core") }
 
-    external fun start(socketPath: String, width: Int, height: Int): Boolean
+    /** scale: integer output scale, the logical size clients see is the pixel size divided by it */
+    external fun start(socketPath: String, width: Int, height: Int, scale: Int): Boolean
     external fun stop()
-    external fun windowChanged(surface: Surface, width: Int, height: Int)
+    external fun windowChanged(surface: Surface, width: Int, height: Int, scale: Int)
     /** Blocks until the swapchain is destroyed. */
     external fun windowLost()
     external fun pointerMotion(x: Float, y: Float)

@@ -8,6 +8,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
+import kotlin.math.roundToInt
 
 /** Full-screen SurfaceView that hosts the compositor (Rust) and forwards input to it. */
 class MainActivity : Activity(), SurfaceHolder.Callback {
@@ -38,8 +39,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun surfaceCreated(holder: SurfaceHolder) {}
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        if (!Native.start(SOCKET, width, height)) return
-        Native.windowChanged(holder.surface, width, height)
+        val scale = (resources.displayMetrics.density / 1.5f).roundToInt().coerceIn(1, 3)
+        if (!Native.start(SOCKET, width, height, scale)) return
+        Native.windowChanged(holder.surface, width, height, scale)
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) = Native.windowLost()

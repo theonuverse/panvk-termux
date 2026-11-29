@@ -190,7 +190,8 @@ impl Dispatch<XdgSurface, XdgSurfaceData> for State {
 /// Visible area in coordinates relative to the parent's geometry origin.
 fn popup_bounds(state: &State, parent: &WlSurface) -> Rect {
     let origin = state.scene().iter().find(|p| &p.surface == parent).map(|p| p.origin).unwrap_or((0, 0));
-    (-origin.0, -origin.1, state.output_size.0, state.output_size.1)
+    let (w, h) = state.logical_output();
+    (-origin.0, -origin.1, w, h)
 }
 
 // ---- xdg_toplevel -------------------------------------------------------------------------------
@@ -233,12 +234,8 @@ impl Dispatch<XdgToplevel, ToplevelData> for State {
     }
 }
 
-/// xdg_toplevel.configure (+ decoration is handled by its own module) followed by xdg_surface.configure.
-pub fn send_configure(state: &mut State, surface: &WlSurface) {
-    let serial = state.next_serial();
-    let (w, h) = state.output_size;
-    let mut s = surf(surface);
-    s.xdg.initial_sent = true;
+/// Sends the configure events of `s`'s role; the toplevel is told the logical output size.
+fn emit_configure(s: &mut Surf, size: (i32, i32), serial: u32) {
     let Some(xs) = s.xdg.xdg.clone() else { return };
     match &s.xdg.role {
         Role::Toplevel(tl) => {
@@ -246,12 +243,21 @@ pub fn send_configure(state: &mut State, surface: &WlSurface) {
             if s.xdg.fullscreen {
                 states.push(xdg_toplevel::State::Fullscreen as u32);
             }
-            tl.configure(w, h, states.iter().flat_map(|v| v.to_ne_bytes()).collect());
+            tl.configure(size.0, size.1, states.iter().flat_map(|v| v.to_ne_bytes()).collect());
         }
         Role::Popup(p) => p.res.configure(p.rect.0, p.rect.1, p.rect.2, p.rect.3),
         Role::None => return,
     }
     xs.configure(serial);
+}
+
+/// xdg_toplevel.configure (+ decoration is handled by its own module) followed by xdg_surface.configure.
+pub fn send_configure(state: &mut State, surface: &WlSurface) {
+    let serial = state.next_serial();
+    let size = state.logical_output();
+    let mut s = surf(surface);
+    s.xdg.initial_sent = true;
+    emit_configure(&mut s, size, serial);
 }
 
 // ---- xdg_popup ----------------------------------------------------------------------------------
@@ -308,18 +314,7 @@ pub fn on_commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
         // the first commit of an xdg surface (no buffer yet) asks for its configure
         let serial = state.next_serial();
         s.xdg.initial_sent = true;
-        let (w, h) = state.output_size;
-        if let Some(xs) = s.xdg.xdg.clone() {
-            match &s.xdg.role {
-                Role::Toplevel(tl) => {
-                    let states = [xdg_toplevel::State::Maximized as u32, xdg_toplevel::State::Activated as u32];
-                    tl.configure(w, h, states.iter().flat_map(|v| v.to_ne_bytes()).collect());
-                }
-                Role::Popup(p) => p.res.configure(p.rect.0, p.rect.1, p.rect.2, p.rect.3),
-                Role::None => {}
-            }
-            xs.configure(serial);
-        }
+        emit_configure(s, state.logical_output(), serial);
         return;
     }
     if s.xdg.acked && has_buffer && !s.xdg.mapped {
@@ -357,8 +352,15 @@ impl State {
         let mut out: Vec<Placed> = vec![];
         let Some(top) = self.toplevels.last() else { return out };
         let geo_of = |s: &WlSurface| surf(s).xdg.geometry.map(|g| (g.0, g.1)).unwrap_or((0, 0));
-        let g = geo_of(top);
-        out.push(Placed { surface: top.clone(), pos: (-g.0, -g.1), origin: (0, 0) });
+        let (g, size) = {
+            let s = surf(top);
+            let g = s.xdg.geometry.map(|g| (g.0, g.1)).unwrap_or((0, 0));
+            (g, s.xdg.geometry.map(|g| (g.2, g.3)).unwrap_or_else(|| s.logical_size()))
+        };
+        // a window smaller than the output (clients that ignore the configure size) is centred
+        let (lw, lh) = self.logical_output();
+        let origin = (((lw - size.0) / 2).max(0), ((lh - size.1) / 2).max(0));
+        out.push(Placed { surface: top.clone(), pos: (origin.0 - g.0, origin.1 - g.1), origin });
         for p in &self.popups {
             let (parent, rect) = match &surf(p).xdg.role {
                 Role::Popup(pp) => (pp.parent.clone(), pp.rect),

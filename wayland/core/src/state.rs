@@ -32,8 +32,9 @@ pub struct State {
     pub dh: DisplayHandle,
     pub stats: Stats,
     pub quit: bool,
-    /// logical output size in pixels
+    /// output size in pixels and the integer scale between it and the logical coordinates clients see
     pub output_size: (i32, i32),
+    pub output_scale: i32,
     pub outputs: Vec<WlOutput>,
     pub surfaces: Vec<WlSurface>,
     /// mapped toplevels, newest (shown, focused) last
@@ -70,23 +71,33 @@ impl State {
         crate::xdg::init(dh);
         crate::decoration::init(dh);
         crate::tearing::init(dh);
-        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
+        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale: 1, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
     }
 }
 
 impl State {
-    /// The output changed size: tell the outputs and re-configure the visible toplevel.
-    pub fn set_output_size(&mut self, w: i32, h: i32) {
+    /// Logical output size: what xdg configure, positions and pointer coordinates use.
+    pub fn logical_output(&self) -> (i32, i32) {
+        (self.output_size.0 / self.output_scale, self.output_size.1 / self.output_scale)
+    }
+
+    /// The output changed size or scale: tell the outputs and re-configure the visible toplevel.
+    pub fn set_output(&mut self, w: i32, h: i32, scale: i32) {
         use wayland_server::protocol::wl_output::Mode;
         use wayland_server::Resource;
-        if self.output_size == (w, h) {
+        let scale = scale.clamp(1, 4);
+        if self.output_size == (w, h) && self.output_scale == scale {
             return;
         }
         self.output_size = (w, h);
+        self.output_scale = scale;
         self.outputs.retain(|o| o.is_alive());
         for o in &self.outputs {
             o.mode(Mode::Current | Mode::Preferred, w, h, 60_000);
-            o.done();
+            if o.version() >= 2 {
+                o.scale(scale);
+                o.done();
+            }
         }
         if let Some(top) = self.toplevels.last().cloned() {
             crate::xdg::send_configure(self, &top);
@@ -96,7 +107,7 @@ impl State {
 
     /// An Android window appeared or changed size (the renderer takes over the `ANativeWindow` reference).
     #[cfg(target_os = "android")]
-    pub fn window_changed(&mut self, ptr: usize, width: i32, height: i32) {
+    pub fn window_changed(&mut self, ptr: usize, width: i32, height: i32, scale: i32) {
         if self.renderer.is_none() {
             match Renderer::new() {
                 Ok(r) => {
@@ -114,12 +125,12 @@ impl State {
                 log::error!("swapchain: {e}");
             }
         }
-        self.set_output_size(width, height);
+        self.set_output(width, height, scale);
         self.dirty = true;
     }
 
     #[cfg(not(target_os = "android"))]
-    pub fn window_changed(&mut self, _ptr: usize, width: i32, height: i32) {
-        self.set_output_size(width, height);
+    pub fn window_changed(&mut self, _ptr: usize, width: i32, height: i32, scale: i32) {
+        self.set_output(width, height, scale);
     }
 }

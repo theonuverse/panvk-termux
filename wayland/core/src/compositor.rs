@@ -63,6 +63,13 @@ pub struct Surf {
     pub has_tearing_control: bool,
 }
 
+impl Surf {
+    /// Size in logical units: the buffer divided by its scale.
+    pub fn logical_size(&self) -> (i32, i32) {
+        (self.size.0 / self.scale.max(1), self.size.1 / self.scale.max(1))
+    }
+}
+
 #[derive(Default)]
 pub struct SurfaceData(pub Mutex<Surf>);
 
@@ -248,10 +255,12 @@ impl State {
         }
         self.import_pending();
         let mut draws = vec![];
+        let k = self.output_scale as f32;
         for p in self.scene() {
             let s = p.surface.data::<SurfaceData>().unwrap().0.lock().unwrap();
             if let Some(tex) = s.tex {
-                draws.push(Draw { tex, rect: [p.pos.0 as f32, p.pos.1 as f32, s.size.0 as f32, s.size.1 as f32], uv: [0.0, 0.0, 1.0, 1.0] });
+                let (w, h) = s.logical_size();
+                draws.push(Draw { tex, rect: [p.pos.0 as f32 * k, p.pos.1 as f32 * k, w as f32 * k, h as f32 * k], uv: [0.0, 0.0, 1.0, 1.0] });
             }
         }
         if let Some(r) = self.renderer.as_mut() {
