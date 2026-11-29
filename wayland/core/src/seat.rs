@@ -29,6 +29,8 @@ pub enum Input {
     Window { ptr: usize, width: i32, height: i32, scale: i32 },
     /// The window is going away; the sender is signalled once the swapchain is destroyed.
     WindowLost(std::sync::mpsc::Sender<()>),
+    /// The Android clipboard changed: this text becomes the Wayland selection.
+    Clipboard(String),
     Quit,
 }
 
@@ -231,6 +233,7 @@ impl State {
                 }
                 let _ = ack.send(());
             }
+            Input::Clipboard(text) => self.set_android_text(text),
             Input::Quit => self.quit = true,
         }
     }

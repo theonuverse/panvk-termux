@@ -1,8 +1,6 @@
 //! Several clients at once: the clipboard follows keyboard focus, input goes only to the focused client, and
 //! everything recovers when a client disappears.
 mod common;
-use std::io::Read;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use twl_core::Input;
 
 const GREY: u32 = 0xFF303030;
@@ -19,18 +17,6 @@ fn close(c: &mut common::Client, w: &common::Window) {
     w.xdg.destroy();
     w.surface.destroy();
     c.pump();
-}
-
-fn read_offer(c: &mut common::Client, offer: &wayland_client::protocol::wl_data_offer::WlDataOffer) -> String {
-    let mut fds = [0i32; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    offer.receive("text/plain".into(), w.as_fd());
-    drop(w);
-    c.pump();
-    let mut out = String::new();
-    std::fs::File::from(r).read_to_string(&mut out).unwrap();
-    out
 }
 
 #[test]
@@ -60,7 +46,7 @@ fn when_the_owner_disconnects_the_selection_is_cleared_and_reads_hit_eof() {
 
     a.disconnect();
     b.wait("the selection is cleared", |x| x.has("data.selection false"));
-    assert_eq!(read_offer(&mut b, &stale_offer), "", "a read from a dead source ends at once with no data");
+    assert_eq!(common::read_offer(&mut b, &stale_offer, "text/plain"), "", "a read from a dead source ends at once with no data");
     server.alive();
 }
 

@@ -377,9 +377,16 @@ impl Client {
 
     /// Becomes the clipboard owner with `text` offered as text/plain.
     pub fn set_clipboard(&mut self, text: &str) {
+        self.set_clipboard_mimes(text, &["text/plain"]);
+    }
+
+    /// Becomes the clipboard owner offering `text` under the given mime types.
+    pub fn set_clipboard_mimes(&mut self, text: &str, mimes: &[&str]) {
         self.app.clip_payload = text.to_string();
         let src = self.data_mgr.as_ref().unwrap().create_data_source(&self.qh, ());
-        src.offer("text/plain".into());
+        for m in mimes {
+            src.offer((*m).into());
+        }
         self.data_device.as_ref().unwrap().set_selection(Some(&src), 1);
         self.keep.push(Box::new(src));
         self.pump();
@@ -702,7 +709,21 @@ pub fn spawn_server(name: &'static str, output: (i32, i32), gpu: bool) -> Server
     spawn(name, output, gpu, false)
 }
 
+/// A server whose Android clipboard callback records every text a client selection exports.
+pub fn spawn_bridge_server(name: &'static str, output: (i32, i32)) -> (Server, Arc<Mutex<Vec<String>>>) {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let o = out.clone();
+    let server = spawn_inner(name, output, false, false, Some(Box::new(move |s| s.clipboard_out = Some(Arc::new(move |t| o.lock().unwrap().push(t))))));
+    (server, out)
+}
+
 fn spawn(name: &'static str, output: (i32, i32), gpu: bool, dmabuf: bool) -> Server {
+    spawn_inner(name, output, gpu, dmabuf, None)
+}
+
+type Setup = Box<dyn FnOnce(&mut State) + Send>;
+
+fn spawn_inner(name: &'static str, output: (i32, i32), gpu: bool, dmabuf: bool, setup: Option<Setup>) -> Server {
     let dir = std::env::temp_dir().join(format!("twl-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let socket = dir.join(name);
@@ -716,6 +737,9 @@ fn spawn(name: &'static str, output: (i32, i32), gpu: bool, dmabuf: bool) -> Ser
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let display = wayland_server::Display::<State>::new().unwrap();
         let mut state = State::new(&display.handle(), output);
+        if let Some(f) = setup {
+            f(&mut state);
+        }
         if gpu {
             state.set_renderer(&display.handle(), twl_core::render::Renderer::offscreen(output.0 as u32, output.1 as u32).expect("vulkan renderer"));
             state.snapshot = Some(snap);
@@ -749,4 +773,18 @@ pub fn assert_order(log: &[String], wanted: &[&str]) {
             None => panic!("{w:?} not found (in order) after position {at}; wanted {wanted:?}; log: {log:#?}"),
         }
     }
+}
+
+/// Reads the text of a selection offer with `receive` (pumping `c` once so a compositor-served offer answers).
+pub fn read_offer(c: &mut Client, offer: &wayland_client::protocol::wl_data_offer::WlDataOffer, mime: &str) -> String {
+    use std::io::Read;
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    offer.receive(mime.into(), w.as_fd());
+    drop(w);
+    c.pump();
+    let mut out = String::new();
+    std::fs::File::from(r).read_to_string(&mut out).unwrap();
+    out
 }
