@@ -2,9 +2,7 @@
 //! `xkbcomp` from "pc+us", fully expanded, no `include` lines) and handed to clients through a sealed memfd.
 //! Clients compile it with their own libxkbcommon, so no /usr/share/X11/xkb is read on either side.
 
-use std::fs::File;
-use std::io::Write;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 
 pub const KEYMAP: &str = include_str!("../data/us.xkb");
 
@@ -23,23 +21,10 @@ pub fn keymap_fd() -> std::io::Result<(OwnedFd, u32)> {
 
 /// Like `keymap_fd` for any keymap text.
 pub fn fd_for(text: &str) -> std::io::Result<(OwnedFd, u32)> {
-    // syscall instead of libc::memfd_create: the bionic wrapper only exists from API 30
-    const MFD_CLOEXEC: u32 = 1;
-    const MFD_ALLOW_SEALING: u32 = 2;
-    let raw = unsafe { libc::syscall(libc::SYS_memfd_create, c"twl-keymap".as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
-    let mut file = File::from(fd);
-    file.write_all(text.as_bytes())?;
-    file.write_all(&[0])?;
-    let size = text.len() as u32 + 1;
-    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
-    if unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_ADD_SEALS, seals) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok((OwnedFd::from(file), size))
+    let mut data = text.as_bytes().to_vec();
+    data.push(0); // the protocol says the text is NUL terminated
+    let size = data.len() as u32;
+    Ok((crate::memfd::sealed(c"twl-keymap", &data)?, size))
 }
 
 /// Every xkb keycode of the embedded keymap is taken, so typing a character the US layout does not have repurposes one key

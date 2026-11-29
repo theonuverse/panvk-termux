@@ -35,10 +35,10 @@ fn registry_advertises_exactly_the_expected_globals() {
 }
 
 #[test]
-fn dmabuf_is_advertised_at_version_3_when_enabled() {
+fn dmabuf_is_advertised_at_version_4_when_enabled() {
     let server = common::spawn_dmabuf_server("twl-ver-dmabuf-adv", (200, 100));
     let (_conn, globals, _q) = raw(&server);
-    assert!(globals.contents().clone_list().iter().any(|g| g.interface == "zwp_linux_dmabuf_v1" && g.version == 3));
+    assert!(globals.contents().clone_list().iter().any(|g| g.interface == "zwp_linux_dmabuf_v1" && g.version == 4));
     server.alive();
 }
 
@@ -73,7 +73,7 @@ fn every_global_binds_at_every_version() {
     bind_every_version::<WpTearingControlManagerV1>(&mut c, &mut app, 1);
     bind_every_version::<ZwpRelativePointerManagerV1>(&mut c, &mut app, 1);
     bind_every_version::<ZwpPointerConstraintsV1>(&mut c, &mut app, 1);
-    bind_every_version::<ZwpLinuxDmabufV1>(&mut c, &mut app, 3);
+    bind_every_version::<ZwpLinuxDmabufV1>(&mut c, &mut app, 4);
     bind_every_version::<wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3>(&mut c, &mut app, 1);
     bind_every_version::<wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>(&mut c, &mut app, 1);
     server.alive();
@@ -119,7 +119,7 @@ fn wl_seat_events_per_version() {
 #[test]
 fn dmabuf_events_per_version() {
     let server = common::spawn_dmabuf_server("twl-ver-dmabuf", (200, 100));
-    for v in 1..=3u32 {
+    for v in 1..=4u32 {
         let mut c = raw(&server);
         let mut app = common::App::default();
         let qh = c.2.handle();
@@ -128,8 +128,10 @@ fn dmabuf_events_per_version() {
         let (formats, modifiers) = (app.log.iter().filter(|l| l.starts_with("dmabuf.format")).count(), app.log.iter().filter(|l| l.starts_with("dmabuf.modifier")).count());
         if v < 3 {
             assert_eq!((formats, modifiers), (4, 0), "v{v}: format events only");
-        } else {
+        } else if v == 3 {
             assert_eq!((formats, modifiers), (0, 8), "v3: modifier events only (4 formats x LINEAR, INVALID)");
+        } else {
+            assert_eq!((formats, modifiers), (0, 0), "v4: the feedback object replaces both events");
         }
     }
     server.alive();

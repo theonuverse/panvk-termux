@@ -10,6 +10,7 @@ pub mod dmabuf;
 pub mod keymap;
 pub mod fractional;
 pub mod ime;
+pub mod memfd;
 pub mod output;
 pub mod pointer;
 pub mod presentation;

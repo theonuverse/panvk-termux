@@ -24,6 +24,9 @@ pub struct App {
     pub keymap: Option<String>,
     /// every keymap the compositor sent, in order
     pub keymaps: Vec<String>,
+    /// dma-buf feedback: the format table (16-byte entries) and the indices of the tranche
+    pub format_table: Vec<u8>,
+    pub tranche_indices: Vec<u16>,
     pub frame_done: bool,
     want_touch: bool,
     seat_max: u32,
@@ -307,6 +310,30 @@ impl Dispatch<ZwpLinuxDmabufV1, ()> for App {
         }
     }
 }
+impl Dispatch<wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for App {
+    fn event(app: &mut Self, _: &wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, e: wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::Event;
+        let dev = |a: Vec<u8>| u64::from_ne_bytes(a.try_into().expect("dev_t is 8 bytes"));
+        app.log.push(match e {
+            Event::FormatTable { fd, size } => {
+                let file = std::fs::File::from(fd);
+                let map = unsafe { memmap2::MmapOptions::new().len(size as usize).map_copy_read_only(&file).unwrap() };
+                app.format_table = map.to_vec();
+                format!("fb.table {size}")
+            }
+            Event::MainDevice { device } => format!("fb.main {:x}", dev(device)),
+            Event::TrancheTargetDevice { device } => format!("fb.target {:x}", dev(device)),
+            Event::TrancheFlags { flags } => format!("fb.flags {flags:?}"),
+            Event::TrancheFormats { indices } => {
+                app.tranche_indices = indices.chunks(2).map(|c| u16::from_ne_bytes([c[0], c[1]])).collect();
+                format!("fb.formats {}", app.tranche_indices.len())
+            }
+            Event::TrancheDone => "fb.tranche_done".into(),
+            Event::Done => "fb.done".into(),
+            _ => "fb.other".into(),
+        });
+    }
+}
 impl Dispatch<ZwpLinuxBufferParamsV1, ()> for App {
     fn event(app: &mut Self, _: &ZwpLinuxBufferParamsV1, e: zwp_linux_buffer_params_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match e {
@@ -329,6 +356,7 @@ pub struct Client {
     wm: XdgWmBase,
     deco: Option<ZxdgDecorationManagerV1>,
     dmabuf: Option<ZwpLinuxDmabufV1>,
+    dmabuf_v4: Option<ZwpLinuxDmabufV1>,
     data_device: Option<wayland_client::protocol::wl_data_device::WlDataDevice>,
     data_mgr: Option<wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager>,
     pub rel_mgr: Option<wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
@@ -388,6 +416,7 @@ impl Client {
             wm: globals.bind(&qh, 1..=5, ()).unwrap(),
             deco: globals.bind(&qh, 1..=1, ()).ok(),
             dmabuf: globals.bind(&qh, 3..=3, ()).ok(),
+            dmabuf_v4: globals.bind(&qh, 4..=4, ()).ok(),
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
             fractional_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
@@ -626,6 +655,17 @@ impl Client {
         surface.frame(&self.qh, ());
         surface.commit();
         self.wait("frame callback", |a| a.frame_done);
+    }
+
+    /// The dma-buf feedback of the whole client (`None`) or of one surface; the events land in `app.log` as `fb.*`.
+    pub fn dmabuf_feedback(&mut self, surface: Option<&WlSurface>) -> wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1 {
+        let d = self.dmabuf_v4.as_ref().expect("dmabuf v4");
+        let fb = match surface {
+            Some(s) => d.get_surface_feedback(s, &self.qh, ()),
+            None => d.get_default_feedback(&self.qh, ()),
+        };
+        self.pump();
+        fb
     }
 
     /// A fake dma-buf (memfd of `size` bytes) described to the compositor as one plane.

@@ -1,11 +1,13 @@
-//! zwp_linux_dmabuf_v1 (version 3): single-plane LINEAR ARGB/XRGB/ABGR/XBGR8888 buffers.
+//! zwp_linux_dmabuf_v1 (version 4): single-plane LINEAR ARGB/XRGB/ABGR/XBGR8888 buffers, with feedback (format table, main device).
 //! The import into Vulkan happens at commit (see compositor.rs); here only the protocol is validated.
 
 use crate::render::{DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888};
 use crate::state::State;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Mutex;
+use std::os::fd::AsFd;
 use wayland_protocols::wp::linux_dmabuf::zv1::server::{
+    zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
     zwp_linux_buffer_params_v1::{self, Error as ParamsError, ZwpLinuxBufferParamsV1},
     zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
 };
@@ -15,9 +17,42 @@ use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, 
 pub const FORMATS: [u32; 4] = [DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888];
 const MODIFIERS: [u64; 2] = [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID];
 
+/// The render device clients are told to use: `/dev/dri/renderD128` (226:128). The phone has no DRM node; the shim in `shim/`
+/// provides one for programs that insist on opening it (Chromium, Electron, Xwayland's glamor).
+pub const RENDER_DEV: u64 = (226 << 8) | 128;
+
+/// The format table of the feedback: one 16-byte entry (format, padding, modifier) per format and modifier.
+fn format_table() -> Vec<u8> {
+    let mut t = Vec::with_capacity(FORMATS.len() * MODIFIERS.len() * 16);
+    for f in FORMATS {
+        for m in MODIFIERS {
+            t.extend_from_slice(&f.to_le_bytes());
+            t.extend_from_slice(&0u32.to_le_bytes());
+            t.extend_from_slice(&m.to_le_bytes());
+        }
+    }
+    t
+}
+
+/// Sends the whole feedback: the table, the main device and one tranche with every entry.
+fn send_feedback(fb: &ZwpLinuxDmabufFeedbackV1) {
+    let table = format_table();
+    if let Ok(fd) = crate::memfd::sealed(c"twl-dmabuf-formats", &table) {
+        fb.format_table(fd.as_fd(), table.len() as u32);
+    }
+    let dev = RENDER_DEV.to_ne_bytes().to_vec();
+    fb.main_device(dev.clone());
+    fb.tranche_target_device(dev);
+    fb.tranche_flags(zwp_linux_dmabuf_feedback_v1::TrancheFlags::empty());
+    let indices: Vec<u8> = (0..(FORMATS.len() * MODIFIERS.len()) as u16).flat_map(|i| i.to_ne_bytes()).collect();
+    fb.tranche_formats(indices);
+    fb.tranche_done();
+    fb.done();
+}
+
 /// Advertised only when the renderer can import dma-bufs (or in protocol tests).
 pub fn init(dh: &DisplayHandle) {
-    dh.create_global::<State, ZwpLinuxDmabufV1, ()>(3, ());
+    dh.create_global::<State, ZwpLinuxDmabufV1, ()>(4, ());
 }
 
 pub struct DmabufBuffer {
@@ -47,13 +82,16 @@ pub struct ParamsData(Mutex<Params>);
 impl GlobalDispatch<ZwpLinuxDmabufV1, ()> for State {
     fn bind(_: &mut Self, _: &DisplayHandle, _: &Client, res: New<ZwpLinuxDmabufV1>, _: &(), init: &mut DataInit<'_, Self>) {
         let d = init.init(res, ());
-        for f in FORMATS {
-            if d.version() >= 3 {
-                for m in MODIFIERS {
-                    d.modifier(f, (m >> 32) as u32, m as u32);
+        // version 4 clients use the feedback object instead of these events
+        if d.version() < 4 {
+            for f in FORMATS {
+                if d.version() >= 3 {
+                    for m in MODIFIERS {
+                        d.modifier(f, (m >> 32) as u32, m as u32);
+                    }
+                } else {
+                    d.format(f);
                 }
-            } else {
-                d.format(f);
             }
         }
     }
@@ -61,8 +99,15 @@ impl GlobalDispatch<ZwpLinuxDmabufV1, ()> for State {
 
 impl Dispatch<ZwpLinuxDmabufV1, ()> for State {
     fn request(_: &mut Self, _: &Client, _: &ZwpLinuxDmabufV1, req: zwp_linux_dmabuf_v1::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
-        if let zwp_linux_dmabuf_v1::Request::CreateParams { params_id } = req {
-            init.init(params_id, ParamsData(Mutex::new(Params::default())));
+        match req {
+            zwp_linux_dmabuf_v1::Request::CreateParams { params_id } => {
+                init.init(params_id, ParamsData(Mutex::new(Params::default())));
+            }
+            // there is no scanout path, so every surface gets the default feedback
+            zwp_linux_dmabuf_v1::Request::GetDefaultFeedback { id } | zwp_linux_dmabuf_v1::Request::GetSurfaceFeedback { id, .. } => {
+                send_feedback(&init.init(id, ()));
+            }
+            _ => {}
         }
     }
 }
@@ -90,6 +135,10 @@ fn validate(p: &mut Params, w: i32, h: i32, format: u32, flags: WEnum<zwp_linux_
         return Err(Some((ParamsError::OutOfBounds, "buffer exceeds the dma-buf size")));
     }
     Ok(DmabufBuffer { fd: plane.fd, width: w, height: h, format, offset: plane.offset, stride: plane.stride, modifier: plane.modifier })
+}
+
+impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for State {
+    fn request(_: &mut Self, _: &Client, _: &ZwpLinuxDmabufFeedbackV1, _: zwp_linux_dmabuf_feedback_v1::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
 }
 
 impl Dispatch<ZwpLinuxBufferParamsV1, ParamsData> for State {
