@@ -568,6 +568,19 @@ impl Client {
         params
     }
 
+    /// params without any plane added yet.
+    pub fn empty_params(&mut self) -> ZwpLinuxBufferParamsV1 {
+        self.dmabuf.as_ref().expect("dmabuf global").create_params(&self.qh, ())
+    }
+
+    /// Adds a fresh fake dma-buf (memfd of `size` bytes) as plane `idx`.
+    pub fn add_plane(&mut self, params: &ZwpLinuxBufferParamsV1, idx: u32, size: u64, stride: u32) {
+        let raw = unsafe { libc::memfd_create(c"twl-plane".as_ptr(), 0) };
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        std::fs::File::from(fd.try_clone().unwrap()).set_len(size).unwrap();
+        params.add(fd.as_fd(), idx, 0, stride, 0, 0);
+    }
+
     pub fn dmabuf_immed(&mut self, w: i32, h: i32, format: u32) -> WlBuffer {
         let params = self.fake_dmabuf_params((w * h * 4) as u64, (w * 4) as u32, 0);
         params.create_immed(w, h, format, zwp_linux_buffer_params_v1::Flags::empty(), &self.qh, ())

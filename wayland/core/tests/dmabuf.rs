@@ -79,3 +79,60 @@ fn gpu_lazy_import_releases_replaced_and_failed_buffers() {
     c.wait("all three released", |a| a.log.iter().filter(|l| *l == "buffer.release").count() == 3);
     server.alive();
 }
+
+const NO_FLAGS: wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::Flags = wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::Flags::empty();
+
+#[test]
+fn params_protocol_errors() {
+    type Case = (&'static str, fn(&mut common::Client));
+    let cases: [Case; 5] = [
+        ("already_used: create_immed twice on one params", |c| {
+            let p = c.fake_dmabuf_params(64 * 32 * 4, 64 * 4, 0);
+            p.create_immed(64, 32, ARGB8888, NO_FLAGS, &c.queue.handle(), ());
+            p.create_immed(64, 32, ARGB8888, NO_FLAGS, &c.queue.handle(), ());
+        }),
+        ("already_used: create after create_immed", |c| {
+            let p = c.fake_dmabuf_params(64 * 32 * 4, 64 * 4, 0);
+            p.create_immed(64, 32, ARGB8888, NO_FLAGS, &c.queue.handle(), ());
+            p.create(64, 32, ARGB8888, NO_FLAGS);
+        }),
+        ("plane_idx: only plane 0 exists for these formats", |c| {
+            let p = c.empty_params();
+            c.add_plane(&p, 1, 8192, 256);
+        }),
+        ("plane_set: plane 0 added twice", |c| {
+            let p = c.empty_params();
+            c.add_plane(&p, 0, 8192, 256);
+            c.add_plane(&p, 0, 8192, 256);
+        }),
+        ("incomplete: no plane added", |c| {
+            let p = c.empty_params();
+            p.create_immed(64, 32, ARGB8888, NO_FLAGS, &c.queue.handle(), ());
+        }),
+    ];
+    for (i, (name, f)) in cases.iter().enumerate() {
+        let sock: &'static str = Box::leak(format!("twl-dma-perr{i}").into_boxed_str());
+        let server = common::spawn_dmabuf_server(sock, (200, 100));
+        let mut c = common::Client::connect(&server, false);
+        f(&mut c);
+        assert!(c.queue.roundtrip(&mut c.app).is_err(), "{name} must be a protocol error");
+        server.alive();
+    }
+}
+
+/// A burst of commits: with lazy import most buffers are replaced before they are drawn; every one still comes back.
+#[test]
+fn gpu_a_burst_of_dmabuf_commits_releases_every_buffer() {
+    let server = common::spawn_gpu_dmabuf_server("twl-dma-burst", (200, 100));
+    let mut c = common::Client::connect(&server, false);
+    let win = c.toplevel(10, 10, 0xFF000000);
+    c.wait("mapped", |a| a.has("kb.enter"));
+    c.app.log.clear();
+    for _ in 0..50 {
+        let buf = c.dmabuf_immed(64, 32, ARGB8888);
+        win.surface.attach(Some(&buf), 0, 0);
+        win.surface.commit();
+    }
+    c.wait("all 50 released", |a| a.count("buffer.release") == 50);
+    server.alive();
+}
