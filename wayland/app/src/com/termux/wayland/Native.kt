@@ -9,6 +9,8 @@ object Native {
     /** scale: integer output scale, the logical size clients see is the pixel size divided by it */
     external fun start(socketPath: String, width: Int, height: Int, scale: Int): Boolean
     external fun stop()
+    /** The Android clipboard text changed: it becomes the Wayland selection. */
+    external fun clipboardFromAndroid(text: String)
     external fun windowChanged(surface: Surface, width: Int, height: Int, scale: Int)
     /** Blocks until the swapchain is destroyed. */
     external fun windowLost()

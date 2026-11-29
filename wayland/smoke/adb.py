@@ -90,6 +90,19 @@ class Adb:
     def start(self, component):
         self.sh(f"am start -n {component}")
 
+    def home(self):
+        """The HOME key: the compositor app goes to the background (its surface is destroyed)."""
+        self.key(3)
+
+    def service_state(self, pkg=APP):
+        """{'running': bool, 'foreground': bool, 'types': str} of the app's foreground service."""
+        out = self.sh(f"dumpsys activity services {pkg}")
+        m = re.search(r"isForeground=(true|false).*?types=(0x[0-9a-f]+)", out)
+        return {"running": "ServiceRecord" in out, "foreground": bool(m and m[1] == "true"), "types": m[2] if m else ""}
+
+    def has_notification(self, pkg=APP):
+        return f"pkg={pkg}" in self.sh("dumpsys notification --noredact | grep -m1 'pkg=" + pkg + "'")
+
     def force_stop(self, pkg):
         self.sh(f"am force-stop {pkg}")
 

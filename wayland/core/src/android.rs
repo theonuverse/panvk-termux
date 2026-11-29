@@ -1,7 +1,7 @@
 //! JNI entry points for com.termux.wayland.Native. All work happens on the compositor thread; these only queue `Input`s.
 
 use crate::{Input, State};
-use jni::objects::{JClass, JObject, JString};
+use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use std::sync::{Mutex, OnceLock};
@@ -41,6 +41,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
     }
     let path = std::path::PathBuf::from(path);
     let _ = std::fs::remove_file(&path);
+    let clipboard_out = clipboard_callback(&mut env);
     let (tx, rx) = crate::channel();
     *slot = Some(tx);
     std::thread::Builder::new()
@@ -52,6 +53,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
             };
             let mut state = State::new(&display.handle(), (width, height));
             state.output_scale = scale.clamp(1, 4);
+            state.clipboard_out = clipboard_out;
             log::info!("serving {}", path.display());
             if let Err(e) = crate::run(&path, state, display, rx) {
                 log::error!("compositor stopped: {e}");
@@ -133,4 +135,27 @@ fn forward_stderr() {
             log::info!(target: "twl-stderr", "{line}");
         }
     });
+}
+
+/// Texts a Wayland client copies go to `ClipboardBridge.fromWayland(String)`. The class is looked up here, on a Java
+/// thread: a thread started from native code cannot find application classes by name.
+fn clipboard_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(String) + Send + Sync>> {
+    let vm = env.get_java_vm().ok()?;
+    let class: GlobalRef = env.find_class("com/termux/wayland/ClipboardBridge").ok().and_then(|c| env.new_global_ref(c).ok())?;
+    Some(std::sync::Arc::new(move |text: String| {
+        let Ok(mut env) = vm.attach_current_thread() else { return };
+        let Ok(js) = env.new_string(&text) else { return };
+        let class = unsafe { JClass::from_raw(class.as_raw()) };
+        if env.call_static_method(&class, "fromWayland", "(Ljava/lang/String;)V", &[JValue::Object(&js)]).is_err() {
+            let _ = env.exception_clear();
+        }
+    }))
+}
+
+/// The Android clipboard changed (or the app got focus): this text becomes the Wayland selection.
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_clipboardFromAndroid(mut env: JNIEnv, _: JClass, text: JString) {
+    if let Ok(t) = env.get_string(&text).map(String::from) {
+        send(Input::Clipboard(t));
+    }
 }

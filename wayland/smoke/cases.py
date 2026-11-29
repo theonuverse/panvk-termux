@@ -287,3 +287,99 @@ def soak(ctx):
     if rows:
         fr = [x["frames"] for x in rows]
         ctx.check("frame rate stays steady", min(fr) >= 0.6 * statistics.median(fr), f"min {min(fr)}, median {statistics.median(fr)}", "warn")
+
+
+# ---- Android lifecycle: foreground service, background pacing, swapchain recreation --------------------
+
+@case("service-foreground", "lifecycle", "the compositor runs in a foreground service with a notification and survives the app going to the background")
+def service_foreground(ctx):
+    ctx.start_compositor()
+    st = ctx.adb.service_state()
+    ctx.check("the compositor service runs in the foreground", st["running"] and st["foreground"], str(st))
+    ctx.check("specialUse foreground service type", st["types"] == "0x40000000", st["types"])
+    ctx.check("with an ongoing notification", ctx.adb.has_notification(), "no notification of com.termux.wayland")
+    ctx.adb.home()
+    time.sleep(4)
+    st = ctx.adb.service_state()
+    ctx.check("still a foreground service in the background", st["running"] and st["foreground"], str(st))
+    ctx.front()
+    time.sleep(3)
+    ctx.check("the compositor process survived (same service)", ctx.adb.service_state()["running"])
+    swaps = ctx.adb.logcat("-s", "twl").count("swapchain format")
+    ctx.check("the swapchain was recreated on return", swaps >= 2, f"{swaps} swapchain creations in the log")
+
+
+def background_rows(rows):
+    """Compositor seconds in which nothing was drawn, callbacks were still sent (the window-less timer) and the client kept
+    committing frames: a stalled client commits nothing."""
+    return [r for r in rows if r["frames"] == 0 and r["cb_done"] >= 30 and r["commits"] >= 30]
+
+
+@case("background-vkmark-fifo", "lifecycle", "vkmark (FIFO needs frame callbacks) survives HOME and returning to the app")
+def background_vkmark(ctx):
+    label = "bg-vkmark"
+    ctx.start_compositor()
+    ctx.termux_run("PANVK_KBASE_WL_NONFIFO_IMAGES=8", "sh", f"{DEV}/run_vk.sh", label, "-b", "cube:duration=45", "--winsys", "wayland", "-p", "fifo")
+    time.sleep(2)
+    ctx.front()
+    time.sleep(6)
+    before = [ctx.shot("before-0")]
+    time.sleep(2)
+    before.append(ctx.shot("before-1"))
+    ctx.check("animated before going to the background", ImageChops.difference(*before).getbbox() is not None, "two frames identical")
+
+    ctx.adb.home()
+    time.sleep(6)  # in the background: no window, the compositor answers frame callbacks from its timer
+    ctx.check("vkmark still runs in the background", bool(ctx.adb.pidof("vkmark")), "the process is gone")
+    ctx.front()
+    time.sleep(5)
+    after = [ctx.shot("after-0")]
+    time.sleep(2)
+    after.append(ctx.shot("after-1"))
+    bbox = shots.window_bbox(after[0])
+    ctx.check("the window is back after returning", bbox is not None, "black screen: the swapchain was not recreated")
+    ctx.check("and animated again", ImageChops.difference(*after).getbbox() is not None, "two frames identical after returning")
+    if bbox:
+        ctx.check("centred again", shots.is_centered(bbox, after[0].size, tol=8), f"bbox {bbox}")
+
+    done = ctx.wait_marker(label, "exit", 55)
+    if done is None:
+        ctx.hang(["vkmark"], "vkmark stalled after the background round trip")
+        return
+    ctx.check("vkmark exited cleanly", done.startswith(f"{label}: exit 0"), done)
+    rows = logs.parse_stats(ctx.adb.logcat("-s", "twl"))
+    bg = background_rows(rows)
+    ctx.metric("background_seconds_with_timer_callbacks", len(bg))
+    ctx.check("the client kept rendering in the background (timer callbacks, commits, nothing drawn)", len(bg) >= 2, f"{len(bg)} such seconds; a stalled client commits nothing")
+
+
+@case("background-foot", "lifecycle", "foot keeps working after HOME and returning: content kept, typing still reaches it")
+def background_foot(ctx):
+    ctx.need_tool("foot")
+    ctx.start_compositor()
+    ctx.termux_run("sh", f"{DEV}/run_app.sh", "foot", "foot")
+    ctx.wait_marker("foot", "started", 20)
+    ctx.front()
+    time.sleep(5)
+    bg = shots.dominant_color(ctx.shot("start"))
+    ctx.adb.text("echo before background")
+    ctx.adb.key(66)
+    time.sleep(1)
+    one = ctx.shot("typed-before")
+    box1 = shots.text_bbox(one, (0, 0, one.size[0], 400), bg)
+    ctx.check("text before", box1 is not None, "no text")
+
+    ctx.adb.home()
+    time.sleep(5)
+    ctx.check("foot is still running", ctx.wait_marker("foot", "exit", 0.1) is None, "foot exited while in the background")
+    ctx.front()
+    time.sleep(3)
+    back = ctx.shot("returned")
+    ctx.check("earlier content is still there", shots.text_bbox(back, (0, 0, back.size[0], 400), bg) is not None, "empty terminal after returning")
+    ctx.adb.text("echo after")
+    ctx.adb.key(66)
+    time.sleep(1)
+    two = ctx.shot("typed-after")
+    box2 = shots.text_bbox(two, (0, 0, two.size[0], 400), bg)
+    ctx.check("typing reaches foot after returning", box1 is not None and box2 is not None and box2[3] > box1[3], f"before {box1}, after {box2}")
+    ctx.kill_clients("foot")

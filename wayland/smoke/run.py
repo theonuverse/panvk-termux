@@ -159,6 +159,7 @@ def preflight(adb):
         remote = adb.sha256(f"{adblib.DEVICE_DIR}/libvulkan_panfrost_wl.so")
         if remote != local:
             problems.append("the driver staged on the phone differs from dist/termux-wl (use --push-driver)")
+    adb.sh(f"pm grant {adblib.APP} android.permission.POST_NOTIFICATIONS")  # the foreground service notification must be visible
     for f in ("run_vk.sh", "run_app.sh", "run_pc.sh", "check.sh"):
         adb.push(str(HERE / "device" / f), f"{adblib.DEVICE_DIR}/{f}", "755")
     problems += ensure_artifacts(adb)
