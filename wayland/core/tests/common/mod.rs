@@ -23,6 +23,7 @@ pub struct App {
     pub keymap: Option<String>,
     pub frame_done: bool,
     want_touch: bool,
+    seat_max: u32,
 }
 
 impl App {
@@ -79,6 +80,9 @@ impl Dispatch<ZxdgToplevelDecorationV1, ()> for App {
 }
 impl Dispatch<WlSeat, ()> for App {
     fn event(app: &mut Self, seat: &WlSeat, e: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        if let wl_seat::Event::Name { .. } = e {
+            app.log.push("seat.name".into());
+        }
         if let wl_seat::Event::Capabilities { .. } = e {
             seat.get_pointer(qh, ());
             seat.get_keyboard(qh, ());
@@ -98,6 +102,7 @@ impl Dispatch<WlKeyboard, ()> for App {
                 app.keymap = Some(String::from_utf8(map[..size as usize - 1].to_vec()).unwrap());
                 app.log.push(format!("kb.keymap {size}"));
             }
+            wl_keyboard::Event::RepeatInfo { .. } => app.log.push("kb.repeat".into()),
             wl_keyboard::Event::Enter { .. } => app.log.push("kb.enter".into()),
             wl_keyboard::Event::Leave { .. } => app.log.push("kb.leave".into()),
             wl_keyboard::Event::Key { key, state, .. } => app.log.push(format!("kb.key {key} {}", pressed(&state))),
@@ -114,6 +119,7 @@ impl Dispatch<WlPointer, ()> for App {
         match e {
             wl_pointer::Event::Enter { surface_x, surface_y, .. } => app.log.push(format!("ptr.enter {surface_x} {surface_y}")),
             wl_pointer::Event::Leave { .. } => app.log.push("ptr.leave".into()),
+            wl_pointer::Event::Frame => app.log.push("ptr.frame".into()),
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => app.log.push(format!("ptr.motion {surface_x} {surface_y}")),
             wl_pointer::Event::Button { button, state, .. } => app.log.push(format!("ptr.button {button} {}", pressed(&state))),
             wl_pointer::Event::Axis { value, .. } => app.log.push(format!("ptr.axis {value}")),
@@ -183,10 +189,15 @@ pub struct Window {
 
 impl Client {
     pub fn connect(server: &Server, touch: bool) -> Client {
+        Self::connect_seat_version(server, touch, 7)
+    }
+
+    /// Binds wl_seat at most at `seat_max` (older toolkits bind old versions and abort on unknown events).
+    pub fn connect_seat_version(server: &Server, touch: bool, seat_max: u32) -> Client {
         let conn = Connection::from_socket(std::os::unix::net::UnixStream::connect(&server.socket).unwrap()).unwrap();
         let (globals, queue) = registry_queue_init::<App>(&conn).unwrap();
         let qh = queue.handle();
-        let seat: WlSeat = globals.bind(&qh, 1..=7, ()).unwrap();
+        let seat: WlSeat = globals.bind(&qh, 1..=seat_max, ()).unwrap();
         let mut c = Client {
             compositor: globals.bind(&qh, 1..=6, ()).unwrap(),
             shm: globals.bind(&qh, 1..=1, ()).unwrap(),
@@ -194,7 +205,7 @@ impl Client {
             deco: globals.bind(&qh, 1..=1, ()).ok(),
             dmabuf: globals.bind(&qh, 3..=3, ()).ok(),
             seat,
-            app: App { want_touch: touch, ..Default::default() },
+            app: App { want_touch: touch, seat_max, ..Default::default() },
             queue,
             qh,
             keep: vec![],

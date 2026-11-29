@@ -94,3 +94,20 @@ fn output_resize_reconfigures_the_toplevel() {
     server.tx.send(Input::Window { ptr: 0, width: 300, height: 150 }).unwrap();
     c.wait("resized configure", |a| a.has("tl.configure 300 150"));
 }
+
+/// Events newer than the bound wl_seat version must not be sent (toolkits with old listener tables abort on them).
+#[test]
+fn seat_events_follow_the_bound_version() {
+    use twl_core::Input;
+    for (name, ver, newer_expected) in [("twl-seat-v1", 1u32, false), ("twl-seat-v7", 7, true)] {
+        let server = common::spawn_server(name, (200, 100), false);
+        let mut c = common::Client::connect_seat_version(&server, false, ver);
+        c.toplevel(100, 50, 0xFF202020);
+        c.wait("keyboard focus", |a| a.has("kb.enter"));
+        server.tx.send(Input::PointerMotion { time: 1, x: 10.0, y: 10.0 }).unwrap();
+        c.wait("pointer", |a| a.has("ptr.motion"));
+        for ev in ["ptr.frame", "kb.repeat", "seat.name"] {
+            assert_eq!(c.app.has(ev), newer_expected, "{ev} at wl_seat v{ver}: {:?}", c.app.log);
+        }
+    }
+}
