@@ -212,6 +212,10 @@ def ensure_artifacts(adb):
             adb.push(str(out), f"{adblib.DEVICE_DIR}/{tool}", "755")
         else:
             problems.append(f"{tool} is missing on the phone and no NDK was found to build it (set ANDROID_NDK_ROOT)")
+    for name in ("libgbm.so.1", "libtwl-drm.so", "shimtest"):  # the render-node shim (scripts/build-shim.sh bionic), always refreshed: it is small
+        local = REPO / "wayland" / "out" / "shim" / "bionic" / name
+        if local.exists():
+            adb.push(str(local), f"{adblib.DEVICE_DIR}/{name}", "755")
     for tool in ("clip_client", "lock_client", "phone_client"):
         if adb.sh(f"ls {adblib.DEVICE_DIR}/{tool} 2>/dev/null"):
             continue

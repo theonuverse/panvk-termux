@@ -344,6 +344,14 @@ def pointer_capture(ctx):
     ctx.kill_clients("lock_client")
 
 
+@case("drm-shim", "driver", "fake /dev/dri/renderD128 and the dma-heap libgbm: shimtest (stat/readdir/sysfs/ioctl, gbm create/map/import) passes on the phone")
+def drm_shim(ctx):
+    ctx.termux_run("sh", f"{DEV}/run_shim.sh")
+    ctx.wait_marker("shim", "done", 40)
+    lines = ctx.lines("shim")
+    ctx.check("shimtest passes", any(l.endswith("all ok") for l in lines), "; ".join(lines[-5:]) or "no output (is wayland/out/shim/bionic built?)")
+
+
 @case("rotation-fps", "wsi", "vkmark mailbox, 8 images: landscape keeps at least 80 % of portrait fps")
 def rotation_fps(ctx):
     port = run_vkmark(ctx, "rot-portrait", "mailbox", 8, 15, take_shots=False)
