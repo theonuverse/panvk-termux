@@ -22,6 +22,8 @@ use wayland_protocols::xdg::shell::client::{
 pub struct App {
     pub log: Vec<String>,
     pub keymap: Option<String>,
+    /// every keymap the compositor sent, in order
+    pub keymaps: Vec<String>,
     pub frame_done: bool,
     want_touch: bool,
     seat_max: u32,
@@ -41,6 +43,11 @@ impl App {
     /// Number of log entries that start with `prefix`.
     pub fn count(&self, prefix: &str) -> usize {
         self.log.iter().filter(|l| l.starts_with(prefix)).count()
+    }
+
+    /// The evdev codes of all key presses so far, in order (releases left out).
+    pub fn key_downs(&self) -> Vec<u32> {
+        self.log.iter().filter_map(|l| l.strip_prefix("kb.key ")?.strip_suffix(" down")?.parse().ok()).collect()
     }
 
     /// At least `n` entries contain `s`.
@@ -131,7 +138,9 @@ impl Dispatch<WlKeyboard, ()> for App {
                 let file = std::fs::File::from(fd);
                 let map = unsafe { memmap2::MmapOptions::new().len(size as usize).map_copy_read_only(&file).unwrap() };
                 // the protocol says the text is NUL terminated
-                app.keymap = Some(String::from_utf8(map[..size as usize - 1].to_vec()).unwrap());
+                let text = String::from_utf8(map[..size as usize - 1].to_vec()).unwrap();
+                app.keymaps.push(text.clone());
+                app.keymap = Some(text);
                 app.log.push(format!("kb.keymap {size}"));
             }
             wl_keyboard::Event::RepeatInfo { .. } => app.log.push("kb.repeat".into()),

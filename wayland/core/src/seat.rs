@@ -76,6 +76,12 @@ impl SeatState {
         self.kb_focus.as_ref()
     }
 
+    /// The wl_keyboard objects of the client that has keyboard focus.
+    pub(crate) fn focused_keyboards(&self) -> Vec<WlKeyboard> {
+        let Some(f) = self.kb_focus.as_ref() else { return vec![] };
+        self.keyboards.iter().filter(|k| k.is_alive() && same_client(*k, f)).cloned().collect()
+    }
+
     pub fn pointer_focus(&self) -> Option<&WlSurface> {
         self.ptr_focus.as_ref()
     }
@@ -314,7 +320,7 @@ impl State {
         }
     }
 
-    fn key(&mut self, time: u32, key: u32, pressed: bool) {
+    pub(crate) fn key(&mut self, time: u32, key: u32, pressed: bool) {
         if pressed == self.seat.pressed.contains(&key) {
             return; // auto-repeat from the OS or a stray release
         }

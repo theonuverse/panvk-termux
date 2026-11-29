@@ -121,6 +121,7 @@ impl State {
     /// The keyboard focus moved: text inputs of the old focus leave (and are disabled), those of the new focus enter.
     pub fn text_input_focus_changed(&mut self, old: Option<&WlSurface>, new: Option<&WlSurface>) {
         self.text_inputs.retain(|t| t.is_alive());
+        self.ime_composed = 0;
         for ti in &self.text_inputs {
             let mut t = data(ti);
             if let Some(s) = t.entered.take().filter(|s| Some(s) == old) {
@@ -198,7 +199,7 @@ impl State {
                 ti.delete_surrounding_text(before, after);
                 ti.done(serial);
             }
-            None => self.ime_delete_as_keys(before),
+            None => self.ime_delete_as_keys(before, after),
         }
     }
 

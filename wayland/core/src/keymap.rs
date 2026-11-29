@@ -18,6 +18,11 @@ pub const SUPER: u32 = 1 << 6;
 
 /// A read-only memfd holding the NUL-terminated keymap. Returns the fd and the size to announce (with the NUL).
 pub fn keymap_fd() -> std::io::Result<(OwnedFd, u32)> {
+    fd_for(KEYMAP)
+}
+
+/// Like `keymap_fd` for any keymap text.
+pub fn fd_for(text: &str) -> std::io::Result<(OwnedFd, u32)> {
     // syscall instead of libc::memfd_create: the bionic wrapper only exists from API 30
     const MFD_CLOEXEC: u32 = 1;
     const MFD_ALLOW_SEALING: u32 = 2;
@@ -27,14 +32,52 @@ pub fn keymap_fd() -> std::io::Result<(OwnedFd, u32)> {
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
     let mut file = File::from(fd);
-    file.write_all(KEYMAP.as_bytes())?;
+    file.write_all(text.as_bytes())?;
     file.write_all(&[0])?;
-    let size = KEYMAP.len() as u32 + 1;
+    let size = text.len() as u32 + 1;
     let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
     if unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_ADD_SEALS, seals) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok((OwnedFd::from(file), size))
+}
+
+/// Every xkb keycode of the embedded keymap is taken, so typing a character the US layout does not have repurposes one key
+/// nobody presses: `<I255>`, evdev code 247. The compositor sends a keymap where that key is the character, taps it, and
+/// sends the original keymap again (what `wtype` does).
+pub const UNICODE_EVDEV: u32 = 247;
+
+/// The embedded keymap with `<I255>` bound to the Unicode character `c`.
+pub fn keymap_with_key(c: char) -> String {
+    // the symbols block ends with "};\n\n};" (symbols, then the keymap)
+    let at = KEYMAP.rfind("\n};\n\n};").expect("end of the symbols block");
+    format!("{}\n    key <I255> {{ [ U{:04X} ] }};{}", &KEYMAP[..at], c as u32, &KEYMAP[at..])
+}
+
+/// US layout: the evdev key and whether Shift is needed to type `c`, for the characters the layout has.
+pub fn char_key(c: char) -> Option<(u32, bool)> {
+    const LETTERS: [u32; 26] = [30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44];
+    const DIGITS: [u32; 10] = [11, 2, 3, 4, 5, 6, 7, 8, 9, 10]; // 0..9
+    Some(match c {
+        'a'..='z' => (LETTERS[(c as u8 - b'a') as usize], false),
+        'A'..='Z' => (LETTERS[(c as u8 - b'A') as usize], true),
+        '0'..='9' => (DIGITS[(c as u8 - b'0') as usize], false),
+        ' ' => (57, false),
+        '-' => (12, false), '_' => (12, true),
+        '=' => (13, false), '+' => (13, true),
+        '[' => (26, false), '{' => (26, true),
+        ']' => (27, false), '}' => (27, true),
+        '\\' => (43, false), '|' => (43, true),
+        ';' => (39, false), ':' => (39, true),
+        '\'' => (40, false), '"' => (40, true),
+        '`' => (41, false), '~' => (41, true),
+        ',' => (51, false), '<' => (51, true),
+        '.' => (52, false), '>' => (52, true),
+        '/' => (53, false), '?' => (53, true),
+        '!' => (2, true), '@' => (3, true), '#' => (4, true), '$' => (5, true), '%' => (6, true),
+        '^' => (7, true), '&' => (8, true), '*' => (9, true), '(' => (10, true), ')' => (11, true),
+        _ => return None,
+    })
 }
 
 /// Modifier mask owned by the compositor (no xkbcommon on the server side).
