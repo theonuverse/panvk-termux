@@ -101,7 +101,17 @@ class Adb:
         return {"running": "ServiceRecord" in out, "foreground": bool(m and m[1] == "true"), "types": m[2] if m else ""}
 
     def has_notification(self, pkg=APP):
-        return f"pkg={pkg}" in self.sh("dumpsys notification --noredact | grep -m1 'pkg=" + pkg + "'")
+        """Is there an active notification of `pkg`? (`dumpsys notification` also lists removed ones in an archive section.)"""
+        out = self.run("shell", "dumpsys notification --noredact", timeout=60, check=False)
+        active = out.split("Notification List:", 1)[-1]
+        for marker in ("Archived notifications", "mArchive"):
+            active = active.split(marker, 1)[0]
+        return f"pkg={pkg}" in active
+
+    def broadcast(self, action, pkg=APP, **extras):
+        """am broadcast to one package (the app's DebugReceiver needs the adb shell's DUMP permission)."""
+        ex = " ".join(f"--es {k} {v}" for k, v in extras.items())
+        return self.sh(f"am broadcast -a {action} -p {pkg} {ex}")
 
     def force_stop(self, pkg):
         self.sh(f"am force-stop {pkg}")

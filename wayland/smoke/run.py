@@ -160,7 +160,7 @@ def preflight(adb):
         if remote != local:
             problems.append("the driver staged on the phone differs from dist/termux-wl (use --push-driver)")
     adb.sh(f"pm grant {adblib.APP} android.permission.POST_NOTIFICATIONS")  # the foreground service notification must be visible
-    for f in ("run_vk.sh", "run_app.sh", "run_pc.sh", "check.sh"):
+    for f in ("run_vk.sh", "run_app.sh", "run_pc.sh", "run_clip.sh", "check.sh"):
         adb.push(str(HERE / "device" / f), f"{adblib.DEVICE_DIR}/{f}", "755")
     problems += ensure_artifacts(adb)
     adb.logcat_clear()
@@ -210,6 +210,12 @@ def ensure_artifacts(adb):
             adb.push(str(out), f"{adblib.DEVICE_DIR}/uihold", "755")
         else:
             problems.append("uihold is missing on the phone and no NDK was found to build it (set ANDROID_NDK_ROOT)")
+    if not adb.sh(f"ls {adblib.DEVICE_DIR}/clip_client 2>/dev/null"):
+        local = REPO / "wayland" / "out" / "clip_client"
+        if local.exists():
+            adb.push(str(local), f"{adblib.DEVICE_DIR}/clip_client", "755")
+        else:
+            problems.append("clip_client is missing on the phone (run wayland/build.sh)")
     if not adb.sh(f"ls {adblib.DEVICE_DIR}/phone_client 2>/dev/null"):
         local = REPO / "wayland" / "out" / "phone_client"
         if local.exists():

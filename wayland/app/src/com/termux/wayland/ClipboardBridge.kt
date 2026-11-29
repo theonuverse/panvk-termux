@@ -31,6 +31,16 @@ object ClipboardBridge {
         main.post { cm?.setPrimaryClip(ClipData.newPlainText("Wayland", text)) }
     }
 
+    /** Smoke-test hooks (see DebugReceiver). */
+    fun debugSet(text: String) {
+        cm?.setPrimaryClip(ClipData.newPlainText("debug", text))
+    }
+
+    fun debugGet(): String {
+        val clip = try { cm?.primaryClip } catch (e: SecurityException) { null } ?: return "<unreadable>"
+        return if (clip.itemCount == 0) "<empty>" else clip.getItemAt(0).coerceToText(null).toString()
+    }
+
     fun pushToWayland() {
         val manager = cm ?: return
         val clip = try { manager.primaryClip } catch (e: SecurityException) { null } ?: return

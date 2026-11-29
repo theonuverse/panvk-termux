@@ -16,7 +16,7 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | wp_tearing_control_v1 | accepted and ignored; it is what makes the Vulkan WSI offer `IMMEDIATE` on Wayland |
 | wp_viewporter | done (crop + scale, validated at commit) |
 | wp_presentation | presented / discarded feedback; the timestamp is the submit time, refresh is reported as unknown |
-| wl_data_device_manager | clipboard selection between clients (no drag and drop, no Android clipboard bridge yet) |
+| wl_data_device_manager | clipboard selection between clients, bridged to Android's clipboard as text (no drag and drop) |
 | zwp_relative_pointer, zwp_pointer_constraints (lock, confine) | done; relative motion is derived from absolute deltas (no Android pointer capture yet) |
 | fractional-scale, text-input, layer-shell, foreign-toplevel | not yet |
 
@@ -25,6 +25,20 @@ Every event newer than version 1 is sent only to clients that bound a version th
 
 Keyboard: the keymap is embedded (`core/data/us.xkb`, fully expanded, no `include`) and sent through a sealed memfd; nothing is read from
 /usr/share/X11/xkb. Input reaches the compositor as `Input` messages on a calloop channel (`twl_core::channel()`).
+
+## Android lifecycle and clipboard
+
+- **Foreground service.** The compositor runs in `CompositorService` (a `specialUse` foreground service with an ongoing notification and a Stop action), so Android does not
+  kill it in the background. The activity only attaches its window (`surfaceChanged`) and detaches it (`surfaceDestroyed`, which blocks until the swapchain is gone). The first
+  launch asks for the notification permission (without it the service still runs, but its notification is hidden).
+- **Background frame pacing.** With no window the compositor has nothing to draw, but clients still wait for frame callbacks. A timer (about 60 Hz) answers them, presentation
+  feedback is discarded, and replaced dma-bufs are still released, so a FIFO client such as vkmark or vkcube keeps running. When the window returns the swapchain is created again and
+  the last committed content is drawn.
+- **Clipboard bridge (text only).** A Wayland client's selection (any of `text/plain;charset=utf-8`, `UTF8_STRING`, `text/plain`, `TEXT`, `STRING`) is read by the compositor
+  and put into Android's `ClipboardManager`. Android's clipboard text becomes the Wayland selection, offered as `text/plain;charset=utf-8` and `text/plain`. Limits: 1 MiB, UTF-8 text,
+  no images or rich text. Android 10+ lets only the focused app read the clipboard, so the app pushes Android's clipboard when its window gets focus (and on every change while focused).
+  Text that came from Wayland does not echo back.
+- `DebugReceiver` (permission `android.permission.DUMP`, i.e. adb shell only) has test hooks: `CLIP_SET`, `CLIP_GET`, `STOP_SERVICE` (see `smoke/README.md`).
 
 ## Build the APK and test on the phone
 
@@ -62,7 +76,7 @@ scripts/test.sh --quick    # skips the tests that need the Vulkan renderer (gpu_
 scripts/test.sh --device   # also runs the on-device smoke runner (see smoke/README.md)
 ```
 
-Host tests (`core/tests/`, one file per area): `versions` (exact global table, every version binds, events per version), `xdg_input` /
+Host tests (`core/tests/`, one file per area): `background` (frame pacing without a window), `clipboard_bridge`, `versions` (exact global table, every version binds, events per version), `xdg_input` /
 `xdg_states` (configure/ack/map order, unmap and remap, fullscreen/maximize, stacking and focus, geometry, resize), `popups`, `subsurface`,
 `viewporter`, `multiclient` (clipboard and input with several clients), `disconnects` (client death at every step of a session), `dmabuf`,
 `presentation`, `pointer`, `data`, `render`. The on-device runner is in [smoke/](smoke/README.md).

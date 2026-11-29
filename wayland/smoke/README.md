@@ -17,7 +17,7 @@ python3 wayland/smoke/run.py --baseline old/report.json   # fps trend against an
 Needs: phone connected, unlocked, screen on; Termux:Wayland installed (`wayland/build.sh`, signed with Termux's key); the driver staged in
 `/data/local/tmp/libvulkan_panfrost_wl.so` (`--push-driver` pushes `dist/termux-wl`); in Termux: `vkmark` (and optionally `vkcube`, `foot`,
 `xfce4-terminal`, `mousepad`; cases for missing tools are skipped). The runner builds `device/uihold` with the NDK (`ANDROID_NDK_ROOT`) and
-pushes `phone_client` from `wayland/out/`. The runner takes the phone over for a few minutes (types into Termux, rotates the screen) and restores the
+pushes `phone_client` and `clip_client` from `wayland/out/`. The runner grants the app's notification permission with `pm grant`. The runner takes the phone over for a few minutes (types into Termux, rotates the screen) and restores the
 rotation settings at the end.
 
 ## What is checked
@@ -30,6 +30,10 @@ rotation settings at the end.
 | `phone-client-{shm,dmabuf}` | the six colour bars are shown, frame callbacks keep coming, the picture moves |
 | `foot` | prompt, typed text, a **held key** repeats (real `/dev/uinput` key, 20..60 repeats in 2 s), landscape upright and back |
 | `xfce4-terminal`, `mousepad` | window fills the screen, typing changes it, landscape follows the new size |
+| `service-foreground` | the compositor service is a foreground service (specialUse) with a notification, survives HOME, the swapchain is recreated on return, Stop ends it and removes the notification |
+| `background-vkmark-fifo` | vkmark (FIFO needs frame callbacks) survives HOME and returning: it keeps committing frames while the app is in the background (timer callbacks, nothing drawn), the window is back, centred and animated afterwards |
+| `background-foot` | foot keeps its content over a HOME round trip and typing still reaches it |
+| `clipboard-bridge` | a client's copy reaches Android's clipboard and an Android copy is offered to the focused client (via `clip_client` and the app's `DebugReceiver`), no echo |
 | `rotation-fps` | landscape fps >= 50 % of portrait (hard), >= 80 % (warning) |
 | every case | logcat has no `FATAL EXCEPTION`, native crash, `twl` error line, driver error; hangs are caught (duration + 25 s), the threads are saved and the compositor app is restarted so the next case starts clean |
 
@@ -45,6 +49,8 @@ only loose floors fail; use `--baseline` for trends.
 `summary.txt`, per-case screenshots, `logcat.txt`, `hang-threads.txt` when a client hung. Exit code 1 if any case failed or errored.
 
 ## Layout
+
+The app's `DebugReceiver` (protected by the DUMP permission) lets the runner set/read Android's clipboard and stop the service: `am broadcast -a com.termux.wayland.CLIP_SET|CLIP_GET|STOP_SERVICE -p com.termux.wayland`.
 
 `run.py` runner and report, `adb.py` adb and Termux typing, `shots.py` screenshot analysis, `logs.py` logcat rules and compositor stats,
 `cases.py` the case table, `device/` the scripts that run inside Termux (results come back through logcat tag `smoke`),

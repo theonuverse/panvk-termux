@@ -308,6 +308,13 @@ def service_foreground(ctx):
     swaps = ctx.adb.logcat("-s", "twl").count("swapchain format")
     ctx.check("the swapchain was recreated on return", swaps >= 2, f"{swaps} swapchain creations in the log")
 
+    # the notification's Stop action: the service ends and the notification goes away (later cases start it afresh)
+    ctx.check("the notification has its Stop action", "actions=1" in ctx.adb.sh("dumpsys notification --noredact | grep -m1 -A1 'pkg=com.termux.wayland'"), "no action on the notification")
+    ctx.adb.broadcast("com.termux.wayland.STOP_SERVICE")  # what the Stop button does (the button click itself is not automated)
+    time.sleep(3)
+    ctx.check("Stop ends the service", not ctx.adb.service_state()["running"], str(ctx.adb.service_state()))
+    ctx.check("and removes the notification", not ctx.adb.has_notification(), "notification still there")
+
 
 def background_rows(rows):
     """Compositor seconds in which nothing was drawn, callbacks were still sent (the window-less timer) and the client kept
@@ -383,3 +390,39 @@ def background_foot(ctx):
     box2 = shots.text_bbox(two, (0, 0, two.size[0], 400), bg)
     ctx.check("typing reaches foot after returning", box1 is not None and box2 is not None and box2[3] > box1[3], f"before {box1}, after {box2}")
     ctx.kill_clients("foot")
+
+
+@case("clipboard-bridge", "lifecycle", "Wayland <-> Android clipboard: a client's copy reaches Android, an Android copy reaches a client")
+def clipboard_bridge(ctx):
+    ctx.start_compositor()
+    ctx.front()
+    time.sleep(2)
+
+    # Wayland -> Android: a client takes the selection, Android's clipboard must hold the text
+    ctx.termux_run("sh", f"{DEV}/run_clip.sh", "set", "wayland-says-hi")
+    ctx.front()
+    ctx.wait_marker("clip-set", "set: selection owned", 20)
+    time.sleep(2)
+    ctx.adb.logcat_clear()
+    ctx.adb.broadcast("com.termux.wayland.CLIP_GET")
+    time.sleep(1.5)
+    got = ctx.adb.logcat("-s", "twl-clip")
+    ctx.check("a client's copy reaches the Android clipboard", "text=wayland-says-hi" in got, got.strip().splitlines()[-1] if got.strip() else "no CLIP_GET output (is the app focused?)")
+
+    # Android -> Wayland: Android copies, the focused client is offered the text
+    ctx.termux_run("pkill", "clip_client")
+    time.sleep(1)
+    ctx.termux_run("sh", f"{DEV}/run_clip.sh", "get")
+    ctx.front()
+    ctx.wait_marker("clip-get", "get: ready", 20)
+    time.sleep(2)
+    ctx.adb.broadcast("com.termux.wayland.CLIP_SET", text="android-says-hi")
+    line = ctx.wait_marker("clip-get", "clip: android-says-hi", 10)
+    ctx.check("an Android copy is offered to the focused client", line is not None, "; ".join(ctx.lines("clip-get")[-3:]))
+
+    # no echo: the text that came from Wayland did not bounce back as a new Android -> Wayland copy
+    ctx.adb.logcat_clear()
+    ctx.adb.broadcast("com.termux.wayland.CLIP_GET")
+    time.sleep(1.5)
+    ctx.check("clipboard unchanged by the round trip", "text=android-says-hi" in ctx.adb.logcat("-s", "twl-clip"))
+    ctx.kill_clients("clip_client")
