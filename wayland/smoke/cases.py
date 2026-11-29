@@ -428,6 +428,33 @@ gl_case("es2-gears", "es2gears_wayland", fps_floor=30)
 gl_case("gtk4-widget-factory", "gtk4-widget-factory", animated=False, seconds=25)
 
 
+def xwayland_case(name, client, animated, gl=False, args=()):
+    @case(name, "experimental" if gl else "x11", f"rootful Xwayland (an X11 'screen' as one window of the compositor) running {client}" + (" over DRI3 (experimental: glamor Xwayland + shim + Zink, about 1 frame/s so far)" if gl else ""))
+    def fn(ctx):
+        ctx.need_tool("Xwayland")
+        ctx.need_tool(client)
+        ctx.start_compositor()
+        ctx.adb.logcat_clear()
+        ctx.termux_run(*(["GL=1", "GLAMOR=1"] if gl else []), "sh", f"{DEV}/run_x.sh", name, "26", client, *args)
+        ctx.wait_marker(name, "started", 20)
+        ctx.front()
+        time.sleep(10)
+        img0 = ctx.shot("a")
+        time.sleep(1.2)
+        img1 = ctx.shot("b")
+        ctx.check("the X window is drawn (not a blank screen)", shots.color_count(img0) > 3, f"{shots.color_count(img0)} colours")
+        ctx.check("the X client's pixels are there", shots.count_not_color(img0, (0, 0, 600, 600), (0, 0, 0), 30, 4) > 200, "only the black X root window")
+        if animated:
+            ctx.check("the picture moves", ImageChops.difference(img0, img1).getbbox() is not None, "two frames 1.2 s apart are identical")
+        ctx.wait_marker(name, "logdone", 40)
+        ctx.termux_run("pkill", "Xwayland")
+    return fn
+
+
+xwayland_case("xwayland-xeyes", "xeyes", animated=False)
+xwayland_case("xwayland-vkmark", "vkmark", animated=True, gl=True, args=("--winsys", "xcb", "-b", "cube:duration=30"))
+
+
 @case("rotation-fps", "wsi", "vkmark mailbox, 8 images: landscape keeps at least 80 % of portrait fps")
 def rotation_fps(ctx):
     port = run_vkmark(ctx, "rot-portrait", "mailbox", 8, 15, take_shots=False)
