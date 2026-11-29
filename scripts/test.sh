@@ -36,6 +36,23 @@ else
   fail=1
 fi
 
+echo "== render-node shim (host build: fake /dev/dri/renderD128 as libdrm sees it, bionic and glibc builds compile)"
+shimfail=0
+if out="$("$ROOT/scripts/build-shim.sh" host 2>&1)"; then
+  d="$ROOT/wayland/out/shim/host"
+  for case in "TWL_DRM_FORCE=1:active" "TWL_DRM_APPS=shimhost:active" "TWL_DRM_FORCE=1 TWL_DRM=0:inactive" "TWL_UNUSED=1:inactive"; do
+    mode=${case##*:}; e=${case%:*}
+    # shellcheck disable=SC2086
+    env $e LD_PRELOAD="$d/libtwl-drm.so" "$d/shimhost" "$mode" >"$LOG.shim" 2>&1 || { echo "   FAILED ($e, $mode)"; cat "$LOG.shim"; shimfail=1; }
+  done
+  "$ROOT/scripts/build-shim.sh" glibc >"$LOG.shim" 2>&1 || { echo "   glibc build FAILED"; tail -5 "$LOG.shim"; shimfail=1; }
+  "$ROOT/scripts/build-shim.sh" bionic >"$LOG.shim" 2>&1 || { echo "   bionic build FAILED"; tail -5 "$LOG.shim"; shimfail=1; }
+  rm -f "$LOG.shim"
+else
+  echo "$out" | tail -8; shimfail=1
+fi
+[ $shimfail = 0 ] && echo "   ok" || fail=1
+
 echo "== smoke runner self-tests (screenshot and logcat analysis)"
 if out="$(python3 -m unittest discover -s "$ROOT/wayland/smoke" -p 'test_*.py' 2>&1)"; then
   echo "   $(tail -n 3 <<<"$out" | head -n 1)"
