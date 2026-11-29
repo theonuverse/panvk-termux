@@ -162,3 +162,15 @@ fn input_method_events_without_any_focus_are_ignored() {
     c.wait("alive", |a| a.has("ti.enter"));
     server.alive();
 }
+
+#[test]
+fn delete_without_surrounding_text_becomes_backspace_keys() {
+    let (server, _states) = common::spawn_ime_server("twl-ti-delete-keys", (200, 100));
+    let mut a = focused(&server);
+    a.ti_enable("", 0, 0); // a terminal: enabled, but no surrounding text to delete from
+    server.tx.send(Input::ImeDelete { before: 2, after: 0 }).unwrap();
+    a.wait("backspaces", |x| x.key_downs().len() >= 2);
+    assert_eq!(a.app.key_downs(), [14, 14]);
+    a.wait_absent("a delete_surrounding_text the client cannot use", 100, |x| x.has("ti.delete"));
+    server.alive();
+}

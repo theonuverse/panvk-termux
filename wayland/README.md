@@ -18,7 +18,8 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | wp_presentation | presented / discarded feedback; the timestamp is the submit time, refresh is reported as unknown |
 | wl_data_device_manager | clipboard selection between clients, bridged to Android's clipboard as text (no drag and drop) |
 | zwp_relative_pointer, zwp_pointer_constraints (lock, confine) | done; relative motion is derived from absolute deltas (no Android pointer capture yet) |
-| fractional-scale, text-input, layer-shell, foreign-toplevel | not yet |
+| zwp_text_input_v3 | done: enter/leave with the keyboard focus, double-buffered state, content type, surrounding text, preedit/commit/delete with the commit serial; wired to Android's input method (below) |
+| fractional-scale, layer-shell, foreign-toplevel | not yet |
 
 Every event newer than version 1 is sent only to clients that bound a version that has it (toolkits abort on unknown opcodes);
 `tests/` checks wl_output and wl_seat.
@@ -38,7 +39,14 @@ Keyboard: the keymap is embedded (`core/data/us.xkb`, fully expanded, no `includ
   and put into Android's `ClipboardManager`. Android's clipboard text becomes the Wayland selection, offered as `text/plain;charset=utf-8` and `text/plain`. Limits: 1 MiB, UTF-8 text,
   no images or rich text. Android 10+ lets only the focused app read the clipboard, so the app pushes Android's clipboard when its window gets focus (and on every change while focused).
   Text that came from Wayland does not echo back.
-- `DebugReceiver` (permission `android.permission.DUMP`, i.e. adb shell only) has test hooks: `CLIP_SET`, `CLIP_GET`, `STOP_SERVICE` (see `smoke/README.md`).
+- **Soft keyboard and input method.** The window is an editor as far as Android is concerned (`ImeSurfaceView`, `CompositorInputConnection`): committed text, composing text
+  and deletions go to the compositor. A client with an enabled `zwp_text_input_v3` gets `preedit_string` / `commit_string` / `delete_surrounding_text` + `done`, and its content
+  type picks the keyboard's input type; the keyboard appears when a text input is enabled and goes away when it is disabled. **Clients without a text input** (and text inputs that report no
+  surrounding text, like foot) get ordinary `wl_keyboard` events: US-layout characters (with Shift), Enter, Tab, backspace/Delete, a composition emulated by retyping it, and any other
+  character through a one-key keymap swap (`<I255>` is bound to the character, tapped, the original keymap is sent again). Toggle the keyboard yourself with a **three-finger tap** or the
+  notification's **Keyboard** button; the window shrinks above the keyboard so apps reflow.
+- `DebugReceiver` (permission `android.permission.DUMP`, i.e. adb shell only) has test hooks: `CLIP_SET`, `CLIP_GET`, `STOP_SERVICE`, `KEYBOARD_TOGGLE`, `IME_STATE`,
+  `IME_COMMIT` / `IME_COMPOSE` / `IME_DELETE` / `IME_FINISH` (through the same `InputConnection` a keyboard uses; see `smoke/README.md`).
 
 ## Build the APK and test on the phone
 

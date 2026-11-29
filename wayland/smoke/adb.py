@@ -5,6 +5,7 @@ Everything user specific comes from the environment, nothing is hard coded:
   SMOKE_STAGE_WIN   folder visible to a *Windows* adb.exe (e.g. C:\\Users\\me\\smoke), used when running under WSL
   SMOKE_STAGE_WSL   the same folder as seen from WSL (e.g. /mnt/c/Users/me/smoke)
 """
+import shlex
 import os
 import re
 import shutil
@@ -110,7 +111,7 @@ class Adb:
 
     def broadcast(self, action, pkg=APP, **extras):
         """am broadcast to one package (the app's DebugReceiver needs the adb shell's DUMP permission)."""
-        ex = " ".join(f"--es {k} {v}" for k, v in extras.items())
+        ex = " ".join(f"--ei {k} {v}" if isinstance(v, int) else f"--es {k} {shlex.quote(str(v))}" for k, v in extras.items())
         return self.sh(f"am broadcast -a {action} -p {pkg} {ex}")
 
     def force_stop(self, pkg):

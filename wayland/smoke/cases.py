@@ -258,6 +258,63 @@ gtk_case("xfce4-terminal", "xfce4-terminal")
 gtk_case("mousepad", "mousepad")
 
 
+def ime_state(ctx):
+    ctx.adb.logcat_clear()
+    ctx.adb.broadcast("com.termux.wayland.IME_STATE")
+    time.sleep(1.2)
+    return ctx.adb.logcat("-s", "twl-ime").strip().splitlines()[-1:] or [""]
+
+
+def ime_case(name, tool, argv=None, env=()):
+    @case(name, "lifecycle", f"input method text committed through the InputConnection reaches {tool}; Android's keyboard toggle")
+    def fn(ctx):
+        ctx.need_tool(tool)
+        ctx.start_compositor()
+        ctx.termux_run(*env, "sh", f"{DEV}/run_app.sh", tool, tool, *(argv or []))
+        ctx.wait_marker(tool, "started", 20)
+        ctx.front()
+        time.sleep(8)
+        before = ctx.shot("before")
+        bg = shots.dominant_color(before)
+        # what the soft keyboard does: committed text, then a composition that is replaced, then a backspace
+        ctx.adb.broadcast("com.termux.wayland.IME_COMMIT", text="hello ime")
+        time.sleep(1.5)
+        typed = ctx.shot("committed")
+        ctx.check("committed IME text appears", ImageChops.difference(before, typed).getbbox() is not None, "nothing changed")
+        ctx.adb.broadcast("com.termux.wayland.IME_COMPOSE", text="wor")
+        time.sleep(0.8)
+        ctx.adb.broadcast("com.termux.wayland.IME_COMPOSE", text="world")
+        time.sleep(0.8)
+        ctx.adb.broadcast("com.termux.wayland.IME_FINISH")
+        time.sleep(1)
+        composed = ctx.shot("composed")
+        ctx.check("a composition shows up and is kept when finished", ImageChops.difference(typed, composed).getbbox() is not None, "nothing changed")
+        ctx.adb.broadcast("com.termux.wayland.IME_DELETE", before=5, after=0)
+        time.sleep(1)
+        deleted = ctx.shot("deleted")
+        ctx.check("backspace through deleteSurroundingText removes text", ImageChops.difference(composed, deleted).getbbox() is not None, "nothing changed")
+        ctx.adb.broadcast("com.termux.wayland.IME_COMMIT", text="\u00e9\u20ac")
+        time.sleep(1.2)
+        uni = ctx.shot("unicode")
+        ctx.check("characters outside the keymap are typed too", ImageChops.difference(deleted, uni).getbbox() is not None, "nothing changed")
+
+        # the soft keyboard: toggled like the notification button / three-finger tap do
+        s0 = ime_state(ctx)[0]
+        ctx.adb.broadcast("com.termux.wayland.KEYBOARD_TOGGLE")
+        time.sleep(2)
+        s1 = ime_state(ctx)[0]
+        ctx.check("the keyboard toggle shows the soft keyboard", "shown=true" in s1, f"{s0} -> {s1}")
+        ctx.adb.broadcast("com.termux.wayland.KEYBOARD_TOGGLE")
+        time.sleep(2)
+        s2 = ime_state(ctx)[0]
+        ctx.check("and hides it again", "shown=false" in s2, s2)
+        ctx.termux_run("pkill", "-9", tool)
+
+
+ime_case("ime-foot", "foot", argv=None)
+ime_case("ime-mousepad", "mousepad", env=("CLEAN_XDG=1", "GDK_BACKEND=wayland"))
+
+
 @case("rotation-fps", "wsi", "vkmark mailbox, 8 images: landscape keeps at least 80 % of portrait fps")
 def rotation_fps(ctx):
     port = run_vkmark(ctx, "rot-portrait", "mailbox", 8, 15, take_shots=False)
@@ -309,7 +366,8 @@ def service_foreground(ctx):
     ctx.check("the swapchain was recreated on return", swaps >= 2, f"{swaps} swapchain creations in the log")
 
     # the notification's Stop action: the service ends and the notification goes away (later cases start it afresh)
-    ctx.check("the notification has its Stop action", "actions=1" in ctx.adb.sh("dumpsys notification --noredact | grep -m1 -A1 'pkg=com.termux.wayland'"), "no action on the notification")
+    dump = ctx.adb.sh("dumpsys notification --noredact | grep -A60 -m1 'pkg=com.termux.wayland'")
+    ctx.check("the notification has its Keyboard and Stop actions", "actions=2" in dump and "Keyboard" in dump and "Stop" in dump, "actions missing on the notification")
     ctx.adb.broadcast("com.termux.wayland.STOP_SERVICE")  # what the Stop button does (the button click itself is not automated)
     time.sleep(3)
     ctx.check("Stop ends the service", not ctx.adb.service_state()["running"], str(ctx.adb.service_state()))

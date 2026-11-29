@@ -9,6 +9,11 @@ object Native {
     /** scale: integer output scale, the logical size clients see is the pixel size divided by it */
     external fun start(socketPath: String, width: Int, height: Int, scale: Int): Boolean
     external fun stop()
+    /** Input method text: committed, being composed (empty clears), deleted around the cursor, composition finished. */
+    external fun imeCommit(text: String)
+    external fun imeComposing(text: String, cursor: Int)
+    external fun imeDelete(before: Int, after: Int)
+    external fun imeFinish()
     /** The Android clipboard text changed: it becomes the Wayland selection. */
     external fun clipboardFromAndroid(text: String)
     external fun windowChanged(surface: Surface, width: Int, height: Int, scale: Int)

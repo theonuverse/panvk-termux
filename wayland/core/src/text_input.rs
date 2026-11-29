@@ -193,7 +193,8 @@ impl State {
 
     /// Android deleted text around the cursor.
     pub fn ime_delete(&mut self, before: u32, after: u32) {
-        match self.active_text_input() {
+        // a client that reports no surrounding text (a terminal such as foot) cannot apply a deletion: it gets backspace keys
+        match self.active_text_input().filter(|ti| !data(ti).current.surrounding.0.is_empty()) {
             Some(ti) => {
                 let serial = data(&ti).serial;
                 ti.delete_surrounding_text(before, after);

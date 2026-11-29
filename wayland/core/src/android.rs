@@ -42,6 +42,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
     let path = std::path::PathBuf::from(path);
     let _ = std::fs::remove_file(&path);
     let clipboard_out = clipboard_callback(&mut env);
+    let ime_out = ime_callback(&mut env);
     let (tx, rx) = crate::channel();
     *slot = Some(tx);
     std::thread::Builder::new()
@@ -54,6 +55,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
             let mut state = State::new(&display.handle(), (width, height));
             state.output_scale = scale.clamp(1, 4);
             state.clipboard_out = clipboard_out;
+            state.ime_out = ime_out;
             log::info!("serving {}", path.display());
             if let Err(e) = crate::run(&path, state, display, rx) {
                 log::error!("compositor stopped: {e}");
@@ -158,4 +160,46 @@ pub extern "system" fn Java_com_termux_wayland_Native_clipboardFromAndroid(mut e
     if let Ok(t) = env.get_string(&text).map(String::from) {
         send(Input::Clipboard(t));
     }
+}
+
+/// The active text input's state goes to `ImeBridge.onState(enabled, purpose, hint, text, cursor, anchor)` (class cached like the
+/// clipboard one: native threads cannot look up application classes).
+fn ime_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(crate::text_input::ImeState) + Send + Sync>> {
+    let vm = env.get_java_vm().ok()?;
+    let class: GlobalRef = env.find_class("com/termux/wayland/ImeBridge").ok().and_then(|c| env.new_global_ref(c).ok())?;
+    Some(std::sync::Arc::new(move |st: crate::text_input::ImeState| {
+        let Ok(mut env) = vm.attach_current_thread() else { return };
+        let Ok(text) = env.new_string(&st.text) else { return };
+        let class = unsafe { JClass::from_raw(class.as_raw()) };
+        let args = [JValue::Bool(st.enabled as u8), JValue::Int(st.purpose as i32), JValue::Int(st.hint as i32), JValue::Object(&text), JValue::Int(st.cursor), JValue::Int(st.anchor)];
+        if env.call_static_method(&class, "onState", "(ZIILjava/lang/String;II)V", &args).is_err() {
+            let _ = env.exception_clear();
+        }
+    }))
+}
+
+/// Input method text committed by Android's keyboard.
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_imeCommit(mut env: JNIEnv, _: JClass, text: JString) {
+    if let Ok(t) = env.get_string(&text).map(String::from) {
+        send(Input::ImeCommit(t));
+    }
+}
+
+/// Text being composed (the keyboard's current word); an empty string clears the composition.
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_imeComposing(mut env: JNIEnv, _: JClass, text: JString, cursor: jint) {
+    if let Ok(t) = env.get_string(&text).map(String::from) {
+        send(Input::ImePreedit { text: t, cursor_begin: cursor, cursor_end: cursor });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_imeDelete(_: JNIEnv, _: JClass, before: jint, after: jint) {
+    send(Input::ImeDelete { before: before.max(0) as u32, after: after.max(0) as u32 });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_imeFinish(_: JNIEnv, _: JClass) {
+    send(Input::ImeFinish);
 }

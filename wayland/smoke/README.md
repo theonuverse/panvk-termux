@@ -30,10 +30,11 @@ rotation settings at the end.
 | `phone-client-{shm,dmabuf}` | the six colour bars are shown, frame callbacks keep coming, the picture moves |
 | `foot` | prompt, typed text, a **held key** repeats (real `/dev/uinput` key, 20..60 repeats in 2 s), landscape upright and back |
 | `xfce4-terminal`, `mousepad` | window fills the screen, typing changes it, landscape follows the new size |
-| `service-foreground` | the compositor service is a foreground service (specialUse) with a notification, survives HOME, the swapchain is recreated on return, Stop ends it and removes the notification |
+| `service-foreground` | the compositor service is a foreground service (specialUse) with a notification (Keyboard and Stop buttons), survives HOME, the swapchain is recreated on return, Stop ends it and removes the notification |
 | `background-vkmark-fifo` | vkmark (FIFO needs frame callbacks) survives HOME and returning: it keeps committing frames while the app is in the background (timer callbacks, nothing drawn), the window is back, centred and animated afterwards |
 | `background-foot` | foot keeps its content over a HOME round trip and typing still reaches it |
 | `clipboard-bridge` | a client's copy reaches Android's clipboard and an Android copy is offered to the focused client (via `clip_client` and the app's `DebugReceiver`), no echo |
+| `ime-foot`, `ime-mousepad` | text committed through the app's `InputConnection` (`IME_COMMIT`, a composition replaced and finished, `IME_DELETE`, characters outside the keymap) shows up in the client; the keyboard toggle (the code path of the notification button) shows and hides the soft keyboard |
 | `rotation-fps` | landscape fps >= 50 % of portrait (hard), >= 80 % (warning) |
 | every case | logcat has no `FATAL EXCEPTION`, native crash, `twl` error line, driver error; hangs are caught (duration + 25 s), the threads are saved and the compositor app is restarted so the next case starts clean |
 

@@ -7,13 +7,22 @@ import android.os.Bundle
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
+import android.widget.FrameLayout
 
-/** Full-screen SurfaceView that hosts the compositor (Rust) and forwards input to it. */
+/** Full-screen SurfaceView that shows the compositor (Rust) and forwards input to it; the soft keyboard is toggled with a three-finger tap. */
 class MainActivity : Activity(), SurfaceHolder.Callback {
     private var buttons = 0
+    private lateinit var view: ImeSurfaceView
+
+    // three-finger tap = toggle the soft keyboard
+    private var tapStart = 0L
+    private var tapArmed = false
+    private var tapSuppress = false
+    private var tapX = 0f
+    private var tapY = 0f
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -26,12 +35,34 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // draw into the camera cutout area too (otherwise a black strip stays at the top)
         window.attributes = window.attributes.also { it.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS }
-        val view = SurfaceView(this)
+        view = ImeSurfaceView(this)
         view.holder.addCallback(this)
         view.setOnTouchListener { _, e -> onTouch(e); true }
         view.setOnGenericMotionListener { _, e -> onGenericMotion(e) }
-        setContentView(view)
+        ImeBridge.view = view
+        // the soft keyboard shrinks the compositor's window instead of covering it: the output follows (apps reflow)
+        window.setDecorFitsSystemWindows(false)
+        val container = FrameLayout(this)
+        container.addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        container.setOnApplyWindowInsetsListener { _, insets ->
+            val lp = view.layoutParams as FrameLayout.LayoutParams
+            lp.bottomMargin = insets.getInsets(WindowInsets.Type.ime()).bottom
+            view.layoutParams = lp
+            insets
+        }
+        setContentView(container)
         view.requestFocus()
+        if (intent?.action == ACTION_TOGGLE_KEYBOARD) view.post { view.toggleKeyboard() }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == ACTION_TOGGLE_KEYBOARD) view.toggleKeyboard()
+    }
+
+    override fun onDestroy() {
+        if (ImeBridge.view === view) ImeBridge.view = null
+        super.onDestroy()
     }
 
     @Suppress("DEPRECATION")
@@ -65,7 +96,37 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         return true
     }
 
+    /** Three fingers down and up again within 400 ms without moving: toggle the keyboard. Returns true while the gesture owns the touches. */
+    private fun threeFingerTap(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (e.pointerCount == 3) {
+                    tapStart = e.eventTime
+                    tapArmed = true
+                    tapSuppress = true
+                    tapX = (0 until 3).map { e.getX(it) }.average().toFloat()
+                    tapY = (0 until 3).map { e.getY(it) }.average().toFloat()
+                    // the first two fingers were forwarded as touches already: cancel them
+                    for (i in 0 until 3) Native.touch(2, e.getPointerId(i), e.getX(i), e.getY(i))
+                } else if (e.pointerCount > 3) tapArmed = false
+            }
+            MotionEvent.ACTION_MOVE -> if (tapArmed && e.pointerCount >= 3) {
+                val x = (0 until e.pointerCount).map { e.getX(it) }.average().toFloat()
+                val y = (0 until e.pointerCount).map { e.getY(it) }.average().toFloat()
+                if (Math.hypot((x - tapX).toDouble(), (y - tapY).toDouble()) > 40 * resources.displayMetrics.density) tapArmed = false
+            }
+            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
+                if (tapArmed && e.eventTime - tapStart < 400) view.toggleKeyboard()
+                tapArmed = false
+                if (e.actionMasked == MotionEvent.ACTION_UP) tapSuppress = false
+            }
+            MotionEvent.ACTION_CANCEL -> { tapArmed = false; tapSuppress = false }
+        }
+        return tapSuppress
+    }
+
     private fun onTouch(e: MotionEvent) {
+        if (e.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE && threeFingerTap(e)) return
         if (e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) return mouse(e)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> touch(0, e, e.actionIndex)
@@ -97,4 +158,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         return true
     }
 
+
+    companion object {
+        /** Sent by the notification's Keyboard button (the activity is a singleTask: onNewIntent). */
+        const val ACTION_TOGGLE_KEYBOARD = "com.termux.wayland.TOGGLE_KEYBOARD"
+    }
 }

@@ -31,6 +31,12 @@
                 <action android:name="com.termux.wayland.CLIP_SET" />
                 <action android:name="com.termux.wayland.CLIP_GET" />
                 <action android:name="com.termux.wayland.STOP_SERVICE" />
+                <action android:name="com.termux.wayland.KEYBOARD_TOGGLE" />
+                <action android:name="com.termux.wayland.IME_STATE" />
+                <action android:name="com.termux.wayland.IME_COMMIT" />
+                <action android:name="com.termux.wayland.IME_COMPOSE" />
+                <action android:name="com.termux.wayland.IME_DELETE" />
+                <action android:name="com.termux.wayland.IME_FINISH" />
             </intent-filter>
         </receiver>
         <activity
