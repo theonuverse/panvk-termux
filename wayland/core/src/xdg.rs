@@ -51,6 +51,10 @@ pub struct XdgState {
     pub fullscreen: bool,
     pub title: String,
     pub app_id: String,
+    /// xdg_dialog_v1: an object exists / the toplevel is modal; xdg_toplevel_icon_v1: the icon name
+    pub has_dialog: bool,
+    pub modal: bool,
+    pub icon_name: String,
 }
 
 // ---- positioner ---------------------------------------------------------------------------------
@@ -415,6 +419,18 @@ impl State {
         if let Some(top) = top.filter(|_| was_toplevel) {
             send_configure(self, &top);
         }
+        self.dirty = true;
+    }
+
+    /// Brings a mapped toplevel to the front and gives it the keyboard focus (xdg_activation).
+    pub fn raise_toplevel(&mut self, surface: &WlSurface) {
+        if !self.toplevels.contains(surface) || self.toplevels.last() == Some(surface) {
+            return;
+        }
+        self.toplevels.retain(|s| s != surface);
+        self.toplevels.push(surface.clone());
+        crate::seat::set_keyboard_focus(self, Some(surface.clone()));
+        send_configure(self, surface);
         self.dirty = true;
     }
 

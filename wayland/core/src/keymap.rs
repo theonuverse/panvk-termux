@@ -152,7 +152,8 @@ pub fn android_to_evdev(code: i32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Seek};
+    use std::fs::File;
+    use std::io::{Read, Seek, Write};
 
     #[test]
     fn embedded_keymap_is_self_contained() {

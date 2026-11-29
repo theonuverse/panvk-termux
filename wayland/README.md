@@ -20,6 +20,11 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | wl_data_device_manager | clipboard selection between clients, bridged to Android's clipboard as text (no drag and drop) |
 | zwp_relative_pointer, zwp_pointer_constraints (lock, confine) | done; while a constraint is active the app captures Android's pointer (`View.requestPointerCapture`) and its unbounded deltas become relative motion; without capture (touch, or capture refused) deltas of the absolute position are used |
 | zwp_text_input_v3 | done: enter/leave with the keyboard focus, double-buffered state, content type, surrounding text, preedit/commit/delete with the commit serial; wired to Android's input method (below) |
+| zxdg_output_manager_v1 (v3) | logical position and size, follows output size and scale |
+| xdg_activation_v1 | single-use tokens (10 s), `activate` raises the toplevel and gives it the keyboard focus |
+| wp_cursor_shape_v1, wl_pointer.set_cursor | the focused client's cursor (surface, hidden or named shape) is stored and reset on focus change; drawing it comes with the cursor work |
+| wp_content_type_v1, xdg_dialog_v1, xdg_toplevel_icon_v1, xdg_system_bell_v1 | hints stored per surface (the bell is a callback for Android) |
+| zwp_keyboard_shortcuts_inhibit_v1 | active while the surface has the keyboard focus; Android is told through a callback |
 | layer-shell, foreign-toplevel | not yet |
 
 Every event newer than version 1 is sent only to clients that bound a version that has it (toolkits abort on unknown opcodes);

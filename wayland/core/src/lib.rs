@@ -3,7 +3,9 @@
 
 #[cfg(target_os = "android")]
 mod android;
+pub mod activation;
 pub mod compositor;
+pub mod cursor;
 pub mod data;
 pub mod decoration;
 pub mod dmabuf;
@@ -16,12 +18,15 @@ pub mod pointer;
 pub mod presentation;
 pub mod render;
 pub mod seat;
+pub mod shell_hints;
+pub mod shortcuts_inhibit;
 pub mod shm;
 pub mod state;
 pub mod subsurface;
 pub mod tearing;
 pub mod text_input;
 pub mod viewporter;
+pub mod xdg_output;
 pub mod xdg;
 
 pub use seat::Input;

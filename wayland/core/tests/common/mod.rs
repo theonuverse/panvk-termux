@@ -289,6 +289,60 @@ impl Dispatch<wayland_protocols::wp::fractional_scale::v1::client::wp_fractional
     }
 }
 delegate_noop!(App: wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+
+// ---- small desktop protocols (xdg-output, activation, hints, shortcuts inhibit, cursor shape) ----
+pub mod small {
+    pub use wayland_protocols::wp::content_type::v1::client::{wp_content_type_manager_v1::WpContentTypeManagerV1, wp_content_type_v1::WpContentTypeV1};
+    pub use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1::WpCursorShapeDeviceV1, wp_cursor_shape_manager_v1::WpCursorShapeManagerV1};
+    pub use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1, zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1};
+    pub use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1::XdgActivationTokenV1, xdg_activation_v1::XdgActivationV1};
+    pub use wayland_protocols::xdg::dialog::v1::client::{xdg_dialog_v1::XdgDialogV1, xdg_wm_dialog_v1::XdgWmDialogV1};
+    pub use wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
+    pub use wayland_protocols::xdg::toplevel_icon::v1::client::{xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1, xdg_toplevel_icon_v1::XdgToplevelIconV1};
+    pub use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::ZxdgOutputV1};
+}
+delegate_noop!(App: small::WpContentTypeManagerV1);
+delegate_noop!(App: small::WpContentTypeV1);
+delegate_noop!(App: small::WpCursorShapeManagerV1);
+delegate_noop!(App: small::WpCursorShapeDeviceV1);
+delegate_noop!(App: small::ZwpKeyboardShortcutsInhibitManagerV1);
+delegate_noop!(App: small::XdgActivationV1);
+delegate_noop!(App: small::XdgWmDialogV1);
+delegate_noop!(App: small::XdgDialogV1);
+delegate_noop!(App: small::XdgSystemBellV1);
+delegate_noop!(App: small::XdgToplevelIconV1);
+delegate_noop!(App: small::ZxdgOutputManagerV1);
+impl Dispatch<small::ZxdgOutputV1, ()> for App {
+    fn event(app: &mut Self, _: &small::ZxdgOutputV1, e: wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::Event;
+        app.log.push(match e {
+            Event::LogicalPosition { x, y } => format!("xo.pos {x} {y}"),
+            Event::LogicalSize { width, height } => format!("xo.size {width} {height}"),
+            Event::Name { name } => format!("xo.name {name}"),
+            Event::Description { .. } => "xo.description".into(),
+            Event::Done => "xo.done".into(),
+            _ => "xo.other".into(),
+        });
+    }
+}
+impl Dispatch<small::XdgActivationTokenV1, ()> for App {
+    fn event(app: &mut Self, _: &small::XdgActivationTokenV1, e: wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        let wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::Event::Done { token } = e else { return };
+        app.log.push(format!("token {token}"));
+    }
+}
+impl Dispatch<small::ZwpKeyboardShortcutsInhibitorV1, ()> for App {
+    fn event(app: &mut Self, _: &small::ZwpKeyboardShortcutsInhibitorV1, e: wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::Event;
+        app.log.push(match e { Event::Active => "inhibit.active".into(), Event::Inactive => "inhibit.inactive".into(), _ => "inhibit.other".into() });
+    }
+}
+impl Dispatch<small::XdgToplevelIconManagerV1, ()> for App {
+    fn event(app: &mut Self, _: &small::XdgToplevelIconManagerV1, e: wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::Event;
+        app.log.push(match e { Event::IconSize { size } => format!("icon_size {size}"), Event::Done => "icon.done".into(), _ => "icon.other".into() });
+    }
+}
 delegate_noop!(App: wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter);
 delegate_noop!(App: wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport);
 delegate_noop!(App: ignore WlShm);
@@ -366,8 +420,17 @@ pub struct Client {
     pub presentation: Option<wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation>,
     pub subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
     pub viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
+    pub xdg_output_mgr: Option<small::ZxdgOutputManagerV1>,
+    pub content_type_mgr: Option<small::WpContentTypeManagerV1>,
+    pub dialog_mgr: Option<small::XdgWmDialogV1>,
+    pub bell: Option<small::XdgSystemBellV1>,
+    pub icon_mgr: Option<small::XdgToplevelIconManagerV1>,
+    pub activation: Option<small::XdgActivationV1>,
+    pub cursor_shape_mgr: Option<small::WpCursorShapeManagerV1>,
+    pub shortcuts_mgr: Option<small::ZwpKeyboardShortcutsInhibitManagerV1>,
+    pub output: wayland_client::protocol::wl_output::WlOutput,
     pub fractional_mgr: Option<wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
-    seat: WlSeat,
+    pub seat: WlSeat,
     keep: Vec<Box<dyn std::any::Any>>,
     sock: std::os::unix::net::UnixStream,
 }
@@ -419,6 +482,15 @@ impl Client {
             dmabuf_v4: globals.bind(&qh, 4..=4, ()).ok(),
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
             fractional_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            xdg_output_mgr: globals.bind(&qh, 1..=3, ()).ok(),
+            content_type_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            dialog_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            bell: globals.bind(&qh, 1..=1, ()).ok(),
+            icon_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            activation: globals.bind(&qh, 1..=1, ()).ok(),
+            cursor_shape_mgr: globals.bind(&qh, 1..=2, ()).ok(),
+            shortcuts_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            output: output.clone(),
             subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
             presentation: globals.bind(&qh, 1..=1, ()).ok(),
             data_mgr: globals.bind(&qh, 1..=3, ()).ok(),
@@ -752,6 +824,13 @@ pub struct Server {
 }
 
 impl Server {
+    /// Runs `f` on the compositor's state (on its thread) and returns the result.
+    pub fn inspect<R: Send + 'static>(&self, f: impl FnOnce(&mut State) -> R + Send + 'static) -> R {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tx.send(Input::Inspect(twl_core::seat::Inspector::new(move |s| { let _ = tx.send(f(s)); }))).unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(2)).expect("the compositor answers")
+    }
+
     /// A handle to a compositor somebody else runs (`cargo run --example headless`): only the socket is known.
     pub fn external(socket: std::path::PathBuf) -> Server {
         Server { tx: channel().0, snapshot: Default::default(), socket, ended: Default::default() }
@@ -794,6 +873,14 @@ pub const EXPECTED_GLOBALS: &[(&str, u32)] = &[
     ("zwp_relative_pointer_manager_v1", 1),
     ("zwp_pointer_constraints_v1", 1),
     ("zwp_text_input_manager_v3", 1),
+    ("zxdg_output_manager_v1", 3),
+    ("wp_content_type_manager_v1", 1),
+    ("xdg_wm_dialog_v1", 1),
+    ("xdg_system_bell_v1", 1),
+    ("xdg_toplevel_icon_manager_v1", 1),
+    ("xdg_activation_v1", 1),
+    ("wp_cursor_shape_manager_v1", 2),
+    ("zwp_keyboard_shortcuts_inhibit_manager_v1", 1),
     ("wp_fractional_scale_manager_v1", 1),
 ];
 
@@ -803,6 +890,11 @@ pub fn spawn_ime_server(name: &'static str, output: (i32, i32)) -> (Server, Arc<
     let s = states.clone();
     let server = spawn_inner(name, output, false, false, Some(Box::new(move |st| st.ime_out = Some(Arc::new(move |i| s.lock().unwrap().push(i))))));
     (server, states)
+}
+
+/// A server whose `State` is prepared by `setup` before it runs (callbacks to Android, recorded by the test).
+pub fn spawn_with(name: &'static str, output: (i32, i32), setup: impl FnOnce(&mut State) + Send + 'static) -> Server {
+    spawn_inner(name, output, false, false, Some(Box::new(setup)))
 }
 
 /// A server that records every capture request it makes to Android (true = capture the pointer).

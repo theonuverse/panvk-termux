@@ -69,6 +69,9 @@ pub struct Surf {
     pub input: Option<Ops>,
     pub xdg: crate::xdg::XdgState,
     pub has_tearing_control: bool,
+    /// wp_content_type_v1: an object exists, and what it says (0 none, 1 photo, 2 video, 3 game)
+    pub has_content_type: bool,
+    pub content_type: u32,
     /// wp_viewport state (applied at commit): source rectangle in surface units, destination size
     pub vp_src: Option<[f64; 4]>,
     pub vp_dst: Option<(i32, i32)>,
@@ -105,6 +108,20 @@ impl Surf {
 pub struct SurfaceData(pub Mutex<Surf>);
 
 impl SurfaceData {
+    /// Hints of a surface, for tests and shells: wp_content_type, xdg_dialog modality, xdg_toplevel_icon name.
+    #[doc(hidden)]
+    pub fn content_type_of(s: &WlSurface) -> u32 {
+        s.data::<SurfaceData>().unwrap().0.lock().unwrap().content_type
+    }
+    #[doc(hidden)]
+    pub fn modal_of(s: &WlSurface) -> bool {
+        s.data::<SurfaceData>().unwrap().0.lock().unwrap().xdg.modal
+    }
+    #[doc(hidden)]
+    pub fn icon_name_of(s: &WlSurface) -> String {
+        s.data::<SurfaceData>().unwrap().0.lock().unwrap().xdg.icon_name.clone()
+    }
+
     /// Is the surface-local point inside the surface?
     pub fn logical_contains(surface: &WlSurface, x: f64, y: f64) -> bool {
         let (w, h) = surface.data::<SurfaceData>().unwrap().0.lock().unwrap().logical_size();

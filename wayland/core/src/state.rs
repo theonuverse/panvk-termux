@@ -35,6 +35,14 @@ pub struct State {
     /// output size in pixels and the scale between it and the logical coordinates clients see, in 120ths (wp_fractional_scale: 240 = 2.0)
     pub output_size: (i32, i32),
     pub output_scale120: i32,
+    pub xdg_outputs: Vec<(wayland_protocols::xdg::xdg_output::zv1::server::zxdg_output_v1::ZxdgOutputV1, WlOutput)>,
+    /// xdg_system_bell: the app vibrates
+    pub bell_out: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    pub shortcut_inhibitors: Vec<(wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1, WlSurface, bool)>,
+    /// a shortcuts inhibitor is active: Android's key capture lets every key through
+    pub shortcuts_out: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
+    pub last_shortcuts_inhibited: bool,
+    pub activation_tokens: Vec<(String, Instant)>,
     pub fractional: Vec<(wayland_protocols::wp::fractional_scale::v1::server::wp_fractional_scale_v1::WpFractionalScaleV1, WlSurface)>,
     pub outputs: Vec<WlOutput>,
     pub surfaces: Vec<WlSurface>,
@@ -97,7 +105,12 @@ impl State {
         crate::pointer::init(dh);
         crate::text_input::init(dh);
         crate::fractional::init(dh);
-        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale120: 120, fractional: Vec::new(), outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, text_inputs: Vec::new(), ime_out: None, last_ime: None, capture_out: None, last_capture: false, ime_composed: 0, bg_last: Instant::now(), constraint: None, relative_pointers: Vec::new(), selection: None, clipboard_out: None, data_devices: Vec::new(), present_seq: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
+        crate::xdg_output::init(dh);
+        crate::shell_hints::init(dh);
+        crate::activation::init(dh);
+        crate::cursor::init(dh);
+        crate::shortcuts_inhibit::init(dh);
+        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale120: 120, fractional: Vec::new(), activation_tokens: Vec::new(), shortcut_inhibitors: Vec::new(), shortcuts_out: None, last_shortcuts_inhibited: false, xdg_outputs: Vec::new(), bell_out: None, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, text_inputs: Vec::new(), ime_out: None, last_ime: None, capture_out: None, last_capture: false, ime_composed: 0, bg_last: Instant::now(), constraint: None, relative_pointers: Vec::new(), selection: None, clipboard_out: None, data_devices: Vec::new(), present_seq: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
     }
 }
 
@@ -124,10 +137,14 @@ impl State {
         self.output_size = (w, h);
         self.output_scale120 = scale;
         self.outputs.retain(|o| o.is_alive());
+        self.xdg_outputs.retain(|(x, o)| x.is_alive() && o.is_alive());
         for o in &self.outputs {
             o.mode(Mode::Current | Mode::Preferred, w, h, 60_000);
             if o.version() >= 2 {
                 o.scale((scale + 119) / 120);
+            }
+            self.xdg_output_changed(o);
+            if o.version() >= 2 {
                 o.done();
             }
         }

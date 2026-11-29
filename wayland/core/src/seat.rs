@@ -14,6 +14,22 @@ use wayland_server::protocol::{
 };
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
+/// A closure for `Input::Inspect` (clonable and printable, so `Input` stays both).
+#[derive(Clone)]
+pub struct Inspector(std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce(&mut State) + Send>>>>);
+
+impl Inspector {
+    pub fn new(f: impl FnOnce(&mut State) + Send + 'static) -> Self {
+        Inspector(std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(f)))))
+    }
+}
+
+impl std::fmt::Debug for Inspector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Inspector")
+    }
+}
+
 /// What the Android side (or a test) feeds the compositor. Times are milliseconds, positions output pixels,
 /// keys Linux evdev codes, buttons evdev button codes (BTN_LEFT = 0x110).
 #[derive(Debug, Clone)]
@@ -39,6 +55,9 @@ pub enum Input {
     ImePreedit { text: String, cursor_begin: i32, cursor_end: i32 },
     ImeDelete { before: u32, after: u32 },
     ImeFinish,
+    /// Runs a closure on the compositor state (tests look at what has no protocol event: cursor image, hints, flags).
+    #[doc(hidden)]
+    Inspect(Inspector),
     Quit,
 }
 
@@ -50,6 +69,8 @@ pub struct SeatState {
     kb_focus: Option<WlSurface>,
     ptr_focus: Option<WlSurface>,
     pub(crate) pos: (f64, f64),
+    /// the image the focused client asked for (drawn by the renderer)
+    pub cursor: crate::cursor::Cursor,
     mods: Mods,
     pressed: Vec<u32>,
     /// touch id -> (surface, surface position) for touches that are delivered as wl_touch
@@ -68,6 +89,7 @@ impl SeatState {
             kb_focus: None,
             ptr_focus: None,
             pos: (0.0, 0.0),
+            cursor: Default::default(),
             mods: Mods::default(),
             pressed: vec![],
             touch_targets: HashMap::new(),
@@ -151,8 +173,11 @@ impl Dispatch<WlSeat, ()> for State {
 }
 
 impl Dispatch<WlPointer, ()> for State {
-    // wl_pointer.set_cursor: the cursor image is drawn once trackpad mode exists
-    fn request(_: &mut Self, _: &Client, _: &WlPointer, _: wl_pointer::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
+    fn request(state: &mut Self, _: &Client, p: &WlPointer, req: wl_pointer::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {
+        if let wl_pointer::Request::SetCursor { surface, hotspot_x, hotspot_y, .. } = req {
+            crate::cursor::set_cursor(state, p, surface, hotspot_x, hotspot_y);
+        }
+    }
 }
 impl Dispatch<WlKeyboard, ()> for State {
     fn request(_: &mut Self, _: &Client, _: &WlKeyboard, _: wl_keyboard::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
@@ -189,6 +214,7 @@ pub fn set_keyboard_focus(state: &mut State, new: Option<WlSurface>) {
         state.broadcast_selection();
     }
     state.text_input_focus_changed(old_focus.as_ref(), state.seat.keyboard_focus().cloned().as_ref());
+    state.update_shortcut_inhibitors();
 }
 
 /// A surface vanished: nothing may keep pointing at it.
@@ -198,6 +224,7 @@ pub fn forget_surface(state: &mut State, surface: &WlSurface) {
     }
     if state.seat.ptr_focus.as_ref() == Some(surface) {
         state.seat.ptr_focus = None;
+        state.seat.cursor = Default::default();
     }
     state.seat.touch_targets.retain(|_, (s, _)| s != surface);
     if state.constraint.as_ref().is_some_and(|c| c.surface == *surface) {
@@ -256,6 +283,11 @@ impl State {
             Input::ImePreedit { text, cursor_begin, cursor_end } => self.ime_preedit(text, cursor_begin, cursor_end),
             Input::ImeDelete { before, after } => self.ime_delete(before, after),
             Input::ImeFinish => self.ime_finish(),
+            Input::Inspect(f) => {
+                if let Some(f) = f.0.lock().unwrap().take() {
+                    f(self);
+                }
+            }
             Input::Quit => self.quit = true,
         }
     }
@@ -293,6 +325,8 @@ impl State {
                 }
                 self.seat.ptr_focus = Some(s.clone());
             }
+            // a client sets its cursor again after every enter
+            self.seat.cursor = Default::default();
             self.update_constraint();
         }
         if let Some((s, lx, ly)) = hit {

@@ -80,7 +80,7 @@ fn focus_handoff_orders_leave_before_enter_with_increasing_serials_and_carries_m
     server.tx.send(Input::Key { time: 1, key: 42, pressed: true }).unwrap(); // left shift held
     a.wait("shift reaches a", |x| x.has("kb.mods 1 0"));
 
-    let (mut b, _wb) = mapped(&server, 0xFF404040);
+    let (b, _wb) = mapped(&server, 0xFF404040);
     a.wait("a lost the focus", |x| x.has("kb.leave"));
     // b learns the modifiers it was not around for, right after its enter
     common::assert_order(&b.app.log, &["kb.enter", "kb.mods 1 0"]);
