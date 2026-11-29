@@ -1,0 +1,62 @@
+# Roadmap
+
+Status legend: `[x]` done and verified, `[ ]` open. Ids are stable (M<milestone>.<n>); commits refer to them. Details and rationale: `docs/EVALUATION.md` and the milestone text below.
+Out of scope: HDR/color-management, DRM lease, gamma control, wp_security_context, multi-seat, audio, VNC/RDP.
+
+## 3. Milestones (each ends with: host tests green, `cargo check --target aarch64-linux-android` clean, device suite run, README matrix updated, one commit per sub-step)
+
+### M0. Spikes (no code kept, results recorded in `docs/EVALUATION.md`)
+- [x] Inventory of the phone's Termux packages (extend `smoke/device/check.sh` to print `command -v` for: chromium, electron / code-oss, firefox, gtk4-demo, xwayland, Xvfb, glmark2/es2gears/eglgears, grim, wtype, waybar, xfce4-panel, fcitx5, wl-clipboard, weston-terminal).
+- Chromium/Chromium-based zero-copy feasibility with the archive shim (`create_immed` dma-bufs seen in `WAYLAND_DEBUG`).
+- Termux `xwayland` package vs the archive's glamor build (`xwayland/build-on-phone.sh`).
+- Write `docs/EVALUATION.md` (this section) and `docs/ROADMAP.md` (checklist of every item below with ids).
+
+### M1. Protocol quick wins and dmabuf feedback (prerequisite of M2/M7)
+- `zwp_linux_dmabuf_v1` **v4 feedback**: main device `226:128`, tranches; more formats (RGB565, XRGB2101010/ABGR2101010, ABGR16161616F where the Vulkan import supports them), keep LINEAR + INVALID. Files: `core/src/dmabuf.rs`, `render.rs` (format capability query).
+- New small globals (each = one file or section + `EXPECTED_GLOBALS` row + versions test + behaviour test): `zxdg_output_manager_v1`, `wp_cursor_shape_v1`, `wp_single_pixel_buffer_manager_v1`, `wp_content_type_v1`, `xdg_activation_v1`, `xdg_toplevel_icon_v1`, `xdg_dialog_v1`, `xdg_system_bell_v1`, `zwp_idle_inhibit_manager_v1` (+ Android bridge: `FLAG_KEEP_SCREEN_ON` toggled via JNI callback like `ime_out`), `ext_idle_notifier_v1`, `zwp_keyboard_shortcuts_inhibit_manager_v1`, `ext_foreign_toplevel_list_v1`, `zwp_primary_selection_device_manager_v1`, `wp_fifo_v1`/`wp_commit_timing_v1` (if wayland-protocols 0.32 has them, else bump), `wp_alpha_modifier_v1`.
+- Correctness gaps: real `wl_output` refresh rate from `Display.getRefreshRate()` (passed through `Native.windowChanged`), subsurface synchronized mode, `buffer_transform`, more `wl_shm` formats, damage-aware redraw skip. Tests in `tests/` per item.
+
+### M2. DRM render-node shim for Electron/Chromium (explicit user request; bionic + glibc)
+- New dir `wayland/shim/` (C): port `drm.c` (LD_PRELOAD hooks: fake `/dev/dri/renderD128` 226:128, `/sys/dev/char/226:128` tree, `opendir/readdir/stat/readlink/fopen/open*`, DRM ioctls VERSION/GET_CAP/PRIME) and `gbm.c` (`libgbm.so.1` over `/dev/dma_heap/system`, LINEAR, `gbm_bo_*`, no `gbm_surface`). Clean-ups over the archive: activation by `TWL_DRM=1` (set by the launcher) **or** exe-name match extended to Electron apps (code, discord, slack, obsidian, element, ...), libdrm-level interposition (`drmGetDevices2`, `drmGetDevice2`, `drmGetNodeTypeFromFd`, `drmGetRenderDeviceNameFromFd`, `drmGetVersion`) in addition to libc hooks (statically linked libdrm in Chromium/Electron), thread-safe fd marking (atomic bitmap as in the archive), no `dlsym` before constructors.
+- Builds: `scripts/build-shim.sh` — bionic with the NDK (as `shim/build.sh`), glibc with `aarch64-linux-gnu-gcc` against an old-glibc sysroot or inside the Debian-12 proot guest (archive `scripts/debian/build-driver-in-debian12.sh` pattern; glibc symbol <= 2.34). Output staged in `wayland/out/shim/{bionic,glibc}/`.
+- Launcher wrapper `twl-run <cmd>` (see M8) sets `LD_PRELOAD`, `LD_LIBRARY_PATH` for our libgbm, `TWL_DRM=1`, and Electron/Chromium flags (`--ozone-platform=wayland --enable-zero-copy --ignore-gpu-blocklist --use-gl=angle --use-angle=vulkan --enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE`, `--no-sandbox` where needed) via `~/.config/{electron,chromium}-flags.conf`.
+- Tests: `shim/test.c` ("all ok") ported + a host-side unit test of the pure parts (fake sysfs/stat answers) run under `scripts/test.sh`; device smoke cases `drm-shim` (shimtest), `chromium-zero-copy` and `electron-zero-copy` (skipped when not installed; check: window shows non-blank content, compositor stats show dmabuf commits and **no** shm pool for the content surface, no GPU-process crash lines in logcat/stderr), plus `glibc-shim` inside proot when a guest exists.
+
+### M3. Cursor and input model
+- Draw `wl_pointer.set_cursor` surfaces and `wp_cursor_shape_v1` names (embedded procedural arrow/ibeam/hand/resize set; Xcursor theme from `$PREFIX/share/icons` when present) in the renderer (`render.rs` draw list gets a cursor quad on top; hotspot support); hide while locked. Tests: GPU snapshot of cursor placement and hotspot.
+- Keyboard layouts: pre-generate fully expanded keymaps for common layouts (us, gb, de, fr, es, it, tr, pt-br, ru, ...) at build time with the host libxkbcommon (script + checked-in `core/data/*.xkb`, same self-contained rule as `us.xkb`; tests compile each with libxkbcommon via ctypes as `ime_keys.rs` already does), selection from Android (`InputDevice.getKeyboardLayout` / settings), AltGr/level3 support, `repeat_info` from settings, modifier/LED state sync.
+- Touch/trackpad modes in `MainActivity`/new `TouchInput.kt` (Termux:X11 behaviour re-derived): direct-touch mode (existing), **trackpad mode** (drawn cursor, tap = click, two-finger tap = right-click, two-finger scroll with fling, press-hold-drag, edge acceleration), 4-finger tap switches mode (3-finger tap keyboard exists); `zwp_pointer_gestures_v1` pinch/swipe from two/three-finger trackpad gestures; stylus via `zwp_tablet_manager_v2` (pressure, tilt, eraser, side buttons); mouse back/forward buttons; `zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1` (wtype/ydotool-style tools).
+- Hardware keyboard: `KeyCaptureService` (AccessibilityService key filter, port from archive) so Super/Alt+Tab/Esc reach the compositor; extra-keys bar (Ctrl/Alt/Shift sticky, Esc, Tab, arrows, F-keys) above the soft keyboard.
+- Smoke: `uimouse`/`uihold` extensions (button, wheel, multi-touch via `uinput` type-B protocol) for cursor, scroll, trackpad tap cases.
+
+### M4. Window manager (the multi-window refactor) and desktop-shell protocols
+- Refactor `xdg.rs::scene()` / `State::toplevels` into `Window {surface, rect, state: normal|maximized|fullscreen|minimized, z}`; per-window configure; focus rules (click-to-focus, Alt+Tab ordering, focus fallback on close); move/resize via `xdg_toplevel.move/resize/show_window_menu` and compositor grabs (title bar, Alt/Super+drag, edge/corner handles); snap (Super+arrows, edge drag); minimize via taskbar; mode toggle FULL/WINDOWED persisted (Kotlin pref -> `Native.setMode`) — FULL keeps today's behaviour exactly (regression-safe).
+- Server-side decorations drawn for clients that ask (xdg-decoration) or lack CSD (X11 windows later): renderer gets solid-colour quads + scissor/clip to `window_geometry`; small embedded bitmap font for titles. Default: honour client-side decoration requests (GTK/Qt draw their own), draw SSD only on request.
+- Protocols: `zwlr_layer_shell_v1` (usable area / exclusive zones, keyboard interactivity), `zwlr_foreign_toplevel_management_v1`, `ext_workspace_manager_v1` (single fixed workspace first), `ext_session_lock_v1`, `xdg_toplevel_drag_v1`, `xdg_foreign_v2`. Goal: XFCE panel/waybar/wofi/swaybg work (archive proved XFCE native with these).
+- Tests: per protocol + a window-state matrix (`tests/windows.rs`: stacking, focus, move/resize grabs, maximize/fullscreen restore, minimize/unminimize, close fallback, hit-testing across overlapping windows, GPU snapshot of two overlapping windows + decoration).
+- Smoke: `windowed-two-clients` (foot + mousepad overlap, drag by title, Alt+Tab), `xfce-panel-native` (when installed).
+
+### M5. Clipboard, DnD, capture
+- `zwlr_data_control_manager_v1` + `ext_data_control_v1`; full `wl_data_device` drag-and-drop (start_drag, icon surface, enter/motion/drop, actions) between Wayland clients; Android <-> Wayland DnD via `View.startDragAndDrop`/`DragEvent` (text/uri-list, text); mime coverage: text/html, image/png (both ways through ClipData + a small FileProvider), `text/uri-list`; raise the 1 MiB cap with streaming and a size guard.
+- Screen capture: `zwlr_screencopy_manager_v1` and `ext_image_copy_capture_v1` + `ext_image_capture_source_v1` (grim, wf-recorder, OBS) using the renderer's existing offscreen path (`Renderer::set_offscreen`) with CPU readback; `zwlr_output_management_v1` (wlr-randr: scale/mode/transform) wired to the Android window; `zwlr_gamma_control` explicitly not.
+- Tests: transfer/ordering/disconnect cases as in `clipboard_bridge.rs`; pixel-exact screencopy of a known scene (GPU test); device: `dnd-two-clients`, `screencopy-grim`.
+
+### M6. OpenGL through Zink (GTK4, Firefox WebRender, Qt Quick, games)
+- Carry over archive driver patch 0002 (PanVK reports a CPU device type only for `LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=zink`) as `patches/mesa/0187`, plus the ring guard (0005) only if device-lost reappears in soaks; wrapper env in `twl-run`. Rebuild with `scripts/prepare-tree.sh` + `scripts/build-driver.sh`.
+- Smoke: `egl-zink` (eglgears/es2gears or glmark2-es2-wayland), `gtk4` (gtk4-widget-factory/gtk4-demo with GL renderer), `firefox-webrender` (when installed). Check: non-blank, fps floor, no Zink/EGL error lines.
+
+### M7. X11 compatibility: Xwayland
+- **Phase 1 rootful** (archive result: glamor + DRI3 zero copy): `xwayland/` build script and surfaceless-EGL patch ported (or Termux's `xwayland` package if M0 says it suffices), `twl desktop <xfce|plasma-x11|lxqt|mate>` sessions in one window; needs M1 feedback + M2 shim (fake node for glamor). Tests: smoke `xwayland-rootful` (xterm/xeyes + xfce4-terminal inside, GLX/DRI3 via Zink `glxgears`).
+- **Phase 2 rootless**: compositor-managed Xwayland lifecycle (socket activation on `$PREFIX/tmp/.X11-unix/X0`, spawn `Xwayland -rootless -wm <fd> -listenfd ...` on first X client, restart on crash), `xwayland_shell_v1` (surface <-> X window association by serial), `zwp_xwayland_keyboard_grab_v1`, and a **built-in minimal X11 window manager in Rust** (`x11rb`, pure Rust): ICCCM/EWMH essentials (MapRequest/ConfigureRequest, `_NET_WM_NAME`, `_NET_WM_STATE` fullscreen/maximized, `WM_TRANSIENT_FOR`, `WM_DELETE_WINDOW`, `WM_TAKE_FOCUS`, `_NET_ACTIVE_WINDOW`, override-redirect menus/tooltips as unmanaged placed surfaces); X windows become M4 `Window`s (SSD drawn). Scale: `Xft.dpi` set from the output scale, document blur limits.
+- Tests: protocol-level host tests with a fake Xwayland client for `xwayland_shell`; WM logic unit-tested against an in-process X connection (x11rb test harness) or recorded request/response traces; device: `xwayland-rootless` (xeyes/xclock/xterm window, move, close, clipboard X<->Wayland, menu popup).
+
+### M8. Android product polish (Termux:X11 parity and beyond)
+- Settings activity (SharedPreferences -> JNI): scale (100 %-300 %, fractional), resolution mode (native/custom), FULL/WINDOWED, trackpad speed, keyboard layout, show keyboard with hardware keyboard, keep screen on, refresh cap, notification actions.
+- `twl` launcher scripts in Termux (`twl start|stop|status|env|run|desktop`, `profile.d` snippet so `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR=$PREFIX/tmp` are set), `twl doctor` (driver, socket, render-node shim, Xwayland, GPU env). A Rust CLI only if scripts hit limits.
+- External display (Presentation / `DisplayManager`): second `wl_output`, layout and per-output scale; DeX/freeform window support (resize handling already in place).
+- Tests: Kotlin logic kept thin and covered by smoke cases (`settings-scale`, `external-display` only when a second display exists; otherwise host test of multi-output and a manual checklist).
+
+### M9. Explicit sync, polish, release engineering
+- Spike then decide `wp_linux_drm_syncobj_v1` mapping to kbase sync files (B5 in the archive checklist); `input-method-v2` (fcitx5/ibus) as optional; `wl_output` hotplug; idle/lock integration; power (idle = 0 wakeups verified in soak).
+- CI (GitHub Actions: `scripts/test.sh --quick`, Android cross-check, clippy gate), LICENSE/NOTICE, repo hygiene (no keystore passwords, `termux-ci.jks` handling, `.gitignore`), signed release APK, README feature matrix, docs for each tool tested.
+
