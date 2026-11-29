@@ -42,6 +42,7 @@ pub struct State {
     pub popups: Vec<WlSurface>,
     pub seat: crate::seat::SeatState,
     pub serial: u32,
+    pub present_seq: u64,
     /// `None` = headless without GPU: frames complete at once
     pub renderer: Option<Renderer>,
     /// something changed since the last submitted frame
@@ -73,7 +74,8 @@ impl State {
         crate::tearing::init(dh);
         crate::viewporter::init(dh);
         crate::subsurface::init(dh);
-        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale: 1, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
+        crate::presentation::init(dh);
+        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale: 1, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, present_seq: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
     }
 }
 

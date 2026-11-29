@@ -70,6 +70,9 @@ pub struct Surf {
     /// subsurface role (position, parent) and, for a parent, its back-to-front stack including itself
     pub sub: Option<crate::subsurface::SubInfo>,
     pub stack: Vec<WlSurface>,
+    /// presentation feedback: asked since the last commit / committed and waiting for the frame that shows it
+    pub fb_requested: Vec<wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::WpPresentationFeedback>,
+    pub fb_waiting: Vec<wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::WpPresentationFeedback>,
 }
 
 impl Surf {
@@ -156,6 +159,11 @@ impl Dispatch<WlSurface, SurfaceData> for State {
     }
 
     fn destroyed(state: &mut Self, _: wayland_server::backend::ClientId, surface: &WlSurface, data: &SurfaceData) {
+        {
+            let mut s = data.0.lock().unwrap();
+            crate::presentation::discard_all(std::mem::take(&mut s.fb_requested));
+            crate::presentation::discard_all(std::mem::take(&mut s.fb_waiting));
+        }
         drop_content(state, &mut data.0.lock().unwrap());
         crate::subsurface::detach(surface);
         state.surfaces.retain(|s| s.id() != surface.id());
@@ -212,6 +220,13 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
         }
     }
     s.frames.extend(p.frames);
+    // feedback belongs to this commit's content: content never shown is replaced; no new content = nothing to present
+    let asked = std::mem::take(&mut s.fb_requested);
+    if p.buffer.is_some() {
+        crate::presentation::discard_all(std::mem::replace(&mut s.fb_waiting, asked));
+    } else {
+        crate::presentation::discard_all(asked);
+    }
     match p.buffer {
         None => {}
         Some(None) => {
@@ -320,6 +335,7 @@ impl State {
             }
         }
         self.dirty = false;
+        self.send_presented();
         let ms = self.start.elapsed().as_millis() as u32;
         if self.stats.trace > 0 {
             self.stats.trace -= 1;

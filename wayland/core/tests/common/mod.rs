@@ -144,6 +144,23 @@ impl Dispatch<WlTouch, ()> for App {
         }
     }
 }
+impl Dispatch<wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation, ()> for App {
+    fn event(app: &mut Self, _: &wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation, e: wayland_protocols::wp::presentation_time::client::wp_presentation::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wayland_protocols::wp::presentation_time::client::wp_presentation::Event::ClockId { clk_id } = e {
+            app.log.push(format!("pres.clock {clk_id}"));
+        }
+    }
+}
+impl Dispatch<wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::WpPresentationFeedback, ()> for App {
+    fn event(app: &mut Self, _: &wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::WpPresentationFeedback, e: wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::Event;
+        match e {
+            Event::Presented { tv_sec_lo, tv_nsec, .. } => app.log.push(format!("pres.presented {}", tv_sec_lo > 0 || tv_nsec > 0)),
+            Event::Discarded => app.log.push("pres.discarded".into()),
+            _ => {}
+        }
+    }
+}
 delegate_noop!(App: WlCompositor);
 delegate_noop!(App: wayland_client::protocol::wl_subcompositor::WlSubcompositor);
 delegate_noop!(App: wayland_client::protocol::wl_subsurface::WlSubsurface);
@@ -188,6 +205,7 @@ pub struct Client {
     wm: XdgWmBase,
     deco: Option<ZxdgDecorationManagerV1>,
     dmabuf: Option<ZwpLinuxDmabufV1>,
+    pub presentation: Option<wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation>,
     pub subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
     pub viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
     seat: WlSeat,
@@ -220,6 +238,7 @@ impl Client {
             dmabuf: globals.bind(&qh, 3..=3, ()).ok(),
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
             subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
+            presentation: globals.bind(&qh, 1..=1, ()).ok(),
             seat,
             app: App { want_touch: touch, seat_max, ..Default::default() },
             queue,
