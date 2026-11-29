@@ -135,7 +135,8 @@ fn main() {
         queue.blocking_dispatch(&mut app).unwrap();
     }
     let (w, h) = (app.size.0 as usize, app.size.1 as usize);
-    let stride = w * 4;
+    // the GPU wants an aligned row pitch for dma-bufs (a window width such as 683 at scale 1.875 is not); shm takes any
+    let stride = if mode == "dmabuf" { (w * 4).next_multiple_of(64) } else { w * 4 };
     let len = stride * h;
     println!("{mode}: {w}x{h}");
 
