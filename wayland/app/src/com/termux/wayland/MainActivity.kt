@@ -61,6 +61,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.action == ACTION_TOGGLE_KEYBOARD) view.toggleKeyboard()
+        if (intent.action == ACTION_CYCLE_MODE) cycleWindowMode()
+    }
+
+    /** Full -> floating -> tiling -> full (the notification's Windows button); the choice is remembered. */
+    fun cycleWindowMode() {
+        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
+        val next = when (prefs.getString("wm_mode", "full")) { "full" -> "floating"; "floating" -> "tiling"; else -> "full" }
+        prefs.edit().putString("wm_mode", next).apply()
+        Native.wm("mode:$next")
     }
 
     fun applyKeepScreenOn() = DisplayBridge.apply(this)
@@ -89,6 +98,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (!Compositor.start(this)) return
         Native.refreshRate(Math.round(display.refreshRate * 1000f))
         Layouts.apply(this)
+        Native.wm("mode:" + getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "full"))
         Native.windowChanged(holder.surface, width, height, Compositor.scale(this))
     }
 
@@ -206,5 +216,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     companion object {
         /** Sent by the notification's Keyboard button (the activity is a singleTask: onNewIntent). */
         const val ACTION_TOGGLE_KEYBOARD = "com.termux.wayland.TOGGLE_KEYBOARD"
+        /** Sent by the notification's Windows button */
+        const val ACTION_CYCLE_MODE = "com.termux.wayland.CYCLE_MODE"
     }
 }

@@ -76,6 +76,14 @@ pub extern "system" fn Java_com_termux_wayland_Native_stop(_: JNIEnv, _: JClass)
     send(Input::Quit);
 }
 
+/// A window manager command ("mode:floating", "window:next", "workspace:2" ...).
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_wm(mut env: JNIEnv, _: JClass, cmd: JString) {
+    if let Ok(c) = env.get_string(&cmd).map(String::from) {
+        send(Input::Wm(c));
+    }
+}
+
 /// The keyboard layout (an id like "de", see `keymap::LAYOUTS`).
 #[no_mangle]
 pub extern "system" fn Java_com_termux_wayland_Native_setLayout(mut env: JNIEnv, _: JClass, id: JString) {

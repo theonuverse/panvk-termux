@@ -57,6 +57,8 @@ pub struct XdgState {
     pub has_dialog: bool,
     pub modal: bool,
     pub icon_name: String,
+    /// window management state (rectangle, workspace, ...)
+    pub win: crate::windows::WinState,
 }
 
 // ---- positioner ---------------------------------------------------------------------------------
@@ -244,8 +246,40 @@ impl Dispatch<XdgToplevel, ToplevelData> for State {
                 surf(surface).xdg.fullscreen = false;
                 true
             }
-            // always maximized here, but a client waiting for the answer needs a configure
-            R::SetMaximized | R::UnsetMaximized => true,
+            // maximized is the window manager's business in floating mode; always so in the full layout, but a waiting client needs a configure
+            R::SetMaximized => {
+                surf(surface).xdg.win.maximized = true;
+                true
+            }
+            R::UnsetMaximized => {
+                surf(surface).xdg.win.maximized = false;
+                true
+            }
+            R::SetMinimized => {
+                state.minimize_window(surface);
+                false
+            }
+            R::Move { .. } => {
+                state.begin_client_grab(surface, 0);
+                false
+            }
+            R::Resize { edges, .. } => {
+                use xdg_toplevel::ResizeEdge as E;
+                use crate::windows::{EDGE_B, EDGE_L, EDGE_R, EDGE_T};
+                let e = match edges {
+                    WEnum::Value(E::Top) => EDGE_T,
+                    WEnum::Value(E::Bottom) => EDGE_B,
+                    WEnum::Value(E::Left) => EDGE_L,
+                    WEnum::Value(E::Right) => EDGE_R,
+                    WEnum::Value(E::TopLeft) => EDGE_T | EDGE_L,
+                    WEnum::Value(E::TopRight) => EDGE_T | EDGE_R,
+                    WEnum::Value(E::BottomLeft) => EDGE_B | EDGE_L,
+                    WEnum::Value(E::BottomRight) => EDGE_B | EDGE_R,
+                    _ => 0,
+                };
+                state.begin_client_grab(surface, e);
+                false
+            }
             _ => false,
         };
         if resend {
@@ -260,19 +294,8 @@ impl Dispatch<XdgToplevel, ToplevelData> for State {
 }
 
 /// Sends the configure events of `s`'s role; the toplevel is told the logical output size.
-fn emit_configure(s: &mut Surf, size: (i32, i32), serial: u32) {
+fn record_configure(s: &mut Surf, serial: u32) {
     let Some(xs) = s.xdg.xdg.clone() else { return };
-    match &s.xdg.role {
-        Role::Toplevel(tl) => {
-            let mut states = vec![xdg_toplevel::State::Maximized as u32, xdg_toplevel::State::Activated as u32];
-            if s.xdg.fullscreen {
-                states.push(xdg_toplevel::State::Fullscreen as u32);
-            }
-            tl.configure(size.0, size.1, states.iter().flat_map(|v| v.to_ne_bytes()).collect());
-        }
-        Role::Popup(p) => p.res.configure(p.rect.0, p.rect.1, p.rect.2, p.rect.3),
-        Role::None => return,
-    }
     s.xdg.sent_serials.push(serial);
     if s.xdg.sent_serials.len() > 64 {
         s.xdg.sent_serials.remove(0);
@@ -280,14 +303,35 @@ fn emit_configure(s: &mut Surf, size: (i32, i32), serial: u32) {
     xs.configure(serial);
 }
 
+/// A toplevel's configure: size and states, then xdg_surface.configure.
+pub fn emit_toplevel_configure(s: &mut Surf, size: (i32, i32), states: Vec<u32>, serial: u32) {
+    if let Role::Toplevel(tl) = &s.xdg.role {
+        tl.configure(size.0, size.1, states.iter().flat_map(|v| v.to_ne_bytes()).collect());
+    } else {
+        return;
+    }
+    record_configure(s, serial);
+}
+
+/// A popup's configure.
+fn emit_popup_configure(s: &mut Surf, serial: u32) {
+    if let Role::Popup(p) = &s.xdg.role {
+        p.res.configure(p.rect.0, p.rect.1, p.rect.2, p.rect.3);
+    } else {
+        return;
+    }
+    record_configure(s, serial);
+}
+
 /// xdg_toplevel.configure (+ decoration is handled by its own module) followed by xdg_surface.configure.
 pub fn send_configure(state: &mut State, surface: &WlSurface) {
+    if matches!(surf(surface).xdg.role, Role::Toplevel(_)) {
+        return state.configure_window(surface, true);
+    }
     let serial = state.next_serial();
-    let (_, _, uw, uh) = state.usable_area();
-    let size = (uw, uh);
     let mut s = surf(surface);
     s.xdg.initial_sent = true;
-    emit_configure(&mut s, size, serial);
+    emit_popup_configure(&mut s, serial);
 }
 
 // ---- xdg_popup ----------------------------------------------------------------------------------
@@ -346,10 +390,13 @@ pub fn on_commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
     }
     if !s.xdg.initial_sent {
         // the first commit of an xdg surface (no buffer yet) asks for its configure
-        let serial = state.next_serial();
-        s.xdg.initial_sent = true;
-        let (_, _, uw, uh) = state.usable_area();
-        emit_configure(s, (uw, uh), serial);
+        if matches!(s.xdg.role, Role::Toplevel(_)) {
+            crate::windows::initial_configure(state, surface, s);
+        } else {
+            let serial = state.next_serial();
+            s.xdg.initial_sent = true;
+            emit_popup_configure(s, serial);
+        }
         return;
     }
     if s.xdg.acked && has_buffer && !s.xdg.mapped {
@@ -357,6 +404,8 @@ pub fn on_commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
         match &s.xdg.role {
             Role::Toplevel(_) => {
                 state.toplevels.push(surface.clone());
+                crate::windows::init_window(state, s);
+                state.relayout = true;
                 // an exclusive layer surface (lock screen, launcher) keeps the keyboard
                 if !state.has_exclusive_layer() {
                     crate::seat::set_keyboard_focus(state, Some(surface.clone()));
@@ -389,44 +438,13 @@ impl State {
     }
 
     /// Layer surfaces of the given layers, back to front, appended to `out`.
-    fn push_layers(&self, layers: &[u32], out: &mut Vec<Placed>) {
+    pub(crate) fn push_layers(&self, layers: &[u32], out: &mut Vec<Placed>) {
         for l in layers {
             for s in self.mapped_layers(*l) {
                 let rect = surf(&s).layer.as_ref().map(|l| l.rect).unwrap_or_default();
                 crate::subsurface::expand(&s, (rect.0, rect.1), (rect.0, rect.1), out);
             }
         }
-    }
-
-    /// Visible surfaces, back to front: background and bottom layers, the top toplevel, the top and overlay layers, then popups.
-    pub fn scene(&self) -> Vec<Placed> {
-        use crate::layer::{BACKGROUND_LAYER, BOTTOM_LAYER, OVERLAY_LAYER, TOP_LAYER};
-        let mut out: Vec<Placed> = vec![];
-        self.push_layers(&[BACKGROUND_LAYER, BOTTOM_LAYER], &mut out);
-        let geo_of = |s: &WlSurface| surf(s).xdg.geometry.map(|g| (g.0, g.1)).unwrap_or((0, 0));
-        if let Some(top) = self.toplevels.last() {
-            let (g, size) = {
-                let s = surf(top);
-                let g = s.xdg.geometry.map(|g| (g.0, g.1)).unwrap_or((0, 0));
-                (g, s.xdg.geometry.map(|g| (g.2, g.3)).unwrap_or_else(|| s.logical_size()))
-            };
-            // a window smaller than the usable area (clients that ignore the configure size) is centred in it
-            let (ux, uy, uw, uh) = self.usable_area();
-            let origin = (ux + ((uw - size.0) / 2).max(0), uy + ((uh - size.1) / 2).max(0));
-            crate::subsurface::expand(top, (origin.0 - g.0, origin.1 - g.1), origin, &mut out);
-        }
-        self.push_layers(&[TOP_LAYER, OVERLAY_LAYER], &mut out);
-        for p in &self.popups {
-            let (parent, rect) = match &surf(p).xdg.role {
-                Role::Popup(pp) => (pp.parent.clone(), pp.rect),
-                _ => continue,
-            };
-            let Some(po) = out.iter().find(|q| q.surface == parent).map(|q| q.origin) else { continue };
-            let origin = (po.0 + rect.0, po.1 + rect.1);
-            let g = geo_of(p);
-            crate::subsurface::expand(p, (origin.0 - g.0, origin.1 - g.1), origin, &mut out);
-        }
-        out
     }
 
     fn remove_from_lists(&mut self, surface: &WlSurface) {
@@ -447,7 +465,8 @@ impl State {
             // a layer surface that goes away: its popups go with it, the layout and focus are redone
             self.relayout = true;
         }
-        let top = self.toplevels.last().cloned();
+        self.relayout = true;
+        let top = self.visible_windows().last().cloned();
         if self.seat.keyboard_focus().is_some_and(|f| *f == *surface) {
             crate::seat::set_keyboard_focus(self, top.clone());
         }
@@ -458,28 +477,9 @@ impl State {
         self.dirty = true;
     }
 
-    /// Focus candidate when nothing else claims it: the top window.
+    /// Focus candidate when nothing else claims it: the top shown window.
     pub fn focus_candidate(&self) -> Option<WlSurface> {
-        self.toplevels.last().cloned()
-    }
-
-    /// The usable area changed (a panel appeared or went): the window that fills it is told the new size.
-    pub fn windows_usable_changed(&mut self) {
-        if let Some(top) = self.toplevels.last().cloned() {
-            send_configure(self, &top);
-        }
-    }
-
-    /// Brings a mapped toplevel to the front and gives it the keyboard focus (xdg_activation).
-    pub fn raise_toplevel(&mut self, surface: &WlSurface) {
-        if !self.toplevels.contains(surface) || self.toplevels.last() == Some(surface) {
-            return;
-        }
-        self.toplevels.retain(|s| s != surface);
-        self.toplevels.push(surface.clone());
-        crate::seat::set_keyboard_focus(self, Some(surface.clone()));
-        send_configure(self, surface);
-        self.dirty = true;
+        self.visible_windows().last().cloned()
     }
 
     /// The surface stops being shown (role destroyed or surface gone).

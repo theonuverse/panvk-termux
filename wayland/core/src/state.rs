@@ -58,6 +58,7 @@ pub struct State {
     /// the compositor's own cursor image as a texture: glyph, integer scale, texture, size and hotspot in pixels
     pub cursor_cache: Option<(crate::cursor_theme::Kind, u32, crate::render::TexId, (u32, u32), (i32, i32))>,
     /// layer-shell surfaces, creation order; the area windows may use (output minus exclusive zones; None = the whole output)
+    pub wm: crate::windows::Wm,
     pub layers: Vec<WlSurface>,
     pub usable: Option<crate::xdg::Rect>,
     /// the layer surface that took the keyboard exclusively (the focus goes back to a window when it goes)
@@ -147,6 +148,7 @@ impl State {
             fractional: Vec::new(),
             cursor_visible: false,
             cursor_cache: None,
+            wm: Default::default(),
             layers: Vec::new(),
             usable: None,
             exclusive_focus: None,

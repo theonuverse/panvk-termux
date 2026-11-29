@@ -32,6 +32,7 @@ pub mod subsurface;
 pub mod tearing;
 pub mod text_input;
 pub mod viewporter;
+pub mod windows;
 pub mod xdg_output;
 pub mod xdg;
 

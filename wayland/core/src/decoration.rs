@@ -28,6 +28,7 @@ impl Dispatch<ZxdgDecorationManagerV1, ()> for State {
             let surface = toplevel.data::<ToplevelData>().unwrap().0.clone();
             let d = init.init(id, DecoData(surface.clone()));
             d.configure(Mode::ServerSide);
+            surface.data::<crate::compositor::SurfaceData>().unwrap().0.lock().unwrap().xdg.win.deco_server = true;
             // the decoration configure is only applied together with an xdg_surface.configure
             if surface.data::<crate::compositor::SurfaceData>().unwrap().0.lock().unwrap().xdg.initial_sent {
                 send_configure(state, &surface);
@@ -38,9 +39,16 @@ impl Dispatch<ZxdgDecorationManagerV1, ()> for State {
 
 impl Dispatch<ZxdgToplevelDecorationV1, DecoData> for State {
     fn request(state: &mut Self, _: &Client, d: &ZxdgToplevelDecorationV1, req: zxdg_toplevel_decoration_v1::Request, data: &DecoData, _: &DisplayHandle, _: &mut DataInit<'_, Self>) {
-        if matches!(req, zxdg_toplevel_decoration_v1::Request::SetMode { .. } | zxdg_toplevel_decoration_v1::Request::UnsetMode) {
-            d.configure(Mode::ServerSide);
-            send_configure(state, &data.0);
-        }
+        use zxdg_toplevel_decoration_v1::Request as R;
+        // the client's preference is honoured (a client that draws its own title bar says client side); no preference = server side
+        let mode = match req {
+            R::SetMode { mode: wayland_server::WEnum::Value(Mode::ClientSide) } => Mode::ClientSide,
+            R::SetMode { .. } | R::UnsetMode => Mode::ServerSide,
+            _ => return,
+        };
+        d.configure(mode);
+        data.0.data::<crate::compositor::SurfaceData>().unwrap().0.lock().unwrap().xdg.win.deco_server = mode == Mode::ServerSide;
+        send_configure(state, &data.0);
+        state.dirty = true;
     }
 }

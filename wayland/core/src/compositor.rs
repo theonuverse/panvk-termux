@@ -354,6 +354,7 @@ impl State {
         if std::mem::take(&mut self.relayout) {
             self.arrange_layers();
             self.update_layer_focus();
+            self.configure_all();
         }
         self.idle_tick();
         self.log_stats();
@@ -377,11 +378,29 @@ impl State {
         self.import_pending();
         let mut draws = vec![];
         let k = self.scale_f() as f32;
-        for p in self.scene() {
-            let s = p.surface.data::<SurfaceData>().unwrap().0.lock().unwrap();
-            if let Some(tex) = s.tex {
-                let (w, h) = s.logical_size();
-                draws.push(Draw { tex, rect: [p.pos.0 as f32 * k, p.pos.1 as f32 * k, w as f32 * k, h as f32 * k], uv: s.uv(), alpha: s.alpha });
+        for item in self.frame_items() {
+            match item {
+                crate::windows::Item::Surface(p) => {
+                    let s = p.surface.data::<SurfaceData>().unwrap().0.lock().unwrap();
+                    if let Some(tex) = s.tex {
+                        let (w, h) = s.logical_size();
+                        draws.push(Draw { tex, rect: [p.pos.0 as f32 * k, p.pos.1 as f32 * k, w as f32 * k, h as f32 * k], uv: s.uv(), alpha: s.alpha });
+                    }
+                }
+                crate::windows::Item::Solid { rect, rgba, .. } => {
+                    if rgba[3] == 0 {
+                        continue; // a hit zone only
+                    }
+                    if let Some(tex) = self.solid_tex(rgba) {
+                        draws.push(Draw { tex, rect: [rect.0 as f32 * k, rect.1 as f32 * k, rect.2 as f32 * k, rect.3 as f32 * k], uv: [0.0, 0.0, 1.0, 1.0], alpha: 1.0 });
+                    }
+                }
+                crate::windows::Item::Scaled { surface, rect } => {
+                    let s = surface.data::<SurfaceData>().unwrap().0.lock().unwrap();
+                    if let Some(tex) = s.tex {
+                        draws.push(Draw { tex, rect: [rect.0 as f32 * k, rect.1 as f32 * k, rect.2 as f32 * k, rect.3 as f32 * k], uv: s.uv(), alpha: 1.0 });
+                    }
+                }
             }
         }
         if let Some(d) = self.cursor_draw(k) {

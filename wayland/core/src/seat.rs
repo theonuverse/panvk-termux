@@ -1,6 +1,5 @@
 //! wl_seat with wl_pointer, wl_keyboard and wl_touch. Input enters through `State::input` (see `Input`).
 
-use crate::compositor::{region_contains, SurfaceData};
 use crate::keymap::{self, Mods};
 use crate::state::State;
 use std::collections::HashMap;
@@ -44,6 +43,8 @@ pub enum Input {
     /// The Android window (`ANativeWindow*`, one reference handed over) or its size changed.
     /// scale in 120ths
     Window { ptr: usize, width: i32, height: i32, scale: i32 },
+    /// A window manager command: "mode:floating", "window:next", "workspace:2", "switcher:open" ... (see `windows::wm_command`).
+    Wm(String),
     /// The keyboard layout (an id of `keymap::LAYOUTS`, e.g. "de"); unknown ids are ignored.
     Layout(String),
     /// A pointing device is in use (true) or only touch (false): the compositor draws the pointer image or not.
@@ -79,7 +80,9 @@ pub struct SeatState {
     pub(crate) pos: (f64, f64),
     /// the image the focused client asked for (drawn by the renderer)
     pub cursor: crate::cursor::Cursor,
-    mods: Mods,
+    pub(crate) mods: Mods,
+    /// number of pointer buttons held (a client's move/resize request is only honoured while one is)
+    pub(crate) buttons_down: u32,
     pressed: Vec<u32>,
     /// touch id -> (surface, surface position) for touches that are delivered as wl_touch
     touch_targets: HashMap<i32, (WlSurface, (i32, i32))>,
@@ -100,6 +103,7 @@ impl SeatState {
             pos: (0.0, 0.0),
             cursor: Default::default(),
             mods: Mods::default(),
+            buttons_down: 0,
             pressed: vec![],
             touch_targets: HashMap::new(),
             emulating: None,
@@ -248,6 +252,7 @@ pub fn set_keyboard_focus(state: &mut State, new: Option<WlSurface>) {
     }
     state.text_input_focus_changed(old_focus.as_ref(), state.seat.keyboard_focus().cloned().as_ref());
     state.update_shortcut_inhibitors();
+    state.windows_focus_changed(old_focus.as_ref(), state.seat.keyboard_focus().cloned().as_ref());
 }
 
 /// A surface vanished: nothing may keep pointing at it.
@@ -269,15 +274,11 @@ pub fn forget_surface(state: &mut State, surface: &WlSurface) {
 impl State {
     /// Topmost surface under the point with surface-local coordinates, honouring input regions.
     fn surface_at(&self, x: f64, y: f64) -> Option<(WlSurface, f64, f64)> {
-        for p in self.scene().into_iter().rev() {
-            let s = p.surface.data::<SurfaceData>().unwrap().0.lock().unwrap();
-            let (lx, ly) = (x - p.pos.0 as f64, y - p.pos.1 as f64);
-            let (w, h) = s.logical_size();
-            if lx >= 0.0 && ly >= 0.0 && lx < w as f64 && ly < h as f64 && region_contains(&s.input, lx, ly) {
-                return Some((p.surface.clone(), lx, ly));
-            }
+        match self.hit_test(x, y) {
+            Some(crate::windows::Hit::Surface(s, lx, ly)) => Some((s, lx, ly)),
+            // a decoration (title bar, border) is under the pointer: no client surface is
+            _ => None,
         }
-        None
     }
 
     pub fn input(&mut self, ev: Input) {
@@ -308,6 +309,7 @@ impl State {
             Input::TouchMotion { time, id, x, y } => self.touch_motion(time, id, x / self.scale_f(), y / self.scale_f()),
             Input::TouchUp { time, id } => self.touch_up(time, id),
             Input::Layout(id) => self.set_layout(&id),
+            Input::Wm(cmd) => self.wm_command(&cmd),
             Input::ShowCursor(on) => {
                 self.cursor_visible = on;
                 self.dirty = true;
@@ -348,6 +350,9 @@ impl State {
         if self.cursor_visible {
             self.dirty = true;
         }
+        if self.wm_pointer_motion(x, y) {
+            return; // a window drag owns the pointer
+        }
         let hit = self.surface_at(x, y);
         let new_focus = hit.as_ref().map(|h| h.0.clone());
         let stayed = new_focus.is_some() && new_focus == self.seat.ptr_focus;
@@ -386,6 +391,10 @@ impl State {
     }
 
     fn pointer_button(&mut self, time: u32, button: u32, pressed: bool) {
+        self.seat.buttons_down = if pressed { self.seat.buttons_down + 1 } else { self.seat.buttons_down.saturating_sub(1) };
+        if self.wm_pointer_button(button, pressed) {
+            return;
+        }
         let hit = self.surface_at(self.seat.pos.0, self.seat.pos.1).map(|h| h.0);
         if pressed {
             self.dismiss_popups_unless(hit.as_ref());
@@ -423,6 +432,9 @@ impl State {
             if twin != 0 && self.seat.pressed.contains(&twin) {
                 self.seat.mods.update(twin, true, altgr);
             }
+        }
+        if self.wm_key(key, pressed) {
+            return; // a compositor shortcut
         }
         let Some(f) = self.seat.kb_focus.clone() else { return };
         let serial = self.next_serial();

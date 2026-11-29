@@ -87,6 +87,10 @@ impl Dispatch<XdgSurface, ()> for App {
 }
 impl Dispatch<XdgToplevel, ()> for App {
     fn event(app: &mut Self, _: &XdgToplevel, e: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let xdg_toplevel::Event::Close = e {
+            app.log.push("tl.close".into());
+            return;
+        }
         if let xdg_toplevel::Event::Configure { width, height, states } = e {
             let st: Vec<u32> = states.chunks_exact(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
             app.log.push(format!("tl.configure {width} {height} {st:?}"));
