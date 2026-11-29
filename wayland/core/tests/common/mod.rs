@@ -26,6 +26,8 @@ pub struct App {
     want_touch: bool,
     seat_max: u32,
     pub pointer: Option<WlPointer>,
+    /// ("enter" | "leave", serial) of keyboard focus events
+    pub serials: Vec<(&'static str, u32)>,
     pub selection: Option<wayland_client::protocol::wl_data_offer::WlDataOffer>,
     pub offered: Vec<String>,
     pub clip_payload: String,
@@ -133,8 +135,14 @@ impl Dispatch<WlKeyboard, ()> for App {
                 app.log.push(format!("kb.keymap {size}"));
             }
             wl_keyboard::Event::RepeatInfo { .. } => app.log.push("kb.repeat".into()),
-            wl_keyboard::Event::Enter { .. } => app.log.push("kb.enter".into()),
-            wl_keyboard::Event::Leave { .. } => app.log.push("kb.leave".into()),
+            wl_keyboard::Event::Enter { serial, .. } => {
+                app.serials.push(("enter", serial));
+                app.log.push("kb.enter".into());
+            }
+            wl_keyboard::Event::Leave { serial, .. } => {
+                app.serials.push(("leave", serial));
+                app.log.push("kb.leave".into());
+            }
             wl_keyboard::Event::Key { key, state, .. } => app.log.push(format!("kb.key {key} {}", pressed(&state))),
             wl_keyboard::Event::Modifiers { mods_depressed, mods_locked, .. } => app.log.push(format!("kb.mods {mods_depressed} {mods_locked}")),
             _ => {}
@@ -373,6 +381,23 @@ impl Client {
         let src = self.data_mgr.as_ref().unwrap().create_data_source(&self.qh, ());
         src.offer("text/plain".into());
         self.data_device.as_ref().unwrap().set_selection(Some(&src), 1);
+        self.keep.push(Box::new(src));
+        self.pump();
+    }
+
+    /// Clears the clipboard (set_selection with no source).
+    pub fn clear_clipboard(&mut self) {
+        self.data_device.as_ref().unwrap().set_selection(None, 1);
+        self.pump();
+    }
+
+    /// Same source offered twice (set_selection with the same source again).
+    pub fn set_clipboard_twice(&mut self, text: &str) {
+        self.app.clip_payload = text.to_string();
+        let src = self.data_mgr.as_ref().unwrap().create_data_source(&self.qh, ());
+        src.offer("text/plain".into());
+        self.data_device.as_ref().unwrap().set_selection(Some(&src), 1);
+        self.data_device.as_ref().unwrap().set_selection(Some(&src), 2);
         self.keep.push(Box::new(src));
         self.pump();
     }
