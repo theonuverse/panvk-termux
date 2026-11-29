@@ -44,6 +44,8 @@ pub enum Input {
     /// The Android window (`ANativeWindow*`, one reference handed over) or its size changed.
     /// scale in 120ths
     Window { ptr: usize, width: i32, height: i32, scale: i32 },
+    /// The keyboard layout (an id of `keymap::LAYOUTS`, e.g. "de"); unknown ids are ignored.
+    Layout(String),
     /// A pointing device is in use (true) or only touch (false): the compositor draws the pointer image or not.
     ShowCursor(bool),
     /// The display's refresh rate in millihertz (sent before the window).
@@ -67,6 +69,8 @@ pub enum Input {
 
 pub struct SeatState {
     keymap: (OwnedFd, u32),
+    /// the layout the keymap above was made from (key text, AltGr, characters for the input method)
+    pub layout: &'static keymap::Layout,
     pointers: Vec<WlPointer>,
     keyboards: Vec<WlKeyboard>,
     touches: Vec<WlTouch>,
@@ -86,7 +90,8 @@ pub struct SeatState {
 impl SeatState {
     pub fn new() -> std::io::Result<Self> {
         Ok(SeatState {
-            keymap: keymap::keymap_fd()?,
+            keymap: keymap::fd_for(keymap::default_layout().keymap)?,
+            layout: keymap::default_layout(),
             pointers: vec![],
             keyboards: vec![],
             touches: vec![],
@@ -105,6 +110,29 @@ impl SeatState {
         self.kb_focus.as_ref()
     }
 
+}
+
+impl State {
+    /// The keyboard layout changes: every keyboard gets the new keymap (and the modifier state again, it is relative to the keymap).
+    pub fn set_layout(&mut self, id: &str) {
+        let Some(layout) = keymap::Layout::find(id) else { return };
+        if std::ptr::eq(layout, self.seat.layout) {
+            return;
+        }
+        let Ok(km) = keymap::fd_for(layout.keymap) else { return };
+        self.seat.keymap = km;
+        self.seat.layout = layout;
+        self.seat.keyboards.retain(|k| k.is_alive());
+        let (d, l) = mod_mask(&self.seat.mods);
+        for kb in self.seat.keyboards.clone() {
+            kb.keymap(KeymapFormat::XkbV1, self.seat.keymap.0.as_fd(), self.seat.keymap.1);
+            let serial = self.next_serial();
+            kb.modifiers(serial, d, 0, l, 0);
+        }
+    }
+}
+
+impl SeatState {
     /// The wl_keyboard objects of the client that has keyboard focus.
     pub(crate) fn focused_keyboards(&self) -> Vec<WlKeyboard> {
         let Some(f) = self.kb_focus.as_ref() else { return vec![] };
@@ -279,6 +307,7 @@ impl State {
             Input::TouchDown { time, id, x, y } => self.touch_down(time, id, x / self.scale_f(), y / self.scale_f()),
             Input::TouchMotion { time, id, x, y } => self.touch_motion(time, id, x / self.scale_f(), y / self.scale_f()),
             Input::TouchUp { time, id } => self.touch_up(time, id),
+            Input::Layout(id) => self.set_layout(&id),
             Input::ShowCursor(on) => {
                 self.cursor_visible = on;
                 self.dirty = true;
@@ -387,11 +416,12 @@ impl State {
         }
         // a modifier bit with two physical keys (left and right) stays set while either is down
         let before = self.seat.mods;
-        self.seat.mods.update(key, pressed);
+        let altgr = self.seat.layout.altgr();
+        self.seat.mods.update(key, pressed, altgr);
         if !pressed {
             let twin = match key { 42 => 54, 54 => 42, 29 => 97, 97 => 29, 56 => 100, 100 => 56, 125 => 126, 126 => 125, _ => 0 };
             if twin != 0 && self.seat.pressed.contains(&twin) {
-                self.seat.mods.update(twin, true);
+                self.seat.mods.update(twin, true, altgr);
             }
         }
         let Some(f) = self.seat.kb_focus.clone() else { return };

@@ -250,7 +250,6 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
     }
     if let (Some(vp), Some(src)) = (s.viewport.clone(), s.vp_src) {
         use wayland_protocols::wp::viewporter::server::wp_viewport::Error;
-        let k = s.scale.max(1) as f64;
         if s.vp_dst.is_none() && (src[2].fract() != 0.0 || src[3].fract() != 0.0) {
             vp.post_error(Error::BadSize, "source size must be an integer without a destination");
         }

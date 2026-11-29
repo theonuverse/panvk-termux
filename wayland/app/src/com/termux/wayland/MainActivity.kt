@@ -88,6 +88,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         // idempotent: normally the service already started the compositor
         if (!Compositor.start(this)) return
         Native.refreshRate(Math.round(display.refreshRate * 1000f))
+        Layouts.apply(this)
         Native.windowChanged(holder.surface, width, height, Compositor.scale(this))
     }
 

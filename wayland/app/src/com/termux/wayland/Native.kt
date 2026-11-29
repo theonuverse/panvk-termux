@@ -16,6 +16,8 @@ object Native {
     external fun imeFinish()
     /** The Android clipboard text changed: it becomes the Wayland selection. */
     external fun clipboardFromAndroid(text: String)
+    /** The keyboard layout, an id of the embedded layouts (us, us-intl, dvorak, gb, de, fr, es, it, tr, br, se, pl) */
+    external fun setLayout(id: String)
     /** A mouse or trackpad is in use (draw the pointer image) or only touch (do not) */
     external fun showCursor(on: Boolean)
     /** The display's refresh rate in millihertz (wl_output.mode, presentation feedback) */

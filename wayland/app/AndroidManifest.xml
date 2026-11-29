@@ -32,6 +32,7 @@
                 <action android:name="com.termux.wayland.CLIP_SET" />
                 <action android:name="com.termux.wayland.CLIP_GET" />
                 <action android:name="com.termux.wayland.STOP_SERVICE" />
+                <action android:name="com.termux.wayland.LAYOUT" />
                 <action android:name="com.termux.wayland.KEYBOARD_TOGGLE" />
                 <action android:name="com.termux.wayland.IME_STATE" />
                 <action android:name="com.termux.wayland.IME_COMMIT" />

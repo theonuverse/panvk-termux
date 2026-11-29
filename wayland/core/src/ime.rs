@@ -20,6 +20,7 @@ const KEY_DELETE: u32 = 111;
 const KEY_ENTER: u32 = 28;
 const KEY_TAB: u32 = 15;
 const KEY_LEFTSHIFT: u32 = 42;
+const KEY_RIGHTALT: u32 = 100;
 
 impl State {
     fn ime_time(&self) -> u32 {
@@ -38,15 +39,17 @@ impl State {
             '\n' | '\r' => self.tap(KEY_ENTER),
             '\t' => self.tap(KEY_TAB),
             c if c.is_control() => return false,
-            c => match keymap::char_key(c) {
-                Some((key, shift)) => {
+            c => match self.seat.layout.char_key(c) {
+                Some((key, mods)) => {
                     let t = self.ime_time();
-                    if shift {
-                        self.key(t, KEY_LEFTSHIFT, true);
+                    // Shift and AltGr are held around the key as needed in the current layout
+                    let held: Vec<u32> = [(keymap::SHIFT, KEY_LEFTSHIFT), (keymap::LEVEL3, KEY_RIGHTALT)].iter().filter(|(m, _)| mods & m != 0).map(|(_, k)| *k).collect();
+                    for k in &held {
+                        self.key(t, *k, true);
                     }
                     self.tap(key);
-                    if shift {
-                        self.key(t, KEY_LEFTSHIFT, false);
+                    for k in held.iter().rev() {
+                        self.key(t, *k, false);
                     }
                 }
                 None => return self.type_unicode(c),
@@ -61,12 +64,13 @@ impl State {
         if kbs.is_empty() {
             return false;
         }
-        let Ok((fd, size)) = keymap::fd_for(&keymap::keymap_with_key(c)) else { return false };
+        let layout = self.seat.layout;
+        let Ok((fd, size)) = keymap::fd_for(&layout.keymap_with_key(c)) else { return false };
         for kb in &kbs {
             kb.keymap(KeymapFormat::XkbV1, fd.as_fd(), size);
         }
         self.tap(keymap::UNICODE_EVDEV);
-        if let Ok((fd, size)) = keymap::keymap_fd() {
+        if let Ok((fd, size)) = keymap::fd_for(layout.keymap) {
             for kb in &kbs {
                 kb.keymap(KeymapFormat::XkbV1, fd.as_fd(), size);
             }

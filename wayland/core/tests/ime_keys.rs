@@ -80,10 +80,10 @@ fn other_characters_swap_the_keymap_for_one_key_and_restore_it() {
     let mut c = focused(&server);
     let downs = type_and_wait(&server, &mut c, vec![Input::ImeCommit("aé b".into())], 4);
     assert_eq!(downs, [30, keymap::UNICODE_EVDEV, 57, 48], "a, the spare key for é, space, b");
-    c.wait("the original keymap is back", |a| a.keymaps.len() == 3 && a.keymaps[2] == keymap::KEYMAP);
+    c.wait("the original keymap is back", |a| a.keymaps.len() == 3 && a.keymaps[2] == keymap::default_layout().keymap);
     // the keymap sent for é binds the spare key to U00E9 and is otherwise the embedded one
     assert!(c.app.keymaps[1].contains("key <I255> { [ U00E9 ] };"));
-    assert_eq!(c.app.keymaps[0], keymap::KEYMAP, "the first keymap is the normal one");
+    assert_eq!(c.app.keymaps[0], keymap::default_layout().keymap, "the first keymap is the normal one");
     server.alive();
 }
 
@@ -152,7 +152,7 @@ print("OK")
         let stdin = child.stdin.as_mut().unwrap();
         for c in cps {
             // one keymap per line: newlines escaped as NUL for the line protocol
-            let _ = writeln!(stdin, "{}", keymap::keymap_with_key(c).replace('\n', "\0")); // Python may have exited (skip)
+            let _ = writeln!(stdin, "{}", keymap::default_layout().keymap_with_key(c).replace('\n', "\0")); // Python may have exited (skip)
         }
     }
     let out = child.wait_with_output().unwrap();

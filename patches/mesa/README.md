@@ -2,8 +2,7 @@
 
 Applied by `scripts/prepare-tree.sh` on top of pinned Mesa 5a07217f plus the driver repo's full series (p0175). Order = file name sort.
 Verified to apply with no offset or fuzz. Not carried over from the old tree: Xwayland `-shm` MIT-SHM probe,
-Valhall FAU pairing, CS_EXTRACT ring guard (these three live in `~/panvk-termux-archive/panvk-kbase-android/patches/wayland/`; take the ring guard if the device-lost
-bug on long sessions comes back).
+Valhall FAU pairing (these two live in `~/panvk-termux-archive/panvk-kbase-android/patches/wayland/`; the ring guard came back as 0188).
 
 | Patch | What |
 |---|---|
@@ -12,3 +11,4 @@ bug on long sessions comes back).
 | 0186 | Wayland WSI: fixes a lost wakeup between the present thread (0185) and AcquireNextImage. FIFO (vkmark `-p fifo`, vkcube) hung after a few frames because the frame callback / buffer release was dispatched by the other thread; both waits now re-check every 4 ms. |
 | 0185 | Wayland WSI: present thread (kbase cannot export dma-buf fences) and 8 images in non-FIFO modes. Needs a build with `-Dplatforms=android,x11,wayland` |
 | 0187 | Zink: PanVK reports `VK_PHYSICAL_DEVICE_TYPE_CPU` only when `LIBGL_ALWAYS_SOFTWARE=1` and `MESA_LOADER_DRIVER_OVERRIDE=zink` are both set. Mesa's EGL on Wayland then takes the Zink (kopper) path without a DRM render node: OpenGL/GLES programs (GTK4, Chromium's ANGLE, Firefox WebRender, eglgears) run on the GPU through PanVK and the Wayland WSI. |
+| 0188 | kbase CSF: the ring-space check no longer trusts a `CS_EXTRACT` read outside [last seen, `CS_INSERT`]. The output page was seen to hold a constant garbage value after about 60 jobs, which made the ring look full and ended in `VK_ERROR_DEVICE_LOST` (Zink in Chromium's GPU process, Xwayland/glamor). Re-implemented from the description of the archive's lost patch 0005. |

@@ -1,6 +1,6 @@
 //! xdg-shell, xdg-decoration and seat input end to end (no GPU needed).
 mod common;
-use twl_core::{keymap::KEYMAP, Input};
+use twl_core::{keymap::default_layout, Input};
 
 const BTN_LEFT: u32 = 0x110;
 
@@ -15,7 +15,7 @@ fn toplevel_configure_decoration_keymap_and_focus() {
     c.wait("keyboard focus", |a| a.has("kb.enter"));
     // the keymap arrives through a memfd, complete and with nothing left to include from the system
     let km = c.app.keymap.clone().expect("keymap");
-    assert_eq!(km, KEYMAP);
+    assert_eq!(km, default_layout().keymap);
     assert!(!km.contains("include"), "keymap must be self-contained");
     assert!(km.contains("xkb_keycodes") && km.contains("xkb_symbols") && km.contains("xkb_types") && km.contains("xkb_compat"));
     server.alive();

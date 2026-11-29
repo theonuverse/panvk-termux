@@ -1,0 +1,66 @@
+diff --git a/src/panfrost/vulkan/csf/panvk_queue.h b/src/panfrost/vulkan/csf/panvk_queue.h
+index d1b4e0bd..310a6d5a 100644
+--- a/src/panfrost/vulkan/csf/panvk_queue.h
++++ b/src/panfrost/vulkan/csf/panvk_queue.h
+@@ -105,6 +105,10 @@ struct panvk_subqueue {
+        * ring entry (see kbase_renew_tiler_heap()). */
+       uint64_t heap_desc;
+ 
++      /* Last plausible CS_EXTRACT read from the USER_IO output page (see
++       * kbase_subqueue_read_extract()). */
++      uint64_t extract_seen;
++
+       struct panvk_priv_mem init_cs;
+       uint64_t init_stream_addr;
+       uint32_t init_stream_size;
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index f646fd31..9526d3d6 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -467,6 +467,24 @@ kbase_gpu_stats_collect(struct panvk_gpu_queue *queue, uint32_t subqueue)
+    panvk_gpu_stats_busy(freq, devmem, 0, 0);
+ }
+ 
++/* CS_EXTRACT only moves forward and never passes CS_INSERT.  The output page
++ * was seen to hold a constant out-of-range value (97600, identical across runs)
++ * after about 60 jobs while every job had completed: `insert - extract + required`
++ * wrapped, the ring looked full, the drain wait succeeded and the re-check
++ * failed again -> "ring emission failed" -> VK_ERROR_DEVICE_LOST (Zink in
++ * Xwayland/Chromium lost the device within a minute).  A reading outside
++ * [last seen, insert] is not trusted: the last plausible value is used. */
++static uint64_t
++kbase_subqueue_read_extract(struct panvk_subqueue *subq,
++                            const uint8_t *output_page)
++{
++   const uint64_t extract = *(volatile uint64_t *)(output_page +
++                                                   CS_USER_IO_OUTPUT_CS_EXTRACT);
++   if (extract >= subq->kbase.extract_seen && extract <= subq->kbase.insert)
++      subq->kbase.extract_seen = extract;
++   return subq->kbase.extract_seen;
++}
++
+ static VkResult
+ kbase_subqueue_reserve_ring(struct panvk_gpu_queue *queue,
+                             uint32_t subqueue)
+@@ -474,8 +492,7 @@ kbase_subqueue_reserve_ring(struct panvk_gpu_queue *queue,
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    struct panvk_subqueue *subq = &queue->subqueues[subqueue];
+    const uint8_t *output_page = (uint8_t *)subq->kbase.user_io + 2 * kbase_kmod_page_size();
+-   uint64_t extract = *(volatile uint64_t *)(output_page +
+-                                             CS_USER_IO_OUTPUT_CS_EXTRACT);
++   uint64_t extract = kbase_subqueue_read_extract(subq, output_page);
+    uint32_t offset = subq->kbase.insert % KBASE_RINGBUF_SIZE;
+    uint64_t required = KBASE_RING_JOB_MAX_SIZE;
+ 
+@@ -491,8 +508,9 @@ kbase_subqueue_reserve_ring(struct panvk_gpu_queue *queue,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   extract = *(volatile uint64_t *)(output_page +
+-                                    CS_USER_IO_OUTPUT_CS_EXTRACT);
++   /* every emitted job has completed: the ring is empty by definition */
++   subq->kbase.extract_seen = subq->kbase.insert;
++   extract = subq->kbase.extract_seen;
+    if (subq->kbase.insert - extract + required > KBASE_RINGBUF_SIZE)
+       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "kbase: CS ring did not reclaim consumed space");

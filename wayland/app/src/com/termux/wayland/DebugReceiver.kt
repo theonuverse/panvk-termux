@@ -20,6 +20,7 @@ class DebugReceiver : BroadcastReceiver() {
         when (intent.action) {
             "com.termux.wayland.CLIP_SET" -> ClipboardBridge.debugSet(intent.getStringExtra("text") ?: "")
             "com.termux.wayland.CLIP_GET" -> Log.i("twl-clip", "text=" + ClipboardBridge.debugGet())
+            "com.termux.wayland.LAYOUT" -> Native.setLayout(intent.getStringExtra("id").orEmpty())
             "com.termux.wayland.KEYBOARD_TOGGLE" -> ImeBridge.view?.toggleKeyboard()
             "com.termux.wayland.IME_STATE" -> {
                 val s = ImeBridge.state
