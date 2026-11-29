@@ -12,6 +12,7 @@ impl ClientData for Client {
 }
 
 pub struct State {
+    pub dh: DisplayHandle,
     pub quit: bool,
     /// logical output size in pixels
     pub output_size: (i32, i32),
@@ -50,6 +51,56 @@ impl State {
         crate::seat::init(dh);
         crate::xdg::init(dh);
         crate::decoration::init(dh);
-        State { quit: false, output_size, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
+        State { dh: dh.clone(), quit: false, output_size, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
+    }
+}
+
+impl State {
+    /// The output changed size: tell the outputs and re-configure the visible toplevel.
+    pub fn set_output_size(&mut self, w: i32, h: i32) {
+        use wayland_server::protocol::wl_output::Mode;
+        use wayland_server::Resource;
+        if self.output_size == (w, h) {
+            return;
+        }
+        self.output_size = (w, h);
+        self.outputs.retain(|o| o.is_alive());
+        for o in &self.outputs {
+            o.mode(Mode::Current | Mode::Preferred, w, h, 60_000);
+            o.done();
+        }
+        if let Some(top) = self.toplevels.last().cloned() {
+            crate::xdg::send_configure(self, &top);
+        }
+        self.dirty = true;
+    }
+
+    /// An Android window appeared or changed size (the renderer takes over the `ANativeWindow` reference).
+    #[cfg(target_os = "android")]
+    pub fn window_changed(&mut self, ptr: usize, width: i32, height: i32) {
+        if self.renderer.is_none() {
+            match Renderer::new() {
+                Ok(r) => {
+                    let dh = self.dh.clone();
+                    self.set_renderer(&dh, r);
+                }
+                Err(e) => {
+                    log::error!("vulkan renderer: {e}");
+                    return;
+                }
+            }
+        }
+        if let Some(r) = self.renderer.as_mut() {
+            if let Err(e) = unsafe { r.set_window(ptr as *mut _) } {
+                log::error!("swapchain: {e}");
+            }
+        }
+        self.set_output_size(width, height);
+        self.dirty = true;
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn window_changed(&mut self, _ptr: usize, width: i32, height: i32) {
+        self.set_output_size(width, height);
     }
 }

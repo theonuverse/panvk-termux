@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- sharedUserId com.termux: the app shares Termux's uid, so it can create the Wayland socket in $PREFIX/tmp.
+     The APK must be signed with the same key as the installed Termux (the GitHub builds use the public AOSP test key). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.termux.wayland"
+    android:sharedUserId="com.termux"
+    android:versionCode="1"
+    android:versionName="0.1">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
+    <application
+        android:label="Termux:Wayland"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+        android:extractNativeLibs="true">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

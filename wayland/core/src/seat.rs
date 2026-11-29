@@ -25,6 +25,10 @@ pub enum Input {
     TouchDown { time: u32, id: i32, x: f64, y: f64 },
     TouchMotion { time: u32, id: i32, x: f64, y: f64 },
     TouchUp { time: u32, id: i32 },
+    /// The Android window (`ANativeWindow*`, one reference handed over) or its size changed.
+    Window { ptr: usize, width: i32, height: i32 },
+    /// The window is going away; the sender is signalled once the swapchain is destroyed.
+    WindowLost(std::sync::mpsc::Sender<()>),
     Quit,
 }
 
@@ -206,6 +210,13 @@ impl State {
             Input::TouchDown { time, id, x, y } => self.touch_down(time, id, x, y),
             Input::TouchMotion { time, id, x, y } => self.touch_motion(time, id, x, y),
             Input::TouchUp { time, id } => self.touch_up(time, id),
+            Input::Window { ptr, width, height } => self.window_changed(ptr, width, height),
+            Input::WindowLost(ack) => {
+                if let Some(r) = self.renderer.as_mut() {
+                    r.clear_window();
+                }
+                let _ = ack.send(());
+            }
             Input::Quit => self.quit = true,
         }
     }

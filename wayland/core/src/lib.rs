@@ -1,6 +1,8 @@
 //! Wayland compositor core. `run()` serves one socket until `State::quit` is set.
 //! Protocols live one group per module; see wayland/README.md for the list.
 
+#[cfg(target_os = "android")]
+mod android;
 pub mod compositor;
 pub mod decoration;
 pub mod dmabuf;

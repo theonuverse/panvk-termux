@@ -1,0 +1,5 @@
+# Default NDK location; override with CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER (wayland/build.sh does).
+[target.aarch64-linux-android]
+linker = "/opt/android-sdk/ndk/android-ndk-r30/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+# Android 15+ devices may use 16 KB pages
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]

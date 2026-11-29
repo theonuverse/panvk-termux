@@ -84,3 +84,13 @@ fn popup_is_placed_hit_tested_and_dismissed() {
     tx.send(Input::PointerButton { time: 3, button: BTN_LEFT, pressed: true }).unwrap();
     c.wait("popup_done", |a| a.has("popup.done"));
 }
+
+#[test]
+fn output_resize_reconfigures_the_toplevel() {
+    let server = common::spawn_server("twl-resize", (200, 100), false);
+    let mut c = common::Client::connect(&server, false);
+    c.toplevel(100, 50, 0xFF123456);
+    c.wait("first configure", |a| a.has("tl.configure 200 100"));
+    server.tx.send(Input::Window { ptr: 0, width: 300, height: 150 }).unwrap();
+    c.wait("resized configure", |a| a.has("tl.configure 300 150"));
+}

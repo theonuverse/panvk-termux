@@ -1,22 +1,44 @@
 # wayland/
 
-Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan renderer); `app/` (Kotlin) comes later.
+Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan renderer, JNI for Android); `app/` is the Kotlin shell
+(one SurfaceView, input forwarding); no Gradle, no Compose.
 
 | Protocol | Status |
 |---|---|
 | wl_display, wl_registry, wl_compositor, wl_surface, wl_region, wl_callback | done (no subsurfaces yet) |
 | wl_shm, wl_shm_pool, wl_buffer | done |
-| wl_output | one fixed output |
+| wl_output | one output, follows the Android window size |
 | wl_seat: wl_pointer, wl_keyboard, wl_touch | done; touch falls back to pointer emulation for clients without wl_touch |
 | xdg-shell: wm_base, positioner, surface, toplevel, popup (with grab) | done; newest toplevel fills the output |
 | xdg-decoration | always server-side (no frame drawn yet) |
-| linux-dmabuf, viewporter, presentation-time, wl_data_device_manager, relative-pointer, pointer-constraints | not yet (steps 4-6) |
+| linux-dmabuf v3 | single-plane LINEAR ARGB/XRGB/ABGR/XBGR8888; advertised only when the device can import dma-bufs |
+| viewporter, presentation-time, wl_data_device_manager, relative-pointer, pointer-constraints | not yet (steps 5-6) |
 
-Keyboard: the keymap is embedded (`core/data/us.xkb`, fully expanded, no `include`) and sent through a sealed memfd, so nothing
-is read from /usr/share/X11/xkb. Regenerate with `xkbcomp -w 0 -xkb in.xkb us.xkb` from `pc+us`.
+Keyboard: the keymap is embedded (`core/data/us.xkb`, fully expanded, no `include`) and sent through a sealed memfd; nothing is read from
+/usr/share/X11/xkb. Input reaches the compositor as `Input` messages on a calloop channel (`twl_core::channel()`).
 
-Input reaches the compositor as `Input` messages on a calloop channel (`twl_core::channel()`), so the Android side only needs a `Sender`.
-`keymap::android_to_evdev` maps Android key codes to evdev.
+## Build the APK and test on the phone
 
-Tests (host, lavapipe for the render test): `cd core && cargo test`. Cross-check: `cargo check --target aarch64-linux-android`.
-Manual: `cargo run --example headless` serves /tmp/twl-test; `cargo run --example shm_client` shows a window.
+```sh
+./setup.sh                          # once: Android SDK + Kotlin into $HOME (accepts the SDK licenses)
+KEY=/path/to/termux-test-key.jks TWL_KS_PASS=... ./build.sh   # -> out/termux-wayland.apk, out/phone_client
+```
+
+The APK is signed with the same key as Termux and shares its uid (`sharedUserId com.termux`), so it can create the socket in
+`$PREFIX/tmp`. Install it (`adb install -r out/termux-wayland.apk`), copy `out/phone_client` into Termux, then:
+
+```sh
+# 1. open the Termux:Wayland app (black screen = compositor running, socket $PREFIX/tmp/wayland-0)
+# 2. in Termux:
+export XDG_RUNTIME_DIR=$PREFIX/tmp WAYLAND_DISPLAY=wayland-0
+./phone_client shm        # CPU-drawn colour bars through wl_shm; prints fps
+./phone_client dmabuf     # same through /dev/dma_heap/system + linux-dmabuf (zero-copy import)
+```
+
+`logcat -s twl` shows the compositor log. If `phone_client dmabuf` says there is no linux-dmabuf global, the device cannot import
+dma-bufs with DRM modifiers (see `Renderer::dmabuf_supported`).
+
+## Tests
+
+`cd core && cargo test` (host, lavapipe for the render test). Cross-check: `cargo check --target aarch64-linux-android`.
+The Vulkan dma-buf import and the Android swapchain have no host test: they only run on the phone.

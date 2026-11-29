@@ -1,0 +1,20 @@
+package com.termux.wayland
+
+import android.view.Surface
+
+/** JNI bridge to libtwl_core.so (core/src/android.rs). */
+object Native {
+    init { System.loadLibrary("twl_core") }
+
+    external fun start(socketPath: String, width: Int, height: Int): Boolean
+    external fun stop()
+    external fun windowChanged(surface: Surface, width: Int, height: Int)
+    /** Blocks until the swapchain is destroyed. */
+    external fun windowLost()
+    external fun pointerMotion(x: Float, y: Float)
+    external fun pointerButton(androidButton: Int, pressed: Boolean)
+    external fun pointerAxis(dx: Float, dy: Float)
+    external fun key(androidKeyCode: Int, pressed: Boolean)
+    /** action: 0 down, 1 move, 2 up */
+    external fun touch(action: Int, id: Int, x: Float, y: Float)
+}

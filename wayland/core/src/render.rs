@@ -84,6 +84,7 @@ struct Swap {
     images: Vec<vk::Image>,
     done: Vec<vk::Semaphore>,
     extent: vk::Extent2D,
+    window: *mut std::ffi::c_void,
 }
 
 enum Target {
@@ -148,15 +149,60 @@ impl Renderer {
         Ok(r)
     }
 
-    /// A renderer drawing into an Android window (`ANativeWindow*`).
+    /// A renderer without a target; `set_window` gives it one (Android).
+    #[cfg(target_os = "android")]
+    pub fn new() -> R<Self> {
+        unsafe { Self::new_inner() }
+    }
+
+    /// Draws into `window` from now on. Takes over one reference of the `ANativeWindow`, released when the
+    /// swapchain goes away. Also used on resize: the old swapchain is destroyed first.
     ///
     /// # Safety
-    /// `window` must be a valid `ANativeWindow` that outlives the renderer.
+    /// `window` must be a valid `ANativeWindow*` with one reference owned by the caller.
     #[cfg(target_os = "android")]
-    pub unsafe fn for_window(window: *mut std::ffi::c_void) -> R<Self> {
-        let mut r = Self::new_inner()?;
-        r.create_swapchain(window)?;
-        Ok(r)
+    pub unsafe fn set_window(&mut self, window: *mut std::ffi::c_void) -> R<()> {
+        self.destroy_target();
+        self.create_swapchain(window)
+    }
+
+    /// The window is going away: drop the swapchain (the compositor keeps all client textures).
+    pub fn clear_window(&mut self) {
+        unsafe { self.destroy_target() };
+    }
+
+    pub fn has_target(&self) -> bool {
+        !matches!(self.target, Target::None)
+    }
+
+    /// Waits for the GPU, then destroys the render target.
+    unsafe fn destroy_target(&mut self) {
+        let _ = self.dev.device_wait_idle();
+        if self.in_flight {
+            self.reap();
+        }
+        match std::mem::replace(&mut self.target, Target::None) {
+            Target::Offscreen(o) => {
+                self.dev.destroy_buffer(o.readback, None);
+                self.dev.free_memory(o.rmem, None);
+                self.dev.destroy_image_view(o.view, None);
+                self.dev.destroy_image(o.image, None);
+                self.dev.free_memory(o.mem, None);
+            }
+            #[cfg(target_os = "android")]
+            Target::Swap(s) => {
+                for &v in &s.views {
+                    self.dev.destroy_image_view(v, None);
+                }
+                for &d in &s.done {
+                    self.dev.destroy_semaphore(d, None);
+                }
+                self.sc.destroy_swapchain(s.chain, None);
+                self.surf_i.destroy_surface(s.surface, None);
+                ndk_sys::ANativeWindow_release(s.window as *mut _);
+            }
+            Target::None => {}
+        }
     }
 
     unsafe fn new_inner() -> R<Self> {
@@ -425,7 +471,7 @@ impl Renderer {
             views.push(self.view(i, FORMAT, false)?);
             done.push(self.dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(e("semaphore"))?);
         }
-        self.target = Target::Swap(Swap { surface, chain, views, images, done, extent: caps.current_extent });
+        self.target = Target::Swap(Swap { surface, chain, views, images, done, extent: caps.current_extent, window });
         Ok(())
     }
 
@@ -731,7 +777,7 @@ impl Renderer {
 
     unsafe fn acquire_dest(&mut self) -> R<Option<Dest>> {
         match &self.target {
-            Target::None => Err("renderer has no target".into()),
+            Target::None => Ok(None),
             Target::Offscreen(o) => Ok(Some(Dest { image: o.image, view: o.view, w: o.w, h: o.h, index: 0 })),
             #[cfg(target_os = "android")]
             Target::Swap(s) => match self.sc.acquire_next_image(s.chain, 0, self.acquire, vk::Fence::null()) {
@@ -779,24 +825,7 @@ impl Drop for Renderer {
             for (_, t) in std::mem::take(&mut self.texs) {
                 self.free_tex(t);
             }
-            if let Target::Offscreen(o) = &self.target {
-                self.dev.destroy_buffer(o.readback, None);
-                self.dev.free_memory(o.rmem, None);
-                self.dev.destroy_image_view(o.view, None);
-                self.dev.destroy_image(o.image, None);
-                self.dev.free_memory(o.mem, None);
-            }
-            #[cfg(target_os = "android")]
-            if let Target::Swap(s) = &self.target {
-                for &v in &s.views {
-                    self.dev.destroy_image_view(v, None);
-                }
-                for &d in &s.done {
-                    self.dev.destroy_semaphore(d, None);
-                }
-                self.sc.destroy_swapchain(s.chain, None);
-                self.surf_i.destroy_surface(s.surface, None);
-            }
+            self.destroy_target();
             self.dev.destroy_pipeline(self.pipeline, None);
             self.dev.destroy_pipeline_layout(self.layout, None);
             self.dev.destroy_descriptor_pool(self.dpool, None);

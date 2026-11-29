@@ -1,0 +1,117 @@
+//! JNI entry points for com.termux.wayland.Native. All work happens on the compositor thread; these only queue `Input`s.
+
+use crate::{Input, State};
+use jni::objects::{JClass, JObject, JString};
+use jni::sys::{jboolean, jfloat, jint, JNI_FALSE, JNI_TRUE};
+use jni::JNIEnv;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+static SENDER: Mutex<Option<crate::Sender<Input>>> = Mutex::new(None);
+static START: OnceLock<Instant> = OnceLock::new();
+
+fn now() -> u32 {
+    START.get_or_init(Instant::now).elapsed().as_millis() as u32
+}
+
+fn send(ev: Input) {
+    if let Some(tx) = SENDER.lock().unwrap().as_ref() {
+        let _ = tx.send(ev);
+    }
+}
+
+/// Android MotionEvent button state bits to evdev button codes.
+fn evdev_button(android: i32) -> u32 {
+    match android {
+        2 => 0x111, // BUTTON_SECONDARY -> BTN_RIGHT
+        4 => 0x112, // BUTTON_TERTIARY -> BTN_MIDDLE
+        _ => 0x110, // BUTTON_PRIMARY -> BTN_LEFT
+    }
+}
+
+/// Starts the compositor thread serving the socket at `path`. Returns false if it cannot start.
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: JClass, path: JString, width: jint, height: jint) -> jboolean {
+    android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("twl"));
+    let Ok(path) = env.get_string(&path).map(String::from) else { return JNI_FALSE };
+    let mut slot = SENDER.lock().unwrap();
+    if slot.is_some() {
+        return JNI_TRUE; // already running (activity recreated)
+    }
+    let path = std::path::PathBuf::from(path);
+    let _ = std::fs::remove_file(&path);
+    let (tx, rx) = crate::channel();
+    *slot = Some(tx);
+    std::thread::Builder::new()
+        .name("twl-compositor".into())
+        .spawn(move || {
+            let display = match wayland_server::Display::<State>::new() {
+                Ok(d) => d,
+                Err(e) => return log::error!("display: {e}"),
+            };
+            let state = State::new(&display.handle(), (width, height));
+            log::info!("serving {}", path.display());
+            if let Err(e) = crate::run(&path, state, display, rx) {
+                log::error!("compositor stopped: {e}");
+            }
+            *SENDER.lock().unwrap() = None;
+        })
+        .map(|_| JNI_TRUE)
+        .unwrap_or(JNI_FALSE)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_stop(_: JNIEnv, _: JClass) {
+    send(Input::Quit);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_windowChanged(env: JNIEnv, _: JClass, surface: JObject, width: jint, height: jint) {
+    let win = unsafe { ndk_sys::ANativeWindow_fromSurface(env.get_raw() as *mut _, surface.as_raw() as *mut _) };
+    if !win.is_null() {
+        send(Input::Window { ptr: win as usize, width, height });
+    }
+}
+
+/// Blocks until the swapchain is gone: Android requires that before the Surface is released.
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_windowLost(_: JNIEnv, _: JClass) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    send(Input::WindowLost(tx));
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_pointerMotion(_: JNIEnv, _: JClass, x: jfloat, y: jfloat) {
+    send(Input::PointerMotion { time: now(), x: x as f64, y: y as f64 });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_pointerButton(_: JNIEnv, _: JClass, button: jint, pressed: jboolean) {
+    send(Input::PointerButton { time: now(), button: evdev_button(button), pressed: pressed != 0 });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_pointerAxis(_: JNIEnv, _: JClass, dx: jfloat, dy: jfloat) {
+    send(Input::PointerAxis { time: now(), dx: dx as f64, dy: dy as f64 });
+}
+
+/// `key` is an Android key code; unmapped keys are dropped.
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_key(_: JNIEnv, _: JClass, key: jint, pressed: jboolean) {
+    let code = crate::keymap::android_to_evdev(key);
+    if code != 0 {
+        send(Input::Key { time: now(), key: code, pressed: pressed != 0 });
+    }
+}
+
+/// action: 0 down, 1 move, 2 up
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_touch(_: JNIEnv, _: JClass, action: jint, id: jint, x: jfloat, y: jfloat) {
+    let (time, x, y) = (now(), x as f64, y as f64);
+    send(match action {
+        0 => Input::TouchDown { time, id, x, y },
+        1 => Input::TouchMotion { time, id, x, y },
+        _ => Input::TouchUp { time, id },
+    });
+}

@@ -289,6 +289,6 @@ impl State {
 
     /// Work is waiting for the GPU: the event loop must poll instead of sleeping.
     pub fn busy(&self) -> bool {
-        self.dirty || !self.releases.is_empty()
+        (self.dirty && self.renderer.as_ref().is_none_or(|r| r.has_target())) || !self.releases.is_empty()
     }
 }
