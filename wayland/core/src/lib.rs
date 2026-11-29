@@ -2,22 +2,28 @@
 //! Protocols live one group per module; see wayland/README.md for the list.
 
 pub mod compositor;
+pub mod decoration;
+pub mod keymap;
 pub mod output;
 pub mod render;
 pub mod seat;
 pub mod shm;
 pub mod state;
+pub mod xdg;
 
+pub use seat::Input;
 pub use state::State;
+
+pub use calloop::channel::{channel, Channel, Sender};
 
 use calloop::{generic::Generic, EventLoop, Interest, Mode, PostAction};
 use std::sync::Arc;
 use wayland_server::{Display, ListeningSocket};
 
-/// Serve `socket_name` (inside `$XDG_RUNTIME_DIR`) until `State::quit` is set.
-pub fn run(socket_name: &str, state: State, mut display: Display<State>) -> std::io::Result<()> {
-    let io = |e: &dyn std::fmt::Display| std::io::Error::new(std::io::ErrorKind::Other, e.to_string());
-    let socket = ListeningSocket::bind(socket_name).map_err(|e| io(&e))?;
+/// Serve the Wayland socket at `socket` (absolute path) until `State::quit` is set.
+pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, input: Channel<Input>) -> std::io::Result<()> {
+    let io = |e: &dyn std::fmt::Display| std::io::Error::other(e.to_string());
+    let socket = ListeningSocket::bind_absolute(socket.to_path_buf()).map_err(|e| io(&e))?;
     let mut ev: EventLoop<(State, Display<State>)> = EventLoop::try_new()?;
     let handle = ev.handle();
 
@@ -27,6 +33,14 @@ pub fn run(socket_name: &str, state: State, mut display: Display<State>) -> std:
                 let _ = display.handle().insert_client(stream, Arc::new(state::Client));
             }
             Ok(PostAction::Continue)
+        })
+        .map_err(|e| io(&e))?;
+
+    handle
+        .insert_source(input, |ev, _, (state, _)| {
+            if let calloop::channel::Event::Msg(ev) = ev {
+                state.input(ev);
+            }
         })
         .map_err(|e| io(&e))?;
 

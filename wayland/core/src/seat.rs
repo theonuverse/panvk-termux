@@ -1,21 +1,344 @@
-//! wl_seat with pointer, keyboard and touch capabilities (events come in step 3).
+//! wl_seat with wl_pointer, wl_keyboard and wl_touch. Input enters through `State::input` (see `Input`).
 
+use crate::compositor::{region_contains, SurfaceData};
+use crate::keymap::{self, Mods};
 use crate::state::State;
-use wayland_server::protocol::wl_seat::{self, Capability, WlSeat};
-use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New};
+use std::collections::HashMap;
+use std::os::fd::{AsFd, OwnedFd};
+use wayland_server::protocol::{
+    wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard},
+    wl_pointer::{self, Axis, ButtonState, WlPointer},
+    wl_seat::{self, Capability, WlSeat},
+    wl_surface::WlSurface,
+    wl_touch::{self, WlTouch},
+};
+use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
+
+/// What the Android side (or a test) feeds the compositor. Times are milliseconds, positions output pixels,
+/// keys Linux evdev codes, buttons evdev button codes (BTN_LEFT = 0x110).
+#[derive(Debug, Clone)]
+pub enum Input {
+    PointerMotion { time: u32, x: f64, y: f64 },
+    PointerButton { time: u32, button: u32, pressed: bool },
+    PointerAxis { time: u32, dx: f64, dy: f64 },
+    Key { time: u32, key: u32, pressed: bool },
+    TouchDown { time: u32, id: i32, x: f64, y: f64 },
+    TouchMotion { time: u32, id: i32, x: f64, y: f64 },
+    TouchUp { time: u32, id: i32 },
+    Quit,
+}
+
+pub struct SeatState {
+    keymap: (OwnedFd, u32),
+    pointers: Vec<WlPointer>,
+    keyboards: Vec<WlKeyboard>,
+    touches: Vec<WlTouch>,
+    kb_focus: Option<WlSurface>,
+    ptr_focus: Option<WlSurface>,
+    pos: (f64, f64),
+    mods: Mods,
+    pressed: Vec<u32>,
+    /// touch id -> (surface, surface position) for touches that are delivered as wl_touch
+    touch_targets: HashMap<i32, (WlSurface, (i32, i32))>,
+    /// touch id of the finger currently emulating the pointer
+    emulating: Option<i32>,
+}
+
+impl SeatState {
+    pub fn new() -> std::io::Result<Self> {
+        Ok(SeatState {
+            keymap: keymap::keymap_fd()?,
+            pointers: vec![],
+            keyboards: vec![],
+            touches: vec![],
+            kb_focus: None,
+            ptr_focus: None,
+            pos: (0.0, 0.0),
+            mods: Mods::default(),
+            pressed: vec![],
+            touch_targets: HashMap::new(),
+            emulating: None,
+        })
+    }
+
+    pub fn keyboard_focus(&self) -> Option<&WlSurface> {
+        self.kb_focus.as_ref()
+    }
+}
 
 pub fn init(dh: &DisplayHandle) {
     dh.create_global::<State, WlSeat, ()>(7, ());
+}
+
+fn same_client(a: &impl Resource, b: &impl Resource) -> bool {
+    a.client().map(|c| c.id()) == b.client().map(|c| c.id())
+}
+
+fn key_bytes(keys: &[u32]) -> Vec<u8> {
+    keys.iter().flat_map(|k| k.to_ne_bytes()).collect()
+}
+
+fn mod_mask(m: &Mods) -> (u32, u32) {
+    (m.depressed, m.locked)
 }
 
 impl GlobalDispatch<WlSeat, ()> for State {
     fn bind(_: &mut Self, _: &DisplayHandle, _: &Client, res: New<WlSeat>, _: &(), init: &mut DataInit<'_, Self>) {
         let seat = init.init(res, ());
         seat.capabilities(Capability::Pointer | Capability::Keyboard | Capability::Touch);
-        seat.name("seat0".into());
+        if seat.version() >= 2 {
+            seat.name("seat0".into());
+        }
     }
 }
 
 impl Dispatch<WlSeat, ()> for State {
-    fn request(_: &mut Self, _: &Client, _: &WlSeat, _: wl_seat::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
+    fn request(state: &mut Self, _: &Client, _: &WlSeat, req: wl_seat::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+        match req {
+            wl_seat::Request::GetPointer { id } => {
+                let p = init.init(id, ());
+                state.seat.pointers.push(p);
+            }
+            wl_seat::Request::GetTouch { id } => {
+                let t = init.init(id, ());
+                state.seat.touches.push(t);
+            }
+            wl_seat::Request::GetKeyboard { id } => {
+                let kb = init.init(id, ());
+                let seat = &state.seat;
+                kb.keymap(KeymapFormat::XkbV1, seat.keymap.0.as_fd(), seat.keymap.1);
+                if kb.version() >= 4 {
+                    kb.repeat_info(25, 600);
+                }
+                let focus = seat.kb_focus.clone();
+                state.seat.keyboards.push(kb.clone());
+                if let Some(f) = focus.filter(|f| same_client(f, &kb)) {
+                    enter_keyboard(state, &kb, &f);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for State {
+    // wl_pointer.set_cursor: the cursor image is drawn once trackpad mode exists
+    fn request(_: &mut Self, _: &Client, _: &WlPointer, _: wl_pointer::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
+}
+impl Dispatch<WlKeyboard, ()> for State {
+    fn request(_: &mut Self, _: &Client, _: &WlKeyboard, _: wl_keyboard::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
+}
+impl Dispatch<WlTouch, ()> for State {
+    fn request(_: &mut Self, _: &Client, _: &WlTouch, _: wl_touch::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
+}
+
+fn enter_keyboard(state: &mut State, kb: &WlKeyboard, surface: &WlSurface) {
+    let serial = state.next_serial();
+    kb.enter(serial, surface, key_bytes(&state.seat.pressed));
+    let (d, l) = mod_mask(&state.seat.mods);
+    let serial = state.next_serial();
+    kb.modifiers(serial, d, 0, l, 0);
+}
+
+pub fn set_keyboard_focus(state: &mut State, new: Option<WlSurface>) {
+    if state.seat.kb_focus == new {
+        return;
+    }
+    if let Some(old) = state.seat.kb_focus.take() {
+        let serial = state.next_serial();
+        for kb in state.seat.keyboards.iter().filter(|k| k.is_alive() && same_client(*k, &old)) {
+            kb.leave(serial, &old);
+        }
+    }
+    if let Some(s) = new {
+        let kbs: Vec<_> = state.seat.keyboards.iter().filter(|k| k.is_alive() && same_client(*k, &s)).cloned().collect();
+        state.seat.kb_focus = Some(s.clone());
+        for kb in kbs {
+            enter_keyboard(state, &kb, &s);
+        }
+    }
+}
+
+/// A surface vanished: nothing may keep pointing at it.
+pub fn forget_surface(state: &mut State, surface: &WlSurface) {
+    if state.seat.kb_focus.as_ref() == Some(surface) {
+        state.seat.kb_focus = None;
+    }
+    if state.seat.ptr_focus.as_ref() == Some(surface) {
+        state.seat.ptr_focus = None;
+    }
+    state.seat.touch_targets.retain(|_, (s, _)| s != surface);
+}
+
+impl State {
+    /// Topmost surface under the point with surface-local coordinates, honouring input regions.
+    fn surface_at(&self, x: f64, y: f64) -> Option<(WlSurface, f64, f64)> {
+        for p in self.scene().into_iter().rev() {
+            let s = p.surface.data::<SurfaceData>().unwrap().0.lock().unwrap();
+            let (lx, ly) = (x - p.pos.0 as f64, y - p.pos.1 as f64);
+            let (w, h) = (s.size.0 / s.scale.max(1), s.size.1 / s.scale.max(1));
+            if lx >= 0.0 && ly >= 0.0 && lx < w as f64 && ly < h as f64 && region_contains(&s.input, lx, ly) {
+                return Some((p.surface.clone(), lx, ly));
+            }
+        }
+        None
+    }
+
+    pub fn input(&mut self, ev: Input) {
+        match ev {
+            Input::PointerMotion { time, x, y } => self.pointer_motion(time, x, y),
+            Input::PointerButton { time, button, pressed } => self.pointer_button(time, button, pressed),
+            Input::PointerAxis { time, dx, dy } => {
+                let Some(f) = self.seat.ptr_focus.clone() else { return };
+                for p in self.seat.pointers.iter().filter(|p| p.is_alive() && same_client(*p, &f)) {
+                    if dx != 0.0 {
+                        p.axis(time, Axis::HorizontalScroll, dx);
+                    }
+                    if dy != 0.0 {
+                        p.axis(time, Axis::VerticalScroll, dy);
+                    }
+                    if p.version() >= 5 {
+                        p.frame();
+                    }
+                }
+            }
+            Input::Key { time, key, pressed } => self.key(time, key, pressed),
+            Input::TouchDown { time, id, x, y } => self.touch_down(time, id, x, y),
+            Input::TouchMotion { time, id, x, y } => self.touch_motion(time, id, x, y),
+            Input::TouchUp { time, id } => self.touch_up(time, id),
+            Input::Quit => self.quit = true,
+        }
+    }
+
+    fn pointer_motion(&mut self, time: u32, x: f64, y: f64) {
+        self.seat.pos = (x, y);
+        let hit = self.surface_at(x, y);
+        let new_focus = hit.as_ref().map(|h| h.0.clone());
+        if new_focus != self.seat.ptr_focus {
+            if let Some(old) = self.seat.ptr_focus.take() {
+                let serial = self.next_serial();
+                for p in self.seat.pointers.iter().filter(|p| p.is_alive() && same_client(*p, &old)) {
+                    p.leave(serial, &old);
+                    if p.version() >= 5 {
+                        p.frame();
+                    }
+                }
+            }
+            if let Some((s, lx, ly)) = &hit {
+                let serial = self.next_serial();
+                for p in self.seat.pointers.iter().filter(|p| p.is_alive() && same_client(*p, s)) {
+                    p.enter(serial, s, *lx, *ly);
+                }
+                self.seat.ptr_focus = Some(s.clone());
+            }
+        }
+        if let Some((s, lx, ly)) = hit {
+            for p in self.seat.pointers.iter().filter(|p| p.is_alive() && same_client(*p, &s)) {
+                p.motion(time, lx, ly);
+                if p.version() >= 5 {
+                    p.frame();
+                }
+            }
+        }
+    }
+
+    fn pointer_button(&mut self, time: u32, button: u32, pressed: bool) {
+        let hit = self.surface_at(self.seat.pos.0, self.seat.pos.1).map(|h| h.0);
+        if pressed {
+            self.dismiss_popups_unless(hit.as_ref());
+            // clicking a popup keeps the keyboard where it is; clicking the toplevel focuses it
+            if let Some(h) = hit.as_ref().filter(|h| self.toplevels.contains(h)) {
+                set_keyboard_focus(self, Some(h.clone()));
+            }
+        }
+        let Some(f) = self.seat.ptr_focus.clone() else { return };
+        let serial = self.next_serial();
+        let st = if pressed { ButtonState::Pressed } else { ButtonState::Released };
+        for p in self.seat.pointers.iter().filter(|p| p.is_alive() && same_client(*p, &f)) {
+            p.button(serial, time, button, st);
+            if p.version() >= 5 {
+                p.frame();
+            }
+        }
+    }
+
+    fn key(&mut self, time: u32, key: u32, pressed: bool) {
+        if pressed == self.seat.pressed.contains(&key) {
+            return; // auto-repeat from the OS or a stray release
+        }
+        if pressed {
+            self.seat.pressed.push(key);
+        } else {
+            self.seat.pressed.retain(|k| *k != key);
+        }
+        // a modifier bit with two physical keys (left and right) stays set while either is down
+        let before = self.seat.mods;
+        self.seat.mods.update(key, pressed);
+        if !pressed {
+            let twin = match key { 42 => 54, 54 => 42, 29 => 97, 97 => 29, 56 => 100, 100 => 56, 125 => 126, 126 => 125, _ => 0 };
+            if twin != 0 && self.seat.pressed.contains(&twin) {
+                self.seat.mods.update(twin, true);
+            }
+        }
+        let Some(f) = self.seat.kb_focus.clone() else { return };
+        let serial = self.next_serial();
+        let st = if pressed { KeyState::Pressed } else { KeyState::Released };
+        let kbs: Vec<_> = self.seat.keyboards.iter().filter(|k| k.is_alive() && same_client(*k, &f)).cloned().collect();
+        for kb in &kbs {
+            kb.key(serial, time, key, st);
+        }
+        if self.seat.mods != before {
+            let (d, l) = mod_mask(&self.seat.mods);
+            let serial = self.next_serial();
+            for kb in &kbs {
+                kb.modifiers(serial, d, 0, l, 0);
+            }
+        }
+    }
+
+    fn client_has_touch(&self, s: &WlSurface) -> bool {
+        self.seat.touches.iter().any(|t| t.is_alive() && same_client(t, s))
+    }
+
+    fn touch_down(&mut self, time: u32, id: i32, x: f64, y: f64) {
+        let Some((s, lx, ly)) = self.surface_at(x, y) else { return };
+        if self.client_has_touch(&s) {
+            let pos = (x - lx, y - ly);
+            self.seat.touch_targets.insert(id, (s.clone(), (pos.0 as i32, pos.1 as i32)));
+            let serial = self.next_serial();
+            for t in self.seat.touches.iter().filter(|t| t.is_alive() && same_client(*t, &s)) {
+                t.down(serial, time, &s, id, lx, ly);
+                t.frame();
+            }
+        } else if self.seat.emulating.is_none() {
+            // clients without wl_touch get a pointer: the first finger is the left button
+            self.seat.emulating = Some(id);
+            self.pointer_motion(time, x, y);
+            self.pointer_button(time, 0x110, true);
+        }
+    }
+
+    fn touch_motion(&mut self, time: u32, id: i32, x: f64, y: f64) {
+        if self.seat.emulating == Some(id) {
+            return self.pointer_motion(time, x, y);
+        }
+        let Some((s, pos)) = self.seat.touch_targets.get(&id).cloned() else { return };
+        for t in self.seat.touches.iter().filter(|t| t.is_alive() && same_client(*t, &s)) {
+            t.motion(time, id, x - pos.0 as f64, y - pos.1 as f64);
+            t.frame();
+        }
+    }
+
+    fn touch_up(&mut self, time: u32, id: i32) {
+        if self.seat.emulating == Some(id) {
+            self.seat.emulating = None;
+            return self.pointer_button(time, 0x110, false);
+        }
+        let Some((s, _)) = self.seat.touch_targets.remove(&id) else { return };
+        let serial = self.next_serial();
+        for t in self.seat.touches.iter().filter(|t| t.is_alive() && same_client(*t, &s)) {
+            t.up(serial, time, id);
+            t.frame();
+        }
+    }
 }

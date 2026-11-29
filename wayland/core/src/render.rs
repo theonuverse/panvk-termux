@@ -134,10 +134,13 @@ impl Renderer {
     }
 
     /// A renderer drawing into an Android window (`ANativeWindow*`).
+    ///
+    /// # Safety
+    /// `window` must be a valid `ANativeWindow` that outlives the renderer.
     #[cfg(target_os = "android")]
-    pub fn for_window(window: *mut std::ffi::c_void) -> R<Self> {
-        let mut r = unsafe { Self::new_inner()? };
-        unsafe { r.create_swapchain(window)? };
+    pub unsafe fn for_window(window: *mut std::ffi::c_void) -> R<Self> {
+        let mut r = Self::new_inner()?;
+        r.create_swapchain(window)?;
         Ok(r)
     }
 

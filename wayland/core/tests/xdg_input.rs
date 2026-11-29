@@ -1,0 +1,86 @@
+//! xdg-shell, xdg-decoration and seat input end to end (no GPU needed).
+mod common;
+use twl_core::{keymap::KEYMAP, Input};
+
+const BTN_LEFT: u32 = 0x110;
+
+#[test]
+fn toplevel_configure_decoration_keymap_and_focus() {
+    let server = common::spawn_server("twl-xdg", (200, 100), false);
+    let mut c = common::Client::connect(&server, true);
+    c.toplevel(100, 50, 0xFF00FF00);
+    // maximized (1) + activated (4) at the output size
+    c.wait("configure", |a| a.has("tl.configure 200 100 [1, 4]"));
+    assert!(c.app.has("ServerSide"));
+    c.wait("keyboard focus", |a| a.has("kb.enter"));
+    // the keymap arrives through a memfd, complete and with nothing left to include from the system
+    let km = c.app.keymap.clone().expect("keymap");
+    assert_eq!(km, KEYMAP);
+    assert!(!km.contains("include"), "keymap must be self-contained");
+    assert!(km.contains("xkb_keycodes") && km.contains("xkb_symbols") && km.contains("xkb_types") && km.contains("xkb_compat"));
+}
+
+#[test]
+fn keyboard_and_pointer_events() {
+    let server = common::spawn_server("twl-input", (200, 100), false);
+    let tx = &server.tx;
+    let mut c = common::Client::connect(&server, false);
+    c.toplevel(100, 50, 0xFF0000FF);
+    c.wait("keyboard focus", |a| a.has("kb.enter"));
+
+    tx.send(Input::Key { time: 1, key: 30, pressed: true }).unwrap(); // A
+    tx.send(Input::Key { time: 2, key: 30, pressed: false }).unwrap();
+    tx.send(Input::Key { time: 3, key: 42, pressed: true }).unwrap(); // left shift
+    c.wait("keys", |a| a.has("kb.key 30 down") && a.has("kb.key 30 up") && a.has("kb.mods 1 0"));
+    tx.send(Input::Key { time: 4, key: 42, pressed: false }).unwrap();
+    tx.send(Input::Key { time: 5, key: 58, pressed: true }).unwrap(); // caps lock toggles the locked bit
+    c.wait("mods", |a| a.has("kb.mods 0 0") && a.has("kb.mods 0 2"));
+
+    tx.send(Input::PointerMotion { time: 10, x: 20.0, y: 10.0 }).unwrap();
+    tx.send(Input::PointerButton { time: 11, button: BTN_LEFT, pressed: true }).unwrap();
+    tx.send(Input::PointerAxis { time: 12, dx: 0.0, dy: 10.0 }).unwrap();
+    c.wait("pointer", |a| a.has("ptr.enter 20 10") && a.has("ptr.motion 20 10") && a.has(&format!("ptr.button {BTN_LEFT} down")) && a.has("ptr.axis 10"));
+    // outside the 100x50 surface: leave
+    tx.send(Input::PointerMotion { time: 13, x: 150.0, y: 80.0 }).unwrap();
+    c.wait("leave", |a| a.has("ptr.leave"));
+}
+
+#[test]
+fn touch_goes_to_wl_touch_or_emulates_the_pointer() {
+    let server = common::spawn_server("twl-touch", (200, 100), false);
+    let tx = &server.tx;
+    let mut with = common::Client::connect(&server, true);
+    with.toplevel(100, 50, 0xFF222222);
+    with.pump();
+    tx.send(Input::TouchDown { time: 1, id: 7, x: 30.0, y: 20.0 }).unwrap();
+    tx.send(Input::TouchMotion { time: 2, id: 7, x: 31.0, y: 21.0 }).unwrap();
+    tx.send(Input::TouchUp { time: 3, id: 7 }).unwrap();
+    with.wait("touch", |a| a.has("touch.down 7 30 20") && a.has("touch.motion 7 31 21") && a.has("touch.up 7"));
+    assert!(!with.app.has("ptr.button"));
+
+    // a second compositor-side client without wl_touch: same compositor, so use a new client on the same server
+    let mut without = common::Client::connect(&server, false);
+    without.toplevel(100, 50, 0xFF444444); // newest toplevel is the one shown
+    without.pump();
+    tx.send(Input::TouchDown { time: 4, id: 1, x: 40.0, y: 30.0 }).unwrap();
+    tx.send(Input::TouchUp { time: 5, id: 1 }).unwrap();
+    without.wait("emulated pointer", |a| a.has("ptr.enter 40 30") && a.has(&format!("ptr.button {BTN_LEFT} down")) && a.has(&format!("ptr.button {BTN_LEFT} up")));
+}
+
+#[test]
+fn popup_is_placed_hit_tested_and_dismissed() {
+    let server = common::spawn_server("twl-popup", (200, 100), false);
+    let tx = &server.tx;
+    let mut c = common::Client::connect(&server, false);
+    let parent = c.toplevel(150, 80, 0xFF000000);
+    c.pump();
+    let _popup = c.popup(&parent, 30, 30, 0xFFFFFFFF);
+    // anchor rect (10,10,20,20), bottom-right anchor, bottom-right gravity: top-left at (30,30)
+    assert!(c.app.has("popup.configure 30 30 30 30"));
+    tx.send(Input::PointerMotion { time: 1, x: 35.0, y: 36.0 }).unwrap();
+    c.wait("pointer on the popup", |a| a.has("ptr.enter 5 6"));
+    // a click outside the popup dismisses the grab
+    tx.send(Input::PointerMotion { time: 2, x: 120.0, y: 70.0 }).unwrap();
+    tx.send(Input::PointerButton { time: 3, button: BTN_LEFT, pressed: true }).unwrap();
+    c.wait("popup_done", |a| a.has("popup.done"));
+}

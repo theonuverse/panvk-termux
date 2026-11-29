@@ -17,6 +17,11 @@ pub struct State {
     pub output_size: (i32, i32),
     pub outputs: Vec<WlOutput>,
     pub surfaces: Vec<WlSurface>,
+    /// mapped toplevels, newest (shown, focused) last
+    pub toplevels: Vec<WlSurface>,
+    pub popups: Vec<WlSurface>,
+    pub seat: crate::seat::SeatState,
+    pub serial: u32,
     /// `None` = headless without GPU: frames complete at once
     pub renderer: Option<Renderer>,
     /// something changed since the last submitted frame
@@ -33,6 +38,8 @@ impl State {
         crate::shm::init(dh);
         crate::output::init(dh);
         crate::seat::init(dh);
-        State { quit: false, output_size, outputs: Vec::new(), surfaces: Vec::new(), renderer: None, dirty: false, start: Instant::now(), snapshot: None }
+        crate::xdg::init(dh);
+        crate::decoration::init(dh);
+        State { quit: false, output_size, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, renderer: None, dirty: false, start: Instant::now(), snapshot: None }
     }
 }

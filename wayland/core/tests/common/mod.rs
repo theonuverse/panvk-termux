@@ -1,11 +1,30 @@
-//! Minimal wl_shm test client: shows one solid-colour ARGB surface and waits for its frame callback.
+//! Test client for the compositor: wl_shm + xdg-shell + seat + xdg-decoration, recording every event as a string.
+#![allow(dead_code)]
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
-use wayland_client::protocol::{wl_buffer::WlBuffer, wl_callback::WlCallback, wl_compositor::WlCompositor, wl_registry::WlRegistry, wl_shm::{Format, WlShm}, wl_shm_pool::WlShmPool, wl_surface::WlSurface};
-use wayland_client::{delegate_noop, globals::{registry_queue_init, GlobalListContents}, Connection, Dispatch, QueueHandle};
+use std::sync::{Arc, Mutex};
+use twl_core::{channel, Input, State};
+use wayland_client::protocol::{
+    wl_buffer::WlBuffer, wl_callback::WlCallback, wl_compositor::WlCompositor, wl_keyboard::{self, WlKeyboard}, wl_pointer::{self, WlPointer}, wl_registry::WlRegistry,
+    wl_seat::{self, WlSeat}, wl_shm::{Format, WlShm}, wl_shm_pool::WlShmPool, wl_surface::WlSurface, wl_touch::{self, WlTouch},
+};
+use wayland_client::{delegate_noop, globals::{registry_queue_init, GlobalListContents}, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1}};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup::{self, XdgPopup}, xdg_positioner::{Anchor, Gravity, XdgPositioner}, xdg_surface::{self, XdgSurface}, xdg_toplevel::{self, XdgToplevel}, xdg_wm_base::{self, XdgWmBase},
+};
 
 #[derive(Default)]
-struct App {
-    frame_done: bool,
+pub struct App {
+    pub log: Vec<String>,
+    pub keymap: Option<String>,
+    pub frame_done: bool,
+    want_touch: bool,
+}
+
+impl App {
+    pub fn has(&self, s: &str) -> bool {
+        self.log.iter().any(|l| l.contains(s))
+    }
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for App {
@@ -16,46 +35,249 @@ impl Dispatch<WlCallback, ()> for App {
         app.frame_done = true;
     }
 }
+impl Dispatch<XdgWmBase, ()> for App {
+    fn event(_: &mut Self, base: &XdgWmBase, e: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let xdg_wm_base::Event::Ping { serial } = e {
+            base.pong(serial);
+        }
+    }
+}
+impl Dispatch<XdgSurface, ()> for App {
+    fn event(app: &mut Self, xs: &XdgSurface, e: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let xdg_surface::Event::Configure { serial } = e {
+            xs.ack_configure(serial);
+            app.log.push("xdg.configure".into());
+        }
+    }
+}
+impl Dispatch<XdgToplevel, ()> for App {
+    fn event(app: &mut Self, _: &XdgToplevel, e: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let xdg_toplevel::Event::Configure { width, height, states } = e {
+            let st: Vec<u32> = states.chunks_exact(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
+            app.log.push(format!("tl.configure {width} {height} {st:?}"));
+        }
+    }
+}
+impl Dispatch<XdgPopup, ()> for App {
+    fn event(app: &mut Self, _: &XdgPopup, e: xdg_popup::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            xdg_popup::Event::Configure { x, y, width, height } => app.log.push(format!("popup.configure {x} {y} {width} {height}")),
+            xdg_popup::Event::PopupDone => app.log.push("popup.done".into()),
+            _ => {}
+        }
+    }
+}
+impl Dispatch<ZxdgToplevelDecorationV1, ()> for App {
+    fn event(app: &mut Self, _: &ZxdgToplevelDecorationV1, e: zxdg_toplevel_decoration_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        let zxdg_toplevel_decoration_v1::Event::Configure { mode } = e else { return };
+        app.log.push(format!("deco {mode:?}"));
+    }
+}
+impl Dispatch<WlSeat, ()> for App {
+    fn event(app: &mut Self, seat: &WlSeat, e: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        if let wl_seat::Event::Capabilities { .. } = e {
+            seat.get_pointer(qh, ());
+            seat.get_keyboard(qh, ());
+            if app.want_touch {
+                seat.get_touch(qh, ());
+            }
+        }
+    }
+}
+impl Dispatch<WlKeyboard, ()> for App {
+    fn event(app: &mut Self, _: &WlKeyboard, e: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            wl_keyboard::Event::Keymap { fd, size, .. } => {
+                let file = std::fs::File::from(fd);
+                let map = unsafe { memmap2::MmapOptions::new().len(size as usize).map_copy_read_only(&file).unwrap() };
+                // the protocol says the text is NUL terminated
+                app.keymap = Some(String::from_utf8(map[..size as usize - 1].to_vec()).unwrap());
+                app.log.push(format!("kb.keymap {size}"));
+            }
+            wl_keyboard::Event::Enter { .. } => app.log.push("kb.enter".into()),
+            wl_keyboard::Event::Leave { .. } => app.log.push("kb.leave".into()),
+            wl_keyboard::Event::Key { key, state, .. } => app.log.push(format!("kb.key {key} {}", pressed(&state))),
+            wl_keyboard::Event::Modifiers { mods_depressed, mods_locked, .. } => app.log.push(format!("kb.mods {mods_depressed} {mods_locked}")),
+            _ => {}
+        }
+    }
+}
+fn pressed<T: std::fmt::Debug>(s: &WEnum<T>) -> &'static str {
+    if format!("{s:?}").contains("ressed") && !format!("{s:?}").contains("Released") { "down" } else { "up" }
+}
+impl Dispatch<WlPointer, ()> for App {
+    fn event(app: &mut Self, _: &WlPointer, e: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            wl_pointer::Event::Enter { surface_x, surface_y, .. } => app.log.push(format!("ptr.enter {surface_x} {surface_y}")),
+            wl_pointer::Event::Leave { .. } => app.log.push("ptr.leave".into()),
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => app.log.push(format!("ptr.motion {surface_x} {surface_y}")),
+            wl_pointer::Event::Button { button, state, .. } => app.log.push(format!("ptr.button {button} {}", pressed(&state))),
+            wl_pointer::Event::Axis { value, .. } => app.log.push(format!("ptr.axis {value}")),
+            _ => {}
+        }
+    }
+}
+impl Dispatch<WlTouch, ()> for App {
+    fn event(app: &mut Self, _: &WlTouch, e: wl_touch::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            wl_touch::Event::Down { id, x, y, .. } => app.log.push(format!("touch.down {id} {x} {y}")),
+            wl_touch::Event::Motion { id, x, y, .. } => app.log.push(format!("touch.motion {id} {x} {y}")),
+            wl_touch::Event::Up { id, .. } => app.log.push(format!("touch.up {id}")),
+            _ => {}
+        }
+    }
+}
 delegate_noop!(App: WlCompositor);
 delegate_noop!(App: ignore WlShm);
 delegate_noop!(App: WlShmPool);
-delegate_noop!(App: WlSurface);
+delegate_noop!(App: ignore WlSurface);
 delegate_noop!(App: ignore WlBuffer);
+delegate_noop!(App: XdgPositioner);
+delegate_noop!(App: ZxdgDecorationManagerV1);
 
-/// Shows a `w` x `h` surface filled with `argb` and returns once the compositor has presented it.
-/// Connects to `$WAYLAND_DISPLAY` inside `$XDG_RUNTIME_DIR`.
-pub fn show_solid(w: i32, h: i32, argb: u32) {
-    let conn = Connection::connect_to_env().unwrap();
-    let (globals, mut queue) = registry_queue_init::<App>(&conn).unwrap();
-    let qh = queue.handle();
-    let compositor: WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
-    let shm: WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+pub struct Client {
+    pub app: App,
+    pub queue: EventQueue<App>,
+    qh: QueueHandle<App>,
+    compositor: WlCompositor,
+    shm: WlShm,
+    wm: XdgWmBase,
+    deco: Option<ZxdgDecorationManagerV1>,
+    seat: WlSeat,
+    keep: Vec<Box<dyn std::any::Any>>,
+}
 
-    let size = (w * h * 4) as usize;
-    let fd = unsafe { libc::memfd_create(c"twl-test".as_ptr(), 0) };
-    assert!(fd >= 0);
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let file = std::fs::File::from(fd.try_clone().unwrap());
-    file.set_len(size as u64).unwrap();
-    let mut map = unsafe { memmap2::MmapMut::map_mut(&file).unwrap() };
-    for px in map.chunks_exact_mut(4) {
-        px.copy_from_slice(&argb.to_le_bytes());
+pub struct Window {
+    pub surface: WlSurface,
+    pub xdg: XdgSurface,
+    pub toplevel: Option<XdgToplevel>,
+}
+
+impl Client {
+    pub fn connect(server: &Server, touch: bool) -> Client {
+        let conn = Connection::from_socket(std::os::unix::net::UnixStream::connect(&server.socket).unwrap()).unwrap();
+        let (globals, queue) = registry_queue_init::<App>(&conn).unwrap();
+        let qh = queue.handle();
+        let seat: WlSeat = globals.bind(&qh, 1..=7, ()).unwrap();
+        let mut c = Client {
+            compositor: globals.bind(&qh, 1..=6, ()).unwrap(),
+            shm: globals.bind(&qh, 1..=1, ()).unwrap(),
+            wm: globals.bind(&qh, 1..=5, ()).unwrap(),
+            deco: globals.bind(&qh, 1..=1, ()).ok(),
+            seat,
+            app: App { want_touch: touch, ..Default::default() },
+            queue,
+            qh,
+            keep: vec![],
+        };
+        c.pump();
+        c
     }
 
-    let pool = shm.create_pool(fd.as_fd(), size as i32, &qh, ());
-    let buffer = pool.create_buffer(0, w, h, w * 4, Format::Argb8888, &qh, ());
-    let surface = compositor.create_surface(&qh, ());
-    surface.attach(Some(&buffer), 0, 0);
-    surface.frame(&qh, ());
-    surface.commit();
+    /// One round trip: delivers everything the compositor has sent so far.
+    pub fn pump(&mut self) {
+        self.queue.roundtrip(&mut self.app).unwrap();
+    }
 
-    let mut app = App::default();
-    for _ in 0..500 {
-        queue.roundtrip(&mut app).unwrap();
-        if app.frame_done {
-            return;
+    /// Pumps until `pred` holds on the log (5 s limit).
+    pub fn wait(&mut self, what: &str, pred: impl Fn(&App) -> bool) {
+        for _ in 0..1000 {
+            self.pump();
+            if pred(&self.app) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        panic!("timeout waiting for {what}; log: {:#?}", self.app.log);
     }
-    panic!("no frame callback");
+
+    fn buffer(&mut self, w: i32, h: i32, argb: u32) -> WlBuffer {
+        let size = (w * h * 4) as usize;
+        let raw = unsafe { libc::memfd_create(c"twl-test".as_ptr(), 0) };
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let file = std::fs::File::from(fd.try_clone().unwrap());
+        file.set_len(size as u64).unwrap();
+        let mut map = unsafe { memmap2::MmapMut::map_mut(&file).unwrap() };
+        for px in map.chunks_exact_mut(4) {
+            px.copy_from_slice(&argb.to_le_bytes());
+        }
+        let pool = self.shm.create_pool(fd.as_fd(), size as i32, &self.qh, ());
+        pool.create_buffer(0, w, h, w * 4, Format::Argb8888, &self.qh, ())
+    }
+
+    /// Creates a toplevel, waits for its configure, attaches a `w` x `h` solid buffer and commits.
+    pub fn toplevel(&mut self, w: i32, h: i32, argb: u32) -> Window {
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let xdg = self.wm.get_xdg_surface(&surface, &self.qh, ());
+        let tl = xdg.get_toplevel(&self.qh, ());
+        if let Some(d) = &self.deco {
+            let d = d.get_toplevel_decoration(&tl, &self.qh, ());
+            self.keep.push(Box::new(d));
+        }
+        surface.commit();
+        self.wait("first configure", |a| a.has("xdg.configure"));
+        self.attach(&surface, w, h, argb);
+        Window { surface, xdg, toplevel: Some(tl) }
+    }
+
+    pub fn attach(&mut self, surface: &WlSurface, w: i32, h: i32, argb: u32) {
+        let b = self.buffer(w, h, argb);
+        self.app.frame_done = false;
+        surface.attach(Some(&b), 0, 0);
+        surface.frame(&self.qh, ());
+        surface.commit();
+        self.wait("frame callback", |a| a.frame_done);
+    }
+
+    /// Popup of `parent`: anchor rect (10,10,20,20), BottomRight/BottomRight, size w x h, grabbing.
+    pub fn popup(&mut self, parent: &Window, w: i32, h: i32, argb: u32) -> Window {
+        let pos = self.wm.create_positioner(&self.qh, ());
+        pos.set_size(w, h);
+        pos.set_anchor_rect(10, 10, 20, 20);
+        pos.set_anchor(Anchor::BottomRight);
+        pos.set_gravity(Gravity::BottomRight);
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let xdg = self.wm.get_xdg_surface(&surface, &self.qh, ());
+        let popup = xdg.get_popup(Some(&parent.xdg), &pos, &self.qh, ());
+        popup.grab(&self.seat, 1);
+        surface.commit();
+        self.wait("popup configure", |a| a.has("popup.configure"));
+        self.attach(&surface, w, h, argb);
+        self.keep.push(Box::new(popup));
+        Window { surface, xdg, toplevel: None }
+    }
+}
+
+pub struct Server {
+    pub tx: twl_core::Sender<Input>,
+    pub snapshot: Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>,
+    pub socket: std::path::PathBuf,
+}
+
+/// Starts a compositor on its own socket in a thread. `gpu` adds an offscreen Vulkan renderer (lavapipe).
+/// No environment variables are touched, so tests can run in parallel.
+pub fn spawn_server(name: &'static str, output: (i32, i32), gpu: bool) -> Server {
+    let dir = std::env::temp_dir().join(format!("twl-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join(name);
+    let snapshot = Arc::new(Mutex::new(None));
+    let snap = snapshot.clone();
+    let (tx, rx) = channel();
+    let path = socket.clone();
+    std::thread::spawn(move || {
+        let display = wayland_server::Display::<State>::new().unwrap();
+        let mut state = State::new(&display.handle(), output);
+        if gpu {
+            state.renderer = Some(twl_core::render::Renderer::offscreen(output.0 as u32, output.1 as u32).expect("vulkan renderer"));
+            state.snapshot = Some(snap);
+        }
+        twl_core::run(&path, state, display, rx).unwrap();
+    });
+    for _ in 0..500 {
+        if socket.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Server { tx, snapshot, socket }
 }

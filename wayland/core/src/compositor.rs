@@ -53,6 +53,7 @@ pub struct Surf {
     pub scale: i32,
     pub size: (i32, i32), // buffer pixels
     pub input: Option<Ops>,
+    pub xdg: crate::xdg::XdgState,
 }
 
 #[derive(Default)]
@@ -113,7 +114,7 @@ impl Dispatch<WlSurface, SurfaceData> for State {
                 s.pending.input = Some(region.map(|r| r.data::<RegionData>().unwrap().0.lock().unwrap().clone()));
             }
             // opaque region, damage, transform and offset are not needed: every commit re-uploads the whole buffer
-            wl_surface::Request::Commit => commit(state, &mut s),
+            wl_surface::Request::Commit => commit(state, surface, &mut s),
             _ => {}
         }
     }
@@ -125,11 +126,13 @@ impl Dispatch<WlSurface, SurfaceData> for State {
             }
         }
         state.surfaces.retain(|s| s.id() != surface.id());
+        state.unmap(surface);
+        crate::seat::forget_surface(state, surface);
         state.dirty = true;
     }
 }
 
-fn commit(state: &mut State, s: &mut Surf) {
+fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
     let p = std::mem::take(&mut s.pending);
     if let Some(sc) = p.scale {
         s.scale = sc;
@@ -164,6 +167,7 @@ fn commit(state: &mut State, s: &mut Surf) {
             buf.release();
         }
     }
+    crate::xdg::on_commit(state, surface, s);
     state.dirty = true;
 }
 
@@ -191,14 +195,14 @@ impl State {
             return;
         }
         self.surfaces.retain(|s| s.is_alive());
-        if let Some(r) = self.renderer.as_mut() {
-            let mut draws = vec![];
-            for surf in &self.surfaces {
-                let s = surf.data::<SurfaceData>().unwrap().0.lock().unwrap();
-                if let Some(tex) = s.tex {
-                    draws.push(Draw { tex, rect: [0.0, 0.0, s.size.0 as f32, s.size.1 as f32], uv: [0.0, 0.0, 1.0, 1.0] });
-                }
+        let mut draws = vec![];
+        for p in self.scene() {
+            let s = p.surface.data::<SurfaceData>().unwrap().0.lock().unwrap();
+            if let Some(tex) = s.tex {
+                draws.push(Draw { tex, rect: [p.pos.0 as f32, p.pos.1 as f32, s.size.0 as f32, s.size.1 as f32], uv: [0.0, 0.0, 1.0, 1.0] });
             }
+        }
+        if let Some(r) = self.renderer.as_mut() {
             match r.render(&draws) {
                 Ok(Frame::Busy | Frame::Skipped) => return,
                 Ok(Frame::Submitted) => {}
