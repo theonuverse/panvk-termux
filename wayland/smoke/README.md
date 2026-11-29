@@ -1,0 +1,51 @@
+# On-device smoke runner
+
+Drives the real phone over adb and checks the compositor, the PanVK driver and real toolkits together. Host protocol tests live in
+`core/tests/` (`scripts/test.sh`); this is the part that needs a Mali phone.
+
+```sh
+export ADB=/path/to/adb                       # default: adb from PATH
+# WSL with a Windows adb.exe: a folder both sides can see, used to push files
+export SMOKE_STAGE_WIN='C:\Users\you\smoke' SMOKE_STAGE_WSL=/mnt/c/Users/you/smoke
+python3 wayland/smoke/run.py --list
+python3 wayland/smoke/run.py                          # all cases (about 10 minutes)
+python3 wayland/smoke/run.py --cases 'vkmark-*,foot'  # names or globs
+python3 wayland/smoke/run.py --soak                   # adds the 120 s soak case
+python3 wayland/smoke/run.py --baseline old/report.json   # fps trend against an earlier run (informational)
+```
+
+Needs: phone connected, unlocked, screen on; Termux:Wayland installed (`wayland/build.sh`, signed with Termux's key); the driver staged in
+`/data/local/tmp/libvulkan_panfrost_wl.so` (`--push-driver` pushes `dist/termux-wl`); in Termux: `vkmark` (and optionally `vkcube`, `foot`,
+`xfce4-terminal`, `mousepad`; cases for missing tools are skipped). The runner builds `device/uihold` with the NDK (`ANDROID_NDK_ROOT`) and
+pushes `phone_client` from `wayland/out/`. The runner takes the phone over for a few minutes (types into Termux, rotates the screen) and restores the
+rotation settings at the end.
+
+## What is checked
+
+| Case | Checks |
+|---|---|
+| `vkmark-{mailbox,immediate}-{8,def}`, `vkmark-fifo-8` | clean exit, no error lines, window rendered + centred + animated + no stray pixels (cache streaks), compositor stats: frames about the display rate and at most 1.2 imports per drawn frame; fps floors (mailbox/immediate 8 images >= 2000, default images >= 1000, fifo 70..130) |
+| `vkmark-fifo-x3` | FIFO three times in a row finishes (regression for driver patch 0186) |
+| `vkcube` | 600 frames finish, a textured frame is on screen |
+| `phone-client-{shm,dmabuf}` | the six colour bars are shown, frame callbacks keep coming, the picture moves |
+| `foot` | prompt, typed text, a **held key** repeats (real `/dev/uinput` key, 20..60 repeats in 2 s), landscape upright and back |
+| `xfce4-terminal`, `mousepad` | window fills the screen, typing changes it, landscape follows the new size |
+| `rotation-fps` | landscape fps >= 50 % of portrait (hard), >= 80 % (warning) |
+| every case | logcat has no `FATAL EXCEPTION`, native crash, `twl` error line, driver error; hangs are caught (duration + 25 s), the threads are saved and the compositor app is restarted so the next case starts clean |
+
+GTK apps run with `CLEAN_XDG=1` (fresh config/cache/data dirs, in-memory GSettings: no dconf warnings, no session-restore dialog) and are ended with
+SIGKILL, because Termux's mousepad segfaults in libgio when it handles SIGTERM (an app bug, reproduced with the compositor idle).
+
+Screenshot checks test plausibility (a window exists, is centred, has text), not pixel exactness. fps depends on thermals (about +-10 %), so
+only loose floors fail; use `--baseline` for trends.
+
+## Output
+
+`wayland/smoke-out/<timestamp>/` (git-ignored): `report.json` (device, driver hash, git revision, per case status, metrics, checks, evidence),
+`summary.txt`, per-case screenshots, `logcat.txt`, `hang-threads.txt` when a client hung. Exit code 1 if any case failed or errored.
+
+## Layout
+
+`run.py` runner and report, `adb.py` adb and Termux typing, `shots.py` screenshot analysis, `logs.py` logcat rules and compositor stats,
+`cases.py` the case table, `device/` the scripts that run inside Termux (results come back through logcat tag `smoke`),
+`test_smoke_lib.py` self-tests of the analysis code (`python3 -m unittest discover wayland/smoke`).

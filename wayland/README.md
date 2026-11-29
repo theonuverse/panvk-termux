@@ -56,8 +56,20 @@ dma-bufs with DRM modifiers (see `Renderer::dmabuf_supported`).
 
 ## Tests
 
-`cd core && cargo test` (host, lavapipe for the render test). Cross-check: `cargo check --target aarch64-linux-android`.
-The Vulkan dma-buf import and the Android swapchain have no host test: they only run on the phone.
+```sh
+scripts/test.sh            # host protocol tests (lavapipe) + Android cross-check (must be warning free)
+scripts/test.sh --quick    # skips the tests that need the Vulkan renderer (gpu_*)
+scripts/test.sh --device   # also runs the on-device smoke runner (see smoke/README.md)
+```
+
+Host tests (`core/tests/`, one file per area): `versions` (exact global table, every version binds, events per version), `xdg_input` /
+`xdg_states` (configure/ack/map order, unmap and remap, fullscreen/maximize, stacking and focus, geometry, resize), `popups`, `subsurface`,
+`viewporter`, `multiclient` (clipboard and input with several clients), `disconnects` (client death at every step of a session), `dmabuf`,
+`presentation`, `pointer`, `data`, `render`. The on-device runner is in [smoke/](smoke/README.md).
+
+Known gaps, written as ignored tests (`cargo test -- --ignored` shows them):
+- a buffer attached before the first configure is tolerated instead of being an `unconfigured_buffer` error;
+- sync subsurfaces are treated as desync (not cached until the parent commits).
 
 ## Performance notes (Mali-G1-Ultra, vkmark cube, 800x600 window, 20 s, one run each, thermal noise about +-10 %)
 

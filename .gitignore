@@ -6,3 +6,6 @@
 build/
 target/
 out/
+wayland/smoke-out/
+wayland/smoke/device/uihold
+__pycache__/

@@ -36,6 +36,14 @@ else
   fail=1
 fi
 
+echo "== smoke runner self-tests (screenshot and logcat analysis)"
+if out="$(python3 -m unittest discover -s "$ROOT/wayland/smoke" -p 'test_*.py' 2>&1)"; then
+  echo "   $(tail -n 3 <<<"$out" | head -n 1)"
+else
+  echo "$out" | tail -n 15
+  fail=1
+fi
+
 echo "== clippy (informational)"
 n=$(cargo clippy --target aarch64-linux-android --lib 2>&1 | grep -c '^warning')
 echo "   $n warning(s)"
