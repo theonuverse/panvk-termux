@@ -9,4 +9,5 @@ bug on long sessions comes back).
 |---|---|
 | 017 | android: ANB import finds the dma-buf fd |
 | 0176-0184, 234 | X11 tuning, see docs/TUNING.md |
+| 0186 | Wayland WSI: fixes a lost wakeup between the present thread (0185) and AcquireNextImage. FIFO (vkmark `-p fifo`, vkcube) hung after a few frames because the frame callback / buffer release was dispatched by the other thread; both waits now re-check every 4 ms. |
 | 0185 | Wayland WSI: present thread (kbase cannot export dma-buf fences) and 8 images in non-FIFO modes. Needs a build with `-Dplatforms=android,x11,wayland` |

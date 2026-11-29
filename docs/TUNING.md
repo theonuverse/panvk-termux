@@ -62,3 +62,9 @@ MESA_VK_WSI_PRESENT_MODE=mailbox MESA_VK_X11_MAX_PRESENT_HZ=240 vkmark   # about
 - Knobs: `PANVK_KBASE_DRI3`, `PANVK_KBASE_GROUP_PRIORITY`, `PANVK_KBASE_WAIT_SPIN_US`, `PANVK_KBASE_WSI_ACQUIRE_WAIT=1`
   (restores the dma-buf wait), `PANVK_KBASE_X11_NONFIFO_IMAGES`, `PANVK_KBASE_X11_MAILBOX_INFLIGHT`,
   `PANVK_KBASE_RING_FLUSH=full`, `MESA_VK_X11_MAX_PRESENT_HZ`, `PANVK_KBASE_FRAME_STATS`, `PANVK_GPU_STATS`.
+
+## Wayland (compositor + PanVK WSI), measured 2026-11-29
+
+See [wayland/README.md](../wayland/README.md#performance-notes-mali-g1-ultra-vkmark-cube-800x600-window-20-s-one-run-each-thermal-noise-about--10-).
+Two driver-side findings: `MESA_VK_WSI_PRESENT_MODE=immediate` (set for X11 in `~/.bashrc`) is rejected by the Wayland WSI unless the compositor offers
+`wp_tearing_control_v1` (the "Unsupported MESA_VK_WSI_PRESENT_MODE value!" warning), and `0186` fixes a hang of FIFO clients (vkmark `-p fifo`, vkcube).

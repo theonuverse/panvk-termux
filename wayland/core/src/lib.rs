@@ -12,6 +12,7 @@ pub mod render;
 pub mod seat;
 pub mod shm;
 pub mod state;
+pub mod tearing;
 pub mod xdg;
 
 pub use seat::Input;
@@ -60,6 +61,8 @@ pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, 
         // poll every millisecond only while a frame is waiting for the GPU; idle = no wakeups
         let timeout = data.0.busy().then_some(std::time::Duration::from_millis(1));
         ev.dispatch(timeout, &mut data)?;
+        // releases of replaced buffers go out before any (slow) rendering work
+        data.1.flush_clients()?;
         data.0.tick();
         data.1.flush_clients()?;
     }

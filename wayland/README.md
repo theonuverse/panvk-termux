@@ -12,6 +12,7 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | xdg-shell: wm_base, positioner, surface, toplevel, popup (with grab) | done; newest toplevel fills the output |
 | xdg-decoration | always server-side (no frame drawn yet) |
 | linux-dmabuf v3 | single-plane LINEAR ARGB/XRGB/ABGR/XBGR8888; advertised only when the device can import dma-bufs |
+| wp_tearing_control_v1 | accepted and ignored; it is what makes the Vulkan WSI offer `IMMEDIATE` on Wayland |
 | viewporter, presentation-time, wl_data_device_manager, relative-pointer, pointer-constraints | not yet (steps 5-6) |
 
 Keyboard: the keymap is embedded (`core/data/us.xkb`, fully expanded, no `include`) and sent through a sealed memfd; nothing is read from
@@ -49,3 +50,18 @@ dma-bufs with DRM modifiers (see `Renderer::dmabuf_supported`).
 
 `cd core && cargo test` (host, lavapipe for the render test). Cross-check: `cargo check --target aarch64-linux-android`.
 The Vulkan dma-buf import and the Android swapchain have no host test: they only run on the phone.
+
+## Performance notes (Mali-G1-Ultra, vkmark cube, 800x600 window, 20 s, one run each, thermal noise about +-10 %)
+
+Driver env `PANVK_KBASE_WL_NONFIFO_IMAGES=8` (8 images in non-FIFO modes) matters; run with a clean environment (no `MESA_VK_WSI_PRESENT_MODE`).
+
+| Present mode | 8 images | default images |
+|---|---|---|
+| mailbox | 4580-4850 fps | 3166 |
+| immediate | 4633 | 3090 |
+| fifo | 114 (paced by the 120 Hz compositor frame callbacks, as FIFO should be) | |
+
+What got it there (compositor side): dma-bufs are imported lazily, only for frames that are drawn, and only after the swapchain image is
+acquired; the compositor draws once per display refresh (FIFO swapchain; `TWL_PRESENT=mailbox` in the app environment restores mailbox);
+buffer releases are flushed before any rendering work. The compositor logs per-second counters to `logcat -s twl`
+(commits, frames, imports, releases). `phone/` holds the scripts used to drive these tests from the PC (see `phone/run_vk.sh`).

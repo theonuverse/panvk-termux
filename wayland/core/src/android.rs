@@ -33,6 +33,7 @@ fn evdev_button(android: i32) -> u32 {
 #[no_mangle]
 pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: JClass, path: JString, width: jint, height: jint) -> jboolean {
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("twl"));
+    forward_stderr();
     let Ok(path) = env.get_string(&path).map(String::from) else { return JNI_FALSE };
     let mut slot = SENDER.lock().unwrap();
     if slot.is_some() {
@@ -113,5 +114,22 @@ pub extern "system" fn Java_com_termux_wayland_Native_touch(_: JNIEnv, _: JClass
         0 => Input::TouchDown { time, id, x, y },
         1 => Input::TouchMotion { time, id, x, y },
         _ => Input::TouchUp { time, id },
+    });
+}
+
+/// Sends everything the process writes to stderr to logcat (apps have no stderr otherwise).
+fn forward_stderr() {
+    use std::io::BufRead;
+    use std::os::fd::FromRawFd;
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return;
+    }
+    unsafe { libc::dup2(fds[1], 2) };
+    let reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(reader).lines().map_while(Result::ok) {
+            log::info!(target: "twl-stderr", "{line}");
+        }
     });
 }

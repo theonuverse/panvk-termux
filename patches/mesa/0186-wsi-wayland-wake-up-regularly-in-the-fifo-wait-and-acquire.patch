@@ -1,0 +1,90 @@
+From: panvk-termux <panvk-termux@localhost>
+Subject: [PATCH] wsi/wayland: wake up regularly in the FIFO wait and in AcquireNextImage (lost wakeup with the present thread)
+Purpose: With the kbase present thread (0185) the frame callback of legacy FIFO and the wl_buffer releases can be
+ dispatched by either thread. The present thread waited for the callback in a blocking wl_display_dispatch_queue() and
+ AcquireNextImage waited for a free image with an absolute deadline: when the other thread dispatched the event first,
+ the waiter slept for an event that never came (vkmark -p fifo and vkcube hang after a few frames; PANVK_KBASE_WL_NOTHREAD=1
+ does not hang). Both waits now wake up every 4 ms and re-check their condition; legacy_fifo_ready is accessed atomically.
+Source/Reference: local change
+Tested GPU: Mali-G1-Ultra MC12 (v14, Dimensity 9500, Xiaomi 17T Pro), Termux:Wayland compositor
+Tested Kbase UAPI: CSF
+Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
+Dependencies: 0185
+Validation test: vkmark -b cube:duration=20 --winsys wayland -p fifo (hung before), vkcube
+
+diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+index 0c9d027b..f3bacf1d 100644
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -3061,16 +3061,29 @@ wsi_wl_swapchain_acquire_next_image_implicit(struct wsi_swapchain *wsi_chain,
+          }
+       }
+ 
+-      /* Try to dispatch potential events. */
++      /* Try to dispatch potential events.  Wait in short slices: a wl_buffer release (or frame callback) can be
++       * dispatched by the present thread, and then no further event wakes us up for the free image. */
++      struct timespec slice_end = end_time;
++      if (info->timeout) {
++         struct timespec now, slice = { .tv_sec = 0, .tv_nsec = 4 * 1000 * 1000 };
++         clock_gettime(CLOCK_MONOTONIC, &now);
++         timespec_add(&slice_end, &slice, &now);
++         if (timespec_after(&slice_end, &end_time))
++            slice_end = end_time;
++      }
+       int ret = loader_wayland_dispatch(wsi_wl_surface->display->wl_display,
+                                         wsi_wl_surface->display->queue,
+-                                        &end_time);
++                                        &slice_end);
+       if (ret == -1)
+          return VK_ERROR_OUT_OF_DATE_KHR;
+ 
+       /* Check for timeout. */
+-      if (ret == 0)
+-         return (info->timeout ? VK_TIMEOUT : VK_NOT_READY);
++      if (ret == 0) {
++         struct timespec now;
++         clock_gettime(CLOCK_MONOTONIC, &now);
++         if (!info->timeout || !timespec_after(&end_time, &now))
++            return (info->timeout ? VK_TIMEOUT : VK_NOT_READY);
++      }
+    }
+ }
+ 
+@@ -3195,7 +3208,7 @@ frame_handle_done(void *data, struct wl_callback *callback, uint32_t serial)
+    struct wsi_wl_swapchain *chain = data;
+ 
+    chain->frame = NULL;
+-   chain->legacy_fifo_ready = true;
++   p_atomic_set(&chain->legacy_fifo_ready, true);
+ 
+    wl_callback_destroy(callback);
+ }
+@@ -3367,9 +3380,16 @@ wsi_wl_swapchain_queue_present_now(struct wsi_swapchain *wsi_chain,
+ 
+    /* For KHR_swapchain_maintenance1. We might have transitioned from FIFO to MAILBOX.
+     * In this case we need to let the FIFO request complete, before presenting MAILBOX. */
+-   while (!chain->legacy_fifo_ready) {
+-      int ret = wl_display_dispatch_queue(wsi_wl_surface->display->wl_display,
+-                                          wsi_wl_surface->display->queue);
++   while (!p_atomic_read(&chain->legacy_fifo_ready)) {
++      /* The frame callback may be dispatched by another thread (the app thread inside AcquireNextImage while this is
++       * the present thread): a blocking dispatch would then wait for an event that never comes.  Wake up regularly
++       * and re-check; dispatch returns 0 on such a timeout. */
++      struct timespec now, until;
++      clock_gettime(CLOCK_MONOTONIC, &now);
++      struct timespec slice = { .tv_sec = 0, .tv_nsec = 4 * 1000 * 1000 };
++      timespec_add(&until, &slice, &now);
++      int ret = loader_wayland_dispatch(wsi_wl_surface->display->wl_display,
++                                        wsi_wl_surface->display->queue, &until);
+       if (ret < 0)
+          return VK_ERROR_OUT_OF_DATE_KHR;
+ 
+@@ -3468,7 +3488,7 @@ wsi_wl_swapchain_queue_present_now(struct wsi_swapchain *wsi_chain,
+       /* If we don't have FIFO protocol, we must fall back to legacy mechanism for throttling. */
+       chain->frame = wl_surface_frame(wsi_wl_surface->wayland_surface.wrapper);
+       wl_callback_add_listener(chain->frame, &frame_listener, chain);
+-      chain->legacy_fifo_ready = false;
++      p_atomic_set(&chain->legacy_fifo_ready, false);
+    } else {
+       /* If we present MAILBOX, any subsequent presentation in FIFO can replace this image. */
+       chain->legacy_fifo_ready = true;

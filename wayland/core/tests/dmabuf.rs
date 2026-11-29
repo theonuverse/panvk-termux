@@ -57,3 +57,20 @@ fn protocol_errors_kill_the_client() {
         assert!(c.queue.roundtrip(&mut c.app).is_err(), "{name} must be a protocol error");
     }
 }
+
+/// With a renderer, commits are imported lazily when a frame is drawn: a buffer replaced before that is never
+/// imported, and every buffer still comes back to the client (here every import fails on lavapipe).
+#[test]
+fn lazy_import_releases_replaced_and_failed_buffers() {
+    let server = common::spawn_gpu_dmabuf_server("twl-dma-lazy", (200, 100));
+    let mut c = common::Client::connect(&server, false);
+    let win = c.toplevel(10, 10, 0xFF000000);
+    c.wait("mapped", |a| a.has("kb.enter"));
+    c.app.log.clear();
+    for _ in 0..3 {
+        let buf = c.dmabuf_immed(64, 32, ARGB8888);
+        win.surface.attach(Some(&buf), 0, 0);
+        win.surface.commit();
+    }
+    c.wait("all three released", |a| a.log.iter().filter(|l| *l == "buffer.release").count() == 3);
+}

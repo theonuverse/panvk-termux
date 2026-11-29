@@ -303,6 +303,12 @@ pub fn spawn_dmabuf_server(name: &'static str, output: (i32, i32)) -> Server {
     spawn(name, output, false, true)
 }
 
+/// With the offscreen Vulkan renderer AND the dma-buf global. lavapipe cannot import dma-bufs, so every import fails:
+/// this exercises the lazy-import and release bookkeeping.
+pub fn spawn_gpu_dmabuf_server(name: &'static str, output: (i32, i32)) -> Server {
+    spawn(name, output, true, true)
+}
+
 /// Starts a compositor on its own socket in a thread. `gpu` adds an offscreen Vulkan renderer (lavapipe).
 /// No environment variables are touched, so tests can run in parallel.
 pub fn spawn_server(name: &'static str, output: (i32, i32), gpu: bool) -> Server {

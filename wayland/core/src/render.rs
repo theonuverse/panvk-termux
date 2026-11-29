@@ -95,6 +95,7 @@ enum Target {
 }
 
 /// The image a frame renders into.
+#[derive(Clone, Copy)]
 struct Dest {
     image: vk::Image,
     view: vk::ImageView,
@@ -133,6 +134,7 @@ pub struct Renderer {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     /// colour format the pipeline renders to (the swapchain's on Android, FORMAT offscreen)
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     target_fmt: vk::Format,
     texs: HashMap<TexId, Tex>,
     next_id: u32,
@@ -140,6 +142,8 @@ pub struct Renderer {
     inflight: Vec<Staging>,
     zombies: Vec<Tex>,
     in_flight: bool,
+    /// swapchain image acquired by `ready()` for the next `render()`
+    acquired: Option<Dest>,
     target: Target,
 }
 
@@ -179,6 +183,7 @@ impl Renderer {
 
     /// Waits for the GPU, then destroys the render target.
     unsafe fn destroy_target(&mut self) {
+        self.acquired = None;
         let _ = self.dev.device_wait_idle();
         if self.in_flight {
             self.reap();
@@ -336,6 +341,7 @@ impl Renderer {
             inflight: vec![],
             zombies: vec![],
             in_flight: false,
+            acquired: None,
             target: Target::None,
         })
     }
@@ -461,7 +467,10 @@ impl Renderer {
             self.target_fmt = fmt;
         }
         let modes = self.surf_i.get_physical_device_surface_present_modes(self.pd, surface).map_err(e("present modes"))?;
-        let mode = if modes.contains(&vk::PresentModeKHR::MAILBOX) { vk::PresentModeKHR::MAILBOX } else { vk::PresentModeKHR::FIFO };
+        // paced by the display (120 Hz here): the compositor draws once per refresh, not once per client commit, which
+        // keeps the GPU and the per-frame dma-buf imports free for the clients. TWL_PRESENT=mailbox overrides it.
+        let want_mailbox = std::env::var("TWL_PRESENT").is_ok_and(|v| v == "mailbox");
+        let mode = if want_mailbox && modes.contains(&vk::PresentModeKHR::MAILBOX) { vk::PresentModeKHR::MAILBOX } else { vk::PresentModeKHR::FIFO };
         let count = (caps.min_image_count + 1).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
         let chain = self
             .sc
@@ -520,6 +529,27 @@ impl Renderer {
     /// Serial of the frame still on the GPU, or 0 when idle: anything used so far is safe once `completed()` reaches it.
     pub fn busy_serial(&self) -> u64 {
         if self.in_flight { self.submitted } else { 0 }
+    }
+
+    /// True when a frame can be recorded now: there is a target and the previous frame is done.
+    ///
+    /// Acquires the swapchain image now (kept for `render`), so the caller only does per-frame work (dma-buf imports)
+    /// when a frame will really be drawn.
+    pub fn ready(&mut self) -> bool {
+        self.poll();
+        if !self.has_target() || self.in_flight {
+            return false;
+        }
+        if self.acquired.is_none() {
+            self.acquired = match unsafe { self.acquire_dest() } {
+                Ok(d) => d,
+                Err(e) => {
+                    log::error!("acquire: {e}");
+                    None
+                }
+            };
+        }
+        self.acquired.is_some()
     }
 
     pub fn completed(&self) -> u64 {
@@ -696,7 +726,13 @@ impl Renderer {
             }
             self.reap();
         }
-        let Some(dest) = self.acquire_dest()? else { return Ok(Frame::Skipped) };
+        let dest = match self.acquired.take() {
+            Some(d) => d,
+            None => match self.acquire_dest()? {
+                Some(d) => d,
+                None => return Ok(Frame::Skipped),
+            },
+        };
         let (dev, cb) = (&self.dev, self.cb);
         dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(e("reset cb"))?;
         dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(e("begin cb"))?;

@@ -5,6 +5,7 @@ use crate::render::{Draw, Frame, Renderer};
 use crate::dmabuf::DmabufBuffer;
 use crate::shm::ShmBuffer;
 use crate::state::State;
+use std::time::Instant;
 use std::sync::Mutex;
 use wayland_server::protocol::{
     wl_buffer::WlBuffer,
@@ -51,12 +52,15 @@ pub struct Surf {
     tex: Option<crate::render::TexId>,
     /// dma-buf shown right now: held until the GPU frame that may sample it has finished
     held: Option<WlBuffer>,
+    /// newest committed dma-buf that has not been drawn yet: imported lazily when a frame is rendered
+    dma_pending: Option<WlBuffer>,
     /// frame callbacks waiting for the next submitted frame
     frames: Vec<WlCallback>,
     pub scale: i32,
     pub size: (i32, i32), // buffer pixels
     pub input: Option<Ops>,
     pub xdg: crate::xdg::XdgState,
+    pub has_tearing_control: bool,
 }
 
 #[derive(Default)]
@@ -143,9 +147,18 @@ fn drop_content(state: &mut State, s: &mut Surf) {
     if let Some(b) = s.held.take() {
         state.release_after(busy, b);
     }
+    // never drawn, so the GPU never saw it
+    if let Some(b) = s.dma_pending.take() {
+        b.release();
+    }
 }
 
 fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
+    state.stats.commits += 1;
+    if state.stats.trace > 0 {
+        state.stats.trace -= 1;
+        log::info!("trace: commit buffer={} frames_requested={}", s.pending.buffer.is_some(), s.pending.frames.len());
+    }
     let p = std::mem::take(&mut s.pending);
     if let Some(sc) = p.scale {
         s.scale = sc;
@@ -172,23 +185,15 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
                 // the pixels are copied into a staging buffer: the client can have its buffer back right away
                 buf.release();
             } else if let Some(dma) = buf.data::<DmabufBuffer>() {
-                let imported = state.renderer.as_mut().map(|r| r.import_dmabuf(std::os::fd::AsFd::as_fd(&dma.fd), dma.width as u32, dma.height as u32, dma.format, dma.offset, dma.stride, dma.modifier));
-                match imported {
-                    Some(Ok(tex)) => {
-                        drop_content(state, s);
-                        s.tex = Some(tex);
-                        s.held = Some(buf.clone());
-                        s.size = (dma.width, dma.height);
+                s.size = (dma.width, dma.height);
+                if state.renderer.is_some() {
+                    // lazy: a frame replaced before it is drawn is never imported (a fresh import costs ~260 us)
+                    if let Some(old) = s.dma_pending.replace(buf.clone()) {
+                        old.release();
+                        state.stats.released += 1;
                     }
-                    other => {
-                        if let Some(Err(e)) = &other {
-                            log::warn!("dma-buf import failed: {e}");
-                        }
-                        if other.is_none() {
-                            s.size = (dma.width, dma.height); // headless without a renderer: shown, nothing to draw
-                        }
-                        buf.release(); // nothing to hold: no GPU, or the import failed (the old content stays)
-                    }
+                } else {
+                    buf.release(); // no GPU: nothing will ever sample it
                 }
             } else {
                 log::warn!("unknown buffer type");
@@ -202,7 +207,7 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
 
 /// A shm commit replaces a dma-buf the surface showed.
 fn drop_dma(state: &mut State, s: &mut Surf) {
-    if s.held.is_some() {
+    if s.held.is_some() || s.dma_pending.is_some() {
         drop_content(state, s);
     }
 }
@@ -227,11 +232,21 @@ impl State {
     /// Renders one frame if something changed. Never blocks: when the GPU is still busy the work stays `dirty`
     /// and the event loop polls again in a millisecond.
     pub fn tick(&mut self) {
+        self.stats.ticks += 1;
+        self.log_stats();
         self.poll_releases();
         if !self.dirty {
             return;
         }
         self.surfaces.retain(|s| s.is_alive());
+        // nothing is imported while the GPU is still busy: a frame replaced before it can be drawn is never imported
+        if let Some(r) = self.renderer.as_mut() {
+            if !r.ready() {
+                if r.has_target() { self.stats.busy += 1 } else { self.stats.skipped += 1 }
+                return;
+            }
+        }
+        self.import_pending();
         let mut draws = vec![];
         for p in self.scene() {
             let s = p.surface.data::<SurfaceData>().unwrap().0.lock().unwrap();
@@ -241,8 +256,15 @@ impl State {
         }
         if let Some(r) = self.renderer.as_mut() {
             match r.render(&draws) {
-                Ok(Frame::Busy | Frame::Skipped) => return,
-                Ok(Frame::Submitted) => {}
+                Ok(Frame::Busy) => {
+                    self.stats.busy += 1;
+                    return;
+                }
+                Ok(Frame::Skipped) => {
+                    self.stats.skipped += 1;
+                    return;
+                }
+                Ok(Frame::Submitted) => self.stats.frames += 1,
                 Err(e) => log::error!("render: {e}"),
             }
             if let Some(snap) = &self.snapshot {
@@ -252,19 +274,51 @@ impl State {
         }
         self.dirty = false;
         let ms = self.start.elapsed().as_millis() as u32;
+        if self.stats.trace > 0 {
+            self.stats.trace -= 1;
+            log::info!("trace: frame done at {ms} ms, pending release serials {:?}", self.releases.iter().map(|r| r.0).collect::<Vec<_>>());
+        }
         for surf in &self.surfaces {
             for cb in std::mem::take(&mut surf.data::<SurfaceData>().unwrap().0.lock().unwrap().frames) {
                 cb.done(ms);
+                self.stats.cb_done += 1;
             }
         }
     }
 }
 
 impl State {
+    /// Imports the newest committed dma-buf of every surface; the texture it replaces is freed after its frame.
+    fn import_pending(&mut self) {
+        for surf in self.surfaces.clone() {
+            let mut s = surf.data::<SurfaceData>().unwrap().0.lock().unwrap();
+            let Some(buf) = s.dma_pending.take() else { continue };
+            let dma = buf.data::<DmabufBuffer>().unwrap();
+            let t0 = std::time::Instant::now();
+            let imported = self.renderer.as_mut().map(|r| r.import_dmabuf(std::os::fd::AsFd::as_fd(&dma.fd), dma.width as u32, dma.height as u32, dma.format, dma.offset, dma.stride, dma.modifier));
+            self.stats.imports += 1;
+            self.stats.import_us += t0.elapsed().as_micros() as u64;
+            match imported {
+                Some(Ok(tex)) => {
+                    drop_content(self, &mut s);
+                    s.tex = Some(tex);
+                    s.held = Some(buf);
+                }
+                other => {
+                    if let Some(Err(e)) = &other {
+                        log::warn!("dma-buf import failed: {e}");
+                    }
+                    buf.release(); // the previous content stays on screen
+                }
+            }
+        }
+    }
+
     /// Gives `buf` back to its client once frame `serial` has finished on the GPU (0 = now).
     pub fn release_after(&mut self, serial: u64, buf: WlBuffer) {
         if serial == 0 {
             buf.release();
+            self.stats.released += 1;
         } else {
             self.releases.push((serial, buf));
         }
@@ -280,6 +334,7 @@ impl State {
         self.releases.retain(|(serial, buf)| {
             if *serial <= done {
                 buf.release();
+                self.stats.released += 1;
                 false
             } else {
                 true
@@ -290,5 +345,32 @@ impl State {
     /// Work is waiting for the GPU: the event loop must poll instead of sleeping.
     pub fn busy(&self) -> bool {
         (self.dirty && self.renderer.as_ref().is_none_or(|r| r.has_target())) || !self.releases.is_empty()
+    }
+}
+
+impl State {
+    fn log_stats(&mut self) {
+        let now = Instant::now();
+        let last = *self.stats.last.get_or_insert(now);
+        if now.duration_since(last).as_secs() < 1 {
+            return;
+        }
+        let (mut waiting_cbs, mut pending) = (0, 0);
+        for surf in &self.surfaces {
+            let sd = surf.data::<SurfaceData>().unwrap().0.lock().unwrap();
+            waiting_cbs += sd.frames.len();
+            pending += sd.dma_pending.is_some() as u32;
+        }
+        let trace = self.stats.trace;
+        let st = std::mem::take(&mut self.stats);
+        self.stats.trace = trace;
+        if st.commits > 0 || st.frames > 0 || st.cb_done > 0 || st.skipped > 0 || st.busy > 0 {
+            log::info!(
+                "stats/s: commits {} frames {} busy {} skipped {} ticks {} imports {} (avg {} us) cb_done {} released {} | waiting: frame_cbs {} dma_pending {} deferred_releases {} dirty {}",
+                st.commits, st.frames, st.busy, st.skipped, st.ticks, st.imports, st.import_us.checked_div(st.imports as u64).unwrap_or(0),
+                st.cb_done, st.released, waiting_cbs, pending, self.releases.len(), self.dirty
+            );
+        }
+        self.stats.last = Some(now);
     }
 }

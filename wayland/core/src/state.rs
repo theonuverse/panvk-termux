@@ -11,8 +11,26 @@ impl ClientData for Client {
     fn disconnected(&self, _: ClientId, _: DisconnectReason) {}
 }
 
+/// Counters logged once per second while the compositor is busy (`logcat -s twl`).
+#[derive(Default)]
+pub struct Stats {
+    pub commits: u32,
+    pub frames: u32,
+    pub busy: u32,
+    pub skipped: u32,
+    pub imports: u32,
+    pub import_us: u64,
+    pub cb_done: u32,
+    pub released: u32,
+    pub ticks: u32,
+    pub last: Option<Instant>,
+    /// first events are logged one by one (the per-second line is lost when the loop goes idle)
+    pub trace: u32,
+}
+
 pub struct State {
     pub dh: DisplayHandle,
+    pub stats: Stats,
     pub quit: bool,
     /// logical output size in pixels
     pub output_size: (i32, i32),
@@ -51,7 +69,8 @@ impl State {
         crate::seat::init(dh);
         crate::xdg::init(dh);
         crate::decoration::init(dh);
-        State { dh: dh.clone(), quit: false, output_size, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
+        crate::tearing::init(dh);
+        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
     }
 }
 
