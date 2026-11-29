@@ -5,15 +5,23 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 
 | Protocol | Status |
 |---|---|
-| wl_display, wl_registry, wl_compositor, wl_surface, wl_region, wl_callback | done (no subsurfaces yet) |
+| wl_display, wl_registry, wl_compositor, wl_surface, wl_region, wl_callback | done |
+| wl_subcompositor | done; `set_position` and commits apply immediately, sync mode is treated as desync |
 | wl_shm, wl_shm_pool, wl_buffer | done |
-| wl_output | one output, follows the Android window size |
+| wl_output | one output, follows the Android window size; integer scale (display density / 1.5), windows smaller than the output are centred |
 | wl_seat: wl_pointer, wl_keyboard, wl_touch | done; touch falls back to pointer emulation for clients without wl_touch |
 | xdg-shell: wm_base, positioner, surface, toplevel, popup (with grab) | done; newest toplevel fills the output |
 | xdg-decoration | always server-side (no frame drawn yet) |
 | linux-dmabuf v3 | single-plane LINEAR ARGB/XRGB/ABGR/XBGR8888; advertised only when the device can import dma-bufs |
 | wp_tearing_control_v1 | accepted and ignored; it is what makes the Vulkan WSI offer `IMMEDIATE` on Wayland |
-| viewporter, presentation-time, wl_data_device_manager, relative-pointer, pointer-constraints | not yet (steps 5-6) |
+| wp_viewporter | done (crop + scale, validated at commit) |
+| wp_presentation | presented / discarded feedback; the timestamp is the submit time, refresh is reported as unknown |
+| wl_data_device_manager | clipboard selection between clients (no drag and drop, no Android clipboard bridge yet) |
+| zwp_relative_pointer, zwp_pointer_constraints (lock, confine) | done; relative motion is derived from absolute deltas (no Android pointer capture yet) |
+| fractional-scale, text-input, layer-shell, foreign-toplevel | not yet |
+
+Every event newer than version 1 is sent only to clients that bound a version that has it (toolkits abort on unknown opcodes);
+`tests/` checks wl_output and wl_seat.
 
 Keyboard: the keymap is embedded (`core/data/us.xkb`, fully expanded, no `include`) and sent through a sealed memfd; nothing is read from
 /usr/share/X11/xkb. Input reaches the compositor as `Input` messages on a calloop channel (`twl_core::channel()`).
