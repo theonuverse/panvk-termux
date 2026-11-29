@@ -26,8 +26,10 @@ object Layouts {
     fun pick(context: Context): String {
         val saved = context.getSharedPreferences("settings", Context.MODE_PRIVATE).getString("layout", null)
         if (saved != null && saved in ids) return saved
+        // InputDevice.getKeyboardLanguageTag() exists from Android 14; the build compiles against an older android.jar, so it is called by reflection
         val tag = InputDevice.getDeviceIds().asSequence().mapNotNull { InputDevice.getDevice(it) }
-            .firstOrNull { !it.isVirtual && it.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC }?.keyboardLanguageTag
+            .firstOrNull { !it.isVirtual && it.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC }
+            ?.let { runCatching { InputDevice::class.java.getMethod("getKeyboardLanguageTag").invoke(it) as? String }.getOrNull() }
         return forLocale(if (tag != null) Locale.forLanguageTag(tag) else Locale.getDefault())
     }
 
