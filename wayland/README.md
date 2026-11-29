@@ -73,3 +73,12 @@ What got it there (compositor side): dma-bufs are imported lazily, only for fram
 acquired; the compositor draws once per display refresh (FIFO swapchain; `TWL_PRESENT=mailbox` in the app environment restores mailbox);
 buffer releases are flushed before any rendering work. The compositor logs per-second counters to `logcat -s twl`
 (commits, frames, imports, releases). `phone/` holds the scripts used to drive these tests from the PC (see `phone/run_vk.sh`).
+
+## Real-app check on the phone (foot, Mali-G1-Ultra, 2026-11-29)
+
+- foot (native Wayland terminal) runs fullscreen at the output scale, text is crisp; typing through Android key events works.
+- Key repeat: holding a key for 2 s gave about 38 repeats (foot repeats on its own from `repeat_info` 25/s after 600 ms; the core ignores Android's repeated downs).
+- Resize: rotating to landscape and back re-configures the window (2772x1280 / 1280x2772), foot reflows and keeps its content. The swapchain is created with the
+  IDENTITY transform (claiming the display's rotation made the picture come out rotated by 90 degrees) and SUBOPTIMAL is ignored.
+- vkmark mailbox (8 images): portrait 5044 fps, landscape 4965 fps (98 %); compositor frames stay at 120 per second in both.
+- Not checked: pointer constraints / relative pointer with a real game, the clipboard with real toolkits, GTK/Qt apps (`xfce4-terminal` and `mousepad` are installed in Termux).

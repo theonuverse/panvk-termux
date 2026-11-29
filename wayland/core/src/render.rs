@@ -483,7 +483,9 @@ impl Renderer {
                     .image_extent(caps.current_extent)
                     .image_array_layers(1)
                     .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
-                    .pre_transform(caps.current_transform)
+                    // Render upright and let the system rotate (the window may be rotated): claiming the current transform
+                    // would promise pre-rotated content. The resulting SUBOPTIMAL results are ignored on purpose.
+                    .pre_transform(if caps.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) { vk::SurfaceTransformFlagsKHR::IDENTITY } else { caps.current_transform })
                     .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
                     .present_mode(mode)
                     .clipped(true),
