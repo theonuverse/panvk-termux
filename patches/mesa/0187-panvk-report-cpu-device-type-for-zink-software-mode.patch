@@ -1,0 +1,33 @@
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index e4bebf3..74c0d83 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -15,6 +15,19 @@
+ #include "util/u_debug.h"
+ 
+ #include "vk_android.h"
++
++/* Mesa's EGL on Wayland only uses Zink (kopper: OpenGL on the Vulkan WSI, no DRM render node needed) when
++ * LIBGL_ALWAYS_SOFTWARE=1 is set, and Zink then insists on a "CPU" Vulkan device.  Present as one for exactly that
++ * combination, so OpenGL programs get the GPU through PanVK + the Wayland WSI instead of llvmpipe. */
++static VkPhysicalDeviceType
++panvk_reported_device_type(void)
++{
++   const char *sw = getenv("LIBGL_ALWAYS_SOFTWARE");
++   const char *drv = getenv("MESA_LOADER_DRIVER_OVERRIDE");
++   if (sw && sw[0] && strcmp(sw, "0") && drv && !strcmp(drv, "zink"))
++      return VK_PHYSICAL_DEVICE_TYPE_CPU;
++   return VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
++}
+ #include "vk_device.h"
+ #include "vk_limits.h"
+ #include "vk_shader_module.h"
+@@ -925,7 +938,7 @@ panvk_per_arch(get_physical_device_properties)(
+       .vendorID =
+          instance->drirc.debug.force_vk_vendor ? instance->drirc.debug.force_vk_vendor : ARM_VENDOR_ID,
+       .deviceID = device->kmod.dev->props.gpu_id,
+-      .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
++      .deviceType = panvk_reported_device_type(),
+ 
+       /* Vulkan 1.0 limits */
+       /* Maximum texture dimension is 2^16. */

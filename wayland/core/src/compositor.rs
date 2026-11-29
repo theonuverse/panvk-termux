@@ -373,6 +373,9 @@ impl State {
                 draws.push(Draw { tex, rect: [p.pos.0 as f32 * k, p.pos.1 as f32 * k, w as f32 * k, h as f32 * k], uv: s.uv(), alpha: s.alpha });
             }
         }
+        if let Some(d) = self.cursor_draw(k) {
+            draws.push(d);
+        }
         if let Some(r) = self.renderer.as_mut() {
             match r.render(&draws) {
                 Ok(Frame::Busy) => {
@@ -408,6 +411,39 @@ impl State {
 }
 
 impl State {
+    /// The pointer image on top of everything: the client's own surface, or one of the compositor's glyphs.
+    fn cursor_draw(&mut self, k: f32) -> Option<Draw> {
+        use crate::cursor::Cursor;
+        if !self.cursor_visible || self.pointer_locked() {
+            return None;
+        }
+        let (px, py) = self.seat.pos;
+        let kind = match self.seat.cursor.clone() {
+            Cursor::Hidden => return None,
+            Cursor::Surface { surface, hotspot } => {
+                let s = surface.data::<SurfaceData>()?.0.lock().ok()?;
+                let tex = s.tex?;
+                let (w, h) = s.logical_size();
+                return Some(Draw { tex, rect: [(px - hotspot.0 as f64) as f32 * k, (py - hotspot.1 as f64) as f32 * k, w as f32 * k, h as f32 * k], uv: s.uv(), alpha: s.alpha });
+            }
+            Cursor::Shape(n) => crate::cursor_theme::kind_of(n),
+            Cursor::Default => crate::cursor_theme::Kind::Arrow,
+        };
+        let scale = (k.round() as u32).max(1);
+        let r = self.renderer.as_mut()?;
+        if self.cursor_cache.as_ref().is_none_or(|c| c.0 != kind || c.1 != scale) {
+            if let Some(old) = self.cursor_cache.take() {
+                r.destroy_tex(old.2);
+            }
+            let img = crate::cursor_theme::image(kind, scale);
+            let tex = r.create_tex(img.w, img.h, false).ok()?;
+            r.upload(tex, img.w as usize * 4, &img.bgra).ok()?;
+            self.cursor_cache = Some((kind, scale, tex, (img.w, img.h), img.hotspot));
+        }
+        let (_, _, tex, (w, h), hot) = self.cursor_cache.clone()?;
+        Some(Draw { tex, rect: [(px as f32 * k).round() - hot.0 as f32, (py as f32 * k).round() - hot.1 as f32, w as f32, h as f32], uv: [0.0, 0.0, 1.0, 1.0], alpha: 1.0 })
+    }
+
     /// Imports the newest committed dma-buf of every surface; the texture it replaces is freed after its frame.
     fn import_pending(&mut self) {
         for surf in self.surfaces.clone() {

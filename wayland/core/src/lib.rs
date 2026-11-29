@@ -7,6 +7,7 @@ pub mod activation;
 pub mod alpha_modifier;
 pub mod compositor;
 pub mod cursor;
+pub mod cursor_theme;
 pub mod data;
 pub mod decoration;
 pub mod dmabuf;

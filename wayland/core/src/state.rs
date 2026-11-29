@@ -53,6 +53,10 @@ pub struct State {
     /// a shortcuts inhibitor is active: Android's key capture lets every key through
     pub shortcuts_out: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
     pub last_shortcuts_inhibited: bool,
+    /// draw the pointer (a mouse or trackpad is in use; with direct touch there is no pointer to show)
+    pub cursor_visible: bool,
+    /// the compositor's own cursor image as a texture: glyph, integer scale, texture, size and hotspot in pixels
+    pub cursor_cache: Option<(crate::cursor_theme::Kind, u32, crate::render::TexId, (u32, u32), (i32, i32))>,
     pub activation_tokens: Vec<(String, Instant)>,
     pub fractional: Vec<(wayland_protocols::wp::fractional_scale::v1::server::wp_fractional_scale_v1::WpFractionalScaleV1, WlSurface)>,
     pub outputs: Vec<WlOutput>,
@@ -133,6 +137,8 @@ impl State {
             output_scale120: 120,
             output_refresh_mhz: 60_000,
             fractional: Vec::new(),
+            cursor_visible: false,
+            cursor_cache: None,
             activation_tokens: Vec::new(),
             idle_inhibitors: Vec::new(),
             idle_inhibit_out: None,

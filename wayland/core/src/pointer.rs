@@ -212,11 +212,17 @@ impl State {
         self.pointer_motion(time, (x + dx).clamp(0.0, (w - 1).max(0) as f64), (y + dy).clamp(0.0, (h - 1).max(0) as f64));
     }
 
+    /// A lock is active: the pointer does not move and is not drawn.
+    pub fn pointer_locked(&self) -> bool {
+        self.constraint.as_ref().is_some_and(|c| c.active && matches!(c.kind, Kind::Lock(_)))
+    }
+
     /// Tells Android whether the pointer should be captured (a lock or confine is active), when that changed.
     pub fn emit_capture(&mut self) {
         let on = self.constraint.as_ref().is_some_and(|c| c.active);
         if self.last_capture != on {
             self.last_capture = on;
+            self.dirty = true; // a lock hides the pointer image
             if let Some(out) = &self.capture_out {
                 out(on);
             }

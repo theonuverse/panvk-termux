@@ -76,6 +76,12 @@ pub extern "system" fn Java_com_termux_wayland_Native_stop(_: JNIEnv, _: JClass)
     send(Input::Quit);
 }
 
+/// A mouse or trackpad is in use (the pointer image is drawn) or only touch (it is not).
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_showCursor(_: JNIEnv, _: JClass, on: jboolean) {
+    send(Input::ShowCursor(on != 0));
+}
+
 /// The display's refresh rate in millihertz.
 #[no_mangle]
 pub extern "system" fn Java_com_termux_wayland_Native_refreshRate(_: JNIEnv, _: JClass, mhz: jint) {

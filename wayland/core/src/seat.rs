@@ -44,6 +44,8 @@ pub enum Input {
     /// The Android window (`ANativeWindow*`, one reference handed over) or its size changed.
     /// scale in 120ths
     Window { ptr: usize, width: i32, height: i32, scale: i32 },
+    /// A pointing device is in use (true) or only touch (false): the compositor draws the pointer image or not.
+    ShowCursor(bool),
     /// The display's refresh rate in millihertz (sent before the window).
     Refresh(i32),
     /// The window is going away; the sender is signalled once the swapchain is destroyed.
@@ -277,6 +279,10 @@ impl State {
             Input::TouchDown { time, id, x, y } => self.touch_down(time, id, x / self.scale_f(), y / self.scale_f()),
             Input::TouchMotion { time, id, x, y } => self.touch_motion(time, id, x / self.scale_f(), y / self.scale_f()),
             Input::TouchUp { time, id } => self.touch_up(time, id),
+            Input::ShowCursor(on) => {
+                self.cursor_visible = on;
+                self.dirty = true;
+            }
             Input::Refresh(mhz) => self.set_refresh(mhz),
             Input::Window { ptr, width, height, scale } => self.window_changed(ptr, width, height, scale),
             Input::WindowLost(ack) => {
@@ -310,6 +316,9 @@ impl State {
             return;
         }
         self.seat.pos = (x, y);
+        if self.cursor_visible {
+            self.dirty = true;
+        }
         let hit = self.surface_at(x, y);
         let new_focus = hit.as_ref().map(|h| h.0.clone());
         let stayed = new_focus.is_some() && new_focus == self.seat.ptr_focus;

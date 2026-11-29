@@ -134,6 +134,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun onTouch(e: MotionEvent) {
+        if (e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER || e.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) showCursor(false)
         if (e.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE && threeFingerTap(e)) return
         if (e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) return mouse(e)
         when (e.actionMasked) {
@@ -146,7 +147,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun touch(action: Int, e: MotionEvent, i: Int) = Native.touch(action, e.getPointerId(i), e.getX(i), e.getY(i))
 
+    private var cursorShown = false
+    /** The compositor draws a pointer while a mouse is the last device used, not after a finger touched the screen. */
+    private fun showCursor(on: Boolean) {
+        if (on != cursorShown) {
+            cursorShown = on
+            Native.showCursor(on)
+        }
+    }
+
     private fun mouse(e: MotionEvent) {
+        showCursor(true)
         Native.pointerMotion(e.x, e.y)
         buttons(e)
     }
@@ -179,7 +190,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun onGenericMotion(e: MotionEvent): Boolean {
         when (e.actionMasked) {
-            MotionEvent.ACTION_HOVER_MOVE -> Native.pointerMotion(e.x, e.y)
+            MotionEvent.ACTION_HOVER_MOVE -> {
+                showCursor(true)
+                Native.pointerMotion(e.x, e.y)
+            }
             // Android scrolls up for positive AXIS_VSCROLL, Wayland scrolls down for positive values
             MotionEvent.ACTION_SCROLL -> Native.pointerAxis(e.getAxisValue(MotionEvent.AXIS_HSCROLL) * 10f, -e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 10f)
             else -> return false

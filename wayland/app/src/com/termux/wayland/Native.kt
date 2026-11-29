@@ -16,6 +16,8 @@ object Native {
     external fun imeFinish()
     /** The Android clipboard text changed: it becomes the Wayland selection. */
     external fun clipboardFromAndroid(text: String)
+    /** A mouse or trackpad is in use (draw the pointer image) or only touch (do not) */
+    external fun showCursor(on: Boolean)
     /** The display's refresh rate in millihertz (wl_output.mode, presentation feedback) */
     external fun refreshRate(mhz: Int)
     external fun windowChanged(surface: Surface, width: Int, height: Int, scale: Int)
