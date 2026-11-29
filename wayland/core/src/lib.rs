@@ -8,6 +8,7 @@ pub mod data;
 pub mod decoration;
 pub mod dmabuf;
 pub mod keymap;
+pub mod ime;
 pub mod output;
 pub mod pointer;
 pub mod presentation;
@@ -17,6 +18,7 @@ pub mod shm;
 pub mod state;
 pub mod subsurface;
 pub mod tearing;
+pub mod text_input;
 pub mod viewporter;
 pub mod xdg;
 

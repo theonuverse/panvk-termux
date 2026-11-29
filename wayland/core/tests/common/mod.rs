@@ -252,6 +252,21 @@ delegate_noop!(App: wayland_protocols::wp::relative_pointer::zv1::client::zwp_re
 delegate_noop!(App: wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
 delegate_noop!(App: wayland_client::protocol::wl_region::WlRegion);
 delegate_noop!(App: wayland_protocols::wp::tearing_control::v1::client::wp_tearing_control_manager_v1::WpTearingControlManagerV1);
+impl Dispatch<wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3, ()> for App {
+    fn event(app: &mut Self, _: &wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3, e: wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::Event;
+        app.log.push(match e {
+            Event::Enter { .. } => "ti.enter".to_string(),
+            Event::Leave { .. } => "ti.leave".to_string(),
+            Event::PreeditString { text, cursor_begin, cursor_end } => format!("ti.preedit {} {cursor_begin} {cursor_end}", text.unwrap_or_else(|| "-".into())),
+            Event::CommitString { text } => format!("ti.commit {}", text.unwrap_or_else(|| "-".into())),
+            Event::DeleteSurroundingText { before_length, after_length } => format!("ti.delete {before_length} {after_length}"),
+            Event::Done { serial } => format!("ti.done {serial}"),
+            _ => "ti.other".to_string(),
+        });
+    }
+}
+delegate_noop!(App: wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3);
 delegate_noop!(App: WlCompositor);
 delegate_noop!(App: wayland_client::protocol::wl_subcompositor::WlSubcompositor);
 delegate_noop!(App: wayland_client::protocol::wl_subsurface::WlSubsurface);
@@ -302,6 +317,8 @@ pub struct Client {
     data_mgr: Option<wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager>,
     pub rel_mgr: Option<wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     pub constraints: Option<wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
+    pub text_input: Option<wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3>,
+    ti_mgr: Option<wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     pub presentation: Option<wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation>,
     pub subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
     pub viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
@@ -358,6 +375,8 @@ impl Client {
             subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
             presentation: globals.bind(&qh, 1..=1, ()).ok(),
             data_mgr: globals.bind(&qh, 1..=3, ()).ok(),
+            ti_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            text_input: None,
             rel_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             constraints: globals.bind(&qh, 1..=1, ()).ok(),
             data_device: None,
@@ -368,6 +387,9 @@ impl Client {
             keep: vec![Box::new(output)],
             sock,
         };
+        if let Some(m) = c.ti_mgr.clone() {
+            c.text_input = Some(m.get_text_input(&c.seat, &c.qh, ()));
+        }
         if let Some(m) = c.data_mgr.clone() {
             c.data_device = Some(m.get_data_device(&c.seat, &c.qh, ()));
         }
@@ -552,6 +574,29 @@ impl Client {
         let _ = xdg.get_popup(None, &pos, &self.qh, ());
     }
 
+    /// Enables the text input with the given surrounding text and content type, and commits.
+    pub fn ti_enable_with(&mut self, text: &str, cursor: i32, anchor: i32, purpose: wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentPurpose) {
+        use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentHint;
+        let ti = self.text_input.as_ref().expect("text input").clone();
+        ti.enable();
+        ti.set_surrounding_text(text.into(), cursor, anchor);
+        ti.set_content_type(ContentHint::None, purpose);
+        ti.commit();
+        self.pump();
+    }
+
+    /// `ti_enable_with` for a plain text field.
+    pub fn ti_enable(&mut self, text: &str, cursor: i32, anchor: i32) {
+        self.ti_enable_with(text, cursor, anchor, wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentPurpose::Normal);
+    }
+
+    /// A second text input object (created after the client already has the keyboard focus).
+    pub fn new_text_input(&mut self) -> wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3 {
+        let t = self.ti_mgr.as_ref().unwrap().get_text_input(&self.seat, &self.qh, ());
+        self.pump();
+        t
+    }
+
     pub fn qh(&self) -> QueueHandle<App> {
         self.qh.clone()
     }
@@ -690,7 +735,16 @@ pub const EXPECTED_GLOBALS: &[(&str, u32)] = &[
     ("wp_tearing_control_manager_v1", 1),
     ("zwp_relative_pointer_manager_v1", 1),
     ("zwp_pointer_constraints_v1", 1),
+    ("zwp_text_input_manager_v3", 1),
 ];
+
+/// A server that records every `ImeState` it hands to Android.
+pub fn spawn_ime_server(name: &'static str, output: (i32, i32)) -> (Server, Arc<Mutex<Vec<twl_core::text_input::ImeState>>>) {
+    let states = Arc::new(Mutex::new(Vec::new()));
+    let s = states.clone();
+    let server = spawn_inner(name, output, false, false, Some(Box::new(move |st| st.ime_out = Some(Arc::new(move |i| s.lock().unwrap().push(i))))));
+    (server, states)
+}
 
 /// Like `spawn_server` without a renderer, but with the dma-buf global (protocol tests).
 pub fn spawn_dmabuf_server(name: &'static str, output: (i32, i32)) -> Server {

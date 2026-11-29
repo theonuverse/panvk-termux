@@ -31,6 +31,11 @@ pub enum Input {
     WindowLost(std::sync::mpsc::Sender<()>),
     /// The Android clipboard changed: this text becomes the Wayland selection.
     Clipboard(String),
+    /// Android's input method: committed text, composing text (cursor -1 = none), deleted text around the cursor, composition finished.
+    ImeCommit(String),
+    ImePreedit { text: String, cursor_begin: i32, cursor_end: i32 },
+    ImeDelete { before: u32, after: u32 },
+    ImeFinish,
     Quit,
 }
 
@@ -159,6 +164,7 @@ pub fn set_keyboard_focus(state: &mut State, new: Option<WlSurface>) {
     if state.seat.kb_focus == new {
         return;
     }
+    let old_focus = state.seat.kb_focus.clone();
     if let Some(old) = state.seat.kb_focus.take() {
         let serial = state.next_serial();
         for kb in state.seat.keyboards.iter().filter(|k| k.is_alive() && same_client(*k, &old)) {
@@ -173,6 +179,7 @@ pub fn set_keyboard_focus(state: &mut State, new: Option<WlSurface>) {
         }
         state.broadcast_selection();
     }
+    state.text_input_focus_changed(old_focus.as_ref(), state.seat.keyboard_focus().cloned().as_ref());
 }
 
 /// A surface vanished: nothing may keep pointing at it.
@@ -234,6 +241,10 @@ impl State {
                 let _ = ack.send(());
             }
             Input::Clipboard(text) => self.set_android_text(text),
+            Input::ImeCommit(text) => self.ime_commit(text),
+            Input::ImePreedit { text, cursor_begin, cursor_end } => self.ime_preedit(text, cursor_begin, cursor_end),
+            Input::ImeDelete { before, after } => self.ime_delete(before, after),
+            Input::ImeFinish => self.ime_finish(),
             Input::Quit => self.quit = true,
         }
     }

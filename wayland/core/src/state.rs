@@ -42,6 +42,10 @@ pub struct State {
     pub popups: Vec<WlSurface>,
     pub seat: crate::seat::SeatState,
     pub serial: u32,
+    pub text_inputs: Vec<wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ZwpTextInputV3>,
+    /// state of the active text input for Android (soft keyboard, getTextBeforeCursor)
+    pub ime_out: Option<std::sync::Arc<dyn Fn(crate::text_input::ImeState) + Send + Sync>>,
+    pub last_ime: Option<crate::text_input::ImeState>,
     /// last timer driven frame callback while there is no window
     pub bg_last: Instant,
     pub constraint: Option<crate::pointer::Constraint>,
@@ -85,7 +89,8 @@ impl State {
         crate::presentation::init(dh);
         crate::data::init(dh);
         crate::pointer::init(dh);
-        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale: 1, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, bg_last: Instant::now(), constraint: None, relative_pointers: Vec::new(), selection: None, clipboard_out: None, data_devices: Vec::new(), present_seq: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
+        crate::text_input::init(dh);
+        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale: 1, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, text_inputs: Vec::new(), ime_out: None, last_ime: None, bg_last: Instant::now(), constraint: None, relative_pointers: Vec::new(), selection: None, clipboard_out: None, data_devices: Vec::new(), present_seq: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
     }
 }
 
