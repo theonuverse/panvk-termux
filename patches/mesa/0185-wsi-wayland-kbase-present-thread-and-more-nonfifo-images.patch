@@ -1,0 +1,253 @@
+From: panvk-kbase-android worker <panvk-worker@localhost>
+Subject: [PATCH] wsi/wayland: kbase present thread and more non-FIFO images
+Generated-by: LLM
+Purpose: kbase cannot export dma-buf fences, so a Wayland compositor has no implicit sync for a GPU-rendered
+ dma-buf. vkQueuePresentKHR queues the present; a per-swapchain thread waits for the image's fence and then
+ commits (same idea as the X11 present thread). Non-FIFO modes use 8 images (PANVK_KBASE_WL_NONFIFO_IMAGES,
+ 0 = off) because a replaced buffer is only returned once its GPU frame finished. Knobs:
+ PANVK_KBASE_WL_NOTHREAD=1 waits on the CPU inside vkQueuePresentKHR, PANVK_KBASE_WL_NOWAIT=1 does not wait
+ (unsafe). Build with -Dplatforms=android,x11,wayland and run with PANVK_KBASE_DRI3=1.
+Tested GPU: Mali-G1-Ultra MC12 (v14, Dimensity 9500), termux-wayland compositor, vkmark Wayland winsys
+ (mailbox cube 4357 fps, FIFO score 4408; vkcube clean)
+Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
+Dependencies: none
+
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index ad2c352..119081f 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2912,7 +2912,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+ #endif
+       }
+ 
+-      if (wsi->sw && !swapchain->sw_fence_wait_in_present_thread) {
++      if ((wsi->sw || swapchain->cpu_fence_wait_in_present) &&
++          !swapchain->sw_fence_wait_in_present_thread) {
+          wsi->WaitForFences(vk_device_to_handle(dev),
+                             1, &swapchain->fences[image_index], true, ~0ull);
+       }
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 6b14ef2..6cf41e4 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -246,6 +246,11 @@ struct wsi_swapchain {
+     * the per-image fence itself, so vkQueuePresentKHR need not block. */
+    bool sw_fence_wait_in_present_thread;
+ 
++   /* GPU-rendered dma-buf images on a kernel driver that cannot export
++    * dma-buf fences (kbase): wait for the image's fence on the CPU before
++    * handing the buffer to the compositor, which has no implicit sync. */
++   bool cpu_fence_wait_in_present;
++
+    int signal_dma_buf_from_semaphore;
+    /**
+     * Optional semaphore for implicit-sync swapchains.  It will be signaled by
+diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+index 3182190..0c9d027 100644
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -42,6 +42,10 @@
+ #include "vk_util.h"
+ #include "wsi_common_entrypoints.h"
+ #include "wsi_common_private.h"
++#include "util/u_thread.h"
++#include "util/timespec.h"
++#include "util/os_time.h"
++#include "wsi_common_queue.h"
+ #include "fifo-v1-client-protocol.h"
+ #include "commit-timing-v1-client-protocol.h"
+ #include "linux-dmabuf-unstable-v1-client-protocol.h"
+@@ -252,6 +256,22 @@ struct wsi_wl_swapchain {
+ 
+    struct wsi_image_timing_request timing_request;
+ 
++   /* kbase cannot export dma-buf fences, so a GPU-rendered buffer must not be committed until the GPU is done
++    * with it.  vkQueuePresentKHR queues the present and returns; this thread waits for the image's fence and
++    * then commits (same idea as the X11 present thread). */
++   struct {
++      bool enabled;
++      struct wsi_queue queue;
++      thrd_t thread;
++      VkResult result; /* first error seen by the thread */
++      struct wsi_wl_pending_present {
++         uint64_t present_id;
++         VkRectLayerKHR *rects;
++         uint32_t rect_count;
++         bool has_damage;
++      } *pending;
++   } present_thread;
++
+    struct wsi_wl_image images[0];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_wl_swapchain, base.base, VkSwapchainKHR,
+@@ -3011,6 +3031,8 @@ wsi_wl_swapchain_acquire_next_image_implicit(struct wsi_swapchain *wsi_chain,
+    /* See comments in queue_present() */
+    if (chain->retired)
+       return VK_ERROR_OUT_OF_DATE_KHR;
++   if (chain->present_thread.enabled && chain->present_thread.result < 0)
++      return chain->present_thread.result;
+ 
+    struct wsi_wl_surface *wsi_wl_surface = chain->wsi_wl_surface;
+    timespec_from_nsec(&rel_timeout, info->timeout);
+@@ -3298,8 +3320,8 @@ set_timestamp(struct wsi_wl_swapchain *chain,
+ }
+ 
+ static VkResult
+-wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+-                               uint32_t image_index,
++wsi_wl_swapchain_queue_present_now(struct wsi_swapchain *wsi_chain,
++                                   uint32_t image_index,
+                                uint64_t present_id,
+                                const VkPresentRegionKHR *damage)
+ {
+@@ -3538,6 +3560,67 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+    return VK_SUCCESS;
+ }
+ 
++static int
++wsi_wl_present_thread_main(void *data)
++{
++   struct wsi_wl_swapchain *chain = data;
++
++   u_thread_setname("WSI wl present");
++
++   for (;;) {
++      uint32_t idx;
++      if (wsi_queue_pull(&chain->present_thread.queue, &idx, UINT64_MAX) != VK_SUCCESS || idx == UINT32_MAX)
++         break;
++
++      struct wsi_wl_pending_present *p = &chain->present_thread.pending[idx];
++      VkResult res = chain->base.wsi->WaitForFences(chain->base.device, 1, &chain->base.fences[idx], true,
++                                                    UINT64_MAX);
++      if (res == VK_SUCCESS) {
++         VkPresentRegionKHR region = {.rectangleCount = p->rect_count, .pRectangles = p->rects};
++         res = wsi_wl_swapchain_queue_present_now(&chain->base, idx, p->present_id, p->has_damage ? &region : NULL);
++      }
++      vk_free(&chain->base.alloc, p->rects);
++      p->rects = NULL;
++      if (res < 0 && chain->present_thread.result == VK_SUCCESS)
++         chain->present_thread.result = res;
++   }
++   return 0;
++}
++
++static VkResult
++wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
++                               uint32_t image_index,
++                               uint64_t present_id,
++                               const VkPresentRegionKHR *damage)
++{
++   struct wsi_wl_swapchain *chain = (struct wsi_wl_swapchain *)wsi_chain;
++
++   if (!chain->present_thread.enabled)
++      return wsi_wl_swapchain_queue_present_now(wsi_chain, image_index, present_id, damage);
++
++   if (chain->retired)
++      return VK_ERROR_OUT_OF_DATE_KHR;
++   if (chain->present_thread.result < 0)
++      return chain->present_thread.result;
++
++   struct wsi_wl_pending_present *p = &chain->present_thread.pending[image_index];
++   p->present_id = present_id;
++   p->has_damage = false;
++   p->rect_count = 0;
++   p->rects = NULL;
++   if (damage && damage->pRectangles && damage->rectangleCount > 0) {
++      p->rects = vk_alloc(&chain->base.alloc, sizeof(VkRectLayerKHR) * damage->rectangleCount, 8,
++                          VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (p->rects) {
++         memcpy(p->rects, damage->pRectangles, sizeof(VkRectLayerKHR) * damage->rectangleCount);
++         p->rect_count = damage->rectangleCount;
++         p->has_damage = true;
++      }
++   }
++   wsi_queue_push(&chain->present_thread.queue, image_index);
++   return VK_SUCCESS;
++}
++
+ static void
+ buffer_handle_release(void *data, struct wl_buffer *buffer)
+ {
+@@ -3762,6 +3845,14 @@ wsi_wl_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+ {
+    struct wsi_wl_swapchain *chain = (struct wsi_wl_swapchain *)wsi_chain;
+ 
++   if (chain->present_thread.enabled) {
++      wsi_queue_push(&chain->present_thread.queue, UINT32_MAX);
++      thrd_join(chain->present_thread.thread, NULL);
++      wsi_queue_destroy(&chain->present_thread.queue);
++      vk_free(pAllocator, chain->present_thread.pending);
++      chain->present_thread.enabled = false;
++   }
++
+    wsi_wl_swapchain_images_free(chain);
+    wsi_wl_swapchain_chain_free(chain, pAllocator);
+ 
+@@ -3799,7 +3890,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    /* We need to allocate the chain handle early, since display initialization code relies on it.
+     * We do not know the actual image count until we have initialized the display handle,
+     * so allocate conservatively in case we need to bump the image count. */
+-   size_t size = sizeof(*chain) + MAX2(WSI_WL_BUMPED_NUM_IMAGES, pCreateInfo->minImageCount) * sizeof(chain->images[0]);
++   size_t size = sizeof(*chain) + MAX2(16, pCreateInfo->minImageCount) * sizeof(chain->images[0]);
+    chain = vk_zalloc(pAllocator, size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (chain == NULL)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -3877,6 +3968,19 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+          num_images = MAX2(min_images, num_images);
+    }
+ 
++   /* kbase: a replaced buffer is only given back once the GPU frame that used it has finished, so a fast client
++    * starves with few images.  Same idea as PANVK_KBASE_X11_NONFIFO_IMAGES (0 = off). */
++   if (!wsi_device->sw && wsi_device->disable_unordered_submits &&
++       pCreateInfo->presentMode != VK_PRESENT_MODE_FIFO_KHR &&
++       pCreateInfo->presentMode != VK_PRESENT_MODE_FIFO_RELAXED_KHR) {
++      const char *e = getenv("PANVK_KBASE_WL_NONFIFO_IMAGES");
++      uint32_t n = e ? (uint32_t)atoi(e) : 8;
++      if (n > 16)
++         n = 16;
++      if (n > num_images)
++         num_images = n;
++   }
++
+    VkPresentModeKHR present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
+ 
+    chain->color.colorspace = pCreateInfo->imageColorSpace;
+@@ -3948,6 +4052,9 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+                                   ? wsi_wl_swapchain_acquire_next_image_explicit
+                                   : wsi_wl_swapchain_acquire_next_image_implicit;
+    chain->base.queue_present = wsi_wl_swapchain_queue_present;
++   chain->base.cpu_fence_wait_in_present =
++      !wsi_device->sw && wsi_device->disable_unordered_submits &&
++      !getenv("PANVK_KBASE_WL_NOWAIT");
+    chain->base.release_images = wsi_wl_swapchain_release_images;
+    chain->base.set_present_mode = wsi_wl_swapchain_set_present_mode;
+    chain->base.set_timing_request = wsi_wl_swapchain_set_timing_request;
+@@ -4076,6 +4183,28 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->present_ids.valid_refresh_nsec = false;
+    chain->present_ids.refresh_nsec = 0;
+ 
++   if (!wsi_device->sw && wsi_device->disable_unordered_submits && !chain->base.image_info.explicit_sync &&
++       !getenv("PANVK_KBASE_WL_NOTHREAD") && !getenv("PANVK_KBASE_WL_NOWAIT")) {
++      chain->present_thread.pending =
++         vk_zalloc(pAllocator, sizeof(*chain->present_thread.pending) * chain->base.image_count, 8,
++                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (chain->present_thread.pending &&
++          wsi_queue_init(&chain->present_thread.queue, chain->base.image_count + 1) == VK_SUCCESS) {
++         if (thrd_create(&chain->present_thread.thread, wsi_wl_present_thread_main, chain) == thrd_success) {
++            chain->present_thread.enabled = true;
++            chain->base.sw_fence_wait_in_present_thread = true;
++            chain->base.cpu_fence_wait_in_present = false;
++         } else {
++            wsi_queue_destroy(&chain->present_thread.queue);
++            vk_free(pAllocator, chain->present_thread.pending);
++            chain->present_thread.pending = NULL;
++         }
++      } else if (chain->present_thread.pending) {
++         vk_free(pAllocator, chain->present_thread.pending);
++         chain->present_thread.pending = NULL;
++      }
++   }
++
+    *swapchain_out = &chain->base;
+ 
+    return VK_SUCCESS;

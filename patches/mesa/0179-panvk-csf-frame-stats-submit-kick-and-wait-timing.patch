@@ -17,9 +17,10 @@ Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
 Dependencies: jm-v7-wip/0178
 Validation test: Termux:X11, PANVK_KBASE_FRAME_STATS=1 vkmark -b cube
 diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index ecaf4607..e0cffdcf 100644
 --- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
 +++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
-@@ -803,6 +803,113 @@
+@@ -803,6 +803,113 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
  
  /* Publish the new insert offset in the USER_IO input page and kick the
   * scheduler. */
@@ -133,7 +134,7 @@ diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/
  static void
  kbase_subqueue_publish(struct panvk_gpu_queue *queue, uint32_t subqueue)
  {
-@@ -829,10 +936,15 @@
+@@ -829,10 +936,15 @@ kbase_subqueue_publish(struct panvk_gpu_queue *queue, uint32_t subqueue)
     if (*active) {
        *(volatile uint32_t *)subq->kbase.user_io = 1;
        kbase_gpu_wmb();
@@ -150,7 +151,7 @@ diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/
     kbase_kmod_csf_queue_kick(dev->kmod.dev, subq->kbase.ringbuf_dev);
  }
  
-@@ -848,9 +960,10 @@
+@@ -848,9 +960,10 @@ kbase_wait_spin_ns(void)
  }
  
  static VkResult
@@ -164,10 +165,11 @@ diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/
  {
     struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
     struct panvk_subqueue *subq = &queue->subqueues[subqueue];
-@@ -1102,6 +1215,41 @@
+@@ -1101,6 +1214,41 @@ kbase_subqueue_wait_seqno(struct panvk_gpu_queue *queue, uint32_t subqueue,
+    return VK_SUCCESS;
  }
  
- static VkResult
++static VkResult
 +kbase_subqueue_wait_seqno(struct panvk_gpu_queue *queue, uint32_t subqueue,
 +                          uint64_t target_seqno, uint32_t rekick_mask,
 +                          bool allow_ring_drain, uint64_t abs_timeout_ns)
@@ -202,11 +204,10 @@ diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/
 +   return result;
 +}
 +
-+static VkResult
+ static VkResult
  kbase_queue_wait_current(struct panvk_gpu_queue *queue,
                           uint64_t abs_timeout_ns)
- {
-@@ -3234,9 +3382,45 @@
+@@ -3234,8 +3382,44 @@ kbase_wait_sync_targets(
   * only published here; completion is represented by the seqno snapshot and
   * consumed later by fence/semaphore waits. */
  static VkResult
@@ -216,7 +217,7 @@ diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/
 +static VkResult
  panvk_queue_submit_ioctl_kbase(struct panvk_queue_submit *submit,
                                 const struct vk_queue_submit *vk_submit)
- {
++{
 +   if (likely(!kbase_frame_stats_on()))
 +      return panvk_queue_submit_ioctl_kbase_impl(submit, vk_submit);
 +
@@ -248,11 +249,10 @@ diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/
 +static VkResult
 +panvk_queue_submit_ioctl_kbase_impl(struct panvk_queue_submit *submit,
 +                                    const struct vk_queue_submit *vk_submit)
-+{
+ {
     struct panvk_device *dev = submit->dev;
     struct panvk_gpu_queue *queue = submit->queue;
-    VkResult result;
-@@ -3279,17 +3463,43 @@
+@@ -3279,17 +3463,43 @@ panvk_queue_submit_ioctl_kbase(struct panvk_queue_submit *submit,
           continue;
        }
  
@@ -296,7 +296,7 @@ diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/
  
     uint32_t touched = 0;
     for (uint32_t i = 0; i < submit->qsubmit_count; i++) {
-@@ -3312,9 +3522,11 @@
+@@ -3312,9 +3522,11 @@ panvk_queue_submit_ioctl_kbase(struct panvk_queue_submit *submit,
  
        touched |= BITFIELD_BIT(qsubmit->queue_index);
     }
@@ -309,9 +309,10 @@ diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/
     for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
        submit->kbase_target_seqnos[i] = queue->subqueues[i].kbase.emitted_jobs;
 diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 06c661e7..e7e81f80 100644
 --- a/src/panfrost/vulkan/panvk_physical_device.c
 +++ b/src/panfrost/vulkan/panvk_physical_device.c
-@@ -1045,12 +1045,35 @@
+@@ -1040,12 +1040,35 @@ kbase_sync_file_waiter_free(struct kbase_cpu_sync *ks)
     }
  }
  
@@ -347,7 +348,7 @@ diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/p
  
     if (sync_file < 0) {
        return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
-@@ -1092,6 +1115,7 @@
+@@ -1087,6 +1110,7 @@ kbase_cpu_sync_export_sync_file(struct vk_device *device,
     unsigned count = 0;
     int fd;
  
@@ -356,9 +357,10 @@ diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/p
        kbase_cpu_sync_wait_one(device, ks, VK_SYNC_WAIT_PENDING, UINT64_MAX);
     if (result != VK_SUCCESS)
 diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index fd102fab..cad185c8 100644
 --- a/src/panfrost/vulkan/panvk_physical_device.h
 +++ b/src/panfrost/vulkan/panvk_physical_device.h
-@@ -132,6 +132,10 @@
+@@ -132,6 +132,10 @@ bool panvk_kbase_sync_peek(struct vk_sync *sync, void **data,
  
  int panvk_kbase_sync_gpu_wait_targets(
     struct vk_sync *sync, uint64_t out[PANVK_KBASE_SYNC_TARGET_COUNT]);
