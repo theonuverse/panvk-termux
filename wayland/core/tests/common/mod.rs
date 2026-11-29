@@ -305,12 +305,30 @@ pub mod small {
     pub use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::ZxdgOutputV1};
     pub use wayland_protocols::wp::alpha_modifier::v1::client::{wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1, wp_alpha_modifier_v1::WpAlphaModifierV1};
     pub use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+    pub use wayland_protocols_wlr::layer_shell::v1::client::{
+        zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+        zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+    };
     pub use wayland_protocols::ext::idle_notify::v1::client::{ext_idle_notification_v1::ExtIdleNotificationV1, ext_idle_notifier_v1::ExtIdleNotifierV1};
     pub use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1};
     pub use wayland_protocols::wp::primary_selection::zv1::client::{
         zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1, zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
         zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
     };
+}
+delegate_noop!(App: small::ZwlrLayerShellV1);
+impl Dispatch<small::ZwlrLayerSurfaceV1, ()> for App {
+    fn event(app: &mut Self, s: &small::ZwlrLayerSurfaceV1, e: wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Event;
+        match e {
+            Event::Configure { serial, width, height } => {
+                s.ack_configure(serial);
+                app.log.push(format!("layer.configure {width} {height}"));
+            }
+            Event::Closed => app.log.push("layer.closed".into()),
+            _ => {}
+        }
+    }
 }
 delegate_noop!(App: small::WpAlphaModifierV1);
 delegate_noop!(App: small::WpAlphaModifierSurfaceV1);
@@ -461,6 +479,32 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ()> for App {
 delegate_noop!(App: XdgPositioner);
 delegate_noop!(App: ZxdgDecorationManagerV1);
 
+/// Options of `Client::layer_surface`.
+pub struct LayerOpts {
+    pub layer: small::Layer,
+    pub anchor: small::Anchor,
+    pub size: (u32, u32),
+    pub exclusive: i32,
+    pub kb: small::KeyboardInteractivity,
+    /// top, right, bottom, left
+    pub margin: (i32, i32, i32, i32),
+    pub argb: u32,
+    pub namespace: &'static str,
+}
+
+impl LayerOpts {
+    pub fn new(layer: small::Layer, anchor: small::Anchor, size: (u32, u32), argb: u32) -> LayerOpts {
+        LayerOpts { layer, anchor, size, exclusive: 0, kb: small::KeyboardInteractivity::None, margin: (0, 0, 0, 0), argb, namespace: "test" }
+    }
+}
+
+pub struct LayerWin {
+    pub surface: WlSurface,
+    pub layer: small::ZwlrLayerSurfaceV1,
+    /// the size the compositor configured
+    pub size: (i32, i32),
+}
+
 pub struct Client {
     pub app: App,
     pub queue: EventQueue<App>,
@@ -480,6 +524,7 @@ pub struct Client {
     pub presentation: Option<wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation>,
     pub subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
     pub viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
+    pub layer_mgr: Option<small::ZwlrLayerShellV1>,
     pub alpha_mgr: Option<small::WpAlphaModifierV1>,
     pub single_pixel_mgr: Option<small::WpSinglePixelBufferManagerV1>,
     pub idle_inhibit_mgr: Option<small::ZwpIdleInhibitManagerV1>,
@@ -548,6 +593,7 @@ impl Client {
             dmabuf_v4: globals.bind(&qh, 4..=4, ()).ok(),
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
             fractional_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            layer_mgr: globals.bind(&qh, 1..=5, ()).ok(),
             alpha_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             single_pixel_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             idle_inhibit_mgr: globals.bind(&qh, 1..=1, ()).ok(),
@@ -639,6 +685,26 @@ impl Client {
         let mut out = String::new();
         std::fs::File::from(r).read_to_string(&mut out).unwrap();
         out
+    }
+
+    /// Creates a layer surface, waits for its configure, attaches a solid buffer of the configured size and maps it.
+    pub fn layer_surface(&mut self, o: LayerOpts) -> LayerWin {
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let layer = self.layer_mgr.clone().expect("layer shell").get_layer_surface(&surface, None, o.layer, o.namespace.into(), &self.qh, ());
+        layer.set_anchor(o.anchor);
+        layer.set_size(o.size.0, o.size.1);
+        layer.set_exclusive_zone(o.exclusive);
+        layer.set_margin(o.margin.0, o.margin.1, o.margin.2, o.margin.3);
+        layer.set_keyboard_interactivity(o.kb);
+        let seen = self.count("layer.configure");
+        surface.commit();
+        self.wait("layer configure", |a| a.log.iter().filter(|l| l.starts_with("layer.configure")).count() > seen);
+        let (w, h) = self.app.log.iter().rev().find_map(|l| {
+            let mut p = l.strip_prefix("layer.configure ")?.split(' ');
+            Some((p.next()?.parse::<i32>().ok()?, p.next()?.parse::<i32>().ok()?))
+        }).unwrap();
+        self.commit_buffer(&surface, w, h, o.argb);
+        LayerWin { surface, layer, size: (w, h) }
     }
 
     /// Becomes the owner of the primary selection offering `text`.
@@ -987,6 +1053,7 @@ pub const EXPECTED_GLOBALS: &[(&str, u32)] = &[
     ("zwp_primary_selection_device_manager_v1", 1),
     ("wp_fractional_scale_manager_v1", 1),
     ("wp_single_pixel_buffer_manager_v1", 1),
+    ("zwlr_layer_shell_v1", 5),
     ("wp_alpha_modifier_v1", 1),
 ];
 

@@ -172,6 +172,8 @@ fn role_errors_are_protocol_errors() {
     let s = c.plain_surface();
     let x = c.xdg_surface_for(&s);
     c.popup_without_parent(&x);
+    assert!(c.queue.roundtrip(&mut c.app).is_ok(), "a popup may wait for a layer-shell parent");
+    s.commit(); // committed without ever getting a parent
     assert!(c.queue.roundtrip(&mut c.app).is_err(), "xdg_surface.not_constructed");
     server.alive();
 }

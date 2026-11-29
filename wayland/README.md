@@ -28,7 +28,8 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | zwp_idle_inhibit_v1, ext_idle_notifier_v1 (v2) | an inhibitor on a surface that shows content keeps Android's screen on; idled/resumed notifications with an event-loop timer (no polling) |
 | zwp_primary_selection_v1 | select-to-copy selection between clients, follows the keyboard focus (no Android counterpart) |
 | wp_single_pixel_buffer_v1, wp_alpha_modifier_v1 | 1x1 colour buffers (premultiplied) and surface opacity (applied at commit, drawn through a push constant) |
-| layer-shell, foreign-toplevel | not yet |
+| zwlr_layer_shell_v1 (v5) | all four layers (background, bottom, windows, top, overlay order), anchors, margins, stretch, exclusive zones (the windows' usable area shrinks, `-1` ignores other panels), keyboard interactivity (exclusive takes the keyboard, on-demand on click), popups through `get_popup` |
+| foreign-toplevel | not yet |
 
 Every event newer than version 1 is sent only to clients that bound a version that has it (toolkits abort on unknown opcodes);
 `tests/` checks wl_output and wl_seat.

@@ -390,7 +390,7 @@ impl State {
         if pressed {
             self.dismiss_popups_unless(hit.as_ref());
             // clicking a popup keeps the keyboard where it is; clicking the toplevel focuses it
-            if let Some(h) = hit.as_ref().filter(|h| self.toplevels.contains(h)) {
+            if let Some(h) = hit.as_ref().filter(|h| self.toplevels.contains(h) || self.layer_takes_click_focus(h)) {
                 set_keyboard_focus(self, Some(h.clone()));
             }
         }

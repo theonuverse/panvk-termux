@@ -35,6 +35,8 @@ pub struct Popup {
     /// popup window geometry relative to the parent's window geometry origin
     pub rect: Rect,
     pub grab: bool,
+    /// created without a parent (layer-shell `get_popup` assigns it later): the positioner waits here
+    pub orphan: Option<Positioner>,
 }
 
 #[derive(Default)]
@@ -61,7 +63,7 @@ pub struct XdgState {
 
 #[derive(Clone)]
 pub struct Positioner {
-    size: (i32, i32),
+    pub(crate) size: (i32, i32),
     anchor_rect: Rect,
     anchor: Anchor,
     gravity: Gravity,
@@ -170,13 +172,20 @@ impl Dispatch<XdgSurface, XdgSurfaceData> for State {
                 surf(surface).xdg.role = Role::Toplevel(tl);
             }
             xdg_surface::Request::GetPopup { id, parent, positioner } => {
-                let Some(parent) = parent.and_then(|p| p.data::<XdgSurfaceData>().map(|d| d.0.clone())) else {
-                    return xs.post_error(xdg_surface::Error::NotConstructed, "popup needs an xdg parent");
-                };
                 let p = positioner.data::<PositionerData>().unwrap().0.lock().unwrap().clone();
-                let rect = place(&p, popup_bounds(state, &parent));
+                let (parent, orphan) = match parent {
+                    Some(px) => {
+                        let Some(parent) = px.data::<XdgSurfaceData>().map(|d| d.0.clone()) else {
+                            return xs.post_error(xdg_surface::Error::NotConstructed, "popup needs an xdg parent");
+                        };
+                        (parent, None)
+                    }
+                    // no parent: layer-shell may assign one (zwlr_layer_surface_v1.get_popup); until then it is its own parent
+                    None => (surface.clone(), Some(p.clone())),
+                };
+                let rect = if orphan.is_some() { (0, 0, p.size.0, p.size.1) } else { place(&p, popup_bounds(state, &parent)) };
                 let res = init.init(id, PopupData { surface: surface.clone() });
-                surf(surface).xdg.role = Role::Popup(Popup { res, parent, rect, grab: false });
+                surf(surface).xdg.role = Role::Popup(Popup { res, parent, rect, grab: false, orphan });
             }
             xdg_surface::Request::SetWindowGeometry { x, y, width, height } => {
                 if width > 0 && height > 0 {
@@ -204,7 +213,7 @@ impl Dispatch<XdgSurface, XdgSurfaceData> for State {
 }
 
 /// Visible area in coordinates relative to the parent's geometry origin.
-fn popup_bounds(state: &State, parent: &WlSurface) -> Rect {
+pub(crate) fn popup_bounds(state: &State, parent: &WlSurface) -> Rect {
     let origin = state.scene().iter().find(|p| &p.surface == parent).map(|p| p.origin).unwrap_or((0, 0));
     let (w, h) = state.logical_output();
     (-origin.0, -origin.1, w, h)
@@ -274,7 +283,8 @@ fn emit_configure(s: &mut Surf, size: (i32, i32), serial: u32) {
 /// xdg_toplevel.configure (+ decoration is handled by its own module) followed by xdg_surface.configure.
 pub fn send_configure(state: &mut State, surface: &WlSurface) {
     let serial = state.next_serial();
-    let size = state.logical_output();
+    let (_, _, uw, uh) = state.usable_area();
+    let size = (uw, uh);
     let mut s = surf(surface);
     s.xdg.initial_sent = true;
     emit_configure(&mut s, size, serial);
@@ -283,7 +293,7 @@ pub fn send_configure(state: &mut State, surface: &WlSurface) {
 // ---- xdg_popup ----------------------------------------------------------------------------------
 
 pub struct PopupData {
-    surface: WlSurface,
+    pub(crate) surface: WlSurface,
 }
 
 impl Dispatch<XdgPopup, PopupData> for State {
@@ -330,11 +340,16 @@ pub fn on_commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
         return;
     }
     let has_buffer = s.size.0 > 0;
+    if let (Some(xs), Role::Popup(Popup { orphan: Some(_), .. })) = (&s.xdg.xdg, &s.xdg.role) {
+        // a popup needs its parent (xdg_surface.get_popup or layer-shell) before the first commit
+        return xs.post_error(xdg_surface::Error::NotConstructed, "popup committed without a parent");
+    }
     if !s.xdg.initial_sent {
         // the first commit of an xdg surface (no buffer yet) asks for its configure
         let serial = state.next_serial();
         s.xdg.initial_sent = true;
-        emit_configure(s, state.logical_output(), serial);
+        let (_, _, uw, uh) = state.usable_area();
+        emit_configure(s, (uw, uh), serial);
         return;
     }
     if s.xdg.acked && has_buffer && !s.xdg.mapped {
@@ -342,7 +357,10 @@ pub fn on_commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
         match &s.xdg.role {
             Role::Toplevel(_) => {
                 state.toplevels.push(surface.clone());
-                crate::seat::set_keyboard_focus(state, Some(surface.clone()));
+                // an exclusive layer surface (lock screen, launcher) keeps the keyboard
+                if !state.has_exclusive_layer() {
+                    crate::seat::set_keyboard_focus(state, Some(surface.clone()));
+                }
             }
             Role::Popup(_) => state.popups.push(surface.clone()),
             Role::None => {}
@@ -370,20 +388,34 @@ impl State {
         self.serial
     }
 
-    /// Visible surfaces, back to front: the top toplevel, then popups.
+    /// Layer surfaces of the given layers, back to front, appended to `out`.
+    fn push_layers(&self, layers: &[u32], out: &mut Vec<Placed>) {
+        for l in layers {
+            for s in self.mapped_layers(*l) {
+                let rect = surf(&s).layer.as_ref().map(|l| l.rect).unwrap_or_default();
+                crate::subsurface::expand(&s, (rect.0, rect.1), (rect.0, rect.1), out);
+            }
+        }
+    }
+
+    /// Visible surfaces, back to front: background and bottom layers, the top toplevel, the top and overlay layers, then popups.
     pub fn scene(&self) -> Vec<Placed> {
+        use crate::layer::{BACKGROUND_LAYER, BOTTOM_LAYER, OVERLAY_LAYER, TOP_LAYER};
         let mut out: Vec<Placed> = vec![];
-        let Some(top) = self.toplevels.last() else { return out };
+        self.push_layers(&[BACKGROUND_LAYER, BOTTOM_LAYER], &mut out);
         let geo_of = |s: &WlSurface| surf(s).xdg.geometry.map(|g| (g.0, g.1)).unwrap_or((0, 0));
-        let (g, size) = {
-            let s = surf(top);
-            let g = s.xdg.geometry.map(|g| (g.0, g.1)).unwrap_or((0, 0));
-            (g, s.xdg.geometry.map(|g| (g.2, g.3)).unwrap_or_else(|| s.logical_size()))
-        };
-        // a window smaller than the output (clients that ignore the configure size) is centred
-        let (lw, lh) = self.logical_output();
-        let origin = (((lw - size.0) / 2).max(0), ((lh - size.1) / 2).max(0));
-        crate::subsurface::expand(top, (origin.0 - g.0, origin.1 - g.1), origin, &mut out);
+        if let Some(top) = self.toplevels.last() {
+            let (g, size) = {
+                let s = surf(top);
+                let g = s.xdg.geometry.map(|g| (g.0, g.1)).unwrap_or((0, 0));
+                (g, s.xdg.geometry.map(|g| (g.2, g.3)).unwrap_or_else(|| s.logical_size()))
+            };
+            // a window smaller than the usable area (clients that ignore the configure size) is centred in it
+            let (ux, uy, uw, uh) = self.usable_area();
+            let origin = (ux + ((uw - size.0) / 2).max(0), uy + ((uh - size.1) / 2).max(0));
+            crate::subsurface::expand(top, (origin.0 - g.0, origin.1 - g.1), origin, &mut out);
+        }
+        self.push_layers(&[TOP_LAYER, OVERLAY_LAYER], &mut out);
         for p in &self.popups {
             let (parent, rect) = match &surf(p).xdg.role {
                 Role::Popup(pp) => (pp.parent.clone(), pp.rect),
@@ -411,6 +443,10 @@ impl State {
             }
         }
         self.popups.retain(|s| s != surface);
+        if self.layers.contains(surface) {
+            // a layer surface that goes away: its popups go with it, the layout and focus are redone
+            self.relayout = true;
+        }
         let top = self.toplevels.last().cloned();
         if self.seat.keyboard_focus().is_some_and(|f| *f == *surface) {
             crate::seat::set_keyboard_focus(self, top.clone());
@@ -420,6 +456,18 @@ impl State {
             send_configure(self, &top);
         }
         self.dirty = true;
+    }
+
+    /// Focus candidate when nothing else claims it: the top window.
+    pub fn focus_candidate(&self) -> Option<WlSurface> {
+        self.toplevels.last().cloned()
+    }
+
+    /// The usable area changed (a panel appeared or went): the window that fills it is told the new size.
+    pub fn windows_usable_changed(&mut self) {
+        if let Some(top) = self.toplevels.last().cloned() {
+            send_configure(self, &top);
+        }
     }
 
     /// Brings a mapped toplevel to the front and gives it the keyboard focus (xdg_activation).

@@ -57,6 +57,13 @@ pub struct State {
     pub cursor_visible: bool,
     /// the compositor's own cursor image as a texture: glyph, integer scale, texture, size and hotspot in pixels
     pub cursor_cache: Option<(crate::cursor_theme::Kind, u32, crate::render::TexId, (u32, u32), (i32, i32))>,
+    /// layer-shell surfaces, creation order; the area windows may use (output minus exclusive zones; None = the whole output)
+    pub layers: Vec<WlSurface>,
+    pub usable: Option<crate::xdg::Rect>,
+    /// the layer surface that took the keyboard exclusively (the focus goes back to a window when it goes)
+    pub exclusive_focus: Option<WlSurface>,
+    /// something changed that needs the layers / windows laid out again (done in `tick`, never while a surface is locked)
+    pub relayout: bool,
     pub activation_tokens: Vec<(String, Instant)>,
     pub fractional: Vec<(wayland_protocols::wp::fractional_scale::v1::server::wp_fractional_scale_v1::WpFractionalScaleV1, WlSurface)>,
     pub outputs: Vec<WlOutput>,
@@ -129,6 +136,7 @@ impl State {
         crate::primary_selection::init(dh);
         crate::single_pixel::init(dh);
         crate::alpha_modifier::init(dh);
+        crate::layer::init(dh);
         State {
             dh: dh.clone(),
             stats: Stats { trace: 40, ..Default::default() },
@@ -139,6 +147,10 @@ impl State {
             fractional: Vec::new(),
             cursor_visible: false,
             cursor_cache: None,
+            layers: Vec::new(),
+            usable: None,
+            exclusive_focus: None,
+            relayout: false,
             activation_tokens: Vec::new(),
             idle_inhibitors: Vec::new(),
             idle_inhibit_out: None,
@@ -234,6 +246,8 @@ impl State {
             }
         }
         self.send_preferred_scale();
+        self.usable = None;
+        self.relayout = true;
         if let Some(top) = self.toplevels.last().cloned() {
             crate::xdg::send_configure(self, &top);
         }

@@ -70,6 +70,8 @@ pub struct Surf {
     pub input: Option<Ops>,
     pub xdg: crate::xdg::XdgState,
     pub has_tearing_control: bool,
+    /// zwlr_layer_surface_v1 role
+    pub layer: Option<crate::layer::LayerState>,
     /// wp_content_type_v1: an object exists, and what it says (0 none, 1 photo, 2 video, 3 game)
     pub has_alpha_modifier: bool,
     /// wp_alpha_modifier_v1 multiplier (1.0 = opaque), applied at commit
@@ -313,6 +315,7 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
         }
     }
     crate::xdg::on_commit(state, surface, s);
+    crate::layer::on_commit(state, s);
     state.dirty = true;
 }
 
@@ -348,6 +351,10 @@ impl State {
     /// and the event loop polls again in a millisecond.
     pub fn tick(&mut self) {
         self.stats.ticks += 1;
+        if std::mem::take(&mut self.relayout) {
+            self.arrange_layers();
+            self.update_layer_focus();
+        }
         self.idle_tick();
         self.log_stats();
         self.poll_releases();

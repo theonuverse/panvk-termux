@@ -12,6 +12,7 @@ pub mod data;
 pub mod decoration;
 pub mod dmabuf;
 pub mod keymap;
+pub mod layer;
 pub mod fractional;
 pub mod idle;
 pub mod ime;
