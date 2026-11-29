@@ -8,7 +8,8 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | wl_display, wl_registry, wl_compositor, wl_surface, wl_region, wl_callback | done |
 | wl_subcompositor | done; `set_position` and commits apply immediately, sync mode is treated as desync |
 | wl_shm, wl_shm_pool, wl_buffer | done |
-| wl_output | one output, follows the Android window size; integer scale (display density / 1.5), windows smaller than the output are centred |
+| wl_output | one output, follows the Android window size; scale = display density / 1.5 in steps of 1/8 (`wl_output.scale` is its ceiling), windows smaller than the output are centred |
+| wp_fractional_scale_v1 | `preferred_scale` in 120ths on creation and on every change; clients render at the exact scale and show it through wp_viewport |
 | wl_seat: wl_pointer, wl_keyboard, wl_touch | done; touch falls back to pointer emulation for clients without wl_touch |
 | xdg-shell: wm_base, positioner, surface, toplevel, popup (with grab) | done; newest toplevel fills the output |
 | xdg-decoration | always server-side (no frame drawn yet) |
@@ -19,7 +20,7 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | wl_data_device_manager | clipboard selection between clients, bridged to Android's clipboard as text (no drag and drop) |
 | zwp_relative_pointer, zwp_pointer_constraints (lock, confine) | done; relative motion is derived from absolute deltas (no Android pointer capture yet) |
 | zwp_text_input_v3 | done: enter/leave with the keyboard focus, double-buffered state, content type, surrounding text, preedit/commit/delete with the commit serial; wired to Android's input method (below) |
-| fractional-scale, layer-shell, foreign-toplevel | not yet |
+| layer-shell, foreign-toplevel | not yet |
 
 Every event newer than version 1 is sent only to clients that bound a version that has it (toolkits abort on unknown opcodes);
 `tests/` checks wl_output and wl_seat.

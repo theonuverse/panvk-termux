@@ -75,6 +75,7 @@ fn every_global_binds_at_every_version() {
     bind_every_version::<ZwpPointerConstraintsV1>(&mut c, &mut app, 1);
     bind_every_version::<ZwpLinuxDmabufV1>(&mut c, &mut app, 3);
     bind_every_version::<wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3>(&mut c, &mut app, 1);
+    bind_every_version::<wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>(&mut c, &mut app, 1);
     server.alive();
 }
 

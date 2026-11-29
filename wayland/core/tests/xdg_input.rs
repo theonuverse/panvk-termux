@@ -95,7 +95,7 @@ fn output_resize_reconfigures_the_toplevel() {
     let mut c = common::Client::connect(&server, false);
     c.toplevel(100, 50, 0xFF123456);
     c.wait("first configure", |a| a.has("tl.configure 200 100"));
-    server.tx.send(Input::Window { ptr: 0, width: 300, height: 150, scale: 1 }).unwrap();
+    server.tx.send(Input::Window { ptr: 0, width: 300, height: 150, scale: 120 }).unwrap();
     c.wait("resized configure", |a| a.has("tl.configure 300 150"));
     server.alive();
 }
@@ -124,7 +124,7 @@ fn seat_events_follow_the_bound_version() {
 fn output_scale_and_centering() {
     let server = common::spawn_server("twl-scale", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    server.tx.send(Input::Window { ptr: 0, width: 400, height: 200, scale: 2 }).unwrap();
+    server.tx.send(Input::Window { ptr: 0, width: 400, height: 200, scale: 240 }).unwrap();
     c.wait("scaled configure", |a| a.has("output.scale 2"));
     // 400x200 px at scale 2 = 200x100 logical; a 100x50 window (buffer scale 1) is centred at (50, 25)
     c.toplevel(100, 50, 0xFF303030);

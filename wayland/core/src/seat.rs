@@ -26,6 +26,7 @@ pub enum Input {
     TouchMotion { time: u32, id: i32, x: f64, y: f64 },
     TouchUp { time: u32, id: i32 },
     /// The Android window (`ANativeWindow*`, one reference handed over) or its size changed.
+    /// scale in 120ths
     Window { ptr: usize, width: i32, height: i32, scale: i32 },
     /// The window is going away; the sender is signalled once the swapchain is destroyed.
     WindowLost(std::sync::mpsc::Sender<()>),
@@ -219,7 +220,7 @@ impl State {
     pub fn input(&mut self, ev: Input) {
         match ev {
             // positions arrive in output pixels, everything inside works in logical units
-            Input::PointerMotion { time, x, y } => self.pointer_motion(time, x / self.output_scale as f64, y / self.output_scale as f64),
+            Input::PointerMotion { time, x, y } => self.pointer_motion(time, x / self.scale_f(), y / self.scale_f()),
             Input::PointerButton { time, button, pressed } => self.pointer_button(time, button, pressed),
             Input::PointerAxis { time, dx, dy } => {
                 let Some(f) = self.seat.ptr_focus.clone() else { return };
@@ -236,8 +237,8 @@ impl State {
                 }
             }
             Input::Key { time, key, pressed } => self.key(time, key, pressed),
-            Input::TouchDown { time, id, x, y } => self.touch_down(time, id, x / self.output_scale as f64, y / self.output_scale as f64),
-            Input::TouchMotion { time, id, x, y } => self.touch_motion(time, id, x / self.output_scale as f64, y / self.output_scale as f64),
+            Input::TouchDown { time, id, x, y } => self.touch_down(time, id, x / self.scale_f(), y / self.scale_f()),
+            Input::TouchMotion { time, id, x, y } => self.touch_motion(time, id, x / self.scale_f(), y / self.scale_f()),
             Input::TouchUp { time, id } => self.touch_up(time, id),
             Input::Window { ptr, width, height, scale } => self.window_changed(ptr, width, height, scale),
             Input::WindowLost(ack) => {

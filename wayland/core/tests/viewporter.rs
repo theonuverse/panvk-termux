@@ -128,7 +128,7 @@ fn the_source_rectangle_is_in_surface_units_with_a_buffer_scale() {
 fn gpu_destination_is_in_logical_units_so_the_output_scale_multiplies_it() {
     let server = common::spawn_server("twl-vp-oscale", (128, 128), true);
     let mut c = common::Client::connect(&server, false);
-    server.tx.send(Input::Window { ptr: 0, width: 128, height: 128, scale: 2 }).unwrap(); // logical 64x64
+    server.tx.send(Input::Window { ptr: 0, width: 128, height: 128, scale: 240 }).unwrap(); // logical 64x64
     c.wait("scale", |a| a.has("output.scale 2"));
     let win = c.toplevel(100, 50, 0xFF000000);
     let vp = viewport_for(&mut c, &win.surface);

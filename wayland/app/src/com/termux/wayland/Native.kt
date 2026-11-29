@@ -6,7 +6,7 @@ import android.view.Surface
 object Native {
     init { System.loadLibrary("twl_core") }
 
-    /** scale: integer output scale, the logical size clients see is the pixel size divided by it */
+    /** scale: output scale in 120ths (240 = 2.0); the logical size clients see is the pixel size divided by it */
     external fun start(socketPath: String, width: Int, height: Int, scale: Int): Boolean
     external fun stop()
     /** Input method text: committed, being composed (empty clears), deleted around the cursor, composition finished. */

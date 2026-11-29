@@ -32,9 +32,10 @@ pub struct State {
     pub dh: DisplayHandle,
     pub stats: Stats,
     pub quit: bool,
-    /// output size in pixels and the integer scale between it and the logical coordinates clients see
+    /// output size in pixels and the scale between it and the logical coordinates clients see, in 120ths (wp_fractional_scale: 240 = 2.0)
     pub output_size: (i32, i32),
-    pub output_scale: i32,
+    pub output_scale120: i32,
+    pub fractional: Vec<(wayland_protocols::wp::fractional_scale::v1::server::wp_fractional_scale_v1::WpFractionalScaleV1, WlSurface)>,
     pub outputs: Vec<WlOutput>,
     pub surfaces: Vec<WlSurface>,
     /// mapped toplevels, newest (shown, focused) last
@@ -92,34 +93,42 @@ impl State {
         crate::data::init(dh);
         crate::pointer::init(dh);
         crate::text_input::init(dh);
-        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale: 1, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, text_inputs: Vec::new(), ime_out: None, last_ime: None, ime_composed: 0, bg_last: Instant::now(), constraint: None, relative_pointers: Vec::new(), selection: None, clipboard_out: None, data_devices: Vec::new(), present_seq: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
+        crate::fractional::init(dh);
+        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale120: 120, fractional: Vec::new(), outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, text_inputs: Vec::new(), ime_out: None, last_ime: None, ime_composed: 0, bg_last: Instant::now(), constraint: None, relative_pointers: Vec::new(), selection: None, clipboard_out: None, data_devices: Vec::new(), present_seq: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
     }
 }
 
 impl State {
     /// Logical output size: what xdg configure, positions and pointer coordinates use.
     pub fn logical_output(&self) -> (i32, i32) {
-        (self.output_size.0 / self.output_scale, self.output_size.1 / self.output_scale)
+        let k = self.output_scale120 as i64;
+        ((self.output_size.0 as i64 * 120 / k) as i32, (self.output_size.1 as i64 * 120 / k) as i32)
+    }
+
+    /// Output pixels per logical unit.
+    pub fn scale_f(&self) -> f64 {
+        self.output_scale120 as f64 / 120.0
     }
 
     /// The output changed size or scale: tell the outputs and re-configure the visible toplevel.
-    pub fn set_output(&mut self, w: i32, h: i32, scale: i32) {
+    pub fn set_output(&mut self, w: i32, h: i32, scale120: i32) {
         use wayland_server::protocol::wl_output::Mode;
         use wayland_server::Resource;
-        let scale = scale.clamp(1, 4);
-        if self.output_size == (w, h) && self.output_scale == scale {
+        let scale = scale120.clamp(120, 480);
+        if self.output_size == (w, h) && self.output_scale120 == scale {
             return;
         }
         self.output_size = (w, h);
-        self.output_scale = scale;
+        self.output_scale120 = scale;
         self.outputs.retain(|o| o.is_alive());
         for o in &self.outputs {
             o.mode(Mode::Current | Mode::Preferred, w, h, 60_000);
             if o.version() >= 2 {
-                o.scale(scale);
+                o.scale((scale + 119) / 120);
                 o.done();
             }
         }
+        self.send_preferred_scale();
         if let Some(top) = self.toplevels.last().cloned() {
             crate::xdg::send_configure(self, &top);
         }

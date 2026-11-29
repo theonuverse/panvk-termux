@@ -17,7 +17,7 @@ impl GlobalDispatch<WlOutput, ()> for State {
         // only events the bound version has: a client with an older listener table aborts on unknown opcodes
         let v = o.version();
         if v >= 2 {
-            o.scale(state.output_scale);
+            o.scale((state.output_scale120 + 119) / 120);
         }
         if v >= 4 {
             o.name("TWL-1".into());

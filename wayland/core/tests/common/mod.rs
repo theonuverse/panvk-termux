@@ -279,6 +279,13 @@ delegate_noop!(App: wayland_protocols::wp::text_input::zv3::client::zwp_text_inp
 delegate_noop!(App: WlCompositor);
 delegate_noop!(App: wayland_client::protocol::wl_subcompositor::WlSubcompositor);
 delegate_noop!(App: wayland_client::protocol::wl_subsurface::WlSubsurface);
+impl Dispatch<wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1, ()> for App {
+    fn event(app: &mut Self, _: &wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1, e: wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        let wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::Event::PreferredScale { scale } = e else { return };
+        app.log.push(format!("fscale {scale}"));
+    }
+}
+delegate_noop!(App: wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 delegate_noop!(App: wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter);
 delegate_noop!(App: wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport);
 delegate_noop!(App: ignore WlShm);
@@ -331,6 +338,7 @@ pub struct Client {
     pub presentation: Option<wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation>,
     pub subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
     pub viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
+    pub fractional_mgr: Option<wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     seat: WlSeat,
     keep: Vec<Box<dyn std::any::Any>>,
     sock: std::os::unix::net::UnixStream,
@@ -381,6 +389,7 @@ impl Client {
             deco: globals.bind(&qh, 1..=1, ()).ok(),
             dmabuf: globals.bind(&qh, 3..=3, ()).ok(),
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+            fractional_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
             presentation: globals.bind(&qh, 1..=1, ()).ok(),
             data_mgr: globals.bind(&qh, 1..=3, ()).ok(),
@@ -717,7 +726,7 @@ impl Server {
 
     /// A window of `w` x `h` is back (the app returned to the foreground).
     pub fn window_back(&self, w: i32, h: i32) {
-        self.tx.send(Input::Window { ptr: 0, width: w, height: h, scale: 1 }).unwrap();
+        self.tx.send(Input::Window { ptr: 0, width: w, height: h, scale: 120 }).unwrap();
     }
 
     /// Fails the test if the compositor thread panicked or stopped: call it at the end of every test.
@@ -745,6 +754,7 @@ pub const EXPECTED_GLOBALS: &[(&str, u32)] = &[
     ("zwp_relative_pointer_manager_v1", 1),
     ("zwp_pointer_constraints_v1", 1),
     ("zwp_text_input_manager_v3", 1),
+    ("wp_fractional_scale_manager_v1", 1),
 ];
 
 /// A server that records every `ImeState` it hands to Android.

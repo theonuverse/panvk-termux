@@ -53,7 +53,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
                 Err(e) => return log::error!("display: {e}"),
             };
             let mut state = State::new(&display.handle(), (width, height));
-            state.output_scale = scale.clamp(1, 4);
+            state.output_scale120 = scale.clamp(120, 480);
             state.clipboard_out = clipboard_out;
             state.ime_out = ime_out;
             log::info!("serving {}", path.display());

@@ -327,7 +327,7 @@ impl State {
         }
         self.import_pending();
         let mut draws = vec![];
-        let k = self.output_scale as f32;
+        let k = self.scale_f() as f32;
         for p in self.scene() {
             let s = p.surface.data::<SurfaceData>().unwrap().0.lock().unwrap();
             if let Some(tex) = s.tex {

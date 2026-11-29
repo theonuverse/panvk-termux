@@ -8,6 +8,7 @@ pub mod data;
 pub mod decoration;
 pub mod dmabuf;
 pub mod keymap;
+pub mod fractional;
 pub mod ime;
 pub mod output;
 pub mod pointer;

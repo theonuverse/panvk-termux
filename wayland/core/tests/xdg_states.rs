@@ -127,7 +127,7 @@ fn output_resize_reconfigures_the_visible_toplevel_and_the_one_that_returns() {
     let wb = b.toplevel(100, 50, 0xFF404040);
     b.wait("b mapped", |x| x.has("kb.enter"));
 
-    server.tx.send(Input::Window { ptr: 0, width: 300, height: 150, scale: 1 }).unwrap();
+    server.tx.send(Input::Window { ptr: 0, width: 300, height: 150, scale: 120 }).unwrap();
     b.wait("the visible toplevel is reconfigured", |x| x.has("tl.configure 300 150"));
     a.wait_absent("a hidden toplevel is not reconfigured", 100, |x| x.has("tl.configure 300 150"));
 
