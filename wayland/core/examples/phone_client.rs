@@ -83,7 +83,7 @@ struct HeapAlloc {
 }
 
 fn dma_heap_alloc(len: u64) -> std::io::Result<OwnedFd> {
-    let heap = std::fs::OpenOptions::new().read(true).write(true).open("/dev/dma_heap/system")?;
+    let heap = std::fs::OpenOptions::new().read(true).open("/dev/dma_heap/system")?; // the heap nodes are 0444: the alloc ioctl works on a read-only fd
     let mut a = HeapAlloc { len, fd: 0, fd_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32, heap_flags: 0 };
     const DMA_HEAP_IOCTL_ALLOC: libc::c_ulong = 0xC018_4800; // _IOWR('H', 0, struct dma_heap_allocation_data)
     if unsafe { libc::ioctl(heap.as_raw_fd(), DMA_HEAP_IOCTL_ALLOC as _, &mut a) } < 0 {

@@ -37,7 +37,12 @@ export XDG_RUNTIME_DIR=$PREFIX/tmp WAYLAND_DISPLAY=wayland-0
 ./phone_client dmabuf     # same through /dev/dma_heap/system + linux-dmabuf (zero-copy import)
 ```
 
-`logcat -s twl` shows the compositor log. If `phone_client dmabuf` says there is no linux-dmabuf global, the device cannot import
+`logcat -s twl` shows the compositor log.
+
+Notes from the first phone run (Mali-G1-Ultra, Android 16): the window's swapchain format is R8G8B8A8_UNORM/sRGB (the renderer picks it
+at runtime); `/dev/dma_heap/system` is 0444, so clients must open it read-only (the alloc ioctl works on a read-only fd); Termux has no
+access to /sdcard unless `termux-setup-storage` was run, `/data/local/tmp` works for pushing files with adb.
+Measured with `phone_client` at 1280x2772 (CPU-bound painting): shm ~120 fps, dmabuf ~180 fps. If `phone_client dmabuf` says there is no linux-dmabuf global, the device cannot import
 dma-bufs with DRM modifiers (see `Renderer::dmabuf_supported`).
 
 ## Tests

@@ -16,6 +16,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // draw into the camera cutout area too (otherwise a black strip stays at the top)
+        window.attributes = window.attributes.also { it.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS }
         val view = SurfaceView(this)
         view.holder.addCallback(this)
         view.setOnTouchListener { _, e -> onTouch(e); true }

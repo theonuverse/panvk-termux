@@ -132,6 +132,8 @@ pub struct Renderer {
     dpool: vk::DescriptorPool,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    /// colour format the pipeline renders to (the swapchain's on Android, FORMAT offscreen)
+    target_fmt: vk::Format,
     texs: HashMap<TexId, Tex>,
     next_id: u32,
     pending: Vec<Staging>,
@@ -296,7 +298,7 @@ impl Renderer {
         let layout = dev
             .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None)
             .map_err(e("pipeline layout"))?;
-        let pipeline = Self::make_pipeline(&dev, layout)?;
+        let pipeline = Self::make_pipeline(&dev, layout, FORMAT)?;
 
         let fd_d = dmabuf_ok.then(|| khr::external_memory_fd::Device::new(&instance, &dev));
         Ok(Renderer {
@@ -327,6 +329,7 @@ impl Renderer {
             dpool,
             layout,
             pipeline,
+            target_fmt: FORMAT,
             texs: HashMap::new(),
             next_id: 1,
             pending: vec![],
@@ -337,7 +340,7 @@ impl Renderer {
         })
     }
 
-    unsafe fn make_pipeline(dev: &Device, layout: vk::PipelineLayout) -> R<vk::Pipeline> {
+    unsafe fn make_pipeline(dev: &Device, layout: vk::PipelineLayout, target_fmt: vk::Format) -> R<vk::Pipeline> {
         let (vc, fc) = (spv(VERT), spv(FRAG));
         let vs = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vc), None).map_err(e("vertex shader"))?;
         let fs = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&fc), None).map_err(e("fragment shader"))?;
@@ -363,7 +366,7 @@ impl Renderer {
         let cbs = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
         let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
-        let fmts = [FORMAT];
+        let fmts = [target_fmt];
         let mut pr = vk::PipelineRenderingCreateInfoKHR::default().color_attachment_formats(&fmts);
         let info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
@@ -442,7 +445,21 @@ impl Renderer {
         let surface = self.android_i.create_android_surface(&vk::AndroidSurfaceCreateInfoKHR::default().window(window), None).map_err(e("android surface"))?;
         let caps = self.surf_i.get_physical_device_surface_capabilities(self.pd, surface).map_err(e("surface caps"))?;
         let formats = self.surf_i.get_physical_device_surface_formats(self.pd, surface).map_err(e("surface formats"))?;
-        let color_space = formats.iter().find(|f| f.format == FORMAT).ok_or("surface lacks B8G8R8A8_UNORM")?.color_space;
+        // the window decides the byte order; sampling client textures is independent of it
+        // only sRGB-encoded surfaces: a wide-gamut colour space (Display P3 ...) would shift every colour
+        let srgb = |f: &&vk::SurfaceFormatKHR| f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR;
+        let chosen = [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM].iter().find_map(|w| formats.iter().filter(srgb).find(|f| f.format == *w));
+        let Some(chosen) = chosen else {
+            self.surf_i.destroy_surface(surface, None);
+            return Err(format!("no sRGB UNORM surface format, the window offers (format, colour space) {:?}", formats.iter().map(|f| (f.format.as_raw(), f.color_space.as_raw())).collect::<Vec<_>>()));
+        };
+        let (fmt, color_space) = (chosen.format, chosen.color_space);
+        log::info!("swapchain format {} colour space {}", fmt.as_raw(), color_space.as_raw());
+        if fmt != self.target_fmt {
+            self.dev.destroy_pipeline(self.pipeline, None);
+            self.pipeline = Self::make_pipeline(&self.dev, self.layout, fmt)?;
+            self.target_fmt = fmt;
+        }
         let modes = self.surf_i.get_physical_device_surface_present_modes(self.pd, surface).map_err(e("present modes"))?;
         let mode = if modes.contains(&vk::PresentModeKHR::MAILBOX) { vk::PresentModeKHR::MAILBOX } else { vk::PresentModeKHR::FIFO };
         let count = (caps.min_image_count + 1).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
@@ -452,7 +469,7 @@ impl Renderer {
                 &vk::SwapchainCreateInfoKHR::default()
                     .surface(surface)
                     .min_image_count(count)
-                    .image_format(FORMAT)
+                    .image_format(fmt)
                     .image_color_space(color_space)
                     .image_extent(caps.current_extent)
                     .image_array_layers(1)
@@ -468,7 +485,7 @@ impl Renderer {
         let mut views = vec![];
         let mut done = vec![];
         for &i in &images {
-            views.push(self.view(i, FORMAT, false)?);
+            views.push(self.view(i, fmt, false)?);
             done.push(self.dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(e("semaphore"))?);
         }
         self.target = Target::Swap(Swap { surface, chain, views, images, done, extent: caps.current_extent, window });
