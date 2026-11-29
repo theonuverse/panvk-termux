@@ -160,6 +160,7 @@ pub fn set_keyboard_focus(state: &mut State, new: Option<WlSurface>) {
         for kb in kbs {
             enter_keyboard(state, &kb, &s);
         }
+        state.broadcast_selection();
     }
 }
 

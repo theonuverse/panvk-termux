@@ -4,6 +4,7 @@
 #[cfg(target_os = "android")]
 mod android;
 pub mod compositor;
+pub mod data;
 pub mod decoration;
 pub mod dmabuf;
 pub mod keymap;

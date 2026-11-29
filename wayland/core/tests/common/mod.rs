@@ -24,6 +24,9 @@ pub struct App {
     pub frame_done: bool,
     want_touch: bool,
     seat_max: u32,
+    pub selection: Option<wayland_client::protocol::wl_data_offer::WlDataOffer>,
+    pub offered: Vec<String>,
+    pub clip_payload: String,
 }
 
 impl App {
@@ -161,6 +164,44 @@ impl Dispatch<wayland_protocols::wp::presentation_time::client::wp_presentation_
         }
     }
 }
+impl Dispatch<wayland_client::protocol::wl_data_device::WlDataDevice, ()> for App {
+    fn event(app: &mut Self, _: &wayland_client::protocol::wl_data_device::WlDataDevice, e: wayland_client::protocol::wl_data_device::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_client::protocol::wl_data_device::Event;
+        match e {
+            Event::DataOffer { .. } => app.offered.clear(),
+            Event::Selection { id } => {
+                app.log.push(format!("data.selection {}", id.is_some()));
+                app.selection = id;
+            }
+            _ => {}
+        }
+    }
+    wayland_client::event_created_child!(App, wayland_client::protocol::wl_data_device::WlDataDevice, [
+        wayland_client::protocol::wl_data_device::EVT_DATA_OFFER_OPCODE => (wayland_client::protocol::wl_data_offer::WlDataOffer, ())
+    ]);
+}
+impl Dispatch<wayland_client::protocol::wl_data_offer::WlDataOffer, ()> for App {
+    fn event(app: &mut Self, _: &wayland_client::protocol::wl_data_offer::WlDataOffer, e: wayland_client::protocol::wl_data_offer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wayland_client::protocol::wl_data_offer::Event::Offer { mime_type } = e {
+            app.offered.push(mime_type);
+        }
+    }
+}
+impl Dispatch<wayland_client::protocol::wl_data_source::WlDataSource, ()> for App {
+    fn event(app: &mut Self, _: &wayland_client::protocol::wl_data_source::WlDataSource, e: wayland_client::protocol::wl_data_source::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use std::io::Write;
+        use wayland_client::protocol::wl_data_source::Event;
+        match e {
+            Event::Send { fd, .. } => {
+                let mut f = std::fs::File::from(fd);
+                let _ = f.write_all(app.clip_payload.as_bytes());
+            }
+            Event::Cancelled => app.log.push("data.cancelled".into()),
+            _ => {}
+        }
+    }
+}
+delegate_noop!(App: wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(App: WlCompositor);
 delegate_noop!(App: wayland_client::protocol::wl_subcompositor::WlSubcompositor);
 delegate_noop!(App: wayland_client::protocol::wl_subsurface::WlSubsurface);
@@ -205,6 +246,8 @@ pub struct Client {
     wm: XdgWmBase,
     deco: Option<ZxdgDecorationManagerV1>,
     dmabuf: Option<ZwpLinuxDmabufV1>,
+    data_device: Option<wayland_client::protocol::wl_data_device::WlDataDevice>,
+    data_mgr: Option<wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager>,
     pub presentation: Option<wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation>,
     pub subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
     pub viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
@@ -239,14 +282,45 @@ impl Client {
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
             subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
             presentation: globals.bind(&qh, 1..=1, ()).ok(),
+            data_mgr: globals.bind(&qh, 1..=3, ()).ok(),
+            data_device: None,
             seat,
             app: App { want_touch: touch, seat_max, ..Default::default() },
             queue,
             qh,
             keep: vec![Box::new(output)],
         };
+        if let Some(m) = c.data_mgr.clone() {
+            c.data_device = Some(m.get_data_device(&c.seat, &c.qh, ()));
+        }
         c.pump();
         c
+    }
+
+    /// Becomes the clipboard owner with `text` offered as text/plain.
+    pub fn set_clipboard(&mut self, text: &str) {
+        self.app.clip_payload = text.to_string();
+        let src = self.data_mgr.as_ref().unwrap().create_data_source(&self.qh, ());
+        src.offer("text/plain".into());
+        self.data_device.as_ref().unwrap().set_selection(Some(&src), 1);
+        self.keep.push(Box::new(src));
+        self.pump();
+    }
+
+    /// Asks the current selection offer for its text/plain data; `owner` answers (single thread: both are pumped).
+    pub fn read_clipboard(&mut self, owner: &mut Client) -> String {
+        use std::io::Read;
+        let offer = self.app.selection.clone().expect("a selection offer");
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        offer.receive("text/plain".into(), w.as_fd());
+        drop(w);
+        self.pump();
+        owner.pump();
+        let mut out = String::new();
+        std::fs::File::from(r).read_to_string(&mut out).unwrap();
+        out
     }
 
     /// One round trip: delivers everything the compositor has sent so far.

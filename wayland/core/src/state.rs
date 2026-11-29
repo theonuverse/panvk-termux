@@ -42,6 +42,8 @@ pub struct State {
     pub popups: Vec<WlSurface>,
     pub seat: crate::seat::SeatState,
     pub serial: u32,
+    pub selection: Option<wayland_server::protocol::wl_data_source::WlDataSource>,
+    pub data_devices: Vec<wayland_server::protocol::wl_data_device::WlDataDevice>,
     pub present_seq: u64,
     /// `None` = headless without GPU: frames complete at once
     pub renderer: Option<Renderer>,
@@ -75,7 +77,8 @@ impl State {
         crate::viewporter::init(dh);
         crate::subsurface::init(dh);
         crate::presentation::init(dh);
-        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale: 1, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, present_seq: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
+        crate::data::init(dh);
+        State { dh: dh.clone(), stats: Stats { trace: 40, ..Default::default() }, quit: false, output_size, output_scale: 1, outputs: Vec::new(), surfaces: Vec::new(), toplevels: Vec::new(), popups: Vec::new(), seat: crate::seat::SeatState::new().expect("keymap memfd"), serial: 0, selection: None, data_devices: Vec::new(), present_seq: 0, renderer: None, dirty: false, releases: Vec::new(), start: Instant::now(), snapshot: None }
     }
 }
 
