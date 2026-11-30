@@ -28,6 +28,20 @@ if [ $rc -ne 0 ] || [ "$failed" != 0 ]; then
   fail=1
 fi
 
+echo "== trackpad gesture engine (Kotlin, host JVM)"
+KC="${KOTLIN_HOME:-$HOME/kotlin}/kotlinc/bin/kotlinc"
+if [ -x "$KC" ] && command -v java >/dev/null; then
+  KT="$(mktemp -d)"
+  if "$KC" "$ROOT/wayland/app/src/com/termux/wayland/TouchInput.kt" "$ROOT/wayland/app/test/TrackpadTest.kt" -include-runtime -d "$KT/t.jar" >"$KT/log" 2>&1 && java -jar "$KT/t.jar" >"$KT/out" 2>&1; then
+    echo "   $(tail -1 "$KT/out")"
+  else
+    grep -v -E 'WARNING|^$' "$KT/log" "$KT/out" | head -20; fail=1
+  fi
+  rm -rf "$KT"
+else
+  echo "   skipped (no kotlinc)"
+fi
+
 echo "== android cross-check (aarch64-linux-android, must be warning free)"
 if out="$(cargo check --target aarch64-linux-android --lib --examples 2>&1)" && ! grep -qE '^(warning|error)' <<<"$out"; then
   echo "   clean"

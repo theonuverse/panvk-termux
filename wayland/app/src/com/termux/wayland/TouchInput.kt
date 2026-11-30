@@ -1,0 +1,183 @@
+package com.termux.wayland
+
+/**
+ * Trackpad mode: finger gestures on the screen move a drawn pointer instead of touching directly (Termux:X11's "trackpad" behaviour).
+ * Pure Kotlin (no Android types) so `app/test/TrackpadTest.kt` can run it on the host.
+ *
+ *  - one finger moves the pointer (speed-dependent acceleration), tap = left click
+ *  - tap then touch again within 300 ms = button held while that finger moves (drag); a still second touch is a double click
+ *  - two fingers: moving together scrolls (content follows the fingers, with fling), a quick still tap = right click
+ *  - three fingers: handled by the activity (keyboard), four fingers: mode switch (activity)
+ */
+class Trackpad(private val sink: Sink, var density: Float = 1f) {
+    interface Sink {
+        fun motion(x: Float, y: Float)
+        fun button(button: Int, pressed: Boolean)
+        fun scroll(dx: Float, dy: Float)
+    }
+
+    /** Output size in pixels: the pointer stays inside. */
+    var width = 1
+    var height = 1
+    var x = 0f
+        private set
+    var y = 0f
+        private set
+    /** pointer speed multiplier from the settings */
+    var speed = 1f
+
+    private class Finger(var x: Float, var y: Float, val downTime: Long)
+
+    private val fingers = LinkedHashMap<Int, Finger>()
+    private var gestureStart = 0L
+    private var travelled = 0f      // how far the fingers moved since the gesture began (slop test)
+    private var maxFingers = 0
+    private var lastTapUp = -1000L
+    private var lastTapX = 0f
+    private var lastTapY = 0f
+    private var dragging = false    // left button held by tap-and-drag
+    private var scrolling = false
+    private var lastMove = 0L
+    private var vx = 0f             // scroll velocity (px/ms) for the fling
+    private var vy = 0f
+    private var flingActive = false
+    private var flingLast = 0L
+
+    private val slop get() = 10f * density
+    private val tapTime = 250L
+    private val dragWindow = 300L
+
+    fun place(px: Float, py: Float) {
+        x = px.coerceIn(0f, (width - 1).toFloat().coerceAtLeast(0f))
+        y = py.coerceIn(0f, (height - 1).toFloat().coerceAtLeast(0f))
+        sink.motion(x, y)
+    }
+
+    /** Stops a running fling and releases anything held (a gesture that another handler takes over). */
+    fun cancel() {
+        if (dragging) sink.button(PRIMARY, false)
+        dragging = false
+        scrolling = false
+        flingActive = false
+        fingers.clear()
+        maxFingers = 0
+    }
+
+    fun down(id: Int, px: Float, py: Float, time: Long) {
+        flingActive = false
+        if (fingers.isEmpty()) {
+            gestureStart = time
+            travelled = 0f
+            maxFingers = 0
+            scrolling = false
+            // second touch soon after a tap near the first: hold the button now
+            if (time - lastTapUp < dragWindow && Math.hypot((px - lastTapX).toDouble(), (py - lastTapY).toDouble()) < 40 * density) {
+                dragging = true
+                sink.button(PRIMARY, true)
+            }
+        } else if (dragging) {
+            // a second finger ends the drag
+            dragging = false
+            sink.button(PRIMARY, false)
+        }
+        fingers[id] = Finger(px, py, time)
+        maxFingers = maxOf(maxFingers, fingers.size)
+        if (fingers.size == 2) { scrolling = false; vx = 0f; vy = 0f }
+    }
+
+    fun move(id: Int, px: Float, py: Float, time: Long) {
+        val f = fingers[id] ?: return
+        val dx = px - f.x
+        val dy = py - f.y
+        f.x = px
+        f.y = py
+        when (fingers.size) {
+            1 -> {
+                travelled += Math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                if (travelled < slop && !dragging) return // still a tap
+                val dt = (time - lastMove).coerceIn(1, 100)
+                lastMove = time
+                val v = Math.hypot(dx.toDouble(), dy.toDouble()).toFloat() / dt / density // dp per ms
+                val gain = speed * (1f + minOf(v / 1.2f, 2f))
+                place(x + dx * gain, y + dy * gain)
+            }
+            2 -> {
+                // the two fingers' mean displacement: only the first of them to report carries half each
+                val mx = dx / 2
+                val my = dy / 2
+                travelled += Math.hypot(mx.toDouble(), my.toDouble()).toFloat()
+                if (!scrolling && travelled < slop) return
+                scrolling = true
+                val dt = (time - lastMove).coerceIn(1, 100)
+                lastMove = time
+                vx = vx * 0.6f + mx / dt * 0.4f
+                vy = vy * 0.6f + my / dt * 0.4f
+                emitScroll(mx, my)
+            }
+        }
+    }
+
+    /** Wayland: positive axis scrolls down; fingers moving down drag the content down, so the axis is negated. */
+    private fun emitScroll(dx: Float, dy: Float) = sink.scroll(-dx * SCROLL_GAIN, -dy * SCROLL_GAIN)
+
+    fun up(id: Int, time: Long) {
+        val f = fingers.remove(id) ?: return
+        if (fingers.isEmpty()) {
+            when {
+                dragging -> {
+                    dragging = false
+                    sink.button(PRIMARY, false)
+                    lastTapUp = -1000L
+                    if (travelled < slop && time - gestureStart < tapTime) {
+                        // second tap of a double click: press and release already went out; nothing else
+                    }
+                }
+                maxFingers == 1 && travelled < slop && time - f.downTime < tapTime -> {
+                    click(PRIMARY)
+                    lastTapUp = time
+                    lastTapX = f.x
+                    lastTapY = f.y
+                }
+                maxFingers == 2 && !scrolling && travelled < slop && time - gestureStart < tapTime -> click(SECONDARY)
+                maxFingers == 2 && scrolling -> startFling(time)
+            }
+            maxFingers = 0
+            scrolling = false
+        }
+    }
+
+    private fun click(button: Int) {
+        sink.button(button, true)
+        sink.button(button, false)
+    }
+
+    private fun startFling(time: Long) {
+        val v = Math.hypot(vx.toDouble(), vy.toDouble())
+        // only a flick that is still moving when the fingers leave
+        if (v * 1000 < 400 * density || time - lastMove > 60) return
+        flingActive = true
+        flingLast = time
+    }
+
+    /** Call about every 16 ms while it returns true: advances the fling. */
+    fun tick(time: Long): Boolean {
+        if (!flingActive) return false
+        val dt = (time - flingLast).coerceIn(0, 50)
+        flingLast = time
+        val decay = Math.pow(0.995, dt.toDouble()).toFloat() // per ms
+        vx *= decay
+        vy *= decay
+        emitScroll(vx * dt, vy * dt)
+        if (Math.hypot(vx.toDouble(), vy.toDouble()) * 1000 < 40 * density) flingActive = false
+        return flingActive
+    }
+
+    val flinging get() = flingActive
+
+    companion object {
+        const val PRIMARY = 1   // MotionEvent.BUTTON_PRIMARY
+        const val SECONDARY = 2 // MotionEvent.BUTTON_SECONDARY
+        /** scroll units (Wayland axis value) per finger pixel */
+        const val SCROLL_GAIN = 0.6f
+    }
+}

@@ -24,6 +24,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var tapSuppress = false
     private var tapX = 0f
     private var tapY = 0f
+    private var fourStart = 0L
+    private var fourArmed = false
+
+    // trackpad mode: fingers move a drawn pointer; the mode is remembered (4-finger tap switches)
+    private var trackpadMode = false
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val trackpad = Trackpad(object : Trackpad.Sink {
+        override fun motion(x: Float, y: Float) = Native.pointerMotion(x, y)
+        override fun button(button: Int, pressed: Boolean) = Native.pointerButton(button, pressed)
+        override fun scroll(dx: Float, dy: Float) = Native.pointerAxis(dx, dy)
+    })
+    private val flingTick = object : Runnable {
+        override fun run() { if (trackpad.tick(android.os.SystemClock.uptimeMillis())) handler.postDelayed(this, 16) }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -35,6 +49,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         ClipboardBridge.init(this)
         DisplayBridge.activity = this
         applyKeepScreenOn()
+        trackpad.density = resources.displayMetrics.density
+        trackpad.speed = getSharedPreferences("settings", MODE_PRIVATE).getFloat("trackpad_speed", 1f)
+        trackpadMode = getSharedPreferences("settings", MODE_PRIVATE).getString("touch_mode", "direct") == "trackpad"
         // draw into the camera cutout area too (otherwise a black strip stays at the top)
         window.attributes = window.attributes.also { it.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS }
         view = ImeSurfaceView(this)
@@ -99,6 +116,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         Native.refreshRate(Math.round(display.refreshRate * 1000f))
         Layouts.apply(this)
         Native.wm("mode:" + getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "full"))
+        val first = trackpad.width <= 1
+        trackpad.width = width
+        trackpad.height = height
+        if (first) trackpad.place(width / 2f, height / 2f)
+        if (trackpadMode) showCursor(true)
         Native.windowChanged(holder.surface, width, height, Compositor.scale(this))
     }
 
@@ -125,9 +147,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     tapSuppress = true
                     tapX = (0 until 3).map { e.getX(it) }.average().toFloat()
                     tapY = (0 until 3).map { e.getY(it) }.average().toFloat()
-                    // the first two fingers were forwarded as touches already: cancel them
-                    for (i in 0 until 3) Native.touch(2, e.getPointerId(i), e.getX(i), e.getY(i))
-                } else if (e.pointerCount > 3) tapArmed = false
+                    // the first two fingers were forwarded already (as touches, or as a trackpad gesture): cancel them
+                    if (trackpadMode) trackpad.cancel() else for (i in 0 until 3) Native.touch(2, e.getPointerId(i), e.getX(i), e.getY(i))
+                } else if (e.pointerCount == 4) {
+                    tapArmed = false
+                    fourArmed = true
+                    fourStart = e.eventTime
+                } else if (e.pointerCount > 4) fourArmed = false
             }
             MotionEvent.ACTION_MOVE -> if (tapArmed && e.pointerCount >= 3) {
                 val x = (0 until e.pointerCount).map { e.getX(it) }.average().toFloat()
@@ -136,24 +162,50 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
             MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
                 if (tapArmed && e.eventTime - tapStart < 400) view.toggleKeyboard()
+                if (fourArmed && e.eventTime - fourStart < 400) toggleTouchMode()
                 tapArmed = false
+                fourArmed = false
                 if (e.actionMasked == MotionEvent.ACTION_UP) tapSuppress = false
             }
-            MotionEvent.ACTION_CANCEL -> { tapArmed = false; tapSuppress = false }
+            MotionEvent.ACTION_CANCEL -> { tapArmed = false; fourArmed = false; tapSuppress = false }
         }
         return tapSuppress
     }
 
     private fun onTouch(e: MotionEvent) {
-        if (e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER || e.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) showCursor(false)
+        if (e.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS || (e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER && !trackpadMode)) showCursor(false)
         if (e.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE && threeFingerTap(e)) return
         if (e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) return mouse(e)
+        if (trackpadMode && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) return trackpadTouch(e)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> touch(0, e, e.actionIndex)
             MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) touch(1, e, i)
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> touch(2, e, e.actionIndex)
             MotionEvent.ACTION_CANCEL -> for (i in 0 until e.pointerCount) touch(2, e, i)
         }
+    }
+
+    private fun trackpadTouch(e: MotionEvent) {
+        showCursor(true)
+        val t = e.eventTime
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> trackpad.down(e.getPointerId(e.actionIndex), e.getX(e.actionIndex), e.getY(e.actionIndex), t)
+            MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) trackpad.move(e.getPointerId(i), e.getX(i), e.getY(i), t)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                trackpad.up(e.getPointerId(e.actionIndex), t)
+                if (trackpad.flinging) { handler.removeCallbacks(flingTick); handler.postDelayed(flingTick, 16) }
+            }
+            MotionEvent.ACTION_CANCEL -> trackpad.cancel()
+        }
+    }
+
+    /** Direct touch <-> trackpad (a four-finger tap); remembered. */
+    private fun toggleTouchMode() {
+        trackpad.cancel()
+        trackpadMode = !trackpadMode
+        getSharedPreferences("settings", MODE_PRIVATE).edit().putString("touch_mode", if (trackpadMode) "trackpad" else "direct").apply()
+        showCursor(trackpadMode)
+        android.widget.Toast.makeText(this, if (trackpadMode) "Trackpad mode" else "Touch mode", android.widget.Toast.LENGTH_SHORT).show()
     }
 
     private fun touch(action: Int, e: MotionEvent, i: Int) = Native.touch(action, e.getPointerId(i), e.getX(i), e.getY(i))
