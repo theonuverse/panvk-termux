@@ -17,6 +17,10 @@ import android.widget.FrameLayout
 class MainActivity : Activity(), SurfaceHolder.Callback {
     private var buttons = 0
     private lateinit var view: ImeSurfaceView
+    private lateinit var extra: ExtraKeys
+    private lateinit var container: FrameLayout
+    private var imeBottom = 0
+    private var keysPinned = false
 
     // three-finger tap = toggle the soft keyboard
     private var tapStart = 0L
@@ -41,6 +45,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        instance = this
         // the compositor lives in a foreground service; this activity only shows it
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
@@ -62,12 +67,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         ImeBridge.view = view
         // the soft keyboard shrinks the compositor's window instead of covering it: the output follows (apps reflow)
         window.setDecorFitsSystemWindows(false)
-        val container = FrameLayout(this)
+        container = FrameLayout(this)
         container.addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        extra = ExtraKeys(this, ImeBridge.sticky)
+        ImeBridge.extraKeys = extra
+        extra.visibility = View.GONE
+        container.addView(extra, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, extra.barHeight, android.view.Gravity.BOTTOM))
+        keysPinned = getSharedPreferences("settings", MODE_PRIVATE).getBoolean("extra_keys", false)
         container.setOnApplyWindowInsetsListener { _, insets ->
-            val lp = view.layoutParams as FrameLayout.LayoutParams
-            lp.bottomMargin = insets.getInsets(WindowInsets.Type.ime()).bottom
-            view.layoutParams = lp
+            imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
+            layoutKeys()
             insets
         }
         setContentView(container)
@@ -89,10 +98,31 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         Native.wm("mode:$next")
     }
 
+    /** The extra-keys bar shows above the soft keyboard (or always when pinned); the compositor's window shrinks above both. */
+    private fun layoutKeys() {
+        val show = keysPinned || imeBottom > 0
+        extra.visibility = if (show) View.VISIBLE else View.GONE
+        (extra.layoutParams as FrameLayout.LayoutParams).bottomMargin = imeBottom
+        extra.requestLayout()
+        val lp = view.layoutParams as FrameLayout.LayoutParams
+        lp.bottomMargin = imeBottom + if (show) extra.barHeight else 0
+        view.layoutParams = lp
+        if (!show) { ImeBridge.sticky.releaseAll(); extra.refresh() }
+    }
+
+    fun setExtraKeysPinned(on: Boolean) {
+        keysPinned = on
+        getSharedPreferences("settings", MODE_PRIVATE).edit().putBoolean("extra_keys", on).apply()
+        layoutKeys()
+    }
+
     fun applyKeepScreenOn() = DisplayBridge.apply(this)
 
     override fun onDestroy() {
         if (DisplayBridge.activity === this) DisplayBridge.activity = null
+        if (instance === this) instance = null
+        ImeBridge.sticky.releaseAll()
+        ImeBridge.extraKeys = null
         if (ImeBridge.view === view) ImeBridge.view = null
         super.onDestroy()
     }
@@ -133,8 +163,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         if (e.action == KeyEvent.ACTION_DOWN || e.action == KeyEvent.ACTION_UP) {
             Native.key(e.keyCode, e.action == KeyEvent.ACTION_DOWN)
+            // a key from a hardware keyboard uses up the modifiers armed in the extra-keys bar
+            if (e.action == KeyEvent.ACTION_UP && !StickyKeys.isModifier(e.keyCode) && ImeBridge.sticky.active) {
+                ImeBridge.sticky.afterKey()
+                extra.refresh()
+            }
         }
         return true
+    }
+
+    /** From KeyCaptureService (an accessibility key filter): Super, Alt+Tab, Esc ... that Android would take for itself. True = consumed. */
+    fun injectKey(e: KeyEvent): Boolean {
+        if (e.action == KeyEvent.ACTION_DOWN) android.util.Log.d("twl-keys", "capture key=${e.keyCode} meta=${e.metaState} focus=${hasWindowFocus()}")
+        if (!hasWindowFocus()) return false
+        when (e.keyCode) {
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_HOME, KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN,
+            KeyEvent.KEYCODE_POWER, KeyEvent.KEYCODE_APP_SWITCH -> return false
+        }
+        return dispatchKeyEvent(e)
     }
 
     /** Three fingers down and up again within 400 ms without moving: toggle the keyboard. Returns true while the gesture owns the touches. */
@@ -272,5 +318,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         const val ACTION_TOGGLE_KEYBOARD = "com.termux.wayland.TOGGLE_KEYBOARD"
         /** Sent by the notification's Windows button */
         const val ACTION_CYCLE_MODE = "com.termux.wayland.CYCLE_MODE"
+        /** the running activity, for KeyCaptureService and the debug receiver */
+        @Volatile var instance: MainActivity? = null
     }
 }

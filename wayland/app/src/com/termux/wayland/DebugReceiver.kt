@@ -10,6 +10,7 @@ import android.util.Log
  *   am broadcast -a com.termux.wayland.CLIP_SET -p com.termux.wayland --es text hello   (sets Android's clipboard)
  *   am broadcast -a com.termux.wayland.CLIP_GET -p com.termux.wayland                   (logs "text=..." with tag twl-clip)
  *   am broadcast -a com.termux.wayland.TOUCH_MODE -p com.termux.wayland --es mode trackpad|direct
+ *   am broadcast -a com.termux.wayland.EXTRA_KEYS -p com.termux.wayland --ez on true|false   (pin the extra-keys bar)
  *   am broadcast -a com.termux.wayland.STOP_SERVICE -p com.termux.wayland               (what the notification's Stop button does)
  *   am broadcast -a com.termux.wayland.KEYBOARD_TOGGLE|IME_STATE ...                    (soft keyboard; IME_STATE logs "shown=.. enabled=.." with tag twl-ime)
  *   am broadcast -a com.termux.wayland.IME_COMMIT|IME_COMPOSE --es text hi ...          (what the keyboard's InputConnection receives)
@@ -30,6 +31,7 @@ class DebugReceiver : BroadcastReceiver() {
                 Native.wm(cmd)
             }
             "com.termux.wayland.TOUCH_MODE" -> (DisplayBridge.activity as? MainActivity)?.setTouchMode(intent.getStringExtra("mode") == "trackpad")
+            "com.termux.wayland.EXTRA_KEYS" -> MainActivity.instance?.setExtraKeysPinned(intent.getBooleanExtra("on", true))
             "com.termux.wayland.LAYOUT" -> Native.setLayout(intent.getStringExtra("id").orEmpty())
             "com.termux.wayland.KEYBOARD_TOGGLE" -> ImeBridge.view?.toggleKeyboard()
             "com.termux.wayland.IME_STATE" -> {

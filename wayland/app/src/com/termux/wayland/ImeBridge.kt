@@ -11,9 +11,12 @@ object ImeBridge {
     @Volatile var state = ImeState(false, 0, 0, "", 0, 0)
         private set
     @Volatile var view: ImeSurfaceView? = null
+    @Volatile var extraKeys: ExtraKeys? = null
     /** a pointer lock/confine is active: the view captures the pointer (unbounded relative motion) */
     @Volatile var wantCapture = false
         private set
+    /** modifiers armed in the extra-keys bar; typed text and hardware keys use them up */
+    val sticky = StickyKeys { code, down -> Native.key(code, down) }
     private val main = Handler(Looper.getMainLooper())
 
     @JvmStatic

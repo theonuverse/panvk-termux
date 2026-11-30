@@ -37,7 +37,8 @@ quiet "$KOTLINC" -no-stdlib -cp "$JAR:$STDLIB" -d $OUT/classes app/src/com/termu
 quiet "$BT/d8" --release --min-api 29 --lib "$JAR" --output $OUT/apk $OUT/classes/com/termux/wayland/*.class "$STDLIB"
 
 echo "== apk"
-"$BT/aapt2" link --manifest app/AndroidManifest.xml -I "$JAR" --min-sdk-version 29 --target-sdk-version 34 -o $OUT/base.apk
+"$BT/aapt2" compile --dir app/res -o $OUT/res.zip
+"$BT/aapt2" link --manifest app/AndroidManifest.xml -I "$JAR" --min-sdk-version 29 --target-sdk-version 34 -o $OUT/base.apk $OUT/res.zip
 (cd $OUT/apk && zip -q -r ../base.apk classes.dex lib)
 "$BT/zipalign" -f -p 4 $OUT/base.apk $OUT/aligned.apk
 quiet "$BT/apksigner" sign --ks "$KEY" --ks-key-alias "${KEY_ALIAS:-alias}" --ks-pass env:TWL_KS_PASS --out $OUT/termux-wayland.apk $OUT/aligned.apk

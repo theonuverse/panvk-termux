@@ -28,16 +28,19 @@ if [ $rc -ne 0 ] || [ "$failed" != 0 ]; then
   fail=1
 fi
 
-echo "== trackpad gesture engine (Kotlin, host JVM)"
+echo "== Kotlin gesture/key logic (host JVM): trackpad, sticky modifiers"
 KC="${KOTLIN_HOME:-$HOME/kotlin}/kotlinc/bin/kotlinc"
 if [ -x "$KC" ] && command -v java >/dev/null; then
-  KT="$(mktemp -d)"
-  if "$KC" "$ROOT/wayland/app/src/com/termux/wayland/TouchInput.kt" "$ROOT/wayland/app/test/TrackpadTest.kt" -include-runtime -d "$KT/t.jar" >"$KT/log" 2>&1 && java -jar "$KT/t.jar" >"$KT/out" 2>&1; then
-    echo "   $(tail -1 "$KT/out")"
-  else
-    grep -v -E 'WARNING|^$' "$KT/log" "$KT/out" | head -20; fail=1
-  fi
-  rm -rf "$KT"
+  A="$ROOT/wayland/app"
+  for pair in "TouchInput.kt:TrackpadTest.kt" "StickyKeys.kt:StickyKeysTest.kt"; do
+    KT="$(mktemp -d)"
+    if "$KC" "$A/src/com/termux/wayland/${pair%%:*}" "$A/test/${pair##*:}" -include-runtime -d "$KT/t.jar" >"$KT/log" 2>&1 && java -jar "$KT/t.jar" >"$KT/out" 2>&1; then
+      echo "   ${pair##*:}: $(tail -1 "$KT/out")"
+    else
+      grep -v -E 'WARNING|^$' "$KT/log" "$KT/out" | head -20; fail=1
+    fi
+    rm -rf "$KT"
+  done
 else
   echo "   skipped (no kotlinc)"
 fi

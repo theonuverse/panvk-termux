@@ -119,6 +119,16 @@ class CompositorInputConnection(private val view: ImeSurfaceView) : BaseInputCon
     private var composing = ""
 
     override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
+        // Ctrl/Alt armed in the extra-keys bar: a typed letter is a key press (Ctrl+C), not text
+        if (ImeBridge.sticky.active && text.length == 1) {
+            val code = StickyKeys.keyForChar(text[0])
+            if (code != null) {
+                composing = ""
+                ImeBridge.sticky.pressKey(code)
+                view.post { ImeBridge.extraKeys?.refresh() }
+                return true
+            }
+        }
         composing = ""
         Native.imeCommit(text.toString())
         return true

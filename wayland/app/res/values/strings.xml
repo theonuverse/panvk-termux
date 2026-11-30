@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="key_capture_description">Passes keys such as Super and Alt+Tab to the Wayland desktop instead of Android. It does not read the screen.</string>
+</resources>
