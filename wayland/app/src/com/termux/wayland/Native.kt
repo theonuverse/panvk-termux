@@ -33,6 +33,8 @@ object Native {
     external fun pointerRelative(dx: Float, dy: Float)
     external fun pointerAxis(dx: Float, dy: Float)
     external fun key(androidKeyCode: Int, pressed: Boolean)
+    /** Trackpad gesture. kind: 0 swipe, 1 pinch, 2 hold. phase: 0 begin (a = fingers), 1 update (a,b = dx,dy pixels; c = scale; d = rotation degrees), 2 end, 3 cancelled */
+    external fun gesture(kind: Int, phase: Int, a: Float, b: Float, c: Float, d: Float)
     /** action: 0 down, 1 move, 2 up */
     external fun touch(action: Int, id: Int, x: Float, y: Float)
 }

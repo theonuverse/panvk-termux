@@ -6,6 +6,8 @@ class Rec : Trackpad.Sink {
     override fun motion(x: Float, y: Float) { log.add("m"); }
     override fun button(button: Int, pressed: Boolean) { log.add("b$button${if (pressed) "d" else "u"}") }
     override fun scroll(dx: Float, dy: Float) { sx += dx; sy += dy; log.add("s") }
+    val gestures = ArrayList<String>()
+    override fun gesture(kind: Int, phase: Int, a: Float, b: Float, c: Float, d: Float) { gestures.add("$kind:$phase") }
 }
 
 var failed = 0
@@ -49,6 +51,17 @@ fun main() {
         check("slow scroll does not fling", !t.flinging) }
     run { val (t, r) = mk(); t.down(1, 100f, 100f, 0); t.up(1, 40); t.down(1, 100f, 100f, 100); t.cancel()
         check("cancel releases a held button", buttons(r).last() == "b1u") }
+    run { val (t, r) = mk(); t.down(1, 400f, 500f, 0); t.down(2, 600f, 500f, 5)
+        for (i in 1..8) { t.move(1, 400f - i * 15, 500f, 10 + i * 16L); t.move(2, 600f + i * 15, 500f, 10 + i * 16L) }
+        t.up(2, 200); t.up(1, 210)
+        check("spreading two fingers is a pinch, not a scroll", r.gestures.first() == "1:0" && r.gestures.contains("1:1") && r.gestures.last() == "1:2" && r.sy == 0f && buttons(r).isEmpty()) }
+    run { val (t, r) = mk(); t.down(1, 400f, 500f, 0); t.down(2, 600f, 500f, 5)
+        for (i in 1..10) { t.move(1, 400f, 500f + i * 12, 10 + i * 16L); t.move(2, 600f, 500f + i * 12, 10 + i * 16L) }
+        check("moving two fingers together is no pinch", r.gestures.isEmpty() && r.sy != 0f) }
+    run { val (t, r) = mk(); t.swipeMove(3, 100f, 100f); t.swipeMove(3, 130f, 100f); t.swipeEnd()
+        check("three-finger swipe: begin, update, end", r.gestures == listOf("0:0", "0:1", "0:2")) }
+    run { val (t, r) = mk(); t.swipeMove(3, 100f, 100f); t.cancel()
+        check("cancel ends a swipe as cancelled", r.gestures == listOf("0:0", "0:3")) }
     println(if (failed == 0) "all ok" else "$failed failed")
     if (failed != 0) System.exit(1)
 }

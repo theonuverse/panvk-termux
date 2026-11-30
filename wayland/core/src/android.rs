@@ -25,6 +25,8 @@ fn evdev_button(android: i32) -> u32 {
     match android {
         2 => 0x111, // BUTTON_SECONDARY -> BTN_RIGHT
         4 => 0x112, // BUTTON_TERTIARY -> BTN_MIDDLE
+        8 => 0x113, // BUTTON_BACK -> BTN_SIDE
+        16 => 0x114, // BUTTON_FORWARD -> BTN_EXTRA
         _ => 0x110, // BUTTON_PRIMARY -> BTN_LEFT
     }
 }
@@ -142,6 +144,25 @@ pub extern "system" fn Java_com_termux_wayland_Native_key(_: JNIEnv, _: JClass, 
     if code != 0 {
         send(Input::Key { time: now(), key: code, pressed: pressed != 0 });
     }
+}
+
+/// A trackpad gesture. kind: 0 swipe, 1 pinch, 2 hold; phase: 0 begin (`a` = fingers), 1 update (a, b = dx, dy in pixels; c = scale; d = rotation),
+/// 2 end, 3 cancelled.
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_gesture(_: JNIEnv, _: JClass, kind: jint, phase: jint, a: jfloat, b: jfloat, c: jfloat, d: jfloat) {
+    use crate::gestures::{GestureKind, GesturePhase};
+    let kind = match kind {
+        0 => GestureKind::Swipe,
+        1 => GestureKind::Pinch,
+        _ => GestureKind::Hold,
+    };
+    let phase = match phase {
+        0 => GesturePhase::Begin { fingers: a as u32 },
+        1 => GesturePhase::Update { dx: a as f64, dy: b as f64, scale: c as f64, rotation: d as f64 },
+        2 => GesturePhase::End { cancelled: false },
+        _ => GesturePhase::End { cancelled: true },
+    };
+    send(Input::Gesture { time: now(), kind, phase });
 }
 
 /// action: 0 down, 1 move, 2 up

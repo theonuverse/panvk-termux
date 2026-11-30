@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 wayland-server = "0.31"
 wayland-protocols = { version = "0.32", features = ["server", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["server"] }
+wayland-protocols-misc = { version = "0.3", features = ["server"] }
 calloop = "0.14"
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 libc = "0.2"
@@ -34,3 +35,4 @@ strip = true
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client", "server"] }
+wayland-protocols-misc = { version = "0.3", features = ["client", "server"] }

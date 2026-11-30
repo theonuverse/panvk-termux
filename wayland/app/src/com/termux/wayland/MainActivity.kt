@@ -38,6 +38,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         override fun motion(x: Float, y: Float) = Native.pointerMotion(x, y)
         override fun button(button: Int, pressed: Boolean) = Native.pointerButton(button, pressed)
         override fun scroll(dx: Float, dy: Float) = Native.pointerAxis(dx, dy)
+        override fun gesture(kind: Int, phase: Int, a: Float, b: Float, c: Float, d: Float) = Native.gesture(kind, phase, a, b, c, d)
     })
     private val flingTick = object : Runnable {
         override fun run() { if (trackpad.tick(android.os.SystemClock.uptimeMillis())) handler.postDelayed(this, 16) }
@@ -205,8 +206,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 val x = (0 until e.pointerCount).map { e.getX(it) }.average().toFloat()
                 val y = (0 until e.pointerCount).map { e.getY(it) }.average().toFloat()
                 if (Math.hypot((x - tapX).toDouble(), (y - tapY).toDouble()) > 40 * resources.displayMetrics.density) tapArmed = false
+                // in trackpad mode three fingers that moved are a swipe gesture
+                if (trackpadMode && !tapArmed && !fourArmed) trackpad.swipeMove(e.pointerCount, x, y)
             }
             MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
+                trackpad.swipeEnd()
                 if (tapArmed && e.eventTime - tapStart < 400) view.toggleKeyboard()
                 if (fourArmed && e.eventTime - fourStart < 400) toggleTouchMode()
                 tapArmed = false
@@ -293,7 +297,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun buttons(e: MotionEvent) {
         // MotionEvent reports the set of pressed buttons; send the bits that changed
         val changed = buttons xor e.buttonState
-        for (bit in intArrayOf(MotionEvent.BUTTON_PRIMARY, MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_TERTIARY)) {
+        for (bit in intArrayOf(MotionEvent.BUTTON_PRIMARY, MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_TERTIARY, MotionEvent.BUTTON_BACK, MotionEvent.BUTTON_FORWARD)) {
             if (changed and bit != 0) Native.pointerButton(bit, e.buttonState and bit != 0)
         }
         buttons = e.buttonState

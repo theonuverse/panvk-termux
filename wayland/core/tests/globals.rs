@@ -13,7 +13,7 @@ fn advertises_globals() {
     let conn = Connection::from_socket(std::os::unix::net::UnixStream::connect(&server.socket).unwrap()).unwrap();
     let (globals, _q) = registry_queue_init::<App>(&conn).unwrap();
     let names: Vec<String> = globals.contents().clone_list().into_iter().map(|g| g.interface).collect();
-    for want in ["wl_compositor", "wl_shm", "wl_output", "wl_seat", "xdg_wm_base", "zxdg_decoration_manager_v1", "wp_tearing_control_manager_v1"] {
+    for want in ["wl_compositor", "wl_shm", "wl_output", "wl_seat", "xdg_wm_base", "zxdg_decoration_manager_v1", "wp_tearing_control_manager_v1", "zwlr_virtual_pointer_manager_v1", "zwp_virtual_keyboard_manager_v1", "zwp_pointer_gestures_v1"] {
         assert!(names.iter().any(|n| n == want), "missing {want}: {names:?}");
     }
     server.alive();

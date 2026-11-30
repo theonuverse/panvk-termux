@@ -534,6 +534,27 @@ def windows_panel(ctx):
     time.sleep(2)
 
 
+@case("virtual-input", "input", "zwp_virtual_keyboard_v1 types into foot (a logcat line typed by a virtual keyboard), zwlr_virtual_pointer_v1 moves and clicks without error")
+def virtual_input(ctx):
+    ctx.need_tool("foot")
+    ctx.start_compositor()
+    ctx.termux_run("sh", f"{DEV}/run_app.sh", "foot", "foot")
+    ctx.wait_marker("foot", "started", 20)
+    ctx.front()
+    time.sleep(4)
+    ctx.adb.logcat_clear()
+    ctx.termux_run("sh", f"{DEV}/run_vinput.sh", "type", "/system/bin/log", "-t", "vkok", "typed")
+    ok = ctx.wait_marker("vinput", "typed", 20)
+    ctx.check("the virtual keyboard client ran", ok is not None, "; ".join(ctx.lines("vinput")[-3:]))
+    time.sleep(3)
+    ctx.check("foot received the typed command and ran it", "typed" in ctx.adb.logcat("-s", "vkok"), "no line with tag vkok in logcat")
+    ctx.termux_run("sh", f"{DEV}/run_vinput.sh", "point")
+    ctx.check("the virtual pointer client ran", ctx.wait_marker("vinput", "pointed", 20) is not None, "; ".join(ctx.lines("vinput")[-3:]))
+    img = ctx.shot("after-pointer")
+    ctx.check("the screen still shows content", shots.color_count(img) > 5, "blank screen")
+    ctx.kill_clients("foot")
+
+
 @case("rotation-fps", "wsi", "vkmark mailbox, 8 images: landscape keeps at least 80 % of portrait fps")
 def rotation_fps(ctx):
     port = run_vkmark(ctx, "rot-portrait", "mailbox", 8, 15, take_shots=False)

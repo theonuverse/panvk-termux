@@ -268,6 +268,43 @@ impl Dispatch<wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confi
     }
 }
 delegate_noop!(App: wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1);
+delegate_noop!(App: wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
+delegate_noop!(App: wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
+delegate_noop!(App: wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
+delegate_noop!(App: wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
+delegate_noop!(App: wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1);
+impl Dispatch<wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1, ()> for App {
+    fn event(app: &mut Self, _: &wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1, e: wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::Event;
+        app.log.push(match e {
+            Event::Begin { fingers, .. } => format!("swipe.begin {fingers}"),
+            Event::Update { dx, dy, .. } => format!("swipe.update {dx} {dy}"),
+            Event::End { cancelled, .. } => format!("swipe.end {cancelled}"),
+            _ => return,
+        });
+    }
+}
+impl Dispatch<wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()> for App {
+    fn event(app: &mut Self, _: &wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, e: wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::Event;
+        app.log.push(match e {
+            Event::Begin { fingers, .. } => format!("pinch.begin {fingers}"),
+            Event::Update { dx, dy, scale, rotation, .. } => format!("pinch.update {dx} {dy} {scale} {rotation}"),
+            Event::End { cancelled, .. } => format!("pinch.end {cancelled}"),
+            _ => return,
+        });
+    }
+}
+impl Dispatch<wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, ()> for App {
+    fn event(app: &mut Self, _: &wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, e: wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_hold_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_hold_v1::Event;
+        app.log.push(match e {
+            Event::Begin { fingers, .. } => format!("hold.begin {fingers}"),
+            Event::End { cancelled, .. } => format!("hold.end {cancelled}"),
+            _ => return,
+        });
+    }
+}
 delegate_noop!(App: wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
 delegate_noop!(App: wayland_client::protocol::wl_region::WlRegion);
 delegate_noop!(App: wayland_protocols::wp::tearing_control::v1::client::wp_tearing_control_manager_v1::WpTearingControlManagerV1);
@@ -521,6 +558,9 @@ pub struct Client {
     dmabuf_v4: Option<ZwpLinuxDmabufV1>,
     data_device: Option<wayland_client::protocol::wl_data_device::WlDataDevice>,
     data_mgr: Option<wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager>,
+    pub vp_mgr: Option<wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
+    pub vk_mgr: Option<wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
+    pub gestures_mgr: Option<wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
     pub rel_mgr: Option<wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     pub constraints: Option<wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     pub text_input: Option<wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3>,
@@ -618,6 +658,9 @@ impl Client {
             data_mgr: globals.bind(&qh, 1..=3, ()).ok(),
             ti_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             text_input: None,
+            vp_mgr: globals.bind(&qh, 1..=2, ()).ok(),
+            vk_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            gestures_mgr: globals.bind(&qh, 1..=3, ()).ok(),
             rel_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             constraints: globals.bind(&qh, 1..=1, ()).ok(),
             data_device: None,
@@ -1058,6 +1101,9 @@ pub const EXPECTED_GLOBALS: &[(&str, u32)] = &[
     ("wp_fractional_scale_manager_v1", 1),
     ("wp_single_pixel_buffer_manager_v1", 1),
     ("zwlr_layer_shell_v1", 5),
+    ("zwlr_virtual_pointer_manager_v1", 2),
+    ("zwp_virtual_keyboard_manager_v1", 1),
+    ("zwp_pointer_gestures_v1", 3),
     ("wp_alpha_modifier_v1", 1),
 ];
 

@@ -25,12 +25,13 @@ quiet() {
 OUT=out; rm -rf $OUT; mkdir -p $OUT/classes $OUT/apk/lib/arm64-v8a
 
 echo "== rust core"
-(cd core && cargo build --release --target aarch64-linux-android --lib --example phone_client --example clip_client --example lock_client --example panel_client)
+(cd core && cargo build --release --target aarch64-linux-android --lib --example phone_client --example clip_client --example lock_client --example panel_client --example vinput_client)
 cp core/target/aarch64-linux-android/release/libtwl_core.so $OUT/apk/lib/arm64-v8a/
 cp core/target/aarch64-linux-android/release/examples/phone_client $OUT/phone_client
 cp core/target/aarch64-linux-android/release/examples/clip_client $OUT/clip_client
 cp core/target/aarch64-linux-android/release/examples/lock_client $OUT/lock_client
 cp core/target/aarch64-linux-android/release/examples/panel_client $OUT/panel_client
+cp core/target/aarch64-linux-android/release/examples/vinput_client $OUT/vinput_client
 
 echo "== kotlin"
 quiet "$KOTLINC" -no-stdlib -cp "$JAR:$STDLIB" -d $OUT/classes app/src/com/termux/wayland/*.kt
@@ -43,4 +44,4 @@ echo "== apk"
 "$BT/zipalign" -f -p 4 $OUT/base.apk $OUT/aligned.apk
 quiet "$BT/apksigner" sign --ks "$KEY" --ks-key-alias "${KEY_ALIAS:-alias}" --ks-pass env:TWL_KS_PASS --out $OUT/termux-wayland.apk $OUT/aligned.apk
 rm -f $OUT/base.apk $OUT/aligned.apk $OUT.log
-ls -la $OUT/termux-wayland.apk $OUT/phone_client $OUT/clip_client $OUT/lock_client $OUT/panel_client
+ls -la $OUT/termux-wayland.apk $OUT/phone_client $OUT/clip_client $OUT/lock_client $OUT/panel_client $OUT/vinput_client

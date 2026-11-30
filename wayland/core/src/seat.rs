@@ -43,6 +43,8 @@ pub enum Input {
     /// The Android window (`ANativeWindow*`, one reference handed over) or its size changed.
     /// scale in 120ths
     Window { ptr: usize, width: i32, height: i32, scale: i32 },
+    /// A trackpad gesture (swipe, pinch, hold) in progress; deltas are output pixels.
+    Gesture { time: u32, kind: crate::gestures::GestureKind, phase: crate::gestures::GesturePhase },
     /// A window manager command: "mode:floating", "window:next", "workspace:2", "switcher:open" ... (see `windows::wm_command`).
     Wm(String),
     /// The keyboard layout (an id of `keymap::LAYOUTS`, e.g. "de"); unknown ids are ignored.
@@ -88,6 +90,8 @@ pub struct SeatState {
     touch_targets: HashMap<i32, (WlSurface, (i32, i32))>,
     /// touch id of the finger currently emulating the pointer
     emulating: Option<i32>,
+    /// the focused client's keyboards hold a virtual keyboard's keymap instead of the seat's
+    pub(crate) vk_active: bool,
 }
 
 impl SeatState {
@@ -107,6 +111,7 @@ impl SeatState {
             pressed: vec![],
             touch_targets: HashMap::new(),
             emulating: None,
+            vk_active: false,
         })
     }
 
@@ -157,7 +162,7 @@ pub fn init(dh: &DisplayHandle) {
     dh.create_global::<State, WlSeat, ()>(7, ());
 }
 
-fn same_client(a: &impl Resource, b: &impl Resource) -> bool {
+pub(crate) fn same_client(a: &impl Resource, b: &impl Resource) -> bool {
     a.client().map(|c| c.id()) == b.client().map(|c| c.id())
 }
 
@@ -234,6 +239,7 @@ pub fn set_keyboard_focus(state: &mut State, new: Option<WlSurface>) {
     if state.seat.kb_focus == new {
         return;
     }
+    state.vk_restore();
     let old_focus = state.seat.kb_focus.clone();
     if let Some(old) = state.seat.kb_focus.take() {
         let serial = state.next_serial();
@@ -290,20 +296,8 @@ impl State {
             // positions arrive in output pixels, everything inside works in logical units
             Input::PointerMotion { time, x, y } => self.pointer_motion(time, x / self.scale_f(), y / self.scale_f()),
             Input::PointerButton { time, button, pressed } => self.pointer_button(time, button, pressed),
-            Input::PointerAxis { time, dx, dy } => {
-                let Some(f) = self.seat.ptr_focus.clone() else { return };
-                for p in self.seat.pointers.iter().filter(|p| p.is_alive() && same_client(*p, &f)) {
-                    if dx != 0.0 {
-                        p.axis(time, Axis::HorizontalScroll, dx);
-                    }
-                    if dy != 0.0 {
-                        p.axis(time, Axis::VerticalScroll, dy);
-                    }
-                    if p.version() >= 5 {
-                        p.frame();
-                    }
-                }
-            }
+            Input::PointerAxis { time, dx, dy } => self.pointer_axis(time, dx, dy),
+            Input::Gesture { time, kind, phase } => self.gesture(time, kind, phase),
             Input::Key { time, key, pressed } => self.key(time, key, pressed),
             Input::TouchDown { time, id, x, y } => self.touch_down(time, id, x / self.scale_f(), y / self.scale_f()),
             Input::TouchMotion { time, id, x, y } => self.touch_motion(time, id, x / self.scale_f(), y / self.scale_f()),
@@ -334,6 +328,22 @@ impl State {
                 }
             }
             Input::Quit => self.quit = true,
+        }
+    }
+
+    /// Scroll the focused client: positive values scroll down / right.
+    pub(crate) fn pointer_axis(&mut self, time: u32, dx: f64, dy: f64) {
+        let Some(f) = self.seat.ptr_focus.clone() else { return };
+        for p in self.seat.pointers.iter().filter(|p| p.is_alive() && same_client(*p, &f)) {
+            if dx != 0.0 {
+                p.axis(time, Axis::HorizontalScroll, dx);
+            }
+            if dy != 0.0 {
+                p.axis(time, Axis::VerticalScroll, dy);
+            }
+            if p.version() >= 5 {
+                p.frame();
+            }
         }
     }
 
@@ -390,7 +400,7 @@ impl State {
         }
     }
 
-    fn pointer_button(&mut self, time: u32, button: u32, pressed: bool) {
+    pub(crate) fn pointer_button(&mut self, time: u32, button: u32, pressed: bool) {
         self.seat.buttons_down = if pressed { self.seat.buttons_down + 1 } else { self.seat.buttons_down.saturating_sub(1) };
         if self.wm_pointer_button(button, pressed) {
             return;
@@ -415,6 +425,7 @@ impl State {
     }
 
     pub(crate) fn key(&mut self, time: u32, key: u32, pressed: bool) {
+        self.vk_restore();
         if pressed == self.seat.pressed.contains(&key) {
             return; // auto-repeat from the OS or a stray release
         }
@@ -450,6 +461,57 @@ impl State {
                 kb.modifiers(serial, d, 0, l, 0);
             }
         }
+    }
+
+    fn focus_keyboards(&self) -> Vec<WlKeyboard> {
+        match &self.seat.kb_focus {
+            Some(f) => self.seat.keyboards.iter().filter(|k| k.is_alive() && same_client(*k, f)).cloned().collect(),
+            None => vec![],
+        }
+    }
+
+    /// A virtual keyboard's key: the focused client gets the virtual keyboard's keymap first (its keycodes mean something in it),
+    /// the key goes straight through (no shortcuts, no modifier tracking of the seat).
+    pub(crate) fn vk_key(&mut self, keymap: std::os::fd::BorrowedFd<'_>, size: u32, time: u32, key: u32, pressed: bool) {
+        self.note_activity();
+        let kbs = self.focus_keyboards();
+        if !self.seat.vk_active {
+            for kb in &kbs {
+                kb.keymap(KeymapFormat::XkbV1, keymap, size);
+            }
+            self.seat.vk_active = true;
+        }
+        let serial = self.next_serial();
+        let st = if pressed { KeyState::Pressed } else { KeyState::Released };
+        for kb in &kbs {
+            kb.key(serial, time, key, st);
+        }
+    }
+
+    pub(crate) fn vk_modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+        let serial = self.next_serial();
+        for kb in self.focus_keyboards() {
+            kb.modifiers(serial, depressed, latched, locked, group);
+        }
+    }
+
+    /// The virtual keyboard is done (or a real key / another focus comes): the seat's keymap and modifiers go back to the client.
+    pub(crate) fn vk_restore(&mut self) {
+        if !self.seat.vk_active {
+            return;
+        }
+        self.seat.vk_active = false;
+        let (d, l) = mod_mask(&self.seat.mods);
+        for kb in self.focus_keyboards() {
+            kb.keymap(KeymapFormat::XkbV1, self.seat.keymap.0.as_fd(), self.seat.keymap.1);
+            let serial = self.next_serial();
+            kb.modifiers(serial, d, 0, l, 0);
+        }
+    }
+
+    /// Pointer objects of the focused client (virtual input and gestures send there).
+    pub(crate) fn focus_pointer_client(&self) -> Option<WlSurface> {
+        self.seat.ptr_focus.clone()
     }
 
     fn client_has_touch(&self, s: &WlSurface) -> bool {

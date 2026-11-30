@@ -49,6 +49,9 @@ pub struct State {
     /// primary selection (select to copy, middle click to paste)
     pub primary: Option<wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1>,
     pub primary_devices: Vec<wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
+    /// pointer gesture objects of all clients, and the surface the running gesture goes to
+    pub gestures: Vec<crate::gestures::GestureObj>,
+    pub gesture_surface: Option<WlSurface>,
     pub shortcut_inhibitors: Vec<(wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1, WlSurface, bool)>,
     /// a shortcuts inhibitor is active: Android's key capture lets every key through
     pub shortcuts_out: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
@@ -138,6 +141,8 @@ impl State {
         crate::single_pixel::init(dh);
         crate::alpha_modifier::init(dh);
         crate::layer::init(dh);
+        crate::virtual_input::init(dh);
+        crate::gestures::init(dh);
         State {
             dh: dh.clone(),
             stats: Stats { trace: 40, ..Default::default() },
@@ -164,6 +169,8 @@ impl State {
             shortcut_inhibitors: Vec::new(),
             shortcuts_out: None,
             last_shortcuts_inhibited: false,
+            gestures: Vec::new(),
+            gesture_surface: None,
             xdg_outputs: Vec::new(),
             bell_out: None,
             outputs: Vec::new(),
