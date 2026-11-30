@@ -1,5 +1,5 @@
 //! Clipboard test client for the phone: `clip_client set <word>` becomes the selection owner offering <word> as text,
-//! `clip_client get` prints "clip: <text>" for every text selection it is offered. Maps a small window so it gets keyboard focus.
+//! `clip_client get` prints "types: <the offered mime types>" and "clip: <text>" for every selection it is offered. Maps a small window so it gets keyboard focus.
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use wayland_client::protocol::{
@@ -15,6 +15,8 @@ struct App {
     serial: Option<u32>,
     selection: Option<WlDataOffer>,
     changed: bool,
+    /// the types the newest selection offer lists
+    types: Vec<String>,
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for App {
@@ -57,15 +59,23 @@ impl Dispatch<WlKeyboard, ()> for App {
 }
 impl Dispatch<WlDataDevice, ()> for App {
     fn event(app: &mut Self, _: &WlDataDevice, e: wl_data_device::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_data_device::Event::Selection { id } = e {
-            app.selection = id;
-            app.changed = true;
+        match e {
+            wl_data_device::Event::DataOffer { .. } => app.types.clear(),
+            wl_data_device::Event::Selection { id } => {
+                app.selection = id;
+                app.changed = true;
+            }
+            _ => {}
         }
     }
     wayland_client::event_created_child!(App, WlDataDevice, [wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ())]);
 }
 impl Dispatch<WlDataOffer, ()> for App {
-    fn event(_: &mut Self, _: &WlDataOffer, _: wl_data_offer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(app: &mut Self, _: &WlDataOffer, e: wl_data_offer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_data_offer::Event::Offer { mime_type } = e {
+            app.types.push(mime_type);
+        }
+    }
 }
 impl Dispatch<WlDataSource, ()> for App {
     fn event(app: &mut Self, _: &WlDataSource, e: wl_data_source::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
@@ -107,7 +117,7 @@ fn main() {
     let xs = wm.get_xdg_surface(&surface, &qh, ());
     xs.get_toplevel(&qh, ()).set_title(format!("clip_client {mode}"));
     surface.commit();
-    let mut app = App { text, serial: None, selection: None, changed: false };
+    let mut app = App { text, serial: None, selection: None, changed: false, types: Vec::new() };
     queue.roundtrip(&mut app).unwrap();
 
     // a small window so the client maps and gets keyboard focus (the selection is offered to the focused client)
@@ -139,6 +149,7 @@ fn main() {
         if mode == "get" && app.changed {
             app.changed = false;
             if let Some(offer) = app.selection.clone() {
+                println!("types: {}", app.types.join(","));
                 let mut fds = [0i32; 2];
                 assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
                 let (r, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };

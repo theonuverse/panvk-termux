@@ -58,6 +58,8 @@ pub enum Input {
     WindowLost(std::sync::mpsc::Sender<()>),
     /// The Android clipboard changed: this text becomes the Wayland selection.
     Clipboard(String),
+    /// Android's clipboard with more than text: (mime type, bytes) items, e.g. text/plain, text/html, image/png.
+    ClipboardData(Vec<(String, Vec<u8>)>),
     /// Android's captured pointer (View.requestPointerCapture): unbounded motion in output pixels
     PointerRelative { time: u32, dx: f64, dy: f64 },
     /// Android's input method: committed text, composing text (cursor -1 = none), deleted text around the cursor, composition finished.
@@ -290,7 +292,7 @@ impl State {
 
     pub fn input(&mut self, ev: Input) {
         // anything a person does (not the compositor's own bookkeeping) ends idleness
-        if !matches!(ev, Input::Window { .. } | Input::WindowLost(_) | Input::Clipboard(_) | Input::Inspect(_) | Input::Quit) {
+        if !matches!(ev, Input::Window { .. } | Input::WindowLost(_) | Input::Clipboard(_) | Input::ClipboardData(_) | Input::Inspect(_) | Input::Quit) {
             self.note_activity();
         }
         match ev {
@@ -319,6 +321,7 @@ impl State {
                 let _ = ack.send(());
             }
             Input::Clipboard(text) => self.set_android_text(text),
+            Input::ClipboardData(items) => self.set_android_data(items),
             Input::PointerRelative { time, dx, dy } => self.pointer_relative(time, dx / self.scale_f(), dy / self.scale_f()),
             Input::ImeCommit(text) => self.ime_commit(text),
             Input::ImePreedit { text, cursor_begin, cursor_end } => self.ime_preedit(text, cursor_begin, cursor_end),

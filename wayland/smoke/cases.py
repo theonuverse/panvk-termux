@@ -718,9 +718,15 @@ def clipboard_bridge(ctx):
     line = ctx.wait_marker("clip-get", "clip: android-says-hi", 10)
     ctx.check("an Android copy is offered to the focused client", line is not None, "; ".join(ctx.lines("clip-get")[-3:]))
 
+    # rich content: an Android copy with html is offered as text/html too
+    ctx.adb.broadcast("com.termux.wayland.CLIP_SET_HTML", text="rich-says-hi", html="<b>rich-says-hi</b>")
+    line = ctx.wait_marker("clip-get", "clip: rich-says-hi", 10)
+    types = [l for l in ctx.lines("clip-get") if l.startswith("clip-get: types:")]
+    ctx.check("an Android copy with html is offered as text/html and text", line is not None and bool(types) and "text/html" in types[-1] and "text/plain" in types[-1], "; ".join(ctx.lines("clip-get")[-4:]))
+
     # no echo: the text that came from Wayland did not bounce back as a new Android -> Wayland copy
     ctx.adb.logcat_clear()
     ctx.adb.broadcast("com.termux.wayland.CLIP_GET")
     time.sleep(1.5)
-    ctx.check("clipboard unchanged by the round trip", "text=android-says-hi" in ctx.adb.logcat("-s", "twl-clip"))
+    ctx.check("clipboard unchanged by the round trip", "text=rich-says-hi" in ctx.adb.logcat("-s", "twl-clip"))
     ctx.kill_clients("clip_client")

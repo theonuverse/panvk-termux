@@ -21,6 +21,7 @@ class DebugReceiver : BroadcastReceiver() {
         ClipboardBridge.init(context)
         when (intent.action) {
             "com.termux.wayland.CLIP_SET" -> ClipboardBridge.debugSet(intent.getStringExtra("text") ?: "")
+            "com.termux.wayland.CLIP_SET_HTML" -> ClipboardBridge.debugSetHtml(intent.getStringExtra("text") ?: "", intent.getStringExtra("html") ?: "")
             "com.termux.wayland.CLIP_GET" -> Log.i("twl-clip", "text=" + ClipboardBridge.debugGet())
             "com.termux.wayland.WM" -> {
                 val cmd = intent.getStringExtra("cmd").orEmpty()

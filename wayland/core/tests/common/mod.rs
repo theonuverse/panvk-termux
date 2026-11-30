@@ -1263,6 +1263,14 @@ pub fn spawn_bridge_server(name: &'static str, output: (i32, i32)) -> (Server, A
     (server, out)
 }
 
+/// Like `spawn_bridge_server` for the richer export: every (mime type, bytes) set a client selection exports.
+pub fn spawn_bridge_data_server(name: &'static str, output: (i32, i32)) -> (Server, Arc<Mutex<Vec<Vec<(String, Vec<u8>)>>>>) {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let o = out.clone();
+    let server = spawn_inner(name, output, false, false, Some(Box::new(move |s| s.clipboard_data_out = Some(Arc::new(move |t| o.lock().unwrap().push(t))))));
+    (server, out)
+}
+
 fn spawn(name: &'static str, output: (i32, i32), gpu: bool, dmabuf: bool) -> Server {
     spawn_inner(name, output, gpu, dmabuf, None)
 }
@@ -1322,6 +1330,19 @@ pub fn assert_order(log: &[String], wanted: &[&str]) {
 }
 
 /// Reads the text of a selection offer with `receive` (pumping `c` once so a compositor-served offer answers).
+pub fn read_offer_bytes(c: &mut Client, offer: &wayland_client::protocol::wl_data_offer::WlDataOffer, mime: &str) -> Vec<u8> {
+    use std::io::Read;
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    offer.receive(mime.into(), w.as_fd());
+    drop(w);
+    c.pump();
+    let mut out = Vec::new();
+    std::fs::File::from(r).read_to_end(&mut out).unwrap();
+    out
+}
+
 pub fn read_offer(c: &mut Client, offer: &wayland_client::protocol::wl_data_offer::WlDataOffer, mime: &str) -> String {
     use std::io::Read;
     let mut fds = [0i32; 2];

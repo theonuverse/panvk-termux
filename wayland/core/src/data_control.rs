@@ -5,7 +5,7 @@
 //! The regular selection works in both directions; the primary selection is reported as empty and `set_primary_selection` is
 //! accepted and ignored (the compositor's primary selection belongs to wl clients).
 
-use crate::data::{AnySource, OfferData, Selection, TEXT_MIMES};
+use crate::data::{AnySource, OfferData, Selection};
 use crate::state::State;
 use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
@@ -79,11 +79,12 @@ macro_rules! data_control {
                     if let $off_mod::Request::Receive { mime_type, fd } = req {
                         match data {
                             OfferData::Source(src) if src.is_alive() => src.send(mime_type, fd.as_fd()),
-                            OfferData::Text(text) => {
-                                let text = text.clone();
-                                std::thread::spawn(move || {
-                                    let _ = std::io::Write::write_all(&mut std::fs::File::from(fd), text.as_bytes());
-                                });
+                            OfferData::Data(data) => {
+                                if let Some(bytes) = data.get(&mime_type) {
+                                    std::thread::spawn(move || {
+                                        let _ = std::io::Write::write_all(&mut std::fs::File::from(fd), &bytes);
+                                    });
+                                }
                             }
                             _ => {}
                         }
@@ -102,7 +103,7 @@ macro_rules! data_control {
                         Some(m) => (m, OfferData::Source(src.clone())),
                         None => return dev.selection(None),
                     },
-                    Some(Selection::Text(t)) => (TEXT_MIMES.iter().map(|m| m.to_string()).collect(), OfferData::Text(Arc::clone(t))),
+                    Some(Selection::Data(d)) => (d.mimes(), OfferData::Data(Arc::clone(d))),
                     None => return dev.selection(None),
                 };
                 match client.create_resource::<$Off, OfferData, State>(&state.dh, dev.version(), data) {

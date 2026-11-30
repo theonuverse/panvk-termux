@@ -43,7 +43,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
     }
     let path = std::path::PathBuf::from(path);
     let _ = std::fs::remove_file(&path);
-    let clipboard_out = clipboard_callback(&mut env);
+    let clipboard_out = clipboard_data_callback(&mut env);
     let ime_out = ime_callback(&mut env);
     let capture_out = capture_callback(&mut env);
     let (idle_inhibit_out, bell_out) = display_callbacks(&mut env);
@@ -58,7 +58,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
             };
             let mut state = State::new(&display.handle(), (width, height));
             state.output_scale120 = scale.clamp(120, 480);
-            state.clipboard_out = clipboard_out;
+            state.clipboard_data_out = clipboard_out;
             state.ime_out = ime_out;
             state.capture_out = capture_out;
             state.idle_inhibit_out = idle_inhibit_out;
@@ -241,15 +241,40 @@ impl Bridge {
     }
 }
 
-/// Texts a Wayland client copies go to `ClipboardBridge.fromWayland(String)`.
-fn clipboard_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(String) + Send + Sync>> {
+/// What a Wayland client copies (text, html, png) goes to `ClipboardBridge.fromWayland(String[] mimes, byte[][] data)`.
+fn clipboard_data_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(Vec<(String, Vec<u8>)>) + Send + Sync>> {
     let bridge = Bridge::new(env, "com/termux/wayland/ClipboardBridge")?;
-    Some(std::sync::Arc::new(move |text: String| {
+    Some(std::sync::Arc::new(move |items: Vec<(String, Vec<u8>)>| {
         bridge.with(|env, class| {
-            let js = env.new_string(&text)?;
-            env.call_static_method(class, "fromWayland", "(Ljava/lang/String;)V", &[JValue::Object(&js)]).map(|_| ())
+            let string_class = env.find_class("java/lang/String")?;
+            let bytes_class = env.find_class("[B")?;
+            let empty = env.new_string("")?;
+            let mimes = env.new_object_array(items.len() as i32, &string_class, &empty)?;
+            let nothing = env.new_byte_array(0)?;
+            let data = env.new_object_array(items.len() as i32, &bytes_class, &nothing)?;
+            for (i, (mime, bytes)) in items.iter().enumerate() {
+                let m = env.new_string(mime)?;
+                env.set_object_array_element(&mimes, i as i32, &m)?;
+                let b = env.byte_array_from_slice(bytes)?;
+                env.set_object_array_element(&data, i as i32, &b)?;
+            }
+            env.call_static_method(class, "fromWayland", "([Ljava/lang/String;[[B)V", &[JValue::Object(&mimes), JValue::Object(&data)]).map(|_| ())
         })
     }))
+}
+
+/// The Android clipboard changed (or the app got focus): these items (mime types and their bytes) become the Wayland selection.
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_clipboardDataFromAndroid(mut env: JNIEnv, _: JClass, mimes: jni::objects::JObjectArray, data: jni::objects::JObjectArray) {
+    let n = env.get_array_length(&mimes).unwrap_or(0);
+    let mut items = Vec::new();
+    for i in 0..n {
+        let (Ok(m), Ok(d)) = (env.get_object_array_element(&mimes, i), env.get_object_array_element(&data, i)) else { continue };
+        let Ok(mime) = env.get_string(&jni::objects::JString::from(m)).map(String::from) else { continue };
+        let Ok(bytes) = env.convert_byte_array(jni::objects::JByteArray::from(d)) else { continue };
+        items.push((mime, bytes));
+    }
+    send(Input::ClipboardData(items));
 }
 
 /// The Android clipboard changed (or the app got focus): this text becomes the Wayland selection.

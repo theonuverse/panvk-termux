@@ -27,7 +27,38 @@ pub struct SourceData(pub Mutex<Vec<String>>, pub Mutex<u32>);
 /// The clipboard: a client's data source, or text that came from Android.
 pub enum Selection {
     Client(AnySource),
-    Text(Arc<String>),
+    /// content that came from Android: text, html, an image
+    Data(Arc<ClipData>),
+}
+
+/// Clipboard content from Android: one entry per mime type (text is offered under both text types).
+#[derive(PartialEq, Eq)]
+pub struct ClipData(pub Vec<(String, Arc<Vec<u8>>)>);
+
+impl ClipData {
+    /// Android's items (mime, bytes); `text/plain` becomes the two text types Wayland clients ask for.
+    pub fn from_android(items: Vec<(String, Vec<u8>)>) -> ClipData {
+        let mut out: Vec<(String, Arc<Vec<u8>>)> = Vec::new();
+        for (mime, bytes) in items {
+            let bytes = Arc::new(bytes);
+            if mime == "text/plain" {
+                for m in TEXT_MIMES {
+                    out.push((m.to_string(), bytes.clone()));
+                }
+            } else {
+                out.push((mime, bytes));
+            }
+        }
+        ClipData(out)
+    }
+
+    pub fn mimes(&self) -> Vec<String> {
+        self.0.iter().map(|(m, _)| m.clone()).collect()
+    }
+
+    pub fn get(&self, mime: &str) -> Option<Arc<Vec<u8>>> {
+        self.0.iter().find(|(m, _)| m == mime).map(|(_, b)| b.clone())
+    }
 }
 
 /// A data source of any protocol that can own the selection: a wl_data_source, or the sources of the two data-control protocols
@@ -82,7 +113,7 @@ impl AnySource {
 
 pub enum OfferData {
     Source(AnySource),
-    Text(Arc<String>),
+    Data(Arc<ClipData>),
     /// an offer of a running drag
     Drag(WlDataSource, DragOffer),
 }
@@ -112,8 +143,9 @@ pub struct Drag {
 /// What an Android-owned selection offers, and the text types we accept from a client source (best first).
 pub const TEXT_MIMES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
 const EXPORT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"];
-/// Larger clipboards are not bridged in either direction.
-pub const MAX_BRIDGE: usize = 1 << 20;
+/// Larger text is not bridged in either direction; images may be bigger.
+pub const MAX_BRIDGE: usize = 4 << 20;
+pub const MAX_IMAGE: usize = 32 << 20;
 
 impl GlobalDispatch<WlDataDeviceManager, ()> for State {
     fn bind(_: &mut Self, _: &DisplayHandle, _: &Client, res: New<WlDataDeviceManager>, _: &(), init: &mut DataInit<'_, Self>) {
@@ -190,11 +222,12 @@ impl Dispatch<WlDataOffer, OfferData> for State {
                 OfferData::Drag(src, _) if src.is_alive() => src.send(mime_type, fd.as_fd()),
                 OfferData::Source(_) | OfferData::Drag(..) => {}
                 // the text is ours: write it from a short-lived thread, the reader may be slow
-                OfferData::Text(text) => {
-                    let text = text.clone();
-                    std::thread::spawn(move || {
-                        let _ = std::io::Write::write_all(&mut std::fs::File::from(fd), text.as_bytes());
-                    });
+                OfferData::Data(data) => {
+                    if let Some(bytes) = data.get(&mime_type) {
+                        std::thread::spawn(move || {
+                            let _ = std::io::Write::write_all(&mut std::fs::File::from(fd), &bytes);
+                        });
+                    }
                 }
             },
             wl_data_offer::Request::Accept { mime_type, .. } => {
@@ -253,7 +286,7 @@ impl State {
                 Some(m) => (m, OfferData::Source(src.clone())),
                 None => return dev.selection(None),
             },
-            Some(Selection::Text(t)) => (TEXT_MIMES.iter().map(|m| m.to_string()).collect(), OfferData::Text(t.clone())),
+            Some(Selection::Data(d)) => (d.mimes(), OfferData::Data(d.clone())),
             None => return dev.selection(None),
         };
         match client.create_resource::<WlDataOffer, OfferData, State>(&self.dh, dev.version(), data) {
@@ -281,13 +314,23 @@ impl State {
 
     /// Android's clipboard changed: its text becomes the selection (the previous client source is cancelled).
     pub fn set_android_text(&mut self, text: String) {
-        if text.len() > MAX_BRIDGE || matches!(&self.selection, Some(Selection::Text(t)) if **t == text) {
+        self.set_android_data(vec![("text/plain".to_string(), text.into_bytes())]);
+    }
+
+    /// Android's clipboard changed: its items (text, html, images) become the selection; too big or unchanged content is ignored.
+    pub fn set_android_data(&mut self, items: Vec<(String, Vec<u8>)>) {
+        let too_big = items.iter().any(|(m, b)| b.len() > if m.starts_with("image/") { MAX_IMAGE } else { MAX_BRIDGE });
+        if items.is_empty() || too_big {
+            return;
+        }
+        let data = ClipData::from_android(items);
+        if matches!(&self.selection, Some(Selection::Data(d)) if **d == data) {
             return;
         }
         if let Some(Selection::Client(old)) = self.selection.take() {
             old.cancel();
         }
-        self.selection = Some(Selection::Text(Arc::new(text)));
+        self.selection = Some(Selection::Data(Arc::new(data)));
         self.selection_changed();
     }
 
@@ -312,6 +355,9 @@ impl State {
     /// A client now owns the selection: read its text (if it offers any) and hand it to `clipboard_out` (Android).
     /// The client answers through its own connection, so the read happens on a thread with a timeout.
     pub fn export_selection(&mut self) {
+        if let (Some(out), Some(Selection::Client(src))) = (self.clipboard_data_out.clone(), &self.selection) {
+            return export_data(src, out);
+        }
         let (Some(out), Some(Selection::Client(src))) = (self.clipboard_out.clone(), &self.selection) else { return };
         let Some(mimes) = src.mimes() else { return };
         let Some(mime) = EXPORT_MIMES.iter().find(|m| mimes.iter().any(|x| x == *m)) else { return };
@@ -330,12 +376,12 @@ impl State {
     }
 }
 
-/// Reads a pipe to EOF, at most `MAX_BRIDGE` bytes and `timeout` long. `None` when it is too big, not UTF-8 text or too slow.
-fn read_all(fd: std::os::fd::OwnedFd, timeout: std::time::Duration) -> Option<String> {
+/// Reads a pipe to EOF, at most `limit` bytes and `timeout` long. `None` when it is too big or too slow.
+fn read_bytes(fd: std::os::fd::OwnedFd, timeout: std::time::Duration, limit: usize) -> Option<Vec<u8>> {
     use std::os::fd::AsRawFd;
     let end = std::time::Instant::now() + timeout;
     let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
+    let mut chunk = [0u8; 65536];
     loop {
         let left = end.checked_duration_since(std::time::Instant::now())?;
         let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
@@ -350,11 +396,16 @@ fn read_all(fd: std::os::fd::OwnedFd, timeout: std::time::Duration) -> Option<St
             break;
         }
         buf.extend_from_slice(&chunk[..n as usize]);
-        if buf.len() > MAX_BRIDGE {
+        if buf.len() > limit {
             return None;
         }
     }
-    String::from_utf8(buf).ok()
+    Some(buf)
+}
+
+/// Text: UTF-8 only.
+fn read_all(fd: std::os::fd::OwnedFd, timeout: std::time::Duration) -> Option<String> {
+    String::from_utf8(read_bytes(fd, timeout, MAX_BRIDGE)?).ok()
 }
 
 // ---- drag and drop -----------------------------------------------------------------------------------------------------------
@@ -546,4 +597,47 @@ impl State {
         let t = self.start.elapsed().as_millis() as u32;
         self.pointer_motion(t, x, y);
     }
+}
+
+/// Reads the text, html and image types of a client's selection (those it offers) and hands them to Android together.
+/// The client answers through its own connection, so the reads happen on a thread, each with a timeout and a size limit.
+fn export_data(src: &AnySource, out: Arc<dyn Fn(Vec<(String, Vec<u8>)>) + Send + Sync>) {
+    let Some(mimes) = src.mimes() else { return };
+    let mut wanted: Vec<(&'static str, String, usize)> = Vec::new(); // (Android type, the client's type, limit)
+    if let Some(m) = EXPORT_MIMES.iter().find(|m| mimes.iter().any(|x| x == *m)) {
+        wanted.push(("text/plain", m.to_string(), MAX_BRIDGE));
+    }
+    for (android, wl, limit) in [("text/html", "text/html", MAX_BRIDGE), ("image/png", "image/png", MAX_IMAGE)] {
+        if mimes.iter().any(|x| x == wl) {
+            wanted.push((android, wl.to_string(), limit));
+        }
+    }
+    if wanted.is_empty() {
+        return;
+    }
+    let mut pending = Vec::new();
+    for (android, wl, limit) in wanted {
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return;
+        }
+        let (r, w) = unsafe { (std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::os::fd::OwnedFd::from_raw_fd(fds[1])) };
+        src.send(wl, w.as_fd());
+        drop(w);
+        pending.push((android, r, limit));
+    }
+    std::thread::spawn(move || {
+        let mut items = Vec::new();
+        for (android, fd, limit) in pending {
+            if let Some(bytes) = read_bytes(fd, std::time::Duration::from_secs(if limit > MAX_BRIDGE { 8 } else { 2 }), limit) {
+                if android == "text/plain" && String::from_utf8(bytes.clone()).is_err() {
+                    continue;
+                }
+                items.push((android.to_string(), bytes));
+            }
+        }
+        if !items.is_empty() {
+            out(items);
+        }
+    });
 }

@@ -98,6 +98,8 @@ pub struct State {
     pub drag: Option<crate::data::Drag>,
     /// text of a selection a client set, for the Android clipboard
     pub clipboard_out: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
+    /// like `clipboard_out` with more types (html, png): (Android mime type, bytes) items; when set it is used instead
+    pub clipboard_data_out: Option<std::sync::Arc<dyn Fn(Vec<(String, Vec<u8>)>) + Send + Sync>>,
     pub data_devices: Vec<wayland_server::protocol::wl_data_device::WlDataDevice>,
     pub present_seq: u64,
     /// `None` = headless without GPU: frames complete at once
@@ -200,6 +202,7 @@ impl State {
             control_devices: Vec::new(),
             drag: None,
             clipboard_out: None,
+            clipboard_data_out: None,
             data_devices: Vec::new(),
             present_seq: 0,
             renderer: None,

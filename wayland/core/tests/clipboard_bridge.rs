@@ -117,3 +117,43 @@ fn a_new_client_that_gets_focus_is_offered_the_android_text() {
     assert_eq!(common::read_offer(&mut b, &offer, "text/plain"), "shared");
     server.alive();
 }
+
+#[test]
+fn html_and_png_selections_are_exported_together_with_the_text() {
+    let (server, out) = common::spawn_bridge_data_server("twl-cb-rich-out", (200, 100));
+    let mut a = focused(&server);
+    a.set_clipboard_mimes("payload", &["text/plain;charset=utf-8", "text/html", "image/png", "application/x-private"]);
+    let end = Instant::now() + Duration::from_secs(2);
+    while out.lock().unwrap().is_empty() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let got = out.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "one export for one selection");
+    let mimes: Vec<&str> = got[0].iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(mimes, ["text/plain", "text/html", "image/png"], "private types are not bridged");
+    assert!(got[0].iter().all(|(_, b)| b == b"payload"));
+    server.alive();
+}
+
+#[test]
+fn android_html_and_image_become_the_selection() {
+    let (server, _out) = common::spawn_bridge_server("twl-cb-rich-in", (200, 100));
+    let mut a = focused(&server);
+    let png = vec![0x89, b'P', b'N', b'G', 0, 1, 2, 3];
+    server.tx.send(Input::ClipboardData(vec![
+        ("text/plain".into(), b"plain".to_vec()),
+        ("text/html".into(), b"<b>bold</b>".to_vec()),
+        ("image/png".into(), png.clone()),
+    ])).unwrap();
+    a.wait("offered", |x| x.has("data.selection true"));
+    for m in ["text/plain;charset=utf-8", "text/plain", "text/html", "image/png"] {
+        assert!(a.app.offered.iter().any(|x| x == m), "offered {:?}", a.app.offered);
+    }
+    let offer = a.app.selection.clone().unwrap();
+    assert_eq!(common::read_offer(&mut a, &offer, "text/html"), "<b>bold</b>");
+    assert_eq!(common::read_offer_bytes(&mut a, &offer, "image/png"), png);
+    // an image over the 32 MiB limit is ignored
+    server.tx.send(Input::ClipboardData(vec![("image/png".into(), vec![0u8; twl_core::data::MAX_IMAGE + 1])])).unwrap();
+    a.wait_absent("a selection for an oversize image", 300, |x| x.count("data.selection true") > 1);
+    server.alive();
+}

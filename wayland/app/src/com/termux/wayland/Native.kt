@@ -16,6 +16,8 @@ object Native {
     external fun imeFinish()
     /** The Android clipboard text changed: it becomes the Wayland selection. */
     external fun clipboardFromAndroid(text: String)
+    /** The Android clipboard changed: these items (mime type, bytes: text/plain, text/html, image/png) become the Wayland selection. */
+    external fun clipboardDataFromAndroid(mimes: Array<String>, data: Array<ByteArray>)
     /** A window manager command: mode:full|floating|tiling|next, window:next|prev|close|maximize|minimize|fullscreen|snap-left|snap-right, workspace:1..4, switcher:open|next|commit|cancel */
     external fun wm(cmd: String)
     /** The keyboard layout, an id of the embedded layouts (us, us-intl, dvorak, gb, de, fr, es, it, tr, br, se, pl) */
