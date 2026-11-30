@@ -200,9 +200,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /** Direct touch <-> trackpad (a four-finger tap); remembered. */
-    private fun toggleTouchMode() {
+    private fun toggleTouchMode() = setTouchMode(!trackpadMode)
+
+    fun setTouchMode(on: Boolean) {
         trackpad.cancel()
-        trackpadMode = !trackpadMode
+        trackpadMode = on
         getSharedPreferences("settings", MODE_PRIVATE).edit().putString("touch_mode", if (trackpadMode) "trackpad" else "direct").apply()
         showCursor(trackpadMode)
         android.widget.Toast.makeText(this, if (trackpadMode) "Trackpad mode" else "Touch mode", android.widget.Toast.LENGTH_SHORT).show()

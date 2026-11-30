@@ -31,6 +31,7 @@
             <intent-filter>
                 <action android:name="com.termux.wayland.CLIP_SET" />
                 <action android:name="com.termux.wayland.CLIP_GET" />
+                <action android:name="com.termux.wayland.TOUCH_MODE" />
                 <action android:name="com.termux.wayland.STOP_SERVICE" />
                 <action android:name="com.termux.wayland.WM" />
                 <action android:name="com.termux.wayland.LAYOUT" />
