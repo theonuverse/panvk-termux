@@ -273,6 +273,42 @@ delegate_noop!(App: wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_vir
 delegate_noop!(App: wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
 delegate_noop!(App: wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
 delegate_noop!(App: wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1);
+delegate_noop!(App: wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2);
+impl Dispatch<wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::ZwpTabletSeatV2, ()> for App {
+    fn event(app: &mut Self, _: &wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::ZwpTabletSeatV2, e: wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::Event;
+        match e {
+            Event::TabletAdded { .. } => app.log.push("tablet.added".into()),
+            Event::ToolAdded { .. } => app.log.push("tablet.tool_added".into()),
+            _ => {}
+        }
+    }
+    wayland_client::event_created_child!(App, wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::ZwpTabletSeatV2, [
+        wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE => (wayland_protocols::wp::tablet::zv2::client::zwp_tablet_v2::ZwpTabletV2, ()),
+        wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE => (wayland_protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2::ZwpTabletToolV2, ()),
+        wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::EVT_PAD_ADDED_OPCODE => (wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_v2::ZwpTabletPadV2, ())
+    ]);
+}
+delegate_noop!(App: ignore wayland_protocols::wp::tablet::zv2::client::zwp_tablet_v2::ZwpTabletV2);
+delegate_noop!(App: ignore wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_v2::ZwpTabletPadV2);
+impl Dispatch<wayland_protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2::ZwpTabletToolV2, ()> for App {
+    fn event(app: &mut Self, _: &wayland_protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2::ZwpTabletToolV2, e: wayland_protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2::Event;
+        app.log.push(match e {
+            Event::Type { tool_type } => format!("tool.type {tool_type:?}"),
+            Event::ProximityIn { .. } => "tool.in".into(),
+            Event::ProximityOut => "tool.out".into(),
+            Event::Down { .. } => "tool.down".into(),
+            Event::Up => "tool.up".into(),
+            Event::Motion { x, y } => format!("tool.motion {x} {y}"),
+            Event::Pressure { pressure } => format!("tool.pressure {pressure}"),
+            Event::Tilt { tilt_x, tilt_y } => format!("tool.tilt {tilt_x} {tilt_y}"),
+            Event::Button { button, state, .. } => format!("tool.button {button} {}", pressed(&state)),
+            Event::Frame { .. } => "tool.frame".into(),
+            _ => return,
+        });
+    }
+}
 impl Dispatch<wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1, ()> for App {
     fn event(app: &mut Self, _: &wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1, e: wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::Event;
@@ -561,6 +597,7 @@ pub struct Client {
     pub vp_mgr: Option<wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
     pub vk_mgr: Option<wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
     pub gestures_mgr: Option<wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
+    pub tablet_mgr: Option<wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2>,
     pub rel_mgr: Option<wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     pub constraints: Option<wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     pub text_input: Option<wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3>,
@@ -661,6 +698,7 @@ impl Client {
             vp_mgr: globals.bind(&qh, 1..=2, ()).ok(),
             vk_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             gestures_mgr: globals.bind(&qh, 1..=3, ()).ok(),
+            tablet_mgr: globals.bind(&qh, 1..=2, ()).ok(),
             rel_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             constraints: globals.bind(&qh, 1..=1, ()).ok(),
             data_device: None,
@@ -1104,6 +1142,7 @@ pub const EXPECTED_GLOBALS: &[(&str, u32)] = &[
     ("zwlr_virtual_pointer_manager_v1", 2),
     ("zwp_virtual_keyboard_manager_v1", 1),
     ("zwp_pointer_gestures_v1", 3),
+    ("zwp_tablet_manager_v2", 2),
     ("wp_alpha_modifier_v1", 1),
 ];
 

@@ -44,6 +44,7 @@ pub enum Input {
     /// scale in 120ths
     Window { ptr: usize, width: i32, height: i32, scale: i32 },
     /// A trackpad gesture (swipe, pinch, hold) in progress; deltas are output pixels.
+    Stylus { time: u32, stylus: crate::tablet::Stylus },
     Gesture { time: u32, kind: crate::gestures::GestureKind, phase: crate::gestures::GesturePhase },
     /// A window manager command: "mode:floating", "window:next", "workspace:2", "switcher:open" ... (see `windows::wm_command`).
     Wm(String),
@@ -279,7 +280,7 @@ pub fn forget_surface(state: &mut State, surface: &WlSurface) {
 
 impl State {
     /// Topmost surface under the point with surface-local coordinates, honouring input regions.
-    fn surface_at(&self, x: f64, y: f64) -> Option<(WlSurface, f64, f64)> {
+    pub(crate) fn surface_at(&self, x: f64, y: f64) -> Option<(WlSurface, f64, f64)> {
         match self.hit_test(x, y) {
             Some(crate::windows::Hit::Surface(s, lx, ly)) => Some((s, lx, ly)),
             // a decoration (title bar, border) is under the pointer: no client surface is
@@ -298,6 +299,7 @@ impl State {
             Input::PointerButton { time, button, pressed } => self.pointer_button(time, button, pressed),
             Input::PointerAxis { time, dx, dy } => self.pointer_axis(time, dx, dy),
             Input::Gesture { time, kind, phase } => self.gesture(time, kind, phase),
+            Input::Stylus { time, stylus } => self.stylus(time, stylus),
             Input::Key { time, key, pressed } => self.key(time, key, pressed),
             Input::TouchDown { time, id, x, y } => self.touch_down(time, id, x / self.scale_f(), y / self.scale_f()),
             Input::TouchMotion { time, id, x, y } => self.touch_motion(time, id, x / self.scale_f(), y / self.scale_f()),

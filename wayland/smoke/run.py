@@ -160,6 +160,9 @@ def preflight(adb):
         if remote != local:
             problems.append("the driver staged on the phone differs from dist/termux-wl (use --push-driver)")
     adb.sh(f"pm grant {adblib.APP} android.permission.POST_NOTIFICATIONS")  # the foreground service notification must be visible
+    # persisted UI settings of earlier manual use change the screen geometry (extra-keys bar) or draw a pointer (trackpad mode): start from the defaults
+    adb.sh(f"am broadcast -a {adblib.APP}.EXTRA_KEYS -p {adblib.APP} --ez on false")
+    adb.sh(f"am broadcast -a {adblib.APP}.TOUCH_MODE -p {adblib.APP} --es mode direct")
     for script in sorted((HERE / "device").glob("*.sh")):  # every Termux-side script of the suite
         adb.push(str(script), f"{adblib.DEVICE_DIR}/{script.name}", "755")
     problems += ensure_artifacts(adb)

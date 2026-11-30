@@ -30,6 +30,7 @@ pub mod shortcuts_inhibit;
 pub mod shm;
 pub mod state;
 pub mod subsurface;
+pub mod tablet;
 pub mod tearing;
 pub mod text_input;
 pub mod viewporter;

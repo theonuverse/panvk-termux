@@ -31,6 +31,7 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | zwlr_layer_shell_v1 (v5) | all four layers (background, bottom, windows, top, overlay order), anchors, margins, stretch, exclusive zones (the windows' usable area shrinks, `-1` ignores other panels), keyboard interactivity (exclusive takes the keyboard, on-demand on click), popups through `get_popup` |
 | zwlr_virtual_pointer_v1 (v2), zwp_virtual_keyboard_v1 | wtype / ydotool-style input: motion (relative, absolute), buttons, scrolling with frame; a virtual keyboard's own keymap is given to the focused client while it types and the seat's keymap comes back afterwards (no shortcuts, no seat modifier tracking) |
 | zwp_pointer_gestures_v1 (v3) | swipe, pinch (scale, rotation) and hold, to the client under the pointer when the gesture begins; the app sends them from trackpad mode (two-finger pinch, three-finger swipe) |
+| zwp_tablet_manager_v2 (v2) | the stylus as a tablet (one tablet, a pen and an eraser tool): proximity, down/up, motion, pressure, tilt, the two barrel buttons; a client without a tablet seat gets a mouse instead (hover moves, touch = left button, first barrel button = right button) |
 | foreign-toplevel | not yet |
 
 Every event newer than version 1 is sent only to clients that bound a version that has it (toolkits abort on unknown opcodes);

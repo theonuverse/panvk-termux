@@ -224,6 +224,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun onTouch(e: MotionEvent) {
         if (e.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS || (e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER && !trackpadMode)) showCursor(false)
+        if (isStylus(e)) return stylus(e)
         if (e.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE && threeFingerTap(e)) return
         if (e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) return mouse(e)
         if (trackpadMode && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) return trackpadTouch(e)
@@ -233,6 +234,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> touch(2, e, e.actionIndex)
             MotionEvent.ACTION_CANCEL -> for (i in 0 until e.pointerCount) touch(2, e, i)
         }
+    }
+
+    private fun isStylus(e: MotionEvent) = e.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS || e.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER
+
+    /** The stylus as a tablet tool (pressure, tilt, barrel buttons); the compositor turns it into a mouse for clients without tablet support. */
+    private fun stylus(e: MotionEvent) {
+        showCursor(false)
+        val phase = when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> 1
+            MotionEvent.ACTION_MOVE -> 2
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 3
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> 0
+            MotionEvent.ACTION_HOVER_EXIT -> 4
+            else -> return
+        }
+        val tilt = e.getAxisValue(MotionEvent.AXIS_TILT).toDouble()
+        val orient = e.getAxisValue(MotionEvent.AXIS_ORIENTATION).toDouble()
+        // tilt (from vertical) and orientation (direction of the tilt) to the two tilt angles of Wayland's tablet protocol
+        val tiltX = Math.toDegrees(Math.asin((Math.sin(tilt) * Math.sin(orient)).coerceIn(-1.0, 1.0))).toFloat()
+        val tiltY = Math.toDegrees(Math.asin((-Math.sin(tilt) * Math.cos(orient)).coerceIn(-1.0, 1.0))).toFloat()
+        val barrel = (if (e.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0) 1 else 0) or (if (e.buttonState and MotionEvent.BUTTON_STYLUS_SECONDARY != 0) 2 else 0)
+        Native.stylus(e.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER, phase, e.x, e.y, e.pressure.coerceIn(0f, 1f), tiltX, tiltY, barrel)
     }
 
     private fun trackpadTouch(e: MotionEvent) {
@@ -304,6 +327,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun onGenericMotion(e: MotionEvent): Boolean {
+        if (isStylus(e)) { stylus(e); return true }
         when (e.actionMasked) {
             MotionEvent.ACTION_HOVER_MOVE -> {
                 showCursor(true)

@@ -30,8 +30,16 @@ class DebugReceiver : BroadcastReceiver() {
                 }
                 Native.wm(cmd)
             }
-            "com.termux.wayland.TOUCH_MODE" -> (DisplayBridge.activity as? MainActivity)?.setTouchMode(intent.getStringExtra("mode") == "trackpad")
-            "com.termux.wayland.EXTRA_KEYS" -> MainActivity.instance?.setExtraKeysPinned(intent.getBooleanExtra("on", true))
+            "com.termux.wayland.TOUCH_MODE" -> {
+                val trackpad = intent.getStringExtra("mode") == "trackpad"
+                context.getSharedPreferences("settings", Context.MODE_PRIVATE).edit().putString("touch_mode", if (trackpad) "trackpad" else "direct").apply()
+                (DisplayBridge.activity as? MainActivity)?.setTouchMode(trackpad)
+            }
+            "com.termux.wayland.EXTRA_KEYS" -> {
+                val on = intent.getBooleanExtra("on", true)
+                context.getSharedPreferences("settings", Context.MODE_PRIVATE).edit().putBoolean("extra_keys", on).apply()
+                MainActivity.instance?.setExtraKeysPinned(on)
+            }
             "com.termux.wayland.LAYOUT" -> Native.setLayout(intent.getStringExtra("id").orEmpty())
             "com.termux.wayland.KEYBOARD_TOGGLE" -> ImeBridge.view?.toggleKeyboard()
             "com.termux.wayland.IME_STATE" -> {

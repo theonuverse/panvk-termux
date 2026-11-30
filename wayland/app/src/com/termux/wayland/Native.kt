@@ -35,6 +35,8 @@ object Native {
     external fun key(androidKeyCode: Int, pressed: Boolean)
     /** Trackpad gesture. kind: 0 swipe, 1 pinch, 2 hold. phase: 0 begin (a = fingers), 1 update (a,b = dx,dy pixels; c = scale; d = rotation degrees), 2 end, 3 cancelled */
     external fun gesture(kind: Int, phase: Int, a: Float, b: Float, c: Float, d: Float)
+    /** The stylus. phase: 0 hover, 1 down, 2 move, 3 up, 4 out; pressure 0..1; tilt degrees; buttons: bit 0 first barrel button, bit 1 second */
+    external fun stylus(eraser: Boolean, phase: Int, x: Float, y: Float, pressure: Float, tiltX: Float, tiltY: Float, buttons: Int)
     /** action: 0 down, 1 move, 2 up */
     external fun touch(action: Int, id: Int, x: Float, y: Float)
 }

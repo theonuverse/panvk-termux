@@ -165,6 +165,24 @@ pub extern "system" fn Java_com_termux_wayland_Native_gesture(_: JNIEnv, _: JCla
     send(Input::Gesture { time: now(), kind, phase });
 }
 
+/// The stylus. phase: 0 hover, 1 down, 2 move, 3 up, 4 out (left the screen); pressure 0..1; tilt in degrees; buttons: bit 0 first barrel button, bit 1 second.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_termux_wayland_Native_stylus(_: JNIEnv, _: JClass, eraser: jboolean, phase: jint, x: jfloat, y: jfloat, pressure: jfloat, tilt_x: jfloat, tilt_y: jfloat, buttons: jint) {
+    use crate::tablet::{Phase, Stylus};
+    let phase = match phase {
+        0 => Phase::Hover,
+        1 => Phase::Down,
+        2 => Phase::Move,
+        3 => Phase::Up,
+        _ => Phase::Out,
+    };
+    send(Input::Stylus {
+        time: now(),
+        stylus: Stylus { eraser: eraser != 0, phase, x: x as f64, y: y as f64, pressure: pressure as f64, tilt_x: tilt_x as f64, tilt_y: tilt_y as f64, buttons: buttons as u32 },
+    });
+}
+
 /// action: 0 down, 1 move, 2 up
 #[no_mangle]
 pub extern "system" fn Java_com_termux_wayland_Native_touch(_: JNIEnv, _: JClass, action: jint, id: jint, x: jfloat, y: jfloat) {
