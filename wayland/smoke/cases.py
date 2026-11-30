@@ -586,7 +586,7 @@ def service_foreground(ctx):
 
     # the notification's Stop action: the service ends and the notification goes away (later cases start it afresh)
     dump = ctx.adb.sh("dumpsys notification --noredact | grep -A60 -m1 'pkg=com.termux.wayland'")
-    ctx.check("the notification has its Keyboard and Stop actions", "actions=2" in dump and "Keyboard" in dump and "Stop" in dump, "actions missing on the notification")
+    ctx.check("the notification has its Windows, Keyboard and Stop actions", "actions=3" in dump and all(t in dump for t in ("Windows", "Keyboard", "Stop")), "actions missing on the notification")
     ctx.adb.broadcast("com.termux.wayland.STOP_SERVICE")  # what the Stop button does (the button click itself is not automated)
     time.sleep(3)
     ctx.check("Stop ends the service", not ctx.adb.service_state()["running"], str(ctx.adb.service_state()))

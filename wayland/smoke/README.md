@@ -30,7 +30,7 @@ rotation settings at the end.
 | `phone-client-{shm,dmabuf}` | the six colour bars are shown, frame callbacks keep coming, the picture moves |
 | `foot` | prompt, typed text, a **held key** repeats (real `/dev/uinput` key, 20..60 repeats in 2 s), landscape upright and back |
 | `xfce4-terminal`, `mousepad` | window fills the screen, typing changes it, landscape follows the new size |
-| `service-foreground` | the compositor service is a foreground service (specialUse) with a notification (Keyboard and Stop buttons), survives HOME, the swapchain is recreated on return, Stop ends it and removes the notification |
+| `service-foreground` | the compositor service is a foreground service (specialUse) with a notification (Windows, Keyboard and Stop buttons), survives HOME, the swapchain is recreated on return, Stop ends it and removes the notification |
 | `background-vkmark-fifo` | vkmark (FIFO needs frame callbacks) survives HOME and returning: it keeps committing frames while the app is in the background (timer callbacks, nothing drawn), the window is back, centred and animated afterwards |
 | `background-foot` | foot keeps its content over a HOME round trip and typing still reaches it |
 | `clipboard-bridge` | a client's copy reaches Android's clipboard and an Android copy is offered to the focused client (via `clip_client` and the app's `DebugReceiver`), no echo |
