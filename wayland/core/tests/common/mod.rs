@@ -296,6 +296,28 @@ delegate_noop!(App: wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp
 delegate_noop!(App: wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
 delegate_noop!(App: wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1);
 delegate_noop!(App: wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2);
+mod lockc {
+    pub use wayland_protocols::ext::session_lock::v1::client::{
+        ext_session_lock_manager_v1::ExtSessionLockManagerV1, ext_session_lock_surface_v1::{self, ExtSessionLockSurfaceV1}, ext_session_lock_v1::{self, ExtSessionLockV1},
+    };
+}
+delegate_noop!(App: lockc::ExtSessionLockManagerV1);
+impl Dispatch<lockc::ExtSessionLockV1, ()> for App {
+    fn event(app: &mut Self, _: &lockc::ExtSessionLockV1, e: lockc::ext_session_lock_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        app.log.push(match e {
+            lockc::ext_session_lock_v1::Event::Locked => "lock.locked",
+            lockc::ext_session_lock_v1::Event::Finished => "lock.finished",
+            _ => return,
+        }.into());
+    }
+}
+impl Dispatch<lockc::ExtSessionLockSurfaceV1, ()> for App {
+    fn event(app: &mut Self, _: &lockc::ExtSessionLockSurfaceV1, e: lockc::ext_session_lock_surface_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let lockc::ext_session_lock_surface_v1::Event::Configure { serial, width, height } = e {
+            app.log.push(format!("lock.configure {serial} {width} {height}"));
+        }
+    }
+}
 mod extws {
     pub use wayland_protocols::ext::workspace::v1::client::{
         ext_workspace_group_handle_v1::{self, ExtWorkspaceGroupHandleV1}, ext_workspace_handle_v1::{self, ExtWorkspaceHandleV1}, ext_workspace_manager_v1::{self, ExtWorkspaceManagerV1},
@@ -710,6 +732,10 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ()> for App {
 delegate_noop!(App: XdgPositioner);
 delegate_noop!(App: ZxdgDecorationManagerV1);
 
+pub mod lockc_types {
+    pub use wayland_protocols::ext::session_lock::v1::client::{ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, ext_session_lock_v1::ExtSessionLockV1};
+}
+
 /// Options of `Client::layer_surface`.
 pub struct LayerOpts {
     pub layer: small::Layer,
@@ -757,6 +783,7 @@ pub struct Client {
     pub wlr_tl: Option<wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1>,
     pub ext_tl: Option<wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1>,
     pub ws_mgr: Option<wayland_protocols::ext::workspace::v1::client::ext_workspace_manager_v1::ExtWorkspaceManagerV1>,
+    pub lock_mgr: Option<wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1>,
     pub rel_mgr: Option<wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     pub constraints: Option<wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     pub text_input: Option<wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3>,
@@ -863,6 +890,7 @@ impl Client {
             wlr_tl: globals.bind(&qh, 1..=3, ()).ok(),
             ext_tl: globals.bind(&qh, 1..=1, ()).ok(),
             ws_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            lock_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             rel_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             constraints: globals.bind(&qh, 1..=1, ()).ok(),
             data_device: None,
@@ -954,6 +982,21 @@ impl Client {
         }).unwrap();
         self.commit_buffer(&surface, w, h, o.argb);
         LayerWin { surface, layer, size: (w, h) }
+    }
+
+    /// Takes the session lock; a lock surface covers the output with `argb` (acked, committed). Returns the lock and the surface.
+    pub fn lock_session(&mut self, argb: u32) -> (lockc_types::ExtSessionLockV1, lockc_types::ExtSessionLockSurfaceV1, WlSurface) {
+        let lock = self.lock_mgr.clone().expect("session lock manager").lock(&self.qh, ());
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let ls = lock.get_lock_surface(&surface, &self.output, &self.qh, ());
+        self.wait("lock configure", |a| a.has("lock.configure"));
+        let (serial, w, h) = self.app.log.iter().rev().find_map(|l| {
+            let mut p = l.strip_prefix("lock.configure ")?.split(' ');
+            Some((p.next()?.parse::<u32>().ok()?, p.next()?.parse::<i32>().ok()?, p.next()?.parse::<i32>().ok()?))
+        }).unwrap();
+        ls.ack_configure(serial);
+        self.commit_buffer(&surface, w, h, argb);
+        (lock, ls, surface)
     }
 
     /// Becomes the owner of the primary selection offering `text`.
@@ -1312,6 +1355,7 @@ pub const EXPECTED_GLOBALS: &[(&str, u32)] = &[
     ("zwlr_foreign_toplevel_manager_v1", 3),
     ("ext_foreign_toplevel_list_v1", 1),
     ("ext_workspace_manager_v1", 1),
+    ("ext_session_lock_manager_v1", 1),
     ("wp_alpha_modifier_v1", 1),
 ];
 

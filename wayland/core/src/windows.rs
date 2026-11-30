@@ -19,6 +19,8 @@ use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::Resource;
 
 pub const TITLE_H: i32 = 26;
+/// the title font's line height in logical pixels
+const TITLE_FONT: f32 = 16.0;
 pub const BORDER: i32 = 2;
 pub const GAP: i32 = 6;
 /// width of the resize zone outside the border
@@ -32,6 +34,8 @@ pub const EDGE_L: u32 = 1;
 pub const EDGE_R: u32 = 2;
 pub const EDGE_T: u32 = 4;
 pub const EDGE_B: u32 = 8;
+/// `Drag::edges` of a tiling swap drag
+const SWAP: u32 = 0x100;
 
 const ACCENT: [u8; 4] = [0xff, 0x9e, 0x4a, 0xff]; // BGRA: #4a9eff
 const BORDER_IDLE: [u8; 4] = [0x55, 0x55, 0x55, 0xff];
@@ -86,6 +90,8 @@ pub enum Item {
     Solid { rect: Rect, rgba: [u8; 4], hit: Option<(WlSurface, Part)> },
     /// A window's main surface scaled into `rect` (switcher thumbnail).
     Scaled { surface: WlSurface, rect: Rect },
+    /// Text from the embedded font: glyph quads in logical coordinates (x, y, w, h) with their atlas rectangle; `alpha` dims it.
+    Text { glyphs: Vec<([f32; 4], [f32; 4])>, alpha: f32 },
 }
 
 pub enum Hit {
@@ -345,6 +351,22 @@ impl State {
                 out.push(Item::Solid { rect: close, rgba: BTN_CLOSE, hit: Some((surface.clone(), Part::Close)) });
                 out.push(Item::Solid { rect: max, rgba: BTN_MAX, hit: Some((surface.clone(), Part::Maximize)) });
                 out.push(Item::Solid { rect: min, rgba: BTN_MIN, hit: Some((surface.clone(), Part::Minimize)) });
+                // the title, left aligned, cut before the buttons
+                let title = surf(surface).xdg.title.clone();
+                if !title.is_empty() {
+                    let font = crate::font::font();
+                    let scale = TITLE_FONT / font.line_height as f32;
+                    let avail = ((min.0 - 8 - (b.0 + 8)).max(0) as f32 / scale) as u32;
+                    let top = b.1 as f32 + (TITLE_H as f32 - TITLE_FONT) / 2.0;
+                    let glyphs = font
+                        .layout(&title, avail)
+                        .into_iter()
+                        .map(|g| ([(b.0 + 8) as f32 + g.x * scale, top + g.y * scale, g.w * scale, g.h * scale], g.uv))
+                        .collect::<Vec<_>>();
+                    if !glyphs.is_empty() {
+                        out.push(Item::Text { glyphs, alpha: if focused { 1.0 } else { 0.65 } });
+                    }
+                }
             }
             // resize zones around the floating, not maximized window (corners first: they win)
             if self.wm.mode == Mode::Floating && !maximized {
@@ -378,6 +400,17 @@ impl State {
     /// Everything on screen, back to front: background and bottom layers, windows with their decorations, top and overlay layers, popups, switcher.
     pub fn frame_items(&self) -> Vec<Item> {
         use crate::layer::{BACKGROUND_LAYER, BOTTOM_LAYER, OVERLAY_LAYER, TOP_LAYER};
+        if self.session_locked() {
+            // black, and the lock surface once the locker has put one up
+            let (w, h) = self.logical_output();
+            let mut items = vec![Item::Solid { rect: (0, 0, w, h), rgba: [0, 0, 0, 0xff], hit: None }];
+            if let Some(s) = self.lock_surface() {
+                let mut placed = vec![];
+                crate::subsurface::expand(&s, (0, 0), (0, 0), &mut placed);
+                items.extend(placed.into_iter().map(Item::Surface));
+            }
+            return items;
+        }
         let mut items: Vec<Item> = vec![];
         let mut surfaces: Vec<Placed> = vec![];
         self.push_layers(&[BACKGROUND_LAYER, BOTTOM_LAYER], &mut surfaces);
@@ -478,6 +511,19 @@ impl State {
         let px = [(rgba[0] as u32 * a / 255) as u8, (rgba[1] as u32 * a / 255) as u8, (rgba[2] as u32 * a / 255) as u8, rgba[3]];
         r.upload(tex, 4, &px).ok()?;
         self.wm.solid.insert(rgba, tex);
+        Some(tex)
+    }
+
+    /// The font atlas as a texture, uploaded on first use.
+    pub fn font_tex(&mut self) -> Option<crate::render::TexId> {
+        if let Some(t) = self.font_tex {
+            return Some(t);
+        }
+        let f = crate::font::font();
+        let r = self.renderer.as_mut()?;
+        let tex = r.create_tex(f.atlas_w, f.atlas_h, false).ok()?;
+        r.upload(tex, f.atlas_w as usize * 4, &f.bgra()).ok()?;
+        self.font_tex = Some(tex);
         Some(tex)
     }
 
@@ -704,6 +750,9 @@ impl State {
 
     /// Compositor shortcuts. Returns true when the key event belongs to the compositor (not passed to the client).
     pub fn wm_key(&mut self, key: u32, pressed: bool) -> bool {
+        if self.session_locked() {
+            return false; // no shortcuts over a lock screen
+        }
         const KEY_ESC: u32 = 1;
         const KEY_TAB: u32 = 15;
         let m = self.seat.mods.depressed;
@@ -797,6 +846,13 @@ impl State {
     /// Commands from outside the keyboard (Android buttons, gestures, tests): "mode:floating", "window:next", "workspace:2" ...
     pub fn wm_command(&mut self, cmd: &str) {
         let (name, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
+        // the way out of a lock whose locker died (nothing else may change the windows while locked)
+        if (name, arg) == ("session", "unlock") {
+            return self.unlock_session();
+        }
+        if self.session_locked() {
+            return;
+        }
         let win = self.focused_window();
         match (name, arg) {
             ("mode", "full") => self.set_mode(Mode::Full),
@@ -826,7 +882,23 @@ impl State {
 
     // ---- pointer -----------------------------------------------------------------------------------------------------------------------
 
+    /// Tiling: two windows trade places (their creation order decides who is master and who is where in the stack).
+    pub fn swap_tiles(&mut self, a: &WlSurface, b: &WlSurface) {
+        let (sa, sb) = (surf(a).xdg.win.seq, surf(b).xdg.win.seq);
+        surf(a).xdg.win.seq = sb;
+        surf(b).xdg.win.seq = sa;
+        self.configure_all();
+        self.dirty = true;
+    }
+
     fn start_drag(&mut self, win: &WlSurface, edges: u32) {
+        if self.wm.mode == Mode::Tiling && edges == 0 {
+            // tiling: dragging by the bar picks the window up; releasing over another tile swaps the two
+            let rect = surf(win).xdg.win.rect;
+            self.focus_window(win);
+            self.wm.drag = Some(Drag { win: win.clone(), edges: SWAP, start: self.seat.pos, rect });
+            return;
+        }
         if self.wm.mode != Mode::Floating {
             return;
         }
@@ -853,7 +925,18 @@ impl State {
         const BTN_LEFT: u32 = 0x110;
         const BTN_RIGHT: u32 = 0x111;
         if !pressed {
-            return self.wm.drag.take().is_some();
+            let Some(d) = self.wm.drag.take() else { return false };
+            if d.edges == SWAP {
+                let (x, y) = self.seat.pos;
+                let target = self.hit_test(x, y).and_then(|h| match h {
+                    Hit::Deco(w, _) => Some(w),
+                    Hit::Surface(s, _, _) => self.window_of(&s),
+                });
+                if let Some(t) = target.filter(|t| *t != d.win && self.toplevels.contains(t)) {
+                    self.swap_tiles(&d.win, &t);
+                }
+            }
+            return true;
         }
         let (x, y) = self.seat.pos;
         if self.wm.switcher.is_some() {
@@ -931,6 +1014,9 @@ impl State {
 
     /// Pointer motion for the window manager: drags and the resize cursor. Returns true while a drag owns the pointer.
     pub fn wm_pointer_motion(&mut self, x: f64, y: f64) -> bool {
+        if self.wm.drag.as_ref().is_some_and(|d| d.edges == SWAP) {
+            return true; // the picked-up window follows nothing: the pointer is only choosing a target
+        }
         if let Some(d) = &self.wm.drag {
             let (dx, dy) = ((x - d.start.0).round() as i32, (y - d.start.1).round() as i32);
             let (win, edges, r0) = (d.win.clone(), d.edges, d.rect);

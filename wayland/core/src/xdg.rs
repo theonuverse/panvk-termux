@@ -232,6 +232,7 @@ impl Dispatch<XdgToplevel, ToplevelData> for State {
         let resend = match req {
             R::SetTitle { title } => {
                 surf(surface).xdg.title = title;
+                state.dirty = true; // the title bar shows it
                 false
             }
             R::SetAppId { app_id } => {

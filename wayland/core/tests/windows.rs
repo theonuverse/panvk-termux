@@ -364,3 +364,76 @@ fn a_panel_shrinks_the_tiles_and_a_client_side_window_gets_no_bar() {
     let _ = w;
     server.alive();
 }
+
+/// Light pixels (title text is white on the dark bar) inside the bar rectangle of a window at content origin (x, y).
+fn text_pixels(server: &common::Server, x: usize, y: usize, w: usize) -> usize {
+    let (fw, _, px) = server.snapshot.lock().unwrap().clone().expect("a frame");
+    let mut n = 0;
+    for yy in (y - 26)..y {
+        for xx in x..(x + w) {
+            let i = (yy * fw as usize + xx) * 4;
+            if px[i] > 0x90 && px[i + 1] > 0x90 && px[i + 2] > 0x90 {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+#[test]
+fn gpu_title_text_is_drawn_in_the_bar_and_follows_the_title() {
+    let server = common::spawn_server("twl-wm-title", (400, 256), true);
+    mode(&server, "floating");
+    let (mut a, wa) = window(&server, 240, 60, RED);
+    // no title: nothing but the bar colour and buttons (the buttons are coloured, not light)
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(text_pixels(&server, 24, 46, 120), 0, "an untitled window has a plain bar");
+    wa.toplevel.as_ref().unwrap().set_title("Window title".into());
+    a.pump();
+    for _ in 0..300 {
+        if text_pixels(&server, 24, 46, 120) > 40 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let n = text_pixels(&server, 24, 46, 120);
+    assert!(n > 40, "title text is drawn left of the buttons ({n} light pixels)");
+    // the buttons keep their colours on top of long titles: a very long title is cut, the close button stays red
+    wa.toplevel.as_ref().unwrap().set_title("x".repeat(500));
+    a.pump();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(at(&server, 24 + 240 - 6 - 14 + 7, 46 - 26 + 6 + 7), [0x75, 0x6c, 0xe0, 0xff], "the close button is not covered by the title");
+    server.alive();
+}
+
+#[test]
+fn dragging_a_tile_by_its_bar_onto_another_swaps_them() {
+    let server = common::spawn_server("twl-wm-swap", (400, 300), false);
+    mode(&server, "tiling");
+    let (mut a, _wa) = window(&server, 100, 80, RED);
+    let (mut b, _wb) = window(&server, 100, 80, GREEN);
+    let (mut c, _wc) = window(&server, 100, 80, 0xFF0000FF);
+    // a is the master (187 x 258), b the upper and c the lower stack tile (187 x 111)
+    a.wait("master", |x| last_conf(x) == Some((187, 258)));
+    b.wait("upper", |x| last_conf(x) == Some((187, 111)));
+    // pick a up by its title bar (content (8, 34), bar 26 above it) and drop it on b's bar
+    motion(&server, 50.0, 20.0);
+    button(&server, true);
+    motion(&server, 250.0, 20.0);
+    button(&server, false);
+    server.inspect(|_| ());
+    a.wait("a is now in the stack", |x| last_conf(x) == Some((187, 111)));
+    b.wait("b is the master", |x| last_conf(x) == Some((187, 258)));
+    // releasing over empty space swaps nothing
+    let before = (last_conf(&a.app), last_conf(&b.app), last_conf(&c.app));
+    motion(&server, 6.0, 290.0);
+    button(&server, true);
+    motion(&server, 3.0, 295.0);
+    button(&server, false);
+    server.inspect(|_| ());
+    a.pump();
+    b.pump();
+    c.pump();
+    assert_eq!(before, (last_conf(&a.app), last_conf(&b.app), last_conf(&c.app)));
+    server.alive();
+}

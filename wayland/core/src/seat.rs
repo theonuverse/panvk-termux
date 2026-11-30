@@ -242,6 +242,10 @@ pub fn set_keyboard_focus(state: &mut State, new: Option<WlSurface>) {
     if state.seat.kb_focus == new {
         return;
     }
+    // a locked session: the keyboard stays with the lock surface
+    if state.session_locked() && new.as_ref() != state.lock_surface().as_ref() {
+        return;
+    }
     state.vk_restore();
     let old_focus = state.seat.kb_focus.clone();
     if let Some(old) = state.seat.kb_focus.take() {

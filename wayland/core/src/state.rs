@@ -55,8 +55,14 @@ pub struct State {
     pub tablet: crate::tablet::TabletState,
     /// foreign-toplevel handles for taskbars
     pub tl: crate::toplevel_mgmt::ToplevelMgmt,
+    /// the font atlas on the GPU
+    pub font_tex: Option<crate::render::TexId>,
     /// ext-workspace pagers
     pub ws: crate::workspaces::Workspaces,
+    /// ext-session-lock: Some while the session is locked
+    pub slock: Option<crate::session_lock::SessionLock>,
+    /// the lock surface that is to get the keyboard (applied after the commit, outside the surface lock)
+    pub pending_lock_focus: Option<WlSurface>,
     pub shortcut_inhibitors: Vec<(wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1, WlSurface, bool)>,
     /// a shortcuts inhibitor is active: Android's key capture lets every key through
     pub shortcuts_out: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
@@ -158,6 +164,7 @@ impl State {
         crate::tablet::init(dh);
         crate::toplevel_mgmt::init(dh);
         crate::workspaces::init(dh);
+        crate::session_lock::init(dh);
         State {
             dh: dh.clone(),
             stats: Stats { trace: 40, ..Default::default() },
@@ -188,7 +195,10 @@ impl State {
             gesture_surface: None,
             tablet: Default::default(),
             tl: Default::default(),
+            font_tex: None,
             ws: Default::default(),
+            slock: None,
+            pending_lock_focus: None,
             xdg_outputs: Vec::new(),
             bell_out: None,
             outputs: Vec::new(),

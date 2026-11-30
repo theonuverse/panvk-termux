@@ -14,6 +14,7 @@ pub mod decoration;
 pub mod dmabuf;
 pub mod keymap;
 pub mod layer;
+pub mod font;
 pub mod fractional;
 pub mod gestures;
 pub mod idle;
@@ -25,6 +26,7 @@ pub mod presentation;
 pub mod primary_selection;
 pub mod render;
 pub mod seat;
+pub mod session_lock;
 pub mod shell_hints;
 pub mod single_pixel;
 pub mod shortcuts_inhibit;
@@ -103,6 +105,7 @@ pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, 
         data.0.tick();
         data.0.sync_toplevels();
         data.0.sync_workspaces();
+        data.0.apply_lock_focus();
         data.1.flush_clients()?;
     }
     Ok(())

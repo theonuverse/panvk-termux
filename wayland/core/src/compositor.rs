@@ -72,6 +72,8 @@ pub struct Surf {
     pub has_tearing_control: bool,
     /// zwlr_layer_surface_v1 role
     pub layer: Option<crate::layer::LayerState>,
+    /// ext_session_lock_surface_v1 role
+    pub lock: Option<crate::session_lock::LockSurf>,
     /// wp_content_type_v1: an object exists, and what it says (0 none, 1 photo, 2 video, 3 game)
     pub has_alpha_modifier: bool,
     /// wp_alpha_modifier_v1 multiplier (1.0 = opaque), applied at commit
@@ -316,6 +318,7 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
     }
     crate::xdg::on_commit(state, surface, s);
     crate::layer::on_commit(state, s);
+    crate::session_lock::on_commit(state, s, surface);
     state.dirty = true;
 }
 
@@ -393,6 +396,13 @@ impl State {
                     }
                     if let Some(tex) = self.solid_tex(rgba) {
                         draws.push(Draw { tex, rect: [rect.0 as f32 * k, rect.1 as f32 * k, rect.2 as f32 * k, rect.3 as f32 * k], uv: [0.0, 0.0, 1.0, 1.0], alpha: 1.0 });
+                    }
+                }
+                crate::windows::Item::Text { glyphs, alpha } => {
+                    if let Some(tex) = self.font_tex() {
+                        for (r, uv) in glyphs {
+                            draws.push(Draw { tex, rect: [r[0] * k, r[1] * k, r[2] * k, r[3] * k], uv, alpha });
+                        }
                     }
                 }
                 crate::windows::Item::Scaled { surface, rect } => {
