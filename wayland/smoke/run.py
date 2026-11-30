@@ -166,6 +166,9 @@ def preflight(adb):
     adb.sh(f"am broadcast -a {adblib.APP}.WM -p {adblib.APP} --es cmd mode:full")
     for script in sorted((HERE / "device").glob("*.sh")):  # every Termux-side script of the suite
         adb.push(str(script), f"{adblib.DEVICE_DIR}/{script.name}", "755")
+    xfce = REPO / "scripts" / "twl" / "twl-xfce"  # the XFCE session script is part of the repo, always the current one
+    if xfce.exists():
+        adb.push(str(xfce), f"{adblib.DEVICE_DIR}/twl-xfce", "755")
     problems += ensure_artifacts(adb)
     adb.logcat_clear()
     adb.start(adblib.APP_ACTIVITY)

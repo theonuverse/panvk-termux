@@ -1,0 +1,44 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# twl-xfce [start|stop|status]  --  an XFCE session on the Termux:Wayland compositor (panel with taskbar, pager, clock; optional wallpaper).
+#
+#   twl-xfce            start it (returns at once; the session runs in the background)
+#   twl-xfce stop       end it
+#   twl-xfce status
+#   TWL_XFCE_DESKTOP=1 twl-xfce   also start xfdesktop (wallpaper, desktop icons; needs a layer-shell capable build)
+#
+# There is no window manager to start: the compositor is the window manager (Super+T cycles full / floating / tiling).
+# The panel's window buttons come from the compositor's foreign-toplevel protocol, the pager from ext-workspace.
+PREFIX=${PREFIX:-/data/data/com.termux/files/usr}
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-$PREFIX/tmp} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0}
+LOG=${TWL_LOG_DIR:-$HOME}/twl-xfce.log
+PIDF=$XDG_RUNTIME_DIR/twl-xfce.pid
+
+case ${1:-start} in
+  stop)
+    [ -f "$PIDF" ] && kill "$(cat "$PIDF")" 2>/dev/null
+    pkill -x xfce4-panel 2>/dev/null; pkill -x xfdesktop 2>/dev/null; pkill -x xfsettingsd 2>/dev/null
+    rm -f "$PIDF"; echo "twl-xfce: stopped"; exit 0 ;;
+  status)
+    if pgrep -x xfce4-panel >/dev/null; then echo "twl-xfce: running"; else echo "twl-xfce: not running"; exit 1; fi
+    exit 0 ;;
+  start) ;;
+  *) echo "usage: twl-xfce [start|stop|status]" >&2; exit 2 ;;
+esac
+
+[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] || { echo "twl-xfce: no compositor at $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY (start the Termux:Wayland app first)" >&2; exit 1; }
+for b in dbus-run-session xfce4-panel xfsettingsd; do
+  command -v $b >/dev/null || { echo "twl-xfce: $b is missing (pkg install xfce4-panel xfce4-settings dbus)" >&2; exit 1; }
+done
+pgrep -x xfce4-panel >/dev/null && { echo "twl-xfce: already running"; exit 0; }
+
+unset DISPLAY MESA_VK_WSI_PRESENT_MODE LD_LIBRARY_PATH
+export GDK_BACKEND=wayland XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=XFCE
+export XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+# one D-Bus session for the whole desktop: its programs find each other (xfconf for the settings, the panel's plugins)
+nohup dbus-run-session -- sh -c '
+  xfsettingsd &
+  xfce4-panel &
+  [ "${TWL_XFCE_DESKTOP:-0}" = 1 ] && xfdesktop &
+  wait' >"$LOG" 2>&1 &
+echo $! >"$PIDF"
+echo "twl-xfce: started (log $LOG)"

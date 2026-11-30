@@ -611,6 +611,54 @@ def screencopy(ctx):
     ctx.kill_clients("foot")
 
 
+@case("xfce-panel-native", "desktop", "a real xfce4-panel session: panel at the top, taskbar button per window (foreign-toplevel), click minimizes and restores, menu popup")
+def xfce_panel_native(ctx):
+    ctx.need_tool("xfce4-panel")
+    ctx.need_tool("foot")
+    ctx.start_compositor()
+    ctx.termux_run("sh", f"{DEV}/twl-xfce", "stop")
+    time.sleep(2)
+    ctx.termux_run("sh", f"{DEV}/twl-xfce", "start")
+    time.sleep(10)
+    ctx.termux_run("sh", f"{DEV}/run_app.sh", "foot", "foot")
+    ctx.wait_marker("foot", "started", 20)
+    ctx.front()
+    time.sleep(6)
+    img = ctx.shot("session")
+    w, h = img.size
+    panel_h = int(h * 0.02)  # the top panel is about 2 % of this tall screen
+
+    def filled(image, box):
+        """Share of the box that is not black (sampled every 4th pixel)."""
+        area = (box[2] - box[0]) * (box[3] - box[1]) / 16
+        return shots.count_not_color(image, box, (0, 0, 0), 12, 4) / max(area, 1)
+
+    area_below = (0, panel_h + 20, w, h // 2)
+    ctx.check("the panel is drawn at the top", filled(img, (0, 0, w, panel_h)) > 0.5, f"{filled(img, (0, 0, w, panel_h)):.0%} of the top strip is drawn")
+    ctx.check("the terminal is below the panel", filled(img, area_below) > 0.8, f"{filled(img, area_below):.0%} drawn")
+    ctx.check("a dock is drawn at the bottom", filled(img, (w // 4, h - 100, 3 * w // 4, h)) > 0.3, "no dock")
+
+    # the taskbar button of the window sits in the left half of the top panel: a click minimizes, another restores
+    x, y = int(w * 0.35), panel_h // 2 + 2
+    ctx.adb.sh(f"input tap {x} {y}")
+    time.sleep(3)
+    gone = ctx.shot("minimized")
+    ctx.check("clicking the taskbar button minimizes the window", filled(gone, area_below) < 0.05, "the window is still there")
+    ctx.adb.sh(f"input tap {x} {y}")
+    time.sleep(3)
+    back = ctx.shot("restored")
+    ctx.check("clicking it again brings the window back", filled(back, area_below) > 0.8, "still minimized")
+
+    # the Applications menu is a popup of the panel
+    ctx.adb.sh(f"input tap {int(w * 0.05)} {y}")
+    time.sleep(2)
+    menu = ctx.shot("menu")
+    ctx.check("the Applications menu opens", ImageChops.difference(back, menu).getbbox() is not None and shots.count_not_color(menu, (0, panel_h, w // 2, h // 3), (0x24, 0x24, 0x24), 20, 4) > 1500, "nothing opened")
+    ctx.adb.key(4)  # back closes the popup
+    ctx.termux_run("sh", f"{DEV}/twl-xfce", "stop")
+    ctx.kill_clients("foot")
+
+
 @case("rotation-fps", "wsi", "vkmark mailbox, 8 images: landscape keeps at least 80 % of portrait fps")
 def rotation_fps(ctx):
     port = run_vkmark(ctx, "rot-portrait", "mailbox", 8, 15, take_shots=False)
