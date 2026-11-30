@@ -41,6 +41,8 @@ pub struct App {
     /// data-control: the selection offer a control device was given, its types, and the payload its sources send
     pub control_offer: Option<Box<dyn std::any::Any>>,
     pub control_mimes: Vec<String>,
+    /// foreign-toplevel handles a panel received (kept alive here)
+    pub tl_handles: Vec<Box<dyn std::any::Any>>,
     pub dnd_offer: Option<wayland_client::protocol::wl_data_offer::WlDataOffer>,
     pub offered: Vec<String>,
     pub clip_payload: String,
@@ -294,6 +296,93 @@ delegate_noop!(App: wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp
 delegate_noop!(App: wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
 delegate_noop!(App: wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1);
 delegate_noop!(App: wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2);
+mod extws {
+    pub use wayland_protocols::ext::workspace::v1::client::{
+        ext_workspace_group_handle_v1::{self, ExtWorkspaceGroupHandleV1}, ext_workspace_handle_v1::{self, ExtWorkspaceHandleV1}, ext_workspace_manager_v1::{self, ExtWorkspaceManagerV1},
+    };
+}
+impl Dispatch<extws::ExtWorkspaceManagerV1, ()> for App {
+    fn event(app: &mut Self, _: &extws::ExtWorkspaceManagerV1, e: extws::ext_workspace_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let extws::ext_workspace_manager_v1::Event::Done = e {
+            app.log.push("ws.done".into());
+        }
+    }
+    wayland_client::event_created_child!(App, extws::ExtWorkspaceManagerV1, [
+        extws::ext_workspace_manager_v1::EVT_WORKSPACE_GROUP_OPCODE => (extws::ExtWorkspaceGroupHandleV1, ()),
+        extws::ext_workspace_manager_v1::EVT_WORKSPACE_OPCODE => (extws::ExtWorkspaceHandleV1, ())
+    ]);
+}
+impl Dispatch<extws::ExtWorkspaceGroupHandleV1, ()> for App {
+    fn event(app: &mut Self, _: &extws::ExtWorkspaceGroupHandleV1, e: extws::ext_workspace_group_handle_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let extws::ext_workspace_group_handle_v1::Event::WorkspaceEnter { .. } = e {
+            app.log.push("ws.enter".into());
+        }
+    }
+}
+impl Dispatch<extws::ExtWorkspaceHandleV1, ()> for App {
+    fn event(app: &mut Self, h: &extws::ExtWorkspaceHandleV1, e: extws::ext_workspace_handle_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use extws::ext_workspace_handle_v1::Event;
+        if !app.tl_handles.iter().any(|x| x.downcast_ref::<extws::ExtWorkspaceHandleV1>().is_some_and(|y| y.id() == h.id())) {
+            app.tl_handles.push(Box::new(h.clone()));
+        }
+        match e {
+            Event::Name { name } => app.log.push(format!("ws.name {name} {}", h.id())),
+            Event::State { state } => app.log.push(format!("ws.state {} {:?}", h.id(), state)),
+            _ => {}
+        }
+    }
+}
+mod wlr_tl {
+    pub use wayland_protocols_wlr::foreign_toplevel::v1::client::{zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1}, zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1}};
+}
+impl Dispatch<wlr_tl::ZwlrForeignToplevelManagerV1, ()> for App {
+    fn event(app: &mut Self, _: &wlr_tl::ZwlrForeignToplevelManagerV1, e: wlr_tl::zwlr_foreign_toplevel_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wlr_tl::zwlr_foreign_toplevel_manager_v1::Event::Finished = e {
+            app.log.push("wlr.finished".into());
+        }
+    }
+    wayland_client::event_created_child!(App, wlr_tl::ZwlrForeignToplevelManagerV1, [wlr_tl::zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (wlr_tl::ZwlrForeignToplevelHandleV1, ())]);
+}
+impl Dispatch<wlr_tl::ZwlrForeignToplevelHandleV1, ()> for App {
+    fn event(app: &mut Self, h: &wlr_tl::ZwlrForeignToplevelHandleV1, e: wlr_tl::zwlr_foreign_toplevel_handle_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wlr_tl::zwlr_foreign_toplevel_handle_v1::Event;
+        if !app.tl_handles.iter().any(|x| x.downcast_ref::<wlr_tl::ZwlrForeignToplevelHandleV1>().is_some_and(|y| y.id() == h.id())) {
+            app.tl_handles.push(Box::new(h.clone()));
+        }
+        app.log.push(match e {
+            Event::Title { title } => format!("wlr.title {title}"),
+            Event::AppId { app_id } => format!("wlr.app_id {app_id}"),
+            Event::State { state } => {
+                let v: Vec<u32> = state.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect();
+                format!("wlr.state {v:?}")
+            }
+            Event::Done => "wlr.done".into(),
+            Event::Closed => "wlr.closed".into(),
+            Event::OutputEnter { .. } => "wlr.output_enter".into(),
+            _ => return,
+        });
+    }
+}
+mod ext_tl {
+    pub use wayland_protocols::ext::foreign_toplevel_list::v1::client::{ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1}, ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1}};
+}
+impl Dispatch<ext_tl::ExtForeignToplevelListV1, ()> for App {
+    fn event(_: &mut Self, _: &ext_tl::ExtForeignToplevelListV1, _: ext_tl::ext_foreign_toplevel_list_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    wayland_client::event_created_child!(App, ext_tl::ExtForeignToplevelListV1, [ext_tl::ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ext_tl::ExtForeignToplevelHandleV1, ())]);
+}
+impl Dispatch<ext_tl::ExtForeignToplevelHandleV1, ()> for App {
+    fn event(app: &mut Self, _: &ext_tl::ExtForeignToplevelHandleV1, e: ext_tl::ext_foreign_toplevel_handle_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use ext_tl::ext_foreign_toplevel_handle_v1::Event;
+        app.log.push(match e {
+            Event::Title { title } => format!("ext.title {title}"),
+            Event::AppId { app_id } => format!("ext.app_id {app_id}"),
+            Event::Identifier { identifier } => format!("ext.identifier {identifier}"),
+            Event::Done => "ext.done".into(),
+            Event::Closed => "ext.closed".into(),
+            _ => return,
+        });
+    }
+}
 macro_rules! control_client {
     ($tag:literal, $krate:path, $mgr:ident, $dev:ident, $src:ident, $off:ident, $mgr_mod:ident, $dev_mod:ident, $src_mod:ident, $off_mod:ident) => {
         mod $mgr_mod {
@@ -665,6 +754,9 @@ pub struct Client {
     pub tablet_mgr: Option<wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2>,
     pub wlr_dc: Option<wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1>,
     pub ext_dc: Option<wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1>,
+    pub wlr_tl: Option<wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1>,
+    pub ext_tl: Option<wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1>,
+    pub ws_mgr: Option<wayland_protocols::ext::workspace::v1::client::ext_workspace_manager_v1::ExtWorkspaceManagerV1>,
     pub rel_mgr: Option<wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     pub constraints: Option<wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     pub text_input: Option<wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3>,
@@ -768,6 +860,9 @@ impl Client {
             tablet_mgr: globals.bind(&qh, 1..=2, ()).ok(),
             wlr_dc: globals.bind(&qh, 1..=2, ()).ok(),
             ext_dc: globals.bind(&qh, 1..=1, ()).ok(),
+            wlr_tl: globals.bind(&qh, 1..=3, ()).ok(),
+            ext_tl: globals.bind(&qh, 1..=1, ()).ok(),
+            ws_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             rel_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             constraints: globals.bind(&qh, 1..=1, ()).ok(),
             data_device: None,
@@ -1214,6 +1309,9 @@ pub const EXPECTED_GLOBALS: &[(&str, u32)] = &[
     ("zwp_tablet_manager_v2", 2),
     ("zwlr_data_control_manager_v1", 2),
     ("ext_data_control_manager_v1", 1),
+    ("zwlr_foreign_toplevel_manager_v1", 3),
+    ("ext_foreign_toplevel_list_v1", 1),
+    ("ext_workspace_manager_v1", 1),
     ("wp_alpha_modifier_v1", 1),
 ];
 

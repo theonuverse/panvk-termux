@@ -33,7 +33,9 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | zwlr_virtual_pointer_v1 (v2), zwp_virtual_keyboard_v1 | wtype / ydotool-style input: motion (relative, absolute), buttons, scrolling with frame; a virtual keyboard's own keymap is given to the focused client while it types and the seat's keymap comes back afterwards (no shortcuts, no seat modifier tracking) |
 | zwp_pointer_gestures_v1 (v3) | swipe, pinch (scale, rotation) and hold, to the client under the pointer when the gesture begins; the app sends them from trackpad mode (two-finger pinch, three-finger swipe) |
 | zwp_tablet_manager_v2 (v2) | the stylus as a tablet (one tablet, a pen and an eraser tool): proximity, down/up, motion, pressure, tilt, the two barrel buttons; a client without a tablet seat gets a mouse instead (hover moves, touch = left button, first barrel button = right button) |
-| foreign-toplevel | not yet |
+| zwlr_foreign_toplevel_manager_v1 (v3), ext_foreign_toplevel_list_v1 | taskbars (xfce4-panel, waybar): every window with title, app id, state (maximized / minimized / activated / fullscreen) and a stable identifier, kept up to date after each event loop pass; activate, close, minimize, maximize and fullscreen requests are honoured |
+| ext_workspace_manager_v1 | pagers: one group with the four workspaces, the active one follows Super+1..4 / the window manager, `activate` + `commit` switches |
+
 
 Every event newer than version 1 is sent only to clients that bound a version that has it (toolkits abort on unknown opcodes);
 `tests/` checks wl_output and wl_seat.

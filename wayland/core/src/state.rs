@@ -53,6 +53,10 @@ pub struct State {
     pub gestures: Vec<crate::gestures::GestureObj>,
     pub gesture_surface: Option<WlSurface>,
     pub tablet: crate::tablet::TabletState,
+    /// foreign-toplevel handles for taskbars
+    pub tl: crate::toplevel_mgmt::ToplevelMgmt,
+    /// ext-workspace pagers
+    pub ws: crate::workspaces::Workspaces,
     pub shortcut_inhibitors: Vec<(wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1, WlSurface, bool)>,
     /// a shortcuts inhibitor is active: Android's key capture lets every key through
     pub shortcuts_out: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
@@ -152,6 +156,8 @@ impl State {
         crate::virtual_input::init(dh);
         crate::gestures::init(dh);
         crate::tablet::init(dh);
+        crate::toplevel_mgmt::init(dh);
+        crate::workspaces::init(dh);
         State {
             dh: dh.clone(),
             stats: Stats { trace: 40, ..Default::default() },
@@ -181,6 +187,8 @@ impl State {
             gestures: Vec::new(),
             gesture_surface: None,
             tablet: Default::default(),
+            tl: Default::default(),
+            ws: Default::default(),
             xdg_outputs: Vec::new(),
             bell_out: None,
             outputs: Vec::new(),

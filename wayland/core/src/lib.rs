@@ -33,10 +33,12 @@ pub mod state;
 pub mod subsurface;
 pub mod tablet;
 pub mod tearing;
+pub mod toplevel_mgmt;
 pub mod text_input;
 pub mod viewporter;
 pub mod virtual_input;
 pub mod windows;
+pub mod workspaces;
 pub mod xdg_output;
 pub mod xdg;
 
@@ -99,6 +101,8 @@ pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, 
         // releases of replaced buffers go out before any (slow) rendering work
         data.1.flush_clients()?;
         data.0.tick();
+        data.0.sync_toplevels();
+        data.0.sync_workspaces();
         data.1.flush_clients()?;
     }
     Ok(())
