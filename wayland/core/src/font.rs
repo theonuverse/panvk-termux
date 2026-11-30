@@ -31,7 +31,7 @@ pub struct Placed {
     pub y: f32,
     pub w: f32,
     pub h: f32,
-    /// atlas rectangle, normalised
+    /// atlas rectangle as the renderer wants it: u0, v0, du, dv (normalised)
     pub uv: [f32; 4],
 }
 
@@ -100,7 +100,7 @@ impl Font {
                     y: self.ascent as f32 - g.by as f32,
                     w: g.w as f32,
                     h: g.h as f32,
-                    uv: [g.x as f32 / self.atlas_w as f32, g.y as f32 / self.atlas_h as f32, (g.x + g.w as u16) as f32 / self.atlas_w as f32, (g.y + g.h as u16) as f32 / self.atlas_h as f32],
+                    uv: [g.x as f32 / self.atlas_w as f32, g.y as f32 / self.atlas_h as f32, g.w as f32 / self.atlas_w as f32, g.h as f32 / self.atlas_h as f32],
                 });
             }
             pen += g.advance as f32;

@@ -163,6 +163,7 @@ def preflight(adb):
     # persisted UI settings of earlier manual use change the screen geometry (extra-keys bar) or draw a pointer (trackpad mode): start from the defaults
     adb.sh(f"am broadcast -a {adblib.APP}.EXTRA_KEYS -p {adblib.APP} --ez on false")
     adb.sh(f"am broadcast -a {adblib.APP}.TOUCH_MODE -p {adblib.APP} --es mode direct")
+    adb.sh(f"am broadcast -a {adblib.APP}.WM -p {adblib.APP} --es cmd mode:full")
     for script in sorted((HERE / "device").glob("*.sh")):  # every Termux-side script of the suite
         adb.push(str(script), f"{adblib.DEVICE_DIR}/{script.name}", "755")
     problems += ensure_artifacts(adb)
