@@ -43,6 +43,8 @@ pub struct App {
     pub control_mimes: Vec<String>,
     /// foreign-toplevel handles a panel received (kept alive here)
     pub tl_handles: Vec<Box<dyn std::any::Any>>,
+    /// output-management: the serial of the last `done`
+    pub om_serial: u32,
     pub dnd_offer: Option<wayland_client::protocol::wl_data_offer::WlDataOffer>,
     pub offered: Vec<String>,
     pub clip_payload: String,
@@ -296,6 +298,113 @@ delegate_noop!(App: wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp
 delegate_noop!(App: wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
 delegate_noop!(App: wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1);
 delegate_noop!(App: wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2);
+mod icc {
+    pub use wayland_protocols::ext::image_capture_source::v1::client::{ext_image_capture_source_v1::ExtImageCaptureSourceV1, ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1};
+    pub use wayland_protocols::ext::image_copy_capture::v1::client::{
+        ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1, ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1},
+        ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1, ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
+    };
+}
+delegate_noop!(App: icc::ExtOutputImageCaptureSourceManagerV1);
+delegate_noop!(App: icc::ExtImageCaptureSourceV1);
+delegate_noop!(App: icc::ExtImageCopyCaptureManagerV1);
+delegate_noop!(App: icc::ExtImageCopyCaptureCursorSessionV1);
+impl Dispatch<icc::ExtImageCopyCaptureSessionV1, ()> for App {
+    fn event(app: &mut Self, _: &icc::ExtImageCopyCaptureSessionV1, e: icc::ext_image_copy_capture_session_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use icc::ext_image_copy_capture_session_v1::Event;
+        app.log.push(match e {
+            Event::BufferSize { width, height } => format!("icc.size {width} {height}"),
+            Event::ShmFormat { format } => format!("icc.format {format:?}"),
+            Event::Done => "icc.done".into(),
+            Event::Stopped => "icc.stopped".into(),
+            _ => return,
+        });
+    }
+}
+impl Dispatch<icc::ExtImageCopyCaptureFrameV1, ()> for App {
+    fn event(app: &mut Self, _: &icc::ExtImageCopyCaptureFrameV1, e: icc::ext_image_copy_capture_frame_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use icc::ext_image_copy_capture_frame_v1::Event;
+        app.log.push(match e {
+            Event::Ready => "icc.ready".into(),
+            Event::Failed { reason } => format!("icc.failed {reason:?}"),
+            Event::Damage { width, height, .. } => format!("icc.damage {width} {height}"),
+            _ => return,
+        });
+    }
+}
+mod omc {
+    pub use wayland_protocols_wlr::output_management::v1::client::{
+        zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1, zwlr_output_configuration_v1::{self, ZwlrOutputConfigurationV1},
+        zwlr_output_head_v1::{self, ZwlrOutputHeadV1}, zwlr_output_manager_v1::{self, ZwlrOutputManagerV1}, zwlr_output_mode_v1::{self, ZwlrOutputModeV1},
+    };
+}
+impl Dispatch<omc::ZwlrOutputManagerV1, ()> for App {
+    fn event(app: &mut Self, _: &omc::ZwlrOutputManagerV1, e: omc::zwlr_output_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            omc::zwlr_output_manager_v1::Event::Done { serial } => {
+                app.om_serial = serial;
+                app.log.push("om.done".into());
+            }
+            omc::zwlr_output_manager_v1::Event::Head { .. } => app.log.push("om.head".into()),
+            _ => {}
+        }
+    }
+    wayland_client::event_created_child!(App, omc::ZwlrOutputManagerV1, [omc::zwlr_output_manager_v1::EVT_HEAD_OPCODE => (omc::ZwlrOutputHeadV1, ())]);
+}
+impl Dispatch<omc::ZwlrOutputHeadV1, ()> for App {
+    fn event(app: &mut Self, h: &omc::ZwlrOutputHeadV1, e: omc::zwlr_output_head_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use omc::zwlr_output_head_v1::Event;
+        if !app.tl_handles.iter().any(|x| x.downcast_ref::<omc::ZwlrOutputHeadV1>().is_some_and(|y| y.id() == h.id())) {
+            app.tl_handles.push(Box::new(h.clone()));
+        }
+        match e {
+            Event::Name { name } => app.log.push(format!("om.name {name}")),
+            Event::Scale { scale } => app.log.push(format!("om.scale {scale}")),
+            Event::Enabled { enabled } => app.log.push(format!("om.enabled {enabled}")),
+            _ => {}
+        }
+    }
+    wayland_client::event_created_child!(App, omc::ZwlrOutputHeadV1, [omc::zwlr_output_head_v1::EVT_MODE_OPCODE => (omc::ZwlrOutputModeV1, ())]);
+}
+impl Dispatch<omc::ZwlrOutputModeV1, ()> for App {
+    fn event(app: &mut Self, _: &omc::ZwlrOutputModeV1, e: omc::zwlr_output_mode_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            omc::zwlr_output_mode_v1::Event::Size { width, height } => app.log.push(format!("om.mode {width} {height}")),
+            omc::zwlr_output_mode_v1::Event::Refresh { refresh } => app.log.push(format!("om.refresh {refresh}")),
+            _ => {}
+        }
+    }
+}
+impl Dispatch<omc::ZwlrOutputConfigurationV1, ()> for App {
+    fn event(app: &mut Self, _: &omc::ZwlrOutputConfigurationV1, e: omc::zwlr_output_configuration_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use omc::zwlr_output_configuration_v1::Event;
+        app.log.push(match e {
+            Event::Succeeded => "cfg.succeeded",
+            Event::Failed => "cfg.failed",
+            Event::Cancelled => "cfg.cancelled",
+            _ => return,
+        }.into());
+    }
+}
+delegate_noop!(App: omc::ZwlrOutputConfigurationHeadV1);
+mod sc {
+    pub use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1}, zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1};
+}
+delegate_noop!(App: sc::ZwlrScreencopyManagerV1);
+impl Dispatch<sc::ZwlrScreencopyFrameV1, ()> for App {
+    fn event(app: &mut Self, _: &sc::ZwlrScreencopyFrameV1, e: sc::zwlr_screencopy_frame_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use sc::zwlr_screencopy_frame_v1::Event;
+        app.log.push(match e {
+            Event::Buffer { format, width, height, stride } => format!("copy.buffer {format:?} {width} {height} {stride}"),
+            Event::BufferDone => "copy.buffer_done".into(),
+            Event::Flags { .. } => "copy.flags".into(),
+            Event::Damage { width, height, .. } => format!("copy.damage {width} {height}"),
+            Event::Ready { .. } => "copy.ready".into(),
+            Event::Failed => "copy.failed".into(),
+            _ => return,
+        });
+    }
+}
 mod lockc {
     pub use wayland_protocols::ext::session_lock::v1::client::{
         ext_session_lock_manager_v1::ExtSessionLockManagerV1, ext_session_lock_surface_v1::{self, ExtSessionLockSurfaceV1}, ext_session_lock_v1::{self, ExtSessionLockV1},
@@ -784,6 +893,10 @@ pub struct Client {
     pub ext_tl: Option<wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1>,
     pub ws_mgr: Option<wayland_protocols::ext::workspace::v1::client::ext_workspace_manager_v1::ExtWorkspaceManagerV1>,
     pub lock_mgr: Option<wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1>,
+    pub copy_mgr: Option<wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1>,
+    pub om_mgr: Option<wayland_protocols_wlr::output_management::v1::client::zwlr_output_manager_v1::ZwlrOutputManagerV1>,
+    pub ext_src_mgr: Option<wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1>,
+    pub ext_copy_mgr: Option<wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1>,
     pub rel_mgr: Option<wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     pub constraints: Option<wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     pub text_input: Option<wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3>,
@@ -891,6 +1004,10 @@ impl Client {
             ext_tl: globals.bind(&qh, 1..=1, ()).ok(),
             ws_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             lock_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            copy_mgr: globals.bind(&qh, 1..=3, ()).ok(),
+            om_mgr: globals.bind(&qh, 1..=4, ()).ok(),
+            ext_src_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            ext_copy_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             rel_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             constraints: globals.bind(&qh, 1..=1, ()).ok(),
             data_device: None,
@@ -982,6 +1099,18 @@ impl Client {
         }).unwrap();
         self.commit_buffer(&surface, w, h, o.argb);
         LayerWin { surface, layer, size: (w, h) }
+    }
+
+    /// A shm buffer of `w` x `h` (XRGB8888) filled with zeros whose bytes can be read back through the returned map.
+    pub fn empty_shm_buffer(&mut self, w: i32, h: i32, format: Format) -> (WlBuffer, memmap2::MmapMut) {
+        let size = (w * h * 4) as usize;
+        let raw = unsafe { libc::memfd_create(c"twl-copy".as_ptr(), 0) };
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let file = std::fs::File::from(fd.try_clone().unwrap());
+        file.set_len(size as u64).unwrap();
+        let map = unsafe { memmap2::MmapMut::map_mut(&file).unwrap() };
+        let pool = self.shm.create_pool(fd.as_fd(), size as i32, &self.qh, ());
+        (pool.create_buffer(0, w, h, w * 4, format, &self.qh, ()), map)
     }
 
     /// Takes the session lock; a lock surface covers the output with `argb` (acked, committed). Returns the lock and the surface.
@@ -1356,6 +1485,10 @@ pub const EXPECTED_GLOBALS: &[(&str, u32)] = &[
     ("ext_foreign_toplevel_list_v1", 1),
     ("ext_workspace_manager_v1", 1),
     ("ext_session_lock_manager_v1", 1),
+    ("zwlr_screencopy_manager_v1", 3),
+    ("zwlr_output_manager_v1", 4),
+    ("ext_output_image_capture_source_manager_v1", 1),
+    ("ext_image_copy_capture_manager_v1", 1),
     ("wp_alpha_modifier_v1", 1),
 ];
 

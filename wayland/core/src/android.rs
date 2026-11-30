@@ -46,6 +46,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
     let clipboard_out = clipboard_data_callback(&mut env);
     let ime_out = ime_callback(&mut env);
     let capture_out = capture_callback(&mut env);
+    let scale_out = scale_callback(&mut env);
     let (idle_inhibit_out, bell_out) = display_callbacks(&mut env);
     let (tx, rx) = crate::channel();
     *slot = Some(tx);
@@ -61,6 +62,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
             state.clipboard_data_out = clipboard_out;
             state.ime_out = ime_out;
             state.capture_out = capture_out;
+            state.scale_out = scale_out;
             state.idle_inhibit_out = idle_inhibit_out;
             state.bell_out = bell_out;
             log::info!("serving {}", path.display());
@@ -239,6 +241,14 @@ impl Bridge {
     fn flag(&self, method: &'static str, on: bool) {
         self.with(|env, class| env.call_static_method(class, method, "(Z)V", &[JValue::Bool(on as u8)]).map(|_| ()));
     }
+}
+
+/// A client changed the output scale (wlr-randr): `Compositor.saveScale(int)` remembers it (120ths).
+fn scale_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(i32) + Send + Sync>> {
+    let bridge = Bridge::new(env, "com/termux/wayland/Compositor")?;
+    Some(std::sync::Arc::new(move |s: i32| {
+        bridge.with(|env, class| env.call_static_method(class, "saveScale", "(I)V", &[JValue::Int(s)]).map(|_| ()));
+    }))
 }
 
 /// What a Wayland client copies (text, html, png) goes to `ClipboardBridge.fromWayland(String[] mimes, byte[][] data)`.

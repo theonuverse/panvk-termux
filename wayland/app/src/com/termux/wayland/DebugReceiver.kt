@@ -11,6 +11,7 @@ import android.util.Log
  *   am broadcast -a com.termux.wayland.CLIP_GET -p com.termux.wayland                   (logs "text=..." with tag twl-clip)
  *   am broadcast -a com.termux.wayland.TOUCH_MODE -p com.termux.wayland --es mode trackpad|direct
  *   am broadcast -a com.termux.wayland.EXTRA_KEYS -p com.termux.wayland --ez on true|false   (pin the extra-keys bar)
+ *   am broadcast -a com.termux.wayland.SCALE -p com.termux.wayland --ei scale120 240   (0 = automatic; takes effect at the next window change)
  *   am broadcast -a com.termux.wayland.STOP_SERVICE -p com.termux.wayland               (what the notification's Stop button does)
  *   am broadcast -a com.termux.wayland.KEYBOARD_TOGGLE|IME_STATE ...                    (soft keyboard; IME_STATE logs "shown=.. enabled=.." with tag twl-ime)
  *   am broadcast -a com.termux.wayland.IME_COMMIT|IME_COMPOSE --es text hi ...          (what the keyboard's InputConnection receives)
@@ -40,6 +41,11 @@ class DebugReceiver : BroadcastReceiver() {
                 val on = intent.getBooleanExtra("on", true)
                 context.getSharedPreferences("settings", Context.MODE_PRIVATE).edit().putBoolean("extra_keys", on).apply()
                 MainActivity.instance?.setExtraKeysPinned(on)
+            }
+            "com.termux.wayland.SCALE" -> {
+                // 0 = back to automatic
+                val v = intent.getIntExtra("scale120", 0)
+                context.getSharedPreferences("settings", Context.MODE_PRIVATE).edit().putInt("scale120", v).apply()
             }
             "com.termux.wayland.LAYOUT" -> Native.setLayout(intent.getStringExtra("id").orEmpty())
             "com.termux.wayland.KEYBOARD_TOGGLE" -> ImeBridge.view?.toggleKeyboard()

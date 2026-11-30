@@ -731,24 +731,10 @@ impl Renderer {
         unsafe { self.render_inner(draws) }
     }
 
-    unsafe fn render_inner(&mut self, draws: &[Draw]) -> R<Frame> {
-        if self.in_flight {
-            if !self.dev.get_fence_status(self.fence).map_err(e("fence status"))? {
-                return Ok(Frame::Busy);
-            }
-            self.reap();
-        }
-        let dest = match self.acquired.take() {
-            Some(d) => d,
-            None => match self.acquire_dest()? {
-                Some(d) => d,
-                None => return Ok(Frame::Skipped),
-            },
-        };
-        let (dev, cb) = (&self.dev, self.cb);
-        dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(e("reset cb"))?;
-        dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(e("begin cb"))?;
-
+    /// Records the uploads of pending textures, the dma-buf ownership barriers and one render pass of `draws` into `dest`
+    /// (cleared to black) into `cb`, which is already recording. The image is left in COLOR_ATTACHMENT_OPTIMAL.
+    unsafe fn record_draws(&mut self, cb: vk::CommandBuffer, dest: Dest, draws: &[Draw]) {
+        let dev = &self.dev;
         for s in &self.pending {
             let Some(t) = self.texs.get_mut(&s.tex) else { continue };
             let old = if t.has_data { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL } else { vk::ImageLayout::UNDEFINED };
@@ -797,6 +783,29 @@ impl Renderer {
             }
         }
 
+    }
+
+    unsafe fn render_inner(&mut self, draws: &[Draw]) -> R<Frame> {
+        if self.in_flight {
+            if !self.dev.get_fence_status(self.fence).map_err(e("fence status"))? {
+                return Ok(Frame::Busy);
+            }
+            self.reap();
+        }
+        let dest = match self.acquired.take() {
+            Some(d) => d,
+            None => match self.acquire_dest()? {
+                Some(d) => d,
+                None => return Ok(Frame::Skipped),
+            },
+        };
+        let cb = self.cb;
+        self.dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(e("reset cb"))?;
+        self.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(e("begin cb"))?;
+
+        self.record_draws(cb, dest, draws);
+        let dev = &self.dev;
+
         match &self.target {
             Target::Offscreen(o) => {
                 barrier(dev, cb, dest.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::COLOR_ATTACHMENT_WRITE, vk::AccessFlags::TRANSFER_READ);
@@ -838,6 +847,78 @@ impl Renderer {
             }
         }
         Ok(Frame::Submitted)
+    }
+
+    /// Renders `draws` once into a separate `w` x `h` image and returns its pixels as tightly packed BGRA, waiting for the GPU
+    /// (a screenshot: rare, so it may stall a frame). The window or offscreen target is not touched.
+    pub fn capture(&mut self, draws: &[Draw], w: u32, h: u32) -> R<Vec<u8>> {
+        unsafe { self.capture_inner(draws, w, h) }
+    }
+
+    unsafe fn capture_inner(&mut self, draws: &[Draw], w: u32, h: u32) -> R<Vec<u8>> {
+        if w == 0 || h == 0 {
+            return Err("empty capture".into());
+        }
+        // anything still on the GPU first: the textures and the command buffer are shared
+        let _ = self.dev.device_wait_idle();
+        if self.in_flight {
+            self.reap();
+        }
+        let fmt = self.target_fmt;
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(fmt)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = self.dev.create_image(&info, None).map_err(e("capture image"))?;
+        let req = self.dev.get_image_memory_requirements(image);
+        let ty = self.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let mem = self.dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None).map_err(e("capture memory"))?;
+        self.dev.bind_image_memory(image, mem, 0).map_err(e("bind capture image"))?;
+        let view = self.view(image, fmt, false)?;
+        let (buf, bmem) = self.buffer(w as u64 * h as u64 * 4, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let result = (|| -> R<Vec<u8>> {
+            let cb = self.cb;
+            self.dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(e("reset cb"))?;
+            self.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(e("begin cb"))?;
+            self.record_draws(cb, Dest { image, view, w, h, index: 0 }, draws);
+            let dev = &self.dev;
+            barrier(dev, cb, image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::COLOR_ATTACHMENT_WRITE, vk::AccessFlags::TRANSFER_READ);
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+            dev.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+            dev.end_command_buffer(cb).map_err(e("end cb"))?;
+            dev.reset_fences(&[self.fence]).map_err(e("reset fence"))?;
+            let cbs = [cb];
+            dev.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], self.fence).map_err(e("capture submit"))?;
+            dev.wait_for_fences(&[self.fence], true, 5_000_000_000).map_err(e("capture wait"))?;
+            // the uploads of this pass are done: their staging buffers can go
+            for s in std::mem::take(&mut self.pending) {
+                self.free_staging(s);
+            }
+            let n = w as usize * h as usize * 4;
+            let p = dev.map_memory(bmem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(e("map capture"))? as *const u8;
+            let mut v = std::slice::from_raw_parts(p, n).to_vec();
+            dev.unmap_memory(bmem);
+            if fmt == vk::Format::R8G8B8A8_UNORM {
+                for px in v.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+            }
+            Ok(v)
+        })();
+        self.dev.destroy_buffer(buf, None);
+        self.dev.free_memory(bmem, None);
+        self.dev.destroy_image_view(view, None);
+        self.dev.destroy_image(image, None);
+        self.dev.free_memory(mem, None);
+        result
     }
 
     unsafe fn acquire_dest(&mut self) -> R<Option<Dest>> {

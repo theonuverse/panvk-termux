@@ -36,6 +36,8 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | zwlr_foreign_toplevel_manager_v1 (v3), ext_foreign_toplevel_list_v1 | taskbars (xfce4-panel, waybar): every window with title, app id, state (maximized / minimized / activated / fullscreen) and a stable identifier, kept up to date after each event loop pass; activate, close, minimize, maximize and fullscreen requests are honoured |
 | ext_workspace_manager_v1 | pagers: one group with the four workspaces, the active one follows Super+1..4 / the window manager, `activate` + `commit` switches |
 | ext_session_lock_v1 | screen lockers (swaylock, gtklock): while locked only the lock surface is drawn (over black) and gets input, no shortcut runs; `locked` after its first frame; a locker that dies leaves the screen locked until a new one takes over (`Input::Wm("session:unlock")` is the emergency exit) |
+| zwlr_screencopy_manager_v1 (v3), ext_image_copy_capture_v1 + ext_image_capture_source_v1 (output sources) | screenshots and screen recording (grim, wf-recorder, OBS): the scene is rendered once more into a separate image (`Renderer::capture`, works while the window is in the background), whole output or a region, optional cursor, shm buffers (XRGB / ARGB8888) only; no dma-buf, window or cursor sources |
+| zwlr_output_manager_v1 (v4) | `wlr-randr`: the Android display as one head (its size and refresh rate are the only mode); the scale can be changed (kept by the app), rotation / other modes / disabling are refused |
 
 
 Every event newer than version 1 is sent only to clients that bound a version that has it (toolkits abort on unknown opcodes);

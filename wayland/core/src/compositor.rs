@@ -379,6 +379,44 @@ impl State {
             }
         }
         self.import_pending();
+        let draws = self.build_draws(true);
+        if let Some(r) = self.renderer.as_mut() {
+            match r.render(&draws) {
+                Ok(Frame::Busy) => {
+                    self.stats.busy += 1;
+                    return;
+                }
+                Ok(Frame::Skipped) => {
+                    self.stats.skipped += 1;
+                    return;
+                }
+                Ok(Frame::Submitted) => self.stats.frames += 1,
+                Err(e) => log::error!("render: {e}"),
+            }
+            if let Some(snap) = &self.snapshot {
+                r.wait_idle();
+                *snap.lock().unwrap() = r.offscreen_pixels();
+            }
+        }
+        self.dirty = false;
+        self.send_presented();
+        let ms = self.start.elapsed().as_millis() as u32;
+        if self.stats.trace > 0 {
+            self.stats.trace -= 1;
+            log::info!("trace: frame done at {ms} ms, pending release serials {:?}", self.releases.iter().map(|r| r.0).collect::<Vec<_>>());
+        }
+        for surf in &self.surfaces {
+            for cb in std::mem::take(&mut surf.data::<SurfaceData>().unwrap().0.lock().unwrap().frames) {
+                cb.done(ms);
+                self.stats.cb_done += 1;
+            }
+        }
+    }
+}
+
+impl State {
+    /// The draw list of the current scene, back to front (windows, layers, drag icon, optionally the pointer).
+    pub(crate) fn build_draws(&mut self, with_cursor: bool) -> Vec<Draw> {
         let mut draws = vec![];
         let k = self.scale_f() as f32;
         for item in self.frame_items() {
@@ -416,44 +454,32 @@ impl State {
         if let Some(d) = self.drag_icon_draw(k) {
             draws.push(d);
         }
-        if let Some(d) = self.cursor_draw(k) {
-            draws.push(d);
-        }
-        if let Some(r) = self.renderer.as_mut() {
-            match r.render(&draws) {
-                Ok(Frame::Busy) => {
-                    self.stats.busy += 1;
-                    return;
-                }
-                Ok(Frame::Skipped) => {
-                    self.stats.skipped += 1;
-                    return;
-                }
-                Ok(Frame::Submitted) => self.stats.frames += 1,
-                Err(e) => log::error!("render: {e}"),
-            }
-            if let Some(snap) = &self.snapshot {
-                r.wait_idle();
-                *snap.lock().unwrap() = r.offscreen_pixels();
+        if with_cursor {
+            if let Some(d) = self.cursor_draw(k) {
+                draws.push(d);
             }
         }
-        self.dirty = false;
-        self.send_presented();
-        let ms = self.start.elapsed().as_millis() as u32;
-        if self.stats.trace > 0 {
-            self.stats.trace -= 1;
-            log::info!("trace: frame done at {ms} ms, pending release serials {:?}", self.releases.iter().map(|r| r.0).collect::<Vec<_>>());
-        }
-        for surf in &self.surfaces {
-            for cb in std::mem::take(&mut surf.data::<SurfaceData>().unwrap().0.lock().unwrap().frames) {
-                cb.done(ms);
-                self.stats.cb_done += 1;
-            }
-        }
+        draws
     }
-}
 
-impl State {
+    /// A screenshot of the output (BGRA, tightly packed, `output_size`), drawn separately from the window so it works whatever the
+    /// display does; `None` when there is no renderer or the GPU refused. The dma-buf contents are imported first.
+    pub fn capture_screen(&mut self, with_cursor: bool) -> Option<(u32, u32, Vec<u8>)> {
+        self.renderer.as_ref()?;
+        self.surfaces.retain(|s| s.is_alive());
+        self.import_pending();
+        let draws = self.build_draws(with_cursor);
+        let (w, h) = (self.output_size.0.max(1) as u32, self.output_size.1.max(1) as u32);
+        let pixels = match self.renderer.as_mut()?.capture(&draws, w, h) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!("capture: {e}");
+                return None;
+            }
+        };
+        Some((w, h, pixels))
+    }
+
     /// The icon of a running drag, at the pointer.
     fn drag_icon_draw(&mut self, k: f32) -> Option<Draw> {
         let icon = self.drag.as_ref()?.icon.clone()?;

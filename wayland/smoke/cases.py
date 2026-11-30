@@ -555,6 +555,62 @@ def virtual_input(ctx):
     ctx.kill_clients("foot")
 
 
+@case("screencopy", "capture", "zwlr_screencopy: a client copies the whole screen and a region; wlr-randr reads and changes the scale")
+def screencopy(ctx):
+    ctx.need_tool("foot")
+    ctx.start_compositor()
+    ctx.termux_run("sh", f"{DEV}/run_app.sh", "foot", "foot")
+    ctx.wait_marker("foot", "started", 20)
+    ctx.front()
+    time.sleep(5)
+    img = ctx.shot("screen")
+    w, h = img.size
+    ctx.termux_run("sh", f"{DEV}/run_capture.sh")
+    line = ctx.wait_marker("capture", "", 20)
+    m = re.search(r"capture: (\d+)x(\d+) nonblack=(\d+) avg=(\d+),(\d+),(\d+)", line or "")
+    ctx.check("the capture client got a frame", m is not None, line or "no output")
+    if m:
+        cw, ch, nonblack = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        ctx.check("the capture has the screen's size", (cw, ch) == (w, h), f"capture {cw}x{ch}, screenshot {w}x{h}")
+        ctx.check("the capture shows the terminal (not black)", nonblack > 50, f"{nonblack} % non-black")
+        # its average colour is the screenshot's, give or take the cursor and text
+        from PIL import ImageStat
+        avg = ImageStat.Stat(img.convert("RGB")).mean
+        got = [int(m.group(i)) for i in (4, 5, 6)]
+        ctx.check("its colours match the screenshot", all(abs(a - b) < 12 for a, b in zip(avg, got)), f"screenshot {[round(a) for a in avg]}, capture {got}")
+    ctx.adb.logcat_clear()
+    ctx.termux_run("sh", f"{DEV}/run_capture.sh", "region", "10", "10", "200", "100")
+    line = ctx.wait_marker("capture", "", 20)
+    ctx.check("a region has its own size", line is not None and re.search(r"capture: (\d+)x(\d+)", line) is not None and int(re.search(r"capture: (\d+)x", line).group(1)) < w, line or "no output")
+
+    # wlr-randr: the head, then a scale change and back
+    if ctx.tools.get("wlr-randr") not in (None, "no"):
+        ctx.adb.logcat_clear()
+        ctx.termux_run("sh", f"{DEV}/run_randr.sh")
+        ctx.wait_marker("randr", "end", 20)
+        text = "\n".join(ctx.lines("randr"))
+        ctx.check("wlr-randr lists the Android display", "Android-1" in text and re.search(r"\d+x\d+ px", text) is not None, text[-200:])
+        sc = re.search(r"Scale: ([0-9.]+)", text)
+        if sc:
+            orig = float(sc.group(1))
+            ctx.adb.logcat_clear()
+            ctx.termux_run("sh", f"{DEV}/run_randr.sh", "--output", "Android-1", "--scale", "1.0" if orig != 1.0 else "1.25")
+            ctx.wait_marker("randr", "end", 20)
+            time.sleep(2)
+            ctx.adb.logcat_clear()
+            ctx.termux_run("sh", f"{DEV}/run_randr.sh")
+            ctx.wait_marker("randr", "end", 20)
+            changed = re.search(r"Scale: ([0-9.]+)", "\n".join(ctx.lines("randr")))
+            ctx.check("wlr-randr changed the scale", changed is not None and abs(float(changed.group(1)) - orig) > 0.05, f"was {orig}, now {changed.group(1) if changed else None}")
+            img2 = ctx.shot("rescaled")
+            ctx.check("the screen still shows content after the scale change", shots.color_count(img2) > 3, "blank")
+            # back to what it was, and forget the saved choice (the app goes back to automatic)
+            ctx.termux_run("sh", f"{DEV}/run_randr.sh", "--output", "Android-1", "--scale", str(orig))
+            ctx.wait_marker("randr", "end", 20)
+            ctx.adb.sh("am broadcast -a com.termux.wayland.SCALE -p com.termux.wayland --ei scale120 0")
+    ctx.kill_clients("foot")
+
+
 @case("rotation-fps", "wsi", "vkmark mailbox, 8 images: landscape keeps at least 80 % of portrait fps")
 def rotation_fps(ctx):
     port = run_vkmark(ctx, "rot-portrait", "mailbox", 8, 15, take_shots=False)

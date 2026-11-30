@@ -43,6 +43,19 @@ impl ShmBuffer {
     }
 }
 
+impl ShmBuffer {
+    /// Calls `f` with the buffer bytes for writing (a screenshot lands here), or `None` if the pool is smaller than the buffer.
+    pub fn with_data_mut<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+        let map = self.pool.map.lock().unwrap();
+        let len = self.stride as usize * self.height as usize;
+        if self.offset + len > map.len() {
+            return None;
+        }
+        // Safety: as in `with_data`; the mapping is read-write and the pool lock is held.
+        Some(f(unsafe { std::slice::from_raw_parts_mut(map.as_mut_ptr().add(self.offset), len) }))
+    }
+}
+
 impl GlobalDispatch<WlShm, ()> for State {
     fn bind(_: &mut Self, _: &DisplayHandle, _: &Client, res: New<WlShm>, _: &(), init: &mut DataInit<'_, Self>) {
         let shm = init.init(res, ());

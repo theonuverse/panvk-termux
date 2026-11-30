@@ -61,6 +61,13 @@ pub struct State {
     pub ws: crate::workspaces::Workspaces,
     /// ext-session-lock: Some while the session is locked
     pub slock: Option<crate::session_lock::SessionLock>,
+    /// screencopy frames waiting for their pixels
+    pub screencopies: Vec<crate::screencopy::Pending>,
+    pub image_copies: Vec<crate::image_copy::Pending>,
+    /// wlr-output-management heads
+    pub om: crate::output_mgmt::OutputMgmt,
+    /// the scale was changed by a client (wlr-randr): Android keeps it (120ths)
+    pub scale_out: Option<std::sync::Arc<dyn Fn(i32) + Send + Sync>>,
     /// the lock surface that is to get the keyboard (applied after the commit, outside the surface lock)
     pub pending_lock_focus: Option<WlSurface>,
     pub shortcut_inhibitors: Vec<(wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1, WlSurface, bool)>,
@@ -165,6 +172,9 @@ impl State {
         crate::toplevel_mgmt::init(dh);
         crate::workspaces::init(dh);
         crate::session_lock::init(dh);
+        crate::screencopy::init(dh);
+        crate::image_copy::init(dh);
+        crate::output_mgmt::init(dh);
         State {
             dh: dh.clone(),
             stats: Stats { trace: 40, ..Default::default() },
@@ -198,6 +208,10 @@ impl State {
             font_tex: None,
             ws: Default::default(),
             slock: None,
+            screencopies: Vec::new(),
+            image_copies: Vec::new(),
+            om: Default::default(),
+            scale_out: None,
             pending_lock_focus: None,
             xdg_outputs: Vec::new(),
             bell_out: None,

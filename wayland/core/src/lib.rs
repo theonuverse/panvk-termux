@@ -18,13 +18,16 @@ pub mod font;
 pub mod fractional;
 pub mod gestures;
 pub mod idle;
+pub mod image_copy;
 pub mod ime;
 pub mod memfd;
 pub mod output;
+pub mod output_mgmt;
 pub mod pointer;
 pub mod presentation;
 pub mod primary_selection;
 pub mod render;
+pub mod screencopy;
 pub mod seat;
 pub mod session_lock;
 pub mod shell_hints;
@@ -106,6 +109,8 @@ pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, 
         data.0.sync_toplevels();
         data.0.sync_workspaces();
         data.0.apply_lock_focus();
+        data.0.process_screencopies();
+        data.0.sync_output_mgmt();
         data.1.flush_clients()?;
     }
     Ok(())

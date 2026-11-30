@@ -220,8 +220,8 @@ def ensure_artifacts(adb):
         local = REPO / "wayland" / "out" / "shim" / "bionic" / name
         if local.exists():
             adb.push(str(local), f"{adblib.DEVICE_DIR}/{name}", "755")
-    for tool in ("clip_client", "lock_client", "panel_client", "phone_client", "vinput_client"):
-        if adb.sh(f"ls {adblib.DEVICE_DIR}/{tool} 2>/dev/null") and tool != "vinput_client":
+    for tool in ("clip_client", "lock_client", "panel_client", "phone_client", "vinput_client", "capture_client"):
+        if adb.sh(f"ls {adblib.DEVICE_DIR}/{tool} 2>/dev/null") and tool not in ("vinput_client", "capture_client"):
             continue
         local = REPO / "wayland" / "out" / tool
         if local.exists():
