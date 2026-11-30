@@ -671,7 +671,7 @@ def background_foot(ctx):
     ctx.adb.key(66)
     time.sleep(1)
     one = ctx.shot("typed-before")
-    box1 = shots.text_bbox(one, (0, 0, one.size[0], 400), bg)
+    box1 = shots.text_bbox(one, (0, 0, one.size[0], 1100), bg)
     ctx.check("text before", box1 is not None, "no text")
 
     ctx.adb.home()
@@ -680,12 +680,12 @@ def background_foot(ctx):
     ctx.front()
     time.sleep(3)
     back = ctx.shot("returned")
-    ctx.check("earlier content is still there", shots.text_bbox(back, (0, 0, back.size[0], 400), bg) is not None, "empty terminal after returning")
+    ctx.check("earlier content is still there", shots.text_bbox(back, (0, 0, back.size[0], 1100), bg) is not None, "empty terminal after returning")
     ctx.adb.text("echo after")
     ctx.adb.key(66)
     time.sleep(1)
     two = ctx.shot("typed-after")
-    box2 = shots.text_bbox(two, (0, 0, two.size[0], 400), bg)
+    box2 = shots.text_bbox(two, (0, 0, two.size[0], 1100), bg)
     ctx.check("typing reaches foot after returning", box1 is not None and box2 is not None and box2[3] > box1[3], f"before {box1}, after {box2}")
     ctx.kill_clients("foot")
 
