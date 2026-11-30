@@ -372,16 +372,24 @@ impl State {
         }
         self.surfaces.retain(|s| s.is_alive());
         // nothing is imported while the GPU is still busy: a frame replaced before it can be drawn is never imported
+        let t_ready = std::time::Instant::now();
+        let ready = self.renderer.as_mut().map(|r| r.ready());
+        slow("renderer.ready (fence poll, swapchain acquire)", t_ready);
         if let Some(r) = self.renderer.as_mut() {
-            if !r.ready() {
+            if ready == Some(false) {
                 if r.has_target() { self.stats.busy += 1 } else { self.stats.skipped += 1 }
                 return;
             }
         }
+        let t_import = std::time::Instant::now();
         self.import_pending();
+        slow("import_pending (dma-buf import)", t_import);
         let draws = self.build_draws(true);
+        let t_render = std::time::Instant::now();
         if let Some(r) = self.renderer.as_mut() {
-            match r.render(&draws) {
+            let rendered = r.render(&draws);
+            slow("render (record + submit + present)", t_render);
+            match rendered {
                 Ok(Frame::Busy) => {
                     self.stats.busy += 1;
                     return;
@@ -411,6 +419,15 @@ impl State {
                 self.stats.cb_done += 1;
             }
         }
+    }
+}
+
+/// A phase of the frame that took long (the compositor thread was blocked, most likely in the GPU driver) is logged: this is how a
+/// stall of the whole loop shows which call it sits in.
+pub(crate) fn slow(what: &str, since: std::time::Instant) {
+    let ms = since.elapsed().as_millis();
+    if ms >= 100 {
+        log::warn!("stall: {what} took {ms} ms");
     }
 }
 

@@ -22,3 +22,6 @@ Distilled from the archived prototype (Rust compositor + Kotlin app, not in this
 
 ## Where the old work is
 `~/panvk-termux-archive/` (outside the repo): `termux-wayland/` (compositor, app, CLI, docs), `panvk-kbase-android/` and `jimvulkan-mali-panvk/` (upstream driver clones), `wl-src/`, `ref/`.
+
+## Xwayland (2026-12-01)
+- When an accelerated X client stalls, trace Xwayland with `WAYLAND_DEBUG=1` *with the compositor window in the foreground* (in the background no frame callbacks are answered, which looks like a stall too). The compositor logs `stall:` warnings when a loop phase takes 100 ms or more; none appear, so the 12 s gaps are inside Xwayland.

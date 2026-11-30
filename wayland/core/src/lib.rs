@@ -83,7 +83,9 @@ pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, 
     let fd = display.backend().poll_fd().try_clone_to_owned()?;
     handle
         .insert_source(Generic::new(fd, Interest::READ, Mode::Level), |_, _, (state, display)| {
+            let t = std::time::Instant::now();
             display.dispatch_clients(state).map_err(|e| io(&e))?;
+            compositor::slow("client dispatch (protocol requests, commits, uploads)", t);
             Ok(PostAction::Continue)
         })
         .map_err(|e| io(&e))?;
@@ -103,6 +105,7 @@ pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, 
             (a, b) => a.or(b),
         };
         ev.dispatch(timeout, &mut data)?;
+        let t_loop = std::time::Instant::now();
         // releases of replaced buffers go out before any (slow) rendering work
         data.1.flush_clients()?;
         data.0.tick();
@@ -111,6 +114,7 @@ pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, 
         data.0.apply_lock_focus();
         data.0.process_screencopies();
         data.0.sync_output_mgmt();
+        compositor::slow("loop after the event dispatch (tick and protocol bookkeeping)", t_loop);
         data.1.flush_clients()?;
     }
     Ok(())
