@@ -9,6 +9,7 @@ pub mod compositor;
 pub mod cursor;
 pub mod cursor_theme;
 pub mod data;
+pub mod data_control;
 pub mod decoration;
 pub mod dmabuf;
 pub mod keymap;

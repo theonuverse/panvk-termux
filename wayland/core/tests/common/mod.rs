@@ -37,6 +37,11 @@ pub struct App {
     /// ("enter" | "leave", serial) of keyboard focus events
     pub serials: Vec<(&'static str, u32)>,
     pub selection: Option<wayland_client::protocol::wl_data_offer::WlDataOffer>,
+    /// the offer of the drag that entered this client
+    /// data-control: the selection offer a control device was given, its types, and the payload its sources send
+    pub control_offer: Option<Box<dyn std::any::Any>>,
+    pub control_mimes: Vec<String>,
+    pub dnd_offer: Option<wayland_client::protocol::wl_data_offer::WlDataOffer>,
     pub offered: Vec<String>,
     pub clip_payload: String,
 }
@@ -216,6 +221,13 @@ impl Dispatch<wayland_client::protocol::wl_data_device::WlDataDevice, ()> for Ap
         use wayland_client::protocol::wl_data_device::Event;
         match e {
             Event::DataOffer { .. } => app.offered.clear(),
+            Event::Enter { x, y, id, .. } => {
+                app.log.push(format!("dnd.enter {x} {y} {}", id.is_some()));
+                app.dnd_offer = id;
+            }
+            Event::Motion { x, y, .. } => app.log.push(format!("dnd.motion {x} {y}")),
+            Event::Leave => app.log.push("dnd.leave".into()),
+            Event::Drop => app.log.push("dnd.drop".into()),
             Event::Selection { id } => {
                 app.log.push(format!("data.selection {}", id.is_some()));
                 app.selection = id;
@@ -229,8 +241,12 @@ impl Dispatch<wayland_client::protocol::wl_data_device::WlDataDevice, ()> for Ap
 }
 impl Dispatch<wayland_client::protocol::wl_data_offer::WlDataOffer, ()> for App {
     fn event(app: &mut Self, _: &wayland_client::protocol::wl_data_offer::WlDataOffer, e: wayland_client::protocol::wl_data_offer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wayland_client::protocol::wl_data_offer::Event::Offer { mime_type } = e {
-            app.offered.push(mime_type);
+        use wayland_client::protocol::wl_data_offer::Event;
+        match e {
+            Event::Offer { mime_type } => app.offered.push(mime_type),
+            Event::SourceActions { source_actions } => app.log.push(format!("dnd.source_actions {}", u32::from(source_actions))),
+            Event::Action { dnd_action } => app.log.push(format!("dnd.offer_action {}", u32::from(dnd_action))),
+            _ => {}
         }
     }
 }
@@ -244,6 +260,10 @@ impl Dispatch<wayland_client::protocol::wl_data_source::WlDataSource, ()> for Ap
                 let _ = f.write_all(app.clip_payload.as_bytes());
             }
             Event::Cancelled => app.log.push("data.cancelled".into()),
+            Event::Target { mime_type } => app.log.push(format!("dnd.target {}", mime_type.is_some())),
+            Event::Action { dnd_action } => app.log.push(format!("dnd.src_action {}", u32::from(dnd_action))),
+            Event::DndDropPerformed => app.log.push("dnd.drop_performed".into()),
+            Event::DndFinished => app.log.push("dnd.finished".into()),
             _ => {}
         }
     }
@@ -274,6 +294,51 @@ delegate_noop!(App: wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp
 delegate_noop!(App: wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
 delegate_noop!(App: wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1);
 delegate_noop!(App: wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2);
+macro_rules! control_client {
+    ($tag:literal, $krate:path, $mgr:ident, $dev:ident, $src:ident, $off:ident, $mgr_mod:ident, $dev_mod:ident, $src_mod:ident, $off_mod:ident) => {
+        mod $mgr_mod {
+            pub use $krate::{$mgr_mod::$mgr, $dev_mod::{self, $dev}, $src_mod::{self, $src}, $off_mod::{self, $off}};
+        }
+        delegate_noop!(App: $mgr_mod::$mgr);
+        impl Dispatch<$mgr_mod::$dev, ()> for App {
+            fn event(app: &mut Self, _: &$mgr_mod::$dev, e: $mgr_mod::$dev_mod::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+                use $mgr_mod::$dev_mod::Event;
+                match e {
+                    Event::DataOffer { .. } => app.control_mimes.clear(),
+                    Event::Selection { id } => {
+                        app.log.push(format!(concat!($tag, ".selection {}"), id.is_some()));
+                        app.control_offer = id.map(|o| Box::new(o) as Box<dyn std::any::Any>);
+                    }
+                    _ => {}
+                }
+            }
+            wayland_client::event_created_child!(App, $mgr_mod::$dev, [$mgr_mod::$dev_mod::EVT_DATA_OFFER_OPCODE => ($mgr_mod::$off, ())]);
+        }
+        impl Dispatch<$mgr_mod::$off, ()> for App {
+            fn event(app: &mut Self, _: &$mgr_mod::$off, e: $mgr_mod::$off_mod::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+                if let $mgr_mod::$off_mod::Event::Offer { mime_type } = e {
+                    app.control_mimes.push(mime_type);
+                }
+            }
+        }
+        impl Dispatch<$mgr_mod::$src, ()> for App {
+            fn event(app: &mut Self, _: &$mgr_mod::$src, e: $mgr_mod::$src_mod::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+                use std::io::Write;
+                match e {
+                    $mgr_mod::$src_mod::Event::Send { fd, .. } => {
+                        let _ = std::fs::File::from(fd).write_all(app.clip_payload.as_bytes());
+                    }
+                    $mgr_mod::$src_mod::Event::Cancelled => app.log.push(concat!($tag, ".cancelled").into()),
+                    _ => {}
+                }
+            }
+        }
+    };
+}
+control_client!("wlr", wayland_protocols_wlr::data_control::v1::client, ZwlrDataControlManagerV1, ZwlrDataControlDeviceV1, ZwlrDataControlSourceV1, ZwlrDataControlOfferV1,
+    zwlr_data_control_manager_v1, zwlr_data_control_device_v1, zwlr_data_control_source_v1, zwlr_data_control_offer_v1);
+control_client!("ext", wayland_protocols::ext::data_control::v1::client, ExtDataControlManagerV1, ExtDataControlDeviceV1, ExtDataControlSourceV1, ExtDataControlOfferV1,
+    ext_data_control_manager_v1, ext_data_control_device_v1, ext_data_control_source_v1, ext_data_control_offer_v1);
 impl Dispatch<wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::ZwpTabletSeatV2, ()> for App {
     fn event(app: &mut Self, _: &wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::ZwpTabletSeatV2, e: wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::Event;
@@ -592,12 +657,14 @@ pub struct Client {
     deco: Option<ZxdgDecorationManagerV1>,
     dmabuf: Option<ZwpLinuxDmabufV1>,
     dmabuf_v4: Option<ZwpLinuxDmabufV1>,
-    data_device: Option<wayland_client::protocol::wl_data_device::WlDataDevice>,
-    data_mgr: Option<wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager>,
+    pub data_device: Option<wayland_client::protocol::wl_data_device::WlDataDevice>,
+    pub data_mgr: Option<wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager>,
     pub vp_mgr: Option<wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
     pub vk_mgr: Option<wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
     pub gestures_mgr: Option<wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
     pub tablet_mgr: Option<wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2>,
+    pub wlr_dc: Option<wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1>,
+    pub ext_dc: Option<wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1>,
     pub rel_mgr: Option<wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     pub constraints: Option<wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     pub text_input: Option<wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3>,
@@ -699,6 +766,8 @@ impl Client {
             vk_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             gestures_mgr: globals.bind(&qh, 1..=3, ()).ok(),
             tablet_mgr: globals.bind(&qh, 1..=2, ()).ok(),
+            wlr_dc: globals.bind(&qh, 1..=2, ()).ok(),
+            ext_dc: globals.bind(&qh, 1..=1, ()).ok(),
             rel_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             constraints: globals.bind(&qh, 1..=1, ()).ok(),
             data_device: None,
@@ -1143,6 +1212,8 @@ pub const EXPECTED_GLOBALS: &[(&str, u32)] = &[
     ("zwp_virtual_keyboard_manager_v1", 1),
     ("zwp_pointer_gestures_v1", 3),
     ("zwp_tablet_manager_v2", 2),
+    ("zwlr_data_control_manager_v1", 2),
+    ("ext_data_control_manager_v1", 1),
     ("wp_alpha_modifier_v1", 1),
 ];
 

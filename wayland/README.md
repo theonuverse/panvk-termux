@@ -17,7 +17,8 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | wp_tearing_control_v1 | accepted and ignored; it is what makes the Vulkan WSI offer `IMMEDIATE` on Wayland |
 | wp_viewporter | done (crop + scale, validated at commit) |
 | wp_presentation | presented / discarded feedback; the timestamp is the submit time, refresh is reported as unknown |
-| wl_data_device_manager | clipboard selection between clients, bridged to Android's clipboard as text (no drag and drop) |
+| wl_data_device_manager | clipboard selection between clients, bridged to Android's clipboard as text; drag and drop between clients (pointer or touch drags, icon surface drawn at the pointer, copy/move/ask negotiation, drop / finish / cancel); no Android drag and drop yet |
+| zwlr_data_control_manager_v1 (v2), ext_data_control_v1 | clipboard managers and `wl-copy`/`wl-paste` without focus: every selection change is reported to every device, a device can set the selection; the primary selection is reported empty |
 | zwp_relative_pointer, zwp_pointer_constraints (lock, confine) | done; while a constraint is active the app captures Android's pointer (`View.requestPointerCapture`) and its unbounded deltas become relative motion; without capture (touch, or capture refused) deltas of the absolute position are used |
 | zwp_text_input_v3 | done: enter/leave with the keyboard focus, double-buffered state, content type, surrounding text, preedit/commit/delete with the commit serial; wired to Android's input method (below) |
 | zxdg_output_manager_v1 (v3) | logical position and size, follows output size and scale |

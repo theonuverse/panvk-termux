@@ -358,6 +358,9 @@ impl State {
             }
             return;
         }
+        if self.drag.is_some() {
+            return self.drag_motion(time, x, y);
+        }
         self.seat.pos = (x, y);
         if self.cursor_visible {
             self.dirty = true;
@@ -404,6 +407,13 @@ impl State {
 
     pub(crate) fn pointer_button(&mut self, time: u32, button: u32, pressed: bool) {
         self.seat.buttons_down = if pressed { self.seat.buttons_down + 1 } else { self.seat.buttons_down.saturating_sub(1) };
+        if self.drag.as_ref().is_some_and(|d| d.touch.is_none()) {
+            // a drag by the pointer ends with the last button
+            if !pressed && self.seat.buttons_down == 0 {
+                self.drag_drop();
+            }
+            return;
+        }
         if self.wm_pointer_button(button, pressed) {
             return;
         }
@@ -462,6 +472,43 @@ impl State {
             for kb in &kbs {
                 kb.modifiers(serial, d, 0, l, 0);
             }
+        }
+    }
+
+    pub(crate) fn seat_buttons_down(&self) -> u32 {
+        self.seat.buttons_down
+    }
+
+    pub(crate) fn seat_pointer_focus(&self) -> Option<WlSurface> {
+        self.seat.ptr_focus.clone()
+    }
+
+    /// The touch point (id) that is down on `s` and not yet a drag.
+    pub(crate) fn seat_touch_for(&self, s: &WlSurface) -> Option<i32> {
+        self.seat.touch_targets.iter().find(|(_, (t, _))| t == s).map(|(id, _)| *id)
+    }
+
+    /// A drag took the touch point: the client's wl_touch is told it is cancelled.
+    pub(crate) fn seat_cancel_touch(&mut self, id: i32) {
+        if let Some((s, _)) = self.seat.touch_targets.remove(&id) {
+            for t in self.seat.touches.iter().filter(|t| t.is_alive() && same_client(*t, &s)) {
+                t.cancel();
+            }
+        }
+    }
+
+    /// While a drag runs the client under the pointer gets the drag's events instead of pointer events.
+    pub(crate) fn seat_clear_pointer_focus(&mut self) {
+        if let Some(old) = self.seat.ptr_focus.take() {
+            let serial = self.next_serial();
+            for p in self.seat.pointers.iter().filter(|p| p.is_alive() && same_client(*p, &old)) {
+                p.leave(serial, &old);
+                if p.version() >= 5 {
+                    p.frame();
+                }
+            }
+            self.seat.cursor = Default::default();
+            self.update_constraint();
         }
     }
 
@@ -539,6 +586,9 @@ impl State {
     }
 
     fn touch_motion(&mut self, time: u32, id: i32, x: f64, y: f64) {
+        if self.drag.as_ref().is_some_and(|d| d.touch == Some(id)) {
+            return self.drag_motion(time, x, y);
+        }
         if self.seat.emulating == Some(id) {
             return self.pointer_motion(time, x, y);
         }
@@ -550,6 +600,9 @@ impl State {
     }
 
     fn touch_up(&mut self, time: u32, id: i32) {
+        if self.drag.as_ref().is_some_and(|d| d.touch == Some(id)) {
+            return self.drag_drop();
+        }
         if self.seat.emulating == Some(id) {
             self.seat.emulating = None;
             return self.pointer_button(time, 0x110, false);

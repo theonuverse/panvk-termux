@@ -37,7 +37,7 @@ Out of scope: HDR/color-management, DRM lease, gamma control, wp_security_contex
 - Tests: per protocol + a window-state matrix (`tests/windows.rs`: stacking, focus, move/resize grabs, maximize/fullscreen restore, minimize/unminimize, close fallback, hit-testing across overlapping windows, GPU snapshot of two overlapping windows + decoration).
 - Smoke: `windowed-two-clients` (foot + mousepad overlap, drag by title, Alt+Tab), `xfce-panel-native` (when installed).
 
-### M5. Clipboard, DnD, capture
+### M5. Clipboard, DnD, capture — **in progress**: `wl_data_device` drag and drop and wlr/ext data-control done (host tests `dnd`, `data_control`); open: Android DnD, html/png/uri-list bridge, screencapture, output management
 - `zwlr_data_control_manager_v1` + `ext_data_control_v1`; full `wl_data_device` drag-and-drop (start_drag, icon surface, enter/motion/drop, actions) between Wayland clients; Android <-> Wayland DnD via `View.startDragAndDrop`/`DragEvent` (text/uri-list, text); mime coverage: text/html, image/png (both ways through ClipData + a small FileProvider), `text/uri-list`; raise the 1 MiB cap with streaming and a size guard.
 - Screen capture: `zwlr_screencopy_manager_v1` and `ext_image_copy_capture_v1` + `ext_image_capture_source_v1` (grim, wf-recorder, OBS) using the renderer's existing offscreen path (`Renderer::set_offscreen`) with CPU readback; `zwlr_output_management_v1` (wlr-randr: scale/mode/transform) wired to the Android window; `zwlr_gamma_control` explicitly not.
 - Tests: transfer/ordering/disconnect cases as in `clipboard_bridge.rs`; pixel-exact screencopy of a known scene (GPU test); device: `dnd-two-clients`, `screencopy-grim`.

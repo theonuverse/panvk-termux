@@ -92,6 +92,10 @@ pub struct State {
     pub constraint: Option<crate::pointer::Constraint>,
     pub relative_pointers: Vec<wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1::ZwpRelativePointerV1>,
     pub selection: Option<crate::data::Selection>,
+    /// data-control devices of all clients (clipboard managers)
+    pub control_devices: Vec<crate::data_control::ControlDevice>,
+    /// the running drag and drop
+    pub drag: Option<crate::data::Drag>,
     /// text of a selection a client set, for the Android clipboard
     pub clipboard_out: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
     pub data_devices: Vec<wayland_server::protocol::wl_data_device::WlDataDevice>,
@@ -129,6 +133,7 @@ impl State {
         crate::subsurface::init(dh);
         crate::presentation::init(dh);
         crate::data::init(dh);
+        crate::data_control::init(dh);
         crate::pointer::init(dh);
         crate::text_input::init(dh);
         crate::fractional::init(dh);
@@ -192,6 +197,8 @@ impl State {
             constraint: None,
             relative_pointers: Vec::new(),
             selection: None,
+            control_devices: Vec::new(),
+            drag: None,
             clipboard_out: None,
             data_devices: Vec::new(),
             present_seq: 0,

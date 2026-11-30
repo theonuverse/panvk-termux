@@ -403,6 +403,9 @@ impl State {
                 }
             }
         }
+        if let Some(d) = self.drag_icon_draw(k) {
+            draws.push(d);
+        }
         if let Some(d) = self.cursor_draw(k) {
             draws.push(d);
         }
@@ -441,6 +444,16 @@ impl State {
 }
 
 impl State {
+    /// The icon of a running drag, at the pointer.
+    fn drag_icon_draw(&mut self, k: f32) -> Option<Draw> {
+        let icon = self.drag.as_ref()?.icon.clone()?;
+        let s = icon.data::<SurfaceData>()?.0.lock().ok()?;
+        let tex = s.tex?;
+        let (w, h) = s.logical_size();
+        let (px, py) = self.seat.pos;
+        Some(Draw { tex, rect: [px as f32 * k, py as f32 * k, w as f32 * k, h as f32 * k], uv: s.uv(), alpha: s.alpha })
+    }
+
     /// The pointer image on top of everything: the client's own surface, or one of the compositor's glyphs.
     fn cursor_draw(&mut self, k: f32) -> Option<Draw> {
         use crate::cursor::Cursor;
