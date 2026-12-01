@@ -445,8 +445,10 @@ impl Dispatch<extws::ExtWorkspaceManagerV1, ()> for App {
 }
 impl Dispatch<extws::ExtWorkspaceGroupHandleV1, ()> for App {
     fn event(app: &mut Self, _: &extws::ExtWorkspaceGroupHandleV1, e: extws::ext_workspace_group_handle_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let extws::ext_workspace_group_handle_v1::Event::WorkspaceEnter { .. } = e {
-            app.log.push("ws.enter".into());
+        match e {
+            extws::ext_workspace_group_handle_v1::Event::WorkspaceEnter { .. } => app.log.push("ws.enter".into()),
+            extws::ext_workspace_group_handle_v1::Event::OutputEnter { output } => app.log.push(format!("ws.output_enter {}", output.id().protocol_id())),
+            _ => {}
         }
     }
 }
@@ -878,6 +880,8 @@ pub struct Client {
     pub app: App,
     pub queue: EventQueue<App>,
     qh: QueueHandle<App>,
+    registry: WlRegistry,
+    output_name: u32,
     compositor: WlCompositor,
     shm: WlShm,
     wm: XdgWmBase,
@@ -968,7 +972,13 @@ impl Client {
         let qh = queue.handle();
         let seat: WlSeat = globals.bind(&qh, 1..=seat_max, ()).unwrap();
         let output: wayland_client::protocol::wl_output::WlOutput = globals.bind(&qh, 2..=4, ()).unwrap();
+        // a toolkit and a helper library each bind their own wl_output: every client below holds two
+        let output2: wayland_client::protocol::wl_output::WlOutput = globals.bind(&qh, 2..=4, ()).unwrap();
+        let output_name = globals.contents().clone_list().iter().find(|g| g.interface == "wl_output").map(|g| g.name).unwrap();
+        let registry = globals.registry().clone();
         let mut c = Client {
+            registry,
+            output_name,
             compositor: globals.bind(&qh, 1..=6, ()).unwrap(),
             shm: globals.bind(&qh, 1..=1, ()).unwrap(),
             wm: globals.bind(&qh, 1..=5, ()).unwrap(),
@@ -1020,7 +1030,7 @@ impl Client {
             app: App { want_touch: touch, seat_max, ..Default::default() },
             queue,
             qh,
-            keep: vec![Box::new(output)],
+            keep: vec![Box::new(output), Box::new(output2)],
             sock,
         };
         if let Some(m) = c.ti_mgr.clone() {
@@ -1180,6 +1190,12 @@ impl Client {
     }
 
     /// One round trip: delivers everything the compositor has sent so far.
+    /// Binds one more wl_output object (the client already holds two).
+    pub fn bind_another_output(&mut self) {
+        let o: wayland_client::protocol::wl_output::WlOutput = self.registry.bind(self.output_name, 4, &self.qh, ());
+        self.keep.push(Box::new(o));
+    }
+
     pub fn pump(&mut self) {
         self.queue.roundtrip(&mut self.app).unwrap();
     }

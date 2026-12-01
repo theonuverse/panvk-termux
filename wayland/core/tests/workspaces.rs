@@ -35,3 +35,16 @@ fn a_pager_sees_four_workspaces_follows_switches_and_switches_itself() {
     let _ = handles[0].id();
     server.alive();
 }
+
+/// libxfce4windowing (xfdesktop, the panel) binds its own wl_output and matches the group's monitors against it: the group has to enter every
+/// wl_output object the client holds, and the ones bound later, or xfdesktop has no active workspace and paints a black desktop.
+#[test]
+fn the_workspace_group_enters_every_output_object_of_the_client() {
+    let server = common::spawn_server("twl-ws-outputs", (400, 300), false);
+    let mut p = common::Client::connect(&server, false);
+    p.wait("announced", |a| a.has("ws.done"));
+    assert_eq!(p.app.log.iter().filter(|l| l.starts_with("ws.output_enter")).count(), 2, "both wl_output objects: {:?}", p.app.log);
+    p.bind_another_output();
+    p.wait("the third", |a| a.log.iter().filter(|l| l.starts_with("ws.output_enter")).count() == 3);
+    server.alive();
+}

@@ -188,7 +188,7 @@ impl State {
             h.app_id(new.app_id.clone());
         }
         if full {
-            if let Some(o) = self.outputs.iter().find(|o| o.is_alive() && crate::seat::same_client(*o, h)) {
+            for o in self.outputs.iter().filter(|o| o.is_alive() && crate::seat::same_client(*o, h)) {
                 h.output_enter(o);
             }
         }

@@ -26,6 +26,7 @@ impl GlobalDispatch<WlOutput, ()> for State {
         if v >= 2 {
             o.done();
         }
+        crate::workspaces::output_bound(state, &o);
         state.outputs.push(o);
     }
 }
