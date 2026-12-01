@@ -24,6 +24,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     // three-finger tap = toggle the soft keyboard
     private var tapStart = 0L
+    private lateinit var hint: android.widget.TextView
+    private val hintTick = object : Runnable {
+        override fun run() {
+            updateHint()
+            hint.postDelayed(this, 1000)
+        }
+    }
     private var tapArmed = false
     private var threeDown = false   // three or more fingers are down (a tap candidate or a swipe)
     private var tapSuppress = false
@@ -81,6 +88,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             layoutKeys()
             insets
         }
+        // first-run help: what to do while no program is connected, or why the socket is missing
+        hint = android.widget.TextView(this).apply {
+            setTextColor(0xFFFFFFFF.toInt()); textSize = 16f; gravity = android.view.Gravity.CENTER
+            setPadding(48, 32, 48, 32); isClickable = false; isFocusable = false; visibility = View.GONE
+            background = android.graphics.drawable.GradientDrawable().apply { setColor(0xCC202030.toInt()); cornerRadius = 36f }
+        }
+        container.addView(hint, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, android.view.Gravity.CENTER).apply { setMargins(48, 48, 48, 48) })
         setContentView(container)
         view.requestFocus()
         if (intent?.action == ACTION_TOGGLE_KEYBOARD) view.post { view.toggleKeyboard() }
@@ -118,6 +132,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         layoutKeys()
     }
 
+    /** Says what to do while nothing is connected, or what is wrong when the Wayland socket cannot be created. */
+    private fun updateHint() {
+        val socket = java.io.File(Compositor.SOCKET)
+        val text = when {
+            !socket.exists() -> "Cannot create the Wayland socket:\n${Compositor.SOCKET}\n\nTermux must be installed (the GitHub build, same signature) and opened once."
+            Native.clientCount() == 0 -> "Termux:Wayland is running.\n\nOpen Termux and run:\n\n    twl run foot\n\n(first time: run install-termux.sh from the release folder)"
+            else -> null
+        }
+        hint.text = text ?: ""
+        hint.visibility = if (text != null) View.VISIBLE else View.GONE
+    }
+
     fun applyKeepScreenOn() = DisplayBridge.apply(this)
 
     /** A new scale from the settings screen: tell the compositor now (the surface keeps its size). */
@@ -128,6 +154,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     fun setTrackpadSpeed(v: Float) { trackpad.speed = v }
+
+    override fun onResume() {
+        super.onResume()
+        hint.post(hintTick)
+    }
+
+    override fun onPause() {
+        hint.removeCallbacks(hintTick)
+        super.onPause()
+    }
 
     override fun onDestroy() {
         if (DisplayBridge.activity === this) DisplayBridge.activity = null

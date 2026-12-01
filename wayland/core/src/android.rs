@@ -104,6 +104,12 @@ pub extern "system" fn Java_com_termux_wayland_Native_showCursor(_: JNIEnv, _: J
     send(Input::ShowCursor(on != 0));
 }
 
+/// How many Wayland clients are connected.
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_clientCount(_: JNIEnv, _: JClass) -> jint {
+    crate::state::CLIENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The display's refresh rate in millihertz.
 #[no_mangle]
 pub extern "system" fn Java_com_termux_wayland_Native_refreshRate(_: JNIEnv, _: JClass, mhz: jint) {

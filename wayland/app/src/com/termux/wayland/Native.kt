@@ -9,6 +9,8 @@ object Native {
     /** scale: output scale in 120ths (240 = 2.0); the logical size clients see is the pixel size divided by it */
     external fun start(socketPath: String, width: Int, height: Int, scale: Int): Boolean
     external fun stop()
+    /** How many Wayland clients are connected */
+    external fun clientCount(): Int
     /** Input method text: committed, being composed (empty clears), deleted around the cursor, composition finished. */
     external fun imeCommit(text: String)
     external fun imeComposing(text: String, cursor: Int)

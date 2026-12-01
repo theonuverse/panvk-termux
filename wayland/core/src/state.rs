@@ -5,10 +5,17 @@ use std::time::Instant;
 use wayland_server::protocol::{wl_buffer::WlBuffer, wl_output::WlOutput, wl_surface::WlSurface};
 use wayland_server::DisplayHandle;
 
+/// Clients connected right now (the app shows a hint while there are none).
+pub static CLIENTS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 pub struct Client;
 impl ClientData for Client {
-    fn initialized(&self, _: ClientId) {}
-    fn disconnected(&self, _: ClientId, _: DisconnectReason) {}
+    fn initialized(&self, _: ClientId) {
+        CLIENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn disconnected(&self, _: ClientId, _: DisconnectReason) {
+        let _ = CLIENTS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| Some((n - 1).max(0)));
+    }
 }
 
 /// Counters logged once per second while the compositor is busy (`logcat -s twl`).
