@@ -119,6 +119,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     fun applyKeepScreenOn() = DisplayBridge.apply(this)
 
+    /** A new scale from the settings screen: tell the compositor now (the surface keeps its size). */
+    fun reapplyScale() {
+        val h = view.holder
+        if (!h.surface.isValid) return
+        Native.windowChanged(h.surface, view.width, view.height, Compositor.scale(this))
+    }
+
+    fun setTrackpadSpeed(v: Float) { trackpad.speed = v }
+
     override fun onDestroy() {
         if (DisplayBridge.activity === this) DisplayBridge.activity = null
         if (instance === this) instance = null

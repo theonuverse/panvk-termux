@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- a W built like the Termux:X11 X: two solid outer strokes, two lighter inner strokes, a square cursor -->
+    <path android:fillColor="#FF000000" android:pathData="M36.23,72.28L44.26,72.28L56.77,31.5L48.65,31.5Z" />
+    <path android:fillColor="#FF000000" android:pathData="M48.65,31.5L56.77,31.5L66.03,72.28L58.01,72.28Z" />
+    <path android:fillColor="#FF000000" android:pathData="M20.0,31.5L28.02,31.5L44.26,72.28L36.23,72.28Z" />
+    <path android:fillColor="#FF000000" android:pathData="M71.38,31.5L79.4,31.5L66.03,72.28L58.01,72.28Z" />
+    <path android:fillColor="#FF000000" android:pathData="M69.56,67.69L88.0,67.69L88.0,72.28L69.56,72.28Z" />
+</vector>

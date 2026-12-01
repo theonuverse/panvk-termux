@@ -13,6 +13,8 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <application
         android:label="Termux:Wayland"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
         android:extractNativeLibs="true">
         <service
@@ -63,6 +65,16 @@
             <meta-data android:name="android.accessibilityservice" android:resource="@xml/key_capture" />
         </service>
         <activity
+            android:name=".SettingsActivity"
+            android:label="Wayland settings"
+            android:theme="@style/TwlSettings"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
@@ -71,6 +83,7 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
         </activity>
     </application>
 </manifest>

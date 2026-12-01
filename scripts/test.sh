@@ -32,7 +32,7 @@ echo "== Kotlin gesture/key logic (host JVM): trackpad, sticky modifiers"
 KC="${KOTLIN_HOME:-$HOME/kotlin}/kotlinc/bin/kotlinc"
 if [ -x "$KC" ] && command -v java >/dev/null; then
   A="$ROOT/wayland/app"
-  for pair in "TouchInput.kt:TrackpadTest.kt" "StickyKeys.kt:StickyKeysTest.kt"; do
+  for pair in "TouchInput.kt:TrackpadTest.kt" "StickyKeys.kt:StickyKeysTest.kt" "SettingsModel.kt:SettingsModelTest.kt"; do
     KT="$(mktemp -d)"
     if "$KC" "$A/src/com/termux/wayland/${pair%%:*}" "$A/test/${pair##*:}" -include-runtime -d "$KT/t.jar" >"$KT/log" 2>&1 && java -jar "$KT/t.jar" >"$KT/out" 2>&1; then
       echo "   ${pair##*:}: $(tail -1 "$KT/out")"

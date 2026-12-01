@@ -19,7 +19,7 @@ dma-bufs) on the phone, usable as a desktop (XFCE panel, windows, input modes, c
 | 6b | real XFCE panel session | done (`scripts/twl/twl-xfce`, case `xfce-panel-native`) |
 | 7 | M7 Xwayland | **spike only**: the accelerated (glamor/DRI3) stall is inside the X server (12 s gaps), not the compositor; software rootful works (`scripts/twl/twl-x11`, case `xwayland-xeyes`). Rootless + built-in X11 WM (x11rb) not started |
 | 8 | GPU apps: Chromium GPU stall (~1 pass in 5), Firefox WebRender, Electron | not started |
-| 9 | M8 product polish: settings UI, `twl` CLI (`doctor`, `desktop`), external display | not started (debug-only switches exist, see below) |
+| 9 | M8 product polish: settings UI, `twl` CLI (`doctor`, `desktop`), external display | settings UI done (`SettingsActivity`, plain Views in the launcher's Material 3 look, `Palette.kt`, app icon from the archive); `twl` CLI and external display not started |
 | 10 | M9 release: explicit sync, wp_fifo/commit_timing, more dmabuf formats, damage tracking, CI, signed release | not started |
 
 ## Rating (estimates, not re-measured; axes from EVALUATION.md)
@@ -33,7 +33,7 @@ X11 0 -> ~4 | Android integration 6 -> ~7 | tests 9. Update EVALUATION.md after 
    `capture_client` only uses wlr), multi-touch (`uinput`).
 3. Not done: `xdg-toplevel-drag`, window/dma-buf capture sources, `text/uri-list` + Android DnD, primary selection in data-control.
 4. M7 rootless Xwayland + built-in X11 WM; the DRI3 stall needs driver-side digging (kbase job/fence state while stuck).
-5. Settings UI (M8): scale (`scale120` pref; wlr-randr also sets it), trackpad speed (`trackpad_speed`), extra-keys pin (`extra_keys`), touch mode (`touch_mode`),
+5. (settings screen is done, see step 9; the list below is what it covers) scale (`scale120` pref; wlr-randr also sets it), trackpad speed (`trackpad_speed`), extra-keys pin (`extra_keys`), touch mode (`touch_mode`),
    layout, wm mode (`wm_mode`), all in SharedPreferences "settings"; today only reachable through debug broadcasts (see `DebugReceiver.kt`).
 6. Known quirks: the soft keyboard pops up on the first key typed into a terminal (text-input enabled) and can reorder the first keys; a session lock whose
    locker died stays locked (`Input::Wm("session:unlock")` / debug WM command `session:unlock` is the way out).
