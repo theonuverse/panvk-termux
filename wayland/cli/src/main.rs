@@ -49,7 +49,7 @@ enum Cmd {
     },
     /// Check the setup and say what is missing
     Doctor,
-    /// Show or change the options (keys: session, autostart, gpu, touch, scale, wallpaper)
+    /// Show or change the options (keys: session, autostart, gpu, touch, scale, wallpaper, menu)
     Config {
         /// `get <key>`, `set <key> <value>` or nothing to show all
         args: Vec<String>,

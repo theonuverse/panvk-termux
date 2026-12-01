@@ -25,6 +25,12 @@ dma-bufs) on the phone, usable as a desktop (XFCE panel, windows, input modes, c
 ## Rating
 See the table in `docs/RELEASE-PLAN.md` (it replaces the older per-axis estimates).
 
+## Lessons from the first real use (2026-12-01)
+- Termux clears its `tmp` directory (where the Wayland socket lives) when it starts: the compositor now re-binds its sockets when they are deleted (inotify), which fixed "only works if Termux was started first".
+- Never overwrite a file in place that programs may have loaded (the shim): copy to `.new` and rename. `termux-wayland env` (evaluated by shell profiles, `/usr/etc/profile.d/termux-wayland.sh` on this phone) must not print LD_PRELOAD or GPU variables; `env --gpu` does.
+- The test runner runs the app in a test mode (`settings put global twl_test_until <ms>`) that overlays safe config values and never writes the owner's config; the floating menu and wallpaper are off in it (pixel checks).
+- Open: the GPU name in GTK's About dialog (Mesa/zink wording) cannot be changed without patching Termux's Mesa; a mouse drag of GTK windows works in tests but one user report is unreproduced.
+
 ## Open items (most useful first; the full plan is `docs/RELEASE-PLAN.md`)
 1. Release engineering: CI and release workflows exist (`.github/workflows/`) but have never run (not pushed); the release one needs secrets `TWL_KEYSTORE_B64`, `TWL_KS_PASS`.
 2. Verify in real use: an hour-long XFCE session, X menus (override-redirect) and clipboard X <-> Wayland, several X windows, X scale (X windows are 1 X pixel = 1 logical unit, drawn upscaled).

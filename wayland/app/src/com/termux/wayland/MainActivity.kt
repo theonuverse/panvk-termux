@@ -172,6 +172,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
+        menu.visibility = if (TwlConfig.load()["menu"] == "off") View.GONE else View.VISIBLE
         hint.post(hintTick)
     }
 
