@@ -65,4 +65,15 @@ until plasmashell; do
     kill -0 "$KWIN" 2>/dev/null || break
     sleep 2
 done &
+# The first use of the launcher loads its QML and a thousand icon files through proot (about 0.7 s); open and close it once now, while nobody is
+# waiting, so the first tap on it is as quick as the later ones. (The compositor's cache and the page cache keep what this loads.)
+(
+    i=0
+    until gdbus call --session --dest org.kde.plasmashell --object-path /PlasmaShell --method org.kde.PlasmaShell.activateLauncherMenu >/dev/null 2>&1; do
+        i=$((i + 1)); [ "$i" -gt 40 ] && exit 0
+        sleep 2
+    done
+    sleep 3
+    gdbus call --session --dest org.kde.plasmashell --object-path /PlasmaShell --method org.kde.PlasmaShell.activateLauncherMenu >/dev/null 2>&1
+) &
 wait "$KWIN"

@@ -310,12 +310,24 @@ impl State {
         match ev {
             // positions arrive in output pixels, everything inside works in logical units
             Input::PointerMotion { time, x, y } => self.pointer_motion(time, x / self.scale_f(), y / self.scale_f()),
-            Input::PointerButton { time, button, pressed } => self.pointer_button(time, button, pressed),
+            Input::PointerButton { time, button, pressed } => {
+                if self.lat_trace && pressed {
+                    self.lat_input = Some((std::time::Instant::now(), 0));
+                    log::info!("lat: pointer button");
+                }
+                self.pointer_button(time, button, pressed)
+            }
             Input::PointerAxis { time, dx, dy } => self.pointer_axis(time, dx, dy),
             Input::Gesture { time, kind, phase } => self.gesture(time, kind, phase),
             Input::Stylus { time, stylus } => self.stylus(time, stylus),
             Input::Key { time, key, pressed } => self.key(time, key, pressed),
-            Input::TouchDown { time, id, x, y } => self.touch_down(time, id, x / self.scale_f(), y / self.scale_f()),
+            Input::TouchDown { time, id, x, y } => {
+                if self.lat_trace {
+                    self.lat_input = Some((std::time::Instant::now(), 0));
+                    log::info!("lat: touch down");
+                }
+                self.touch_down(time, id, x / self.scale_f(), y / self.scale_f())
+            }
             Input::TouchMotion { time, id, x, y } => self.touch_motion(time, id, x / self.scale_f(), y / self.scale_f()),
             Input::TouchUp { time, id } => self.touch_up(time, id),
             Input::Layout(id) => self.set_layout(&id),

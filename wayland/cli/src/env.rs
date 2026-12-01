@@ -77,6 +77,11 @@ pub fn client_env(paths: &Paths, cfg: &Config, helper: &[PathBuf]) -> ClientEnv 
     e.put("MOZ_ENABLE_WAYLAND", "1");
     e.put("ELECTRON_OZONE_PLATFORM_HINT", "auto");
     e.put("XDG_SESSION_TYPE", "wayland");
+    // glibc stats /etc/localtime again on every time formatting while TZ is unset; in a proot guest each of those is a trapped system call
+    // (hundreds per click in a Plasma panel clock). An explicit TZ is read once.
+    if !paths.native && std::env::var_os("TZ").is_none() && Path::new("/etc/localtime").exists() {
+        e.put("TZ", ":/etc/localtime");
+    }
     // hardware names: the shim shows this SoC name in /proc/cpuinfo (about dialogs); Mesa's renderer string is set in ~/.config/drirc.d
     if let Some(n) = crate::identity::cpu_name() {
         e.put("TWL_CPU_NAME", n);

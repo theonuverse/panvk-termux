@@ -38,6 +38,9 @@ pub struct Stats {
 pub struct State {
     pub dh: DisplayHandle,
     pub stats: Stats,
+    /// `wm trace:latency` (a diagnostic): the time of the last input event and how many client commits were logged since
+    pub lat_trace: bool,
+    pub lat_input: Option<(std::time::Instant, u32)>,
     /// frames submitted in the last full second (status socket, `termux-wayland`)
     pub fps: u32,
     pub started: Instant,
@@ -192,6 +195,8 @@ impl State {
         crate::output_mgmt::init(dh);
         State {
             dh: dh.clone(),
+            lat_trace: false,
+            lat_input: None,
             stats: Stats { trace: 40, ..Default::default() },
             fps: 0,
             started: Instant::now(),

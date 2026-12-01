@@ -235,6 +235,15 @@ fn drop_content(state: &mut State, s: &mut Surf) {
 }
 
 fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
+    if state.lat_trace {
+        if let Some((t, n)) = state.lat_input.as_mut() {
+            // the first commits after an input event: how long the client takes to react, and at what pace it goes on
+            if *n < 200 && t.elapsed().as_millis() < 1500 {
+                *n += 1;
+                log::info!("lat: client commit #{} +{} ms", n, t.elapsed().as_millis());
+            }
+        }
+    }
     state.stats.commits += 1;
     if state.stats.trace > 0 {
         state.stats.trace -= 1;
