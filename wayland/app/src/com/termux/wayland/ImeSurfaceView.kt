@@ -45,10 +45,9 @@ class ImeSurfaceView(context: Context) : SurfaceView(context) {
     /** The active text input changed: restart the input session when its type changed, show/hide the keyboard with it. */
     fun onImeState(old: ImeState, new: ImeState) {
         if (old.enabled != new.enabled || old.purpose != new.purpose || old.hint != new.hint) imm.restartInput(this)
-        if (new.enabled && !old.enabled && !keyboardShown()) {
-            showKeyboard()
-            autoShown = true
-        } else if (!new.enabled && old.enabled && autoShown) {
+        // the keyboard is not opened here: a text input turning on is not a request for it (a window just got the focus). MainActivity opens it
+        // after a tap that caused it (`KeyboardPolicy`); leaving the field hides what that tap opened.
+        if (!new.enabled && old.enabled && autoShown) {
             hideKeyboard()
             autoShown = false
         }
@@ -71,6 +70,12 @@ class ImeSurfaceView(context: Context) : SurfaceView(context) {
     }
 
     fun hideKeyboard() = imm.hideSoftInputFromWindow(windowToken, 0)
+
+    /** Opens the keyboard for a tap on a text field; it closes again when the field goes away. */
+    fun showForTap() {
+        if (!keyboardShown()) showKeyboard()
+        autoShown = true
+    }
 
     /** The user's own toggle (three-finger tap, notification button): from then on the keyboard stays until toggled again. */
     fun toggleKeyboard() {

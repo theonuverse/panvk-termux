@@ -10,6 +10,9 @@ data class ImeState(val enabled: Boolean, val purpose: Int, val hint: Int, val t
 object ImeBridge {
     @Volatile var state = ImeState(false, 0, 0, "", 0, 0)
         private set
+    /** uptime (ms) when the active text input last turned on or changed type: what `KeyboardPolicy` compares with the last tap */
+    @Volatile var enabledAtMs = 0L
+        private set
     @Volatile var view: ImeSurfaceView? = null
     @Volatile var extraKeys: ExtraKeys? = null
     /** a pointer lock/confine is active: the view captures the pointer (unbounded relative motion) */
@@ -30,6 +33,7 @@ object ImeBridge {
         val old = state
         val new = ImeState(enabled, purpose, hint, text, cursor, anchor)
         state = new
+        if (new.enabled && (!old.enabled || old.purpose != new.purpose || old.hint != new.hint)) enabledAtMs = android.os.SystemClock.uptimeMillis()
         main.post { view?.onImeState(old, new) }
     }
 }

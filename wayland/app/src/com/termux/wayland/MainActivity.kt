@@ -319,7 +319,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     private fun onTouch(e: MotionEvent) {
-        if (e.actionMasked == MotionEvent.ACTION_UP) maybeShowKeyboard()
+        trackTap(e)
         if (e.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS || (e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER && !trackpadMode)) showCursor(false)
         if (isStylus(e)) return stylus(e)
         if (e.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE && threeFingerTap(e)) return
@@ -456,17 +456,33 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         InputDevice.getDevice(id)?.let { d -> !d.isVirtual && d.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC && d.sources and InputDevice.SOURCE_KEYBOARD == InputDevice.SOURCE_KEYBOARD } == true
     }
 
-    /**
-     * After a tap or click: if a text field is active and the keyboard is down (the user hid it, or moved between fields without the text input
-     * being switched off and on), bring it back. Without this the keyboard only appeared when a text input first turned on.
-     */
-    private fun maybeShowKeyboard() {
-        if (!ImeBridge.state.enabled || hardKeyboardAttached()) return
-        handler.postDelayed({
-            if (ImeBridge.state.enabled && !view.keyboardShown()) { view.showKeyboard() }
-        }, 200)
-    }
+    // one touch gesture, to tell a tap from a scroll, a drag or a long press
+    private var gestureDown = 0L
+    private var gestureX = 0f
+    private var gestureY = 0f
+    private var gestureTravel = 0f
+    private var gestureFingers = 0
 
+    /**
+     * The soft keyboard opens after a tap (see `KeyboardPolicy`): when that tap is what turned a text field on, or in a terminal. Not when a
+     * window merely got the focus, while scrolling or dragging, or after the user hid it.
+     */
+    private fun trackTap(e: MotionEvent) {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { gestureDown = e.eventTime; gestureX = e.x; gestureY = e.y; gestureTravel = 0f; gestureFingers = 1 }
+            MotionEvent.ACTION_POINTER_DOWN -> gestureFingers = maxOf(gestureFingers, e.pointerCount)
+            MotionEvent.ACTION_MOVE -> gestureTravel = maxOf(gestureTravel, Math.hypot((e.x - gestureX).toDouble(), (e.y - gestureY).toDouble()).toFloat())
+            MotionEvent.ACTION_UP -> {
+                val slop = 12f * resources.displayMetrics.density
+                if (hardKeyboardAttached() || !KeyboardPolicy.isTap(e.eventTime - gestureDown, gestureTravel, slop, gestureFingers)) return
+                val down = gestureDown
+                handler.postDelayed({
+                    val s = ImeBridge.state
+                    if (KeyboardPolicy.showAfterTap(s.enabled, s.purpose, ImeBridge.enabledAtMs, down)) view.showForTap()
+                }, KeyboardPolicy.SETTLE_MS)
+            }
+        }
+    }
 
     companion object {
         /** Sent by the notification's Keyboard button (the activity is a singleTask: onNewIntent). */
