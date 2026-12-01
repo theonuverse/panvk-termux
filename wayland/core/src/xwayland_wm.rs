@@ -115,6 +115,15 @@ impl State {
         }
     }
 
+    /// The X connection ended (Xwayland exited): its windows are gone.
+    pub fn xwm_disconnected(&mut self) {
+        self.xwm.out = None;
+        let ids: Vec<XId> = self.xwm.wins.keys().copied().collect();
+        for w in ids {
+            self.xwm_event(ToComp::Removed { w });
+        }
+    }
+
     /// A message from the X11 window manager.
     pub fn xwm_event(&mut self, ev: ToComp) {
         match ev {

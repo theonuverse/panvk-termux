@@ -49,6 +49,8 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
     let scale_out = scale_callback(&mut env);
     let (idle_inhibit_out, bell_out) = display_callbacks(&mut env);
     let (tx, rx) = crate::channel();
+    // the X11 window manager of the rootless Xwayland (started by the user from Termux: twl-x11 rootless) attaches when its socket appears
+    crate::xconn::supervise(path.parent().unwrap_or(std::path::Path::new(".")).join(".X11-unix/X8"), tx.clone());
     *slot = Some(tx);
     std::thread::Builder::new()
         .name("twl-compositor".into())

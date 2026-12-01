@@ -145,19 +145,13 @@ pub struct XwmHandle {
 }
 
 impl XwmHandle {
-    /// Connects to `socket` (retrying for `wait`, Xwayland needs a moment) and starts the event thread.
-    pub fn start(socket: std::path::PathBuf, wait: std::time::Duration, on_out: impl Fn(Vec<ToComp>) + Send + 'static) -> Result<XwmHandle, String> {
-        let t0 = std::time::Instant::now();
-        let conn = loop {
-            match RealConn::connect(&socket) {
-                Ok(c) => break c,
-                Err(e) if t0.elapsed() < wait && !e.contains("another window manager") => std::thread::sleep(std::time::Duration::from_millis(200)),
-                Err(e) => return Err(e),
-            }
-        };
+    /// Connects to `socket` once and starts the event thread. The receiver gets a message when the X connection has ended (Xwayland exited).
+    pub fn start(socket: &std::path::Path, on_out: impl Fn(Vec<ToComp>) + Send + 'static) -> Result<(XwmHandle, std::sync::mpsc::Receiver<()>), String> {
+        let conn = RealConn::connect(socket)?;
         let reader = conn.conn.clone();
         let wm = Arc::new(Mutex::new(Wm::new(conn)));
         let wm2 = wm.clone();
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
         std::thread::Builder::new().name("twl-xwm".into()).spawn(move || {
             while let Ok(ev) = reader.wait_for_event() {
                 let mut wm = wm2.lock().unwrap();
@@ -170,12 +164,48 @@ impl XwmHandle {
                     }
                 }
             }
-            log::info!("x11 connection closed: the window manager ends");
+            log::info!("x11 connection closed");
+            let _ = ended_tx.send(());
         }).map_err(|e| e.to_string())?;
-        Ok(XwmHandle { wm })
+        Ok((XwmHandle { wm }, ended_rx))
     }
 
     pub fn send(&self, cmd: FromComp) {
         self.wm.lock().unwrap().command(cmd);
     }
+}
+
+/// Keeps a window manager attached to the X server at `socket` for as long as the compositor runs: tries once a second (Xwayland is started
+/// by the user, later), hands the compositor the way to X while connected and forgets the X windows when the connection ends.
+pub fn supervise(socket: std::path::PathBuf, tx: crate::Sender<crate::Input>) {
+    let _ = std::thread::Builder::new().name("twl-xwm-supervisor".into()).spawn(move || loop {
+        // the compositor ended (its channel is closed): so does this thread
+        if tx.send(crate::Input::Inspect(crate::seat::Inspector::new(|_| ()))).is_err() {
+            break;
+        }
+        if !socket.exists() {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            continue;
+        }
+        let tx2 = tx.clone();
+        let started = XwmHandle::start(&socket, move |out| {
+            for m in out {
+                let _ = tx2.send(crate::Input::Xwm(m));
+            }
+        });
+        match started {
+            Ok((handle, ended)) => {
+                log::info!("x11 window manager attached to {}", socket.display());
+                let handle = Arc::new(handle);
+                let h = handle.clone();
+                let _ = tx.send(crate::Input::Inspect(crate::seat::Inspector::new(move |s| s.xwm.out = Some(Arc::new(move |c| h.send(c))))));
+                let _ = ended.recv();
+                let _ = tx.send(crate::Input::Inspect(crate::seat::Inspector::new(|s| s.xwm_disconnected())));
+            }
+            Err(e) => {
+                log::debug!("x11 window manager: {e}");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+    });
 }

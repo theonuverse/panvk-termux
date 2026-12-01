@@ -952,3 +952,36 @@ def multitouch(ctx):
     ctx.check("the swipe reports its motion (leftwards)", text.count("gesture: swipe update") >= 3 and "gesture: swipe update -" in text, text[-300:])
     ctx.adb.broadcast("com.termux.wayland.TOUCH_MODE", mode="direct")
     ctx.kill_clients("input_client")
+
+
+@case("xwayland-rootless", "desktop", "rootless Xwayland: X windows are windows of the compositor (title bars, focus border), closing one from the compositor ends the X client")
+def xwayland_rootless(ctx):
+    ctx.need_tool("Xwayland")
+    ctx.need_tool("xterm")
+    ctx.need_tool("xeyes")
+    ctx.start_compositor()
+    ctx.adb.broadcast("com.termux.wayland.WM", cmd="mode:floating")
+    ctx.termux_run("sh", f"{DEV}/run_xr.sh", "75")
+    ctx.front()
+    ctx.check("the rootless X server starts", ctx.wait_marker("xr", "xserver socket", 30) is not None, "; ".join(ctx.lines("xr")[-3:]))
+    ctx.check("xterm starts", ctx.wait_marker("xr", "xterm up", 40) is not None, "; ".join(ctx.lines("xr")[-3:]))
+    time.sleep(8)
+    img = ctx.shot("rootless")
+    w, h = img.size
+    red = (0xff, 0x00, 0x00)
+    ctx.check("the red xterm is on screen (a compositor window, not a rootful X screen)", near(img, (0, 0, w, h), red, 40, 3) > 1500, "no red xterm pixels")
+    accent = (0x4a, 0x9e, 0xff)
+    ctx.metric("accent_pixels", near(img, (0, 0, w, h), accent, 40, 2))
+    ctx.check("the X windows have the compositor's border (focus colour or idle grey)", near(img, (0, 0, w, h), accent, 40, 2) > 150, "no focus border: the window manager did not manage the X windows")
+    wm(ctx, "window:next")
+    img2 = ctx.shot("next")
+    ctx.check("window:next moves the focus between X windows", near(img2, (0, 0, w, h), accent, 40, 2) > 150, "no focus border after window:next")
+    # close whichever has the focus until xterm is gone (the compositor sends WM_DELETE_WINDOW; xeyes and xterm both honour it)
+    for _ in range(2):
+        wm(ctx, "window:close")
+        if ctx.wait_marker("xr", "xterm gone", 6) is not None:
+            break
+        wm(ctx, "window:next")
+    ctx.check("closing a window from the compositor ends the X client", ctx.wait_marker("xr", "xterm gone", 10) is not None, "; ".join(ctx.lines("xr")[-4:]))
+    ctx.termux_run("pkill", "Xwayland")
+    ctx.termux_run("pkill", "xeyes")
