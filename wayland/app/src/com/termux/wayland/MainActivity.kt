@@ -65,7 +65,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         applyKeepScreenOn()
         trackpad.density = resources.displayMetrics.density
         trackpad.speed = getSharedPreferences("settings", MODE_PRIVATE).getFloat("trackpad_speed", 1f)
-        trackpadMode = getSharedPreferences("settings", MODE_PRIVATE).getString("touch_mode", "direct") == "trackpad"
+        // the config (shared with the termux-wayland command) decides; "auto" keeps what the last use left in the preferences
+        trackpadMode = when (TwlConfig.load()["touch"]) {
+            "trackpad" -> true
+            "direct" -> false
+            else -> getSharedPreferences("settings", MODE_PRIVATE).getString("touch_mode", "direct") == "trackpad"
+        }
         // draw into the camera cutout area too (otherwise a black strip stays at the top)
         window.attributes = window.attributes.also { it.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS }
         view = ImeSurfaceView(this)
@@ -327,6 +332,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         trackpad.cancel()
         trackpadMode = on
         getSharedPreferences("settings", MODE_PRIVATE).edit().putString("touch_mode", if (trackpadMode) "trackpad" else "direct").apply()
+        if (TwlConfig.load()["touch"] != "auto") TwlConfig.set("touch", if (trackpadMode) "trackpad" else "direct")
         showCursor(trackpadMode)
         android.widget.Toast.makeText(this, if (trackpadMode) "Trackpad mode" else "Touch mode", android.widget.Toast.LENGTH_SHORT).show()
     }

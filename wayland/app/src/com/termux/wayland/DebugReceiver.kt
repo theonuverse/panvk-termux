@@ -23,6 +23,8 @@ class DebugReceiver : BroadcastReceiver() {
         when (intent.action) {
             "com.termux.wayland.CLIP_SET" -> ClipboardBridge.debugSet(intent.getStringExtra("text") ?: "")
             "com.termux.wayland.CLIP_SET_HTML" -> ClipboardBridge.debugSetHtml(intent.getStringExtra("text") ?: "", intent.getStringExtra("html") ?: "")
+            "com.termux.wayland.CONFIG_SET" -> TwlConfig.set(intent.getStringExtra("key").orEmpty(), intent.getStringExtra("value").orEmpty())
+            "com.termux.wayland.CONFIG_GET" -> Log.i("twl-config", TwlConfig.load().entries.joinToString(" ") { "${it.key}=${it.value}" })
             "com.termux.wayland.CLIP_SET_PNG" -> ClipboardBridge.debugSetPng()
             "com.termux.wayland.CLIP_GET_IMAGE" -> Log.i("twl-clip", "image=" + ClipboardBridge.debugGetImage())
             "com.termux.wayland.CLIP_GET" -> Log.i("twl-clip", "text=" + ClipboardBridge.debugGet())

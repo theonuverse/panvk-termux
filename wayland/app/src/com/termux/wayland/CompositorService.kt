@@ -21,6 +21,8 @@ class CompositorService : Service() {
         startForeground(ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         ClipboardBridge.init(this)
         Compositor.start(this)
+        // the desktop session of the config (autostart=on) starts in Termux without anybody typing a command
+        TermuxBridge.autostart(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

@@ -15,6 +15,7 @@ object Compositor {
      * in steps of 1/8, between 1.0 and 3.0. The logical size clients see is the pixel size divided by it.
      */
     fun scale(context: Context): Int {
+        TwlConfig.scale120()?.let { return it }   // the config names a percentage
         val chosen = context.getSharedPreferences("settings", Context.MODE_PRIVATE).getInt("scale120", 0)
         if (chosen in 120..480) return chosen
         return Math.round(context.resources.displayMetrics.density / 1.5f * 8).coerceIn(8, 24) * 15

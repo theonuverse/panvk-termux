@@ -108,6 +108,8 @@ struct Dest {
 }
 
 pub struct Renderer {
+    /// the Vulkan device's name (shown by `termux-wayland status`)
+    pub device_name: String,
     _entry: Entry,
     instance: Instance,
     dev: Device,
@@ -327,6 +329,7 @@ impl Renderer {
             #[cfg(target_os = "android")]
             pd,
             mem_props: instance.get_physical_device_memory_properties(pd),
+            device_name: unsafe { std::ffi::CStr::from_ptr(instance.get_physical_device_properties(pd).device_name.as_ptr()) }.to_string_lossy().into_owned(),
             _entry: entry,
             instance,
             dev,

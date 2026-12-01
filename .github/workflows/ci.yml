@@ -30,6 +30,9 @@ jobs:
         run: |
           out="$(cargo check --target aarch64-linux-android --lib --examples 2>&1)" || { echo "$out"; exit 1; }
           if echo "$out" | grep -E '^(warning|error)'; then echo "$out"; exit 1; fi
+      - name: termux-wayland command tests
+        working-directory: wayland/cli
+        run: cargo test
       - name: Smoke runner self-tests
         run: python3 -m unittest discover -s wayland/smoke -p 'test_*.py'
       - name: Clippy (informational)

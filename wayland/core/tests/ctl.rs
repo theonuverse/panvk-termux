@@ -1,0 +1,48 @@
+//! The control socket: status JSON (what `termux-wayland status` and its text UI show) and window-manager commands.
+mod common;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+
+fn ask(path: &std::path::Path, req: &str) -> serde_json::Value {
+    let mut s = UnixStream::connect(path).expect("control socket");
+    writeln!(s, "{req}").unwrap();
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap_or_else(|e| panic!("reply {line:?}: {e}"))
+}
+
+#[test]
+fn status_reports_the_output_the_windows_and_the_clients() {
+    let server = common::spawn_server("twl-ctl", (320, 200), false);
+    let path = server.socket.with_file_name("twl-ctl.ctl");
+    twl_core::ctl::serve(path.clone(), server.tx.clone());
+    assert_eq!(ask(&path, r#"{"cmd":"ping"}"#)["ok"], true);
+
+    let mut c = common::Client::connect(&server, false);
+    let win = c.bare_toplevel();
+    c.commit_buffer(&win.surface, 100, 80, 0xFF00FF00);
+    let st = ask(&path, r#"{"cmd":"status"}"#);
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["output"]["width"], 320);
+    assert_eq!(st["output"]["height"], 200);
+    assert!(st["clients"].as_i64().unwrap() >= 1, "{st}");
+    assert_eq!(st["mode"], "full");
+    let windows = st["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 1, "{st}");
+    assert_eq!(windows[0]["x11"], false);
+    assert_eq!(windows[0]["focused"], true);
+    server.alive();
+}
+
+#[test]
+fn wm_commands_and_bad_requests() {
+    let server = common::spawn_server("twl-ctl-wm", (320, 200), false);
+    let path = server.socket.with_file_name("twl-ctl-wm.ctl");
+    twl_core::ctl::serve(path.clone(), server.tx.clone());
+    assert_eq!(ask(&path, r#"{"cmd":"wm","arg":"mode:floating"}"#)["ok"], true);
+    assert_eq!(ask(&path, r#"{"cmd":"status"}"#)["mode"], "floating");
+    assert_eq!(ask(&path, r#"{"cmd":"wm"}"#)["ok"], false);
+    assert_eq!(ask(&path, r#"{"cmd":"nope"}"#)["ok"], false);
+    assert_eq!(ask(&path, "this is not json")["ok"], false);
+    server.alive();
+}

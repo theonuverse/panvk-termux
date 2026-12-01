@@ -645,6 +645,7 @@ impl State {
         let trace = self.stats.trace;
         let st = std::mem::take(&mut self.stats);
         self.stats.trace = trace;
+        self.fps = st.frames;
         if st.commits > 0 || st.frames > 0 || st.cb_done > 0 || st.skipped > 0 || st.busy > 0 {
             log::info!(
                 "stats/s: commits {} frames {} busy {} skipped {} ticks {} imports {} (avg {} us) cb_done {} released {} | waiting: frame_cbs {} dma_pending {} deferred_releases {} dirty {}",

@@ -10,6 +10,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- start the desktop session in Termux (Termux:RunCommand; allowed by the shared user id, see TermuxBridge) -->
+    <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
     <application
         android:label="Termux:Wayland"
         android:icon="@mipmap/ic_launcher"
@@ -34,6 +36,8 @@
                 <action android:name="com.termux.wayland.CLIP_SET_HTML" />
                 <action android:name="com.termux.wayland.CLIP_GET" />
                 <action android:name="com.termux.wayland.CLIP_SET_PNG" />
+                <action android:name="com.termux.wayland.CONFIG_SET" />
+                <action android:name="com.termux.wayland.CONFIG_GET" />
                 <action android:name="com.termux.wayland.CLIP_GET_IMAGE" />
                 <action android:name="com.termux.wayland.TOUCH_MODE" />
                 <action android:name="com.termux.wayland.EXTRA_KEYS" />

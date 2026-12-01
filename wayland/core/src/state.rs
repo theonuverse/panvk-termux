@@ -38,6 +38,9 @@ pub struct Stats {
 pub struct State {
     pub dh: DisplayHandle,
     pub stats: Stats,
+    /// frames submitted in the last full second (status socket, `termux-wayland`)
+    pub fps: u32,
+    pub started: Instant,
     pub quit: bool,
     /// output size in pixels and the scale between it and the logical coordinates clients see, in 120ths (wp_fractional_scale: 240 = 2.0)
     pub output_size: (i32, i32),
@@ -190,6 +193,8 @@ impl State {
         State {
             dh: dh.clone(),
             stats: Stats { trace: 40, ..Default::default() },
+            fps: 0,
+            started: Instant::now(),
             quit: false,
             output_size,
             output_scale120: 120,

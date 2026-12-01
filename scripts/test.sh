@@ -32,7 +32,7 @@ echo "== Kotlin gesture/key logic (host JVM): trackpad, sticky modifiers"
 KC="${KOTLIN_HOME:-$HOME/kotlin}/kotlinc/bin/kotlinc"
 if [ -x "$KC" ] && command -v java >/dev/null; then
   A="$ROOT/wayland/app"
-  for pair in "TouchInput.kt:TrackpadTest.kt" "StickyKeys.kt:StickyKeysTest.kt" "SettingsModel.kt:SettingsModelTest.kt"; do
+  for pair in "TouchInput.kt:TrackpadTest.kt" "StickyKeys.kt:StickyKeysTest.kt" "SettingsModel.kt:SettingsModelTest.kt" "TwlConfig.kt:TwlConfigTest.kt"; do
     KT="$(mktemp -d)"
     if "$KC" "$A/src/com/termux/wayland/${pair%%:*}" "$A/test/${pair##*:}" -include-runtime -d "$KT/t.jar" >"$KT/log" 2>&1 && java -jar "$KT/t.jar" >"$KT/out" 2>&1; then
       echo "   ${pair##*:}: $(tail -1 "$KT/out")"
@@ -43,6 +43,13 @@ if [ -x "$KC" ] && command -v java >/dev/null; then
   done
 else
   echo "   skipped (no kotlinc)"
+fi
+
+echo "== termux-wayland command (config, session handling, text UI rendering)"
+if out="$(cd "$ROOT/wayland/cli" && cargo test 2>&1)"; then
+  echo "   $(grep -E '^test result' <<<"$out" | tail -1)"
+else
+  echo "$out" | tail -20; fail=1
 fi
 
 echo "== android cross-check (aarch64-linux-android, must be warning free)"
