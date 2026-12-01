@@ -28,6 +28,7 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | zwp_keyboard_shortcuts_inhibit_v1 | active while the surface has the keyboard focus; Android is told through a callback |
 | zwp_idle_inhibit_v1, ext_idle_notifier_v1 (v2) | an inhibitor on a surface that shows content keeps Android's screen on; idled/resumed notifications with an event-loop timer (no polling) |
 | zwp_primary_selection_v1 | select-to-copy selection between clients, follows the keyboard focus (no Android counterpart) |
+| xwayland_shell_v1 | the X11 window role and its serial (`set_serial`), looked up by the X11 window manager once that exists (`docs/XWM.md`); any client may bind it |
 | wp_single_pixel_buffer_v1, wp_alpha_modifier_v1 | 1x1 colour buffers (premultiplied) and surface opacity (applied at commit, drawn through a push constant) |
 | zwlr_layer_shell_v1 (v5) | all four layers (background, bottom, windows, top, overlay order), anchors, margins, stretch, exclusive zones (the windows' usable area shrinks, `-1` ignores other panels), keyboard interactivity (exclusive takes the keyboard, on-demand on click), popups through `get_popup` |
 | zwlr_virtual_pointer_v1 (v2), zwp_virtual_keyboard_v1 | wtype / ydotool-style input: motion (relative, absolute), buttons, scrolling with frame; a virtual keyboard's own keymap is given to the focused client while it types and the seat's keymap comes back afterwards (no shortcuts, no seat modifier tracking) |

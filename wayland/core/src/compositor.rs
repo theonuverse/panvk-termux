@@ -75,6 +75,8 @@ pub struct Surf {
     /// ext_session_lock_surface_v1 role
     pub lock: Option<crate::session_lock::LockSurf>,
     /// wp_content_type_v1: an object exists, and what it says (0 none, 1 photo, 2 video, 3 game)
+    /// xwayland_surface_v1 role: this surface is an X11 window's
+    pub xwl: Option<crate::xwayland_shell::XwlSurf>,
     pub has_alpha_modifier: bool,
     /// wp_alpha_modifier_v1 multiplier (1.0 = opaque), applied at commit
     pub alpha: f32,

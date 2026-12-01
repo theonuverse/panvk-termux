@@ -665,6 +665,7 @@ pub mod small {
     pub use wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
     pub use wayland_protocols::xdg::toplevel_icon::v1::client::{xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1, xdg_toplevel_icon_v1::XdgToplevelIconV1};
     pub use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::ZxdgOutputV1};
+    pub use wayland_protocols::xwayland::shell::v1::client::{xwayland_shell_v1::XwaylandShellV1, xwayland_surface_v1::XwaylandSurfaceV1};
     pub use wayland_protocols::wp::alpha_modifier::v1::client::{wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1, wp_alpha_modifier_v1::WpAlphaModifierV1};
     pub use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
     pub use wayland_protocols_wlr::layer_shell::v1::client::{
@@ -694,6 +695,8 @@ impl Dispatch<small::ZwlrLayerSurfaceV1, ()> for App {
 }
 delegate_noop!(App: small::WpAlphaModifierV1);
 delegate_noop!(App: small::WpAlphaModifierSurfaceV1);
+delegate_noop!(App: small::XwaylandShellV1);
+delegate_noop!(App: small::XwaylandSurfaceV1);
 delegate_noop!(App: small::WpSinglePixelBufferManagerV1);
 delegate_noop!(App: small::ZwpIdleInhibitManagerV1);
 delegate_noop!(App: small::ZwpIdleInhibitorV1);
@@ -906,6 +909,7 @@ pub struct Client {
     pub viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
     pub layer_mgr: Option<small::ZwlrLayerShellV1>,
     pub alpha_mgr: Option<small::WpAlphaModifierV1>,
+    pub xwl_shell: Option<small::XwaylandShellV1>,
     pub single_pixel_mgr: Option<small::WpSinglePixelBufferManagerV1>,
     pub idle_inhibit_mgr: Option<small::ZwpIdleInhibitManagerV1>,
     pub idle_notifier: Option<small::ExtIdleNotifierV1>,
@@ -975,6 +979,7 @@ impl Client {
             fractional_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             layer_mgr: globals.bind(&qh, 1..=5, ()).ok(),
             alpha_mgr: globals.bind(&qh, 1..=1, ()).ok(),
+            xwl_shell: globals.bind(&qh, 1..=1, ()).ok(),
             single_pixel_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             idle_inhibit_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             idle_notifier: globals.bind(&qh, 1..=2, ()).ok(),
@@ -1490,6 +1495,7 @@ pub const EXPECTED_GLOBALS: &[(&str, u32)] = &[
     ("ext_output_image_capture_source_manager_v1", 1),
     ("ext_image_copy_capture_manager_v1", 1),
     ("wp_alpha_modifier_v1", 1),
+    ("xwayland_shell_v1", 1),
 ];
 
 /// A server that records every `ImeState` it hands to Android.

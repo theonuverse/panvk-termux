@@ -52,6 +52,8 @@ pub struct State {
     /// pointer gesture objects of all clients, and the surface the running gesture goes to
     pub gestures: Vec<crate::gestures::GestureObj>,
     pub gesture_surface: Option<WlSurface>,
+    /// (serial, surface) pairs from xwayland_surface_v1.set_serial, for the X11 window manager to match
+    pub xwayland_serials: Vec<(u64, WlSurface)>,
     pub tablet: crate::tablet::TabletState,
     /// foreign-toplevel handles for taskbars
     pub tl: crate::toplevel_mgmt::ToplevelMgmt,
@@ -165,6 +167,7 @@ impl State {
         crate::primary_selection::init(dh);
         crate::single_pixel::init(dh);
         crate::alpha_modifier::init(dh);
+        crate::xwayland_shell::init(dh);
         crate::layer::init(dh);
         crate::virtual_input::init(dh);
         crate::gestures::init(dh);
@@ -203,6 +206,7 @@ impl State {
             last_shortcuts_inhibited: false,
             gestures: Vec::new(),
             gesture_surface: None,
+            xwayland_serials: Vec::new(),
             tablet: Default::default(),
             tl: Default::default(),
             font_tex: None,
