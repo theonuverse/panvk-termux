@@ -20,6 +20,9 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var view: ImeSurfaceView
     private lateinit var extra: ExtraKeys
     private lateinit var container: FrameLayout
+    private var invertScroll = false
+    private var imeWithHw = false
+    private var fullscreen = true
     private var imeBottom = 0
     private var keysPinned = false
 
@@ -46,7 +49,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     private val trackpad = Trackpad(object : Trackpad.Sink {
         override fun motion(x: Float, y: Float) = Native.pointerMotion(x, y)
         override fun button(button: Int, pressed: Boolean) = Native.pointerButton(button, pressed)
-        override fun scroll(dx: Float, dy: Float) = Native.pointerAxis(dx, dy)
+        override fun scroll(dx: Float, dy: Float) = Native.pointerAxis(if (invertScroll) -dx else dx, if (invertScroll) -dy else dy)
         override fun gesture(kind: Int, phase: Int, a: Float, b: Float, c: Float, d: Float) = Native.gesture(kind, phase, a, b, c, d)
     })
     private val flingTick = object : Runnable {
@@ -105,7 +108,8 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         menu = FloatingMenu(this, onMode = { toggleTouchMode() }, onKeyboard = { view.toggleKeyboard() }, onExtraKeys = { setExtraKeysPinned(!keysPinned) },
             onLayout = { cycleWindowMode(); menu.setLayout(getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "floating") ?: "full") },
             onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
-            onLaunch = { cmd -> TermuxBridge.run(this, "run", "sh", "-c", cmd) })
+            onLaunch = { cmd -> TermuxBridge.run(this, "run", "sh", "-c", cmd) },
+            onMouseButton = { button, pressed -> Native.pointerButton(button, pressed) })
         menu.setTrackpad(trackpadMode)
         menu.setExtraKeysShown(keysPinned)
         menu.setLayout(getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "floating") ?: "full")
@@ -168,6 +172,48 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     fun applyKeepScreenOn() = DisplayBridge.apply(this)
 
+    private fun applySystemBars() {
+        window.decorView.systemUiVisibility = if (fullscreen) (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+            or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+            or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION) else View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+    }
+
+    /** Applies the display, pointer and keyboard switches of the settings screen (the same ones Termux:X11 offers) to the running app. */
+    fun applyDisplaySettings() {
+        val p = getSharedPreferences("settings", MODE_PRIVATE)
+        requestedOrientation = when (p.getString("orientation", "auto")) {
+            "landscape" -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE
+            "portrait" -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+            else -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        val a = window.attributes
+        // the picture keeps out of the camera cut-out when asked, else it fills the whole screen
+        a.layoutInDisplayCutoutMode = if (p.getBoolean("hide_cutout", false)) WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        if (p.getBoolean("high_refresh", true)) {
+            val cur = display.mode
+            display.supportedModes.filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }.maxByOrNull { it.refreshRate }?.let { a.preferredDisplayModeId = it.modeId }
+        }
+        window.attributes = a
+        invertScroll = p.getBoolean("invert_scroll", false)
+        imeWithHw = p.getBoolean("ime_hw", false)
+        fullscreen = p.getBoolean("fullscreen", true)
+        applySystemBars()
+        ClipboardBridge.sync = p.getBoolean("clip_sync", true)
+        if (::menu.isInitialized) {
+            applyDisplaySettings()
+            menu.showMouseButtons(p.getBoolean("mouse_buttons", false))
+        }
+    }
+
+    /** Home / recents: a small floating picture of the desktop keeps running over other apps (the setting "Picture-in-picture"). */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (getSharedPreferences("settings", MODE_PRIVATE).getBoolean("pip", false) && packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            runCatching { enterPictureInPictureMode(android.app.PictureInPictureParams.Builder().build()) }
+        }
+    }
+
     /** A new scale from the settings screen: tell the compositor now (the surface keeps its size). */
     fun reapplyScale() {
         val h = view.holder
@@ -202,10 +248,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) view.applyCapture()
         if (hasFocus) ClipboardBridge.pushToWayland() // only the focused app may read the clipboard
-        if (hasFocus) window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-            or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-            or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-            or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
+        if (hasFocus) applySystemBars()
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {}
@@ -419,7 +462,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
                 Native.pointerMotion(e.x, e.y)
             }
             // Android scrolls up for positive AXIS_VSCROLL, Wayland scrolls down for positive values
-            MotionEvent.ACTION_SCROLL -> Native.pointerAxis(e.getAxisValue(MotionEvent.AXIS_HSCROLL) * 10f, -e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 10f)
+            MotionEvent.ACTION_SCROLL -> { val k = if (invertScroll) -1f else 1f; Native.pointerAxis(k * e.getAxisValue(MotionEvent.AXIS_HSCROLL) * 10f, k * -e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 10f) }
             // some mice and Android versions report button changes only here, not as touch events: buttons() sends what changed, so both paths together are safe
             MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> { showCursor(true); Native.pointerMotion(e.x, e.y); buttons(e) }
             else -> return false
@@ -428,7 +471,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     /** A hardware keyboard is attached: Android's soft keyboard is not wanted unless asked for. */
-    private fun hardKeyboardAttached() = InputDevice.getDeviceIds().any { id ->
+    private fun hardKeyboardAttached() = !imeWithHw && InputDevice.getDeviceIds().any { id ->
         InputDevice.getDevice(id)?.let { d -> !d.isVirtual && d.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC && d.sources and InputDevice.SOURCE_KEYBOARD == InputDevice.SOURCE_KEYBOARD } == true
     }
 

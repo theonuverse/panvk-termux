@@ -25,6 +25,9 @@ object ClipboardBridge {
     private const val MAX_TEXT = 4 shl 20
     private const val MAX_IMAGE = 32 shl 20
 
+    /** the Settings switch "Sync clipboard": off = Wayland and Android clipboards stay separate */
+    @Volatile var sync = true
+
     fun init(context: Context) {
         if (cm != null) return
         val app = context.applicationContext
@@ -40,6 +43,7 @@ object ClipboardBridge {
     /** Called from the compositor thread via JNI: the types a Wayland client offered (text/plain, text/html, image/png) and their bytes. */
     @JvmStatic
     fun fromWayland(mimes: Array<String>, data: Array<ByteArray>) {
+        if (!sync) return
         val items = mimes.zip(data).toMap()
         val text = items["text/plain"]?.toString(Charsets.UTF_8)
         val html = items["text/html"]?.toString(Charsets.UTF_8)
@@ -96,6 +100,7 @@ object ClipboardBridge {
     }
 
     fun pushToWayland() {
+        if (!sync) return
         val manager = cm ?: return
         val ctx = appContext ?: return
         val clip = try { manager.primaryClip } catch (e: SecurityException) { null } ?: return

@@ -82,6 +82,23 @@ class SettingsActivity : ComponentActivity() {
                     p.edit().putBoolean("keep_screen_on", on).apply(); MainActivity.instance?.applyKeepScreenOn()
                 } }
             }
+            Section("Screen") {
+                tile { SwitchRow("Fullscreen", "Hide the status and navigation bars", p.getBoolean("fullscreen", true)) { on ->
+                    p.edit().putBoolean("fullscreen", on).apply(); MainActivity.instance?.applyDisplaySettings()
+                } }
+                tile { SwitchRow("Avoid the camera cut-out", "Keep the picture out of the notch instead of filling the whole screen", p.getBoolean("hide_cutout", false)) { on ->
+                    p.edit().putBoolean("hide_cutout", on).apply(); MainActivity.instance?.applyDisplaySettings()
+                } }
+                tile { SwitchRow("Highest refresh rate", "Ask the display for its fastest mode", p.getBoolean("high_refresh", true)) { on ->
+                    p.edit().putBoolean("high_refresh", on).apply(); MainActivity.instance?.applyDisplaySettings()
+                } }
+                tile { ChoiceRow("Orientation", listOf("Auto", "Landscape", "Portrait"), listOf("auto", "landscape", "portrait").indexOf(p.getString("orientation", "auto")).coerceAtLeast(0)) { i ->
+                    p.edit().putString("orientation", listOf("auto", "landscape", "portrait")[i]).apply(); MainActivity.instance?.applyDisplaySettings()
+                } }
+                tile { SwitchRow("Picture-in-picture", "Pressing Home leaves a small live picture of the desktop floating over other apps", p.getBoolean("pip", false)) { on ->
+                    p.edit().putBoolean("pip", on).apply(); MainActivity.instance?.applyDisplaySettings()
+                } }
+            }
             Section("Windows") {
                 tile { SwitchRow("Windowed mode", "Floating windows with title bars you can move and resize. Off: one app fills the screen.", p.getString("wm_mode", "floating") != "full") { on ->
                     val m = if (on) "floating" else "full"
@@ -96,12 +113,29 @@ class SettingsActivity : ComponentActivity() {
                     p.edit().putFloat("trackpad_speed", SettingsModel.speeds[i]).apply(); MainActivity.instance?.setTrackpadSpeed(SettingsModel.speeds[i])
                 } }
             }
+            Section("Pointer extras") {
+                tile { SwitchRow("Invert scrolling", "Natural scrolling: content follows the fingers", p.getBoolean("invert_scroll", false)) { on ->
+                    p.edit().putBoolean("invert_scroll", on).apply(); MainActivity.instance?.applyDisplaySettings()
+                } }
+                tile { SwitchRow("Mouse buttons on screen", "Round left and right buttons for dragging and right click in trackpad mode", p.getBoolean("mouse_buttons", false)) { on ->
+                    p.edit().putBoolean("mouse_buttons", on).apply(); MainActivity.instance?.applyDisplaySettings()
+                } }
+            }
             Section("Keyboard") {
+                tile { SwitchRow("Soft keyboard with a hardware keyboard", "Still show the on-screen keyboard when a physical one is connected", p.getBoolean("ime_hw", false)) { on ->
+                    p.edit().putBoolean("ime_hw", on).apply(); MainActivity.instance?.applyDisplaySettings()
+                } }
+
                 tile { LayoutRow(p) }
                 tile { SwitchRow("Extra keys bar", "Always show Esc, Tab, Ctrl, Alt and arrows above the soft keyboard", p.getBoolean("extra_keys", false)) { on ->
                     p.edit().putBoolean("extra_keys", on).apply(); MainActivity.instance?.setExtraKeysPinned(on)
                 } }
                 tile { InfoRow("Shortcut capture", "Super, Alt+Tab and friends go to Wayland. Enable “Termux:Wayland key capture” in Accessibility.") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } }
+            }
+            Section("Clipboard") {
+                tile { SwitchRow("Sync clipboard", "Copy and paste between Android and Wayland programs", p.getBoolean("clip_sync", true)) { on ->
+                    p.edit().putBoolean("clip_sync", on).apply(); MainActivity.instance?.applyDisplaySettings()
+                } }
             }
             Section("Other") {
                 tile { InfoRow("Stop compositor", "Closes the Wayland session and all windows") { startService(Intent(this@SettingsActivity, CompositorService::class.java).setAction(CompositorService.ACTION_STOP)); finish() } }

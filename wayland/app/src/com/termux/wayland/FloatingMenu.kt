@@ -4,6 +4,7 @@ import android.content.Context
 import android.widget.FrameLayout
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -56,7 +57,12 @@ class FloatingMenu(
     private val onSettings: () -> Unit,
     /** run a command of the application menu (through Termux) */
     private val onLaunch: (String) -> Unit,
+    /** the on-screen mouse buttons: Android button bit (1 left, 2 right), pressed */
+    private val onMouseButton: (Int, Boolean) -> Unit,
 ) : FrameLayout(ctx) {
+    private var mouseButtons by mutableStateOf(false)
+    fun showMouseButtons(on: Boolean) { mouseButtons = on }
+
     private var deskAt by mutableStateOf<IntOffset?>(null)
     private var deskApps by mutableStateOf<List<AppEntry>>(emptyList())
 
@@ -80,6 +86,7 @@ class FloatingMenu(
             TwlTheme {
               Box(Modifier.fillMaxSize()) {
                 DesktopMenu()
+                if (mouseButtons) MouseButtons()
                 var open by remember { mutableStateOf(false) }
                 var off by remember { mutableStateOf(IntOffset(0, 0)) }
                 BoxWithConstraints(Modifier.fillMaxSize().padding(12.dp), contentAlignment = Alignment.CenterEnd) {
@@ -142,6 +149,26 @@ class FloatingMenu(
             }
         }
         addView(cv)
+    }
+
+    /** Two round buttons at the bottom left (trackpad mode): hold one while another finger moves the pointer to drag. */
+    @Composable
+    private fun MouseButtons() {
+        Row(Modifier.fillMaxSize().padding(start = 16.dp, bottom = 96.dp), verticalAlignment = Alignment.Bottom) {
+            for ((label, bit) in listOf("L" to 1, "R" to 2)) {
+                Surface(
+                    modifier = Modifier.padding(end = 12.dp).size(64.dp).pointerInput(bit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            onMouseButton(bit, true)
+                            waitForUpOrCancellation()
+                            onMouseButton(bit, false)
+                        }
+                    },
+                    shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f), shadowElevation = 3.dp,
+                ) { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(label, style = MaterialTheme.typography.titleLarge) } }
+            }
+        }
     }
 
     @Composable
