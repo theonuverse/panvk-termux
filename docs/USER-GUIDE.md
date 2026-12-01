@@ -24,6 +24,14 @@ A Wayland desktop on your phone: Linux programs from Termux drawn by the GPU (Pa
 - `twl run <program>` : any Wayland program. `TWL_GPU=1 twl run chromium` uses the GPU path (experimental).
 - `twl desktop x11-rootless xterm` : X11 programs as ordinary windows (needs `xwayland`). `twl desktop x11 xterm` runs an X server in one window instead.
 
+## A proot-distro guest (Fedora, Debian, ...) instead of Termux's own packages
+The same desktop runs from a glibc guest, with the GPU. One-time setup for a guest (Fedora 45 tested):
+1. On the PC: `wayland/build.sh` builds `termux-wayland-glibc` (needs glibc 2.39 or newer in the guest: Fedora 40+, Debian 13, Ubuntu 24.04; older ones take the static `termux-wayland-static`), `scripts/build-shim.sh glibc` builds the guest's render-node shim, and `scripts/pack-driver-source.sh` packs the patched Mesa tree for the driver.
+2. Copy `termux-wayland-glibc`, `libtwl-drm.so`, `libgbm.so.1` and `scripts/guest/install.sh` into `~/twl-guest` in Termux, and the packed `mesa-src.tar.gz` and `scripts/guest/build-driver.sh` into Termux's home.
+3. In the guest (`proot-distro login fedora --shared-tmp`): install the build packages listed in `scripts/guest/deps-fedora.txt`, run `sh ~/twl-guest/install.sh` (puts `termux-wayland`, the shim in `/usr/local/lib/termux-wayland`), then `sh build-driver.sh` (compiles the Wayland-capable PanVK driver for glibc, about half an hour, and writes `icd.json` next to it).
+4. In Termux: `termux-wayland config set session guest:fedora`. From then on the app starts that desktop by itself, like the native one. `termux-wayland run-session xfce` inside the guest does the same by hand; `termux-wayland doctor` inside the guest says what is missing.
+Note: Fedora's own `xfdesktop` is built without Wayland support, so the guest desktop has no wallpaper or icons until a Wayland build of it is installed there.
+
 ## Windows and keys
 Windows float like on any desktop: a title bar to move (also by finger), the border to resize, buttons to minimize / maximize / close, a click or tap to focus and raise.
 
