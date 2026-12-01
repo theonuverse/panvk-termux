@@ -2,7 +2,7 @@
 
 PanVK (Mesa Vulkan) on Android Termux without root, via the phone's own `mali_kbase` kernel driver, with Wayland and X11 WSI support.
 
-Goal: run a Termux desktop on the phone's GPU, Wayland first, X11 second. X11 (Termux:X11, raw DRI3) works today; the Wayland compositor is being restarted from scratch (see [docs/LESSONS.md](docs/LESSONS.md) for what the first attempt taught).
+Goal: run a Termux desktop on the phone's GPU, Wayland first, X11 second. X11 (Termux:X11, raw DRI3) works today; the Wayland compositor is a Rust + Kotlin app in `wayland/` (user guide: docs/USER-GUIDE.md) (see [docs/LESSONS.md](docs/LESSONS.md) for what the first attempt taught).
 
 The driver is built from [panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android), which carries the full patch series. This repo has the Termux setup, the Termux-specific tuning patches and the measurements.
 

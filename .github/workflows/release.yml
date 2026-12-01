@@ -1,0 +1,51 @@
+# Builds the release folder (APK + Termux scripts + docs) when a version tag is pushed (v1.0.0 ...).
+# Needs repository secrets: TWL_KEYSTORE_B64 (the keystore Termux itself is signed with, base64) and TWL_KS_PASS (its password).
+# NOTE: written without being run; the first tag push is the real test.
+name: release
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+      - name: Android SDK platform 37 and NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.2.12479018"
+      - name: Build
+        env:
+          TWL_KS_PASS: ${{ secrets.TWL_KS_PASS }}
+          TWL_KEYSTORE_B64: ${{ secrets.TWL_KEYSTORE_B64 }}
+        run: |
+          echo "$TWL_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/termux.jks"
+          export ANDROID_SDK="$ANDROID_HOME" ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+          export GRADLE="$(command -v gradle)" KEY="$RUNNER_TEMP/termux.jks"
+          wayland/build.sh
+      - name: Package
+        run: |
+          v="${GITHUB_REF_NAME}"
+          d="termux-wayland-$v"
+          mkdir -p "$d/twl-scripts" "$d/clients"
+          cp wayland/out/termux-wayland.apk "$d/"
+          cp scripts/twl/twl scripts/twl/twl-run scripts/twl/twl-xfce scripts/twl/twl-x11 "$d/twl-scripts/"
+          cp scripts/install-termux.sh docs/USER-GUIDE.md LICENSE "$d/"
+          cp wayland/out/phone_client wayland/out/clip_client wayland/out/capture_client "$d/clients/"
+          zip -r "$d.zip" "$d"
+          sha256sum "$d.zip" "$d/termux-wayland.apk" > "$d.sha256"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            termux-wayland-*.zip
+            termux-wayland-*.sha256

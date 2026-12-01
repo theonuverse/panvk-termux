@@ -1,0 +1,37 @@
+# Host tests for the Wayland compositor on every push and pull request (no phone needed).
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages (Vulkan software renderer, libxkbcommon, Python imaging)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers libvulkan1 libxkbcommon-dev python3-pil
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wayland/core
+      - name: Protocol and logic tests (the ones that need no GPU)
+        working-directory: wayland/core
+        run: cargo test -- --skip gpu_
+      - name: GPU renderer tests on lavapipe
+        working-directory: wayland/core
+        run: cargo test gpu_
+        continue-on-error: true   # software Vulkan on the runner can differ from the phone: informational until proven stable
+      - name: Android cross-check (must be warning free)
+        working-directory: wayland/core
+        run: |
+          out="$(cargo check --target aarch64-linux-android --lib --examples 2>&1)" || { echo "$out"; exit 1; }
+          if echo "$out" | grep -E '^(warning|error)'; then echo "$out"; exit 1; fi
+      - name: Smoke runner self-tests
+        run: python3 -m unittest discover -s wayland/smoke -p 'test_*.py'
+      - name: Clippy (informational)
+        working-directory: wayland/core
+        run: cargo clippy --target aarch64-linux-android --lib || true
