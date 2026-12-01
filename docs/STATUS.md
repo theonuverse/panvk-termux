@@ -10,7 +10,7 @@ dma-bufs) on the phone, usable as a desktop (XFCE panel, windows, input modes, c
 ## The plan that was followed (steps 1-10 of the plan agreed on 2026-11-30)
 | # | Step | State |
 |---|---|---|
-| 1 | M3a hardware keys + extra-keys bar | done; **key capture not verified with a real keyboard** (see open items) |
+| 1 | M3a hardware keys + extra-keys bar | done; key capture verified with a real keyboard on 2026-12-01 (Super+T, Super+D, Alt+Tab reach `twl-keys`) |
 | 2 | M3b virtual pointer / keyboard, pointer gestures, mouse back/forward | done (device case `virtual-input`) |
 | 3 | M3c stylus as `zwp_tablet_manager_v2` (+ mouse fallback) | done (device case `stylus`, `adb input stylus`) |
 | 4 | M5a clipboard: DnD, wlr/ext data-control, html/png bridge | done (device cases `dnd` and `clipboard-bridge` incl. png both ways) |
@@ -27,8 +27,7 @@ Core protocol 8 -> 8 | desktop protocol breadth 3 -> ~8 | window management 1 ->
 X11 0 -> ~4 | Android integration 6 -> ~7 | tests 9. Update EVALUATION.md after a full re-run when convenient.
 
 ## Open items (most useful first)
-1. **Hardware-key capture**: enable *Termux:Wayland key capture* (Android accessibility settings; reinstalling the APK turns it off), press Super+T / Alt+Tab
-   on a real keyboard, `adb logcat -s twl-keys` should log them. `adb input` events never reach the accessibility filter, so it cannot be tested over adb.
+1. (done) Hardware-key capture was checked on 2026-12-01: with the accessibility service enabled, `adb logcat -s twl-keys` logs Super+T/D and Alt+Tab. Reinstalling the APK turns the service off again.
 2. Device cases added on 2026-12-01 and green: `stylus`, `dnd` (touch drag inside one client, `input_client dnd`), png clipboard both ways, ext capture (`capture_client ext`),
    `multitouch` (a uinput touch screen, `smoke/device/uimt.c`; it switches HyperOS's own three-finger gesture off for one step and back). The multitouch case found and fixed a bug:
    the three-finger swipe sent its begin event but never any updates. Still missing: Android-side DnD, window/dma-buf capture, hardware keys (needs a person).
