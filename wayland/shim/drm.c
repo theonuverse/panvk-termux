@@ -156,8 +156,20 @@ EXPORT const unsigned char *glGetString(unsigned int name) {
 }
 
 // ---- open: the node is /dev/null
+static int trace_paths(void) {
+    static int t = -1;
+    if (t < 0) t = getenv("TWL_TRACE_PATHS") != NULL;
+    return t;
+}
+#include <time.h>
+static void tp(const char *what, const char *p) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    dprintf(2, "twl-path %ld.%06ld %d %s %s\n", (long)ts.tv_sec % 100000, ts.tv_nsec / 1000, (int)getpid(), what, p ? p : "(null)");
+}
 static int trace_path(const char *p) { return p && (strncmp(p, "/dev/dri", 8) == 0 || strncmp(p, "/sys/dev/char", 13) == 0 || strncmp(p, "/sys/class/drm", 14) == 0 || strncmp(p, "/dev/dma_heap", 13) == 0); }
 static int do_openat(int dfd, const char *p, int flags, mode_t mode) {
+    if (trace_paths()) tp("open", p);
     if (debug() && trace_path(p)) dprintf(2, "twl-drm: open %s\n", p);
     if (is_cpuinfo(p)) {
         int f = cpuinfo_fd();
@@ -273,6 +285,7 @@ static void sc_init(void) {}
 #endif
 
 EXPORT int fstatat(int dfd, const char *p, struct stat *st, int flags) {
+    if (trace_paths() && p && *p) tp("stat", p);
     if (debug() && trace_path(p)) dprintf(2, "twl-drm: stat %s\n", p);
     if (is_node(p)) { fake_stat(st); return 0; }
     if (active && p && (strcmp(p, SYS "/drm") == 0 || strcmp(p, SYS) == 0)) { // libdrm's drmNodeIsDRM() looks for <device>/drm
@@ -313,6 +326,7 @@ EXPORT int fstat64(int fd, struct stat64 *st) { return fstat(fd, (struct stat *)
 #endif
 EXPORT int faccessat(int dfd, const char *p, int mode, int flags) {
     (void)flags;
+    if (trace_paths()) tp("access", p);
     if (is_node(p)) return 0;
     if (sc_cacheable(p)) {
         int rc;
