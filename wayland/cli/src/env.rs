@@ -12,7 +12,16 @@ pub struct ClientEnv {
     pub unset: Vec<String>,
 }
 
+/// Variables that change how every program starts (a library preloaded into it) or what GL/Vulkan it uses: never put into a login shell.
+const GPU_VARS: &[&str] = &["LD_PRELOAD", "LD_LIBRARY_PATH", "TWL_DRM", "TWL_CPU_NAME", "TWL_GL_RENDERER", "LIBGL_ALWAYS_SOFTWARE", "MESA_LOADER_DRIVER_OVERRIDE", "PANVK_KBASE_DRI3", "VK_DRIVER_FILES", "VK_ICD_FILENAMES"];
+
 impl ClientEnv {
+    /// The same environment without the GPU variables (for `termux-wayland env`, which shell profiles evaluate).
+    pub fn without_gpu(mut self) -> ClientEnv {
+        self.set.retain(|(k, _)| !GPU_VARS.contains(&k.as_str()));
+        self
+    }
+
     fn put(&mut self, k: &str, v: impl Into<String>) {
         self.set.retain(|(a, _)| a != k);
         self.set.push((k.into(), v.into()));
@@ -159,6 +168,19 @@ mod tests {
         let off = client_env(&paths(), &cfg, &helper);
         assert_eq!(off.get("MESA_LOADER_DRIVER_OVERRIDE"), None);
         assert_eq!(client_env(&paths(), &Config::default(), &[]).get("LD_PRELOAD"), None, "no shim, no preload");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_shell_environment_never_preloads_a_library() {
+        let dir = std::env::temp_dir().join(format!("twl-env-safe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libtwl-drm.so"), b"").unwrap();
+        let full = client_env(&paths(), &Config::default(), &[dir.clone()]);
+        assert!(full.get("LD_PRELOAD").is_some(), "programs get the preload");
+        let safe = full.without_gpu();
+        assert!(safe.get("LD_PRELOAD").is_none() && safe.get("LD_LIBRARY_PATH").is_none() && safe.get("TWL_DRM").is_none(), "a login shell does not");
+        assert_eq!(safe.get("WAYLAND_DISPLAY"), Some("wayland-0"), "the Wayland basics stay");
         std::fs::remove_dir_all(dir).ok();
     }
 

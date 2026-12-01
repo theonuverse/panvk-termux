@@ -56,8 +56,12 @@ enum Cmd {
     },
     /// List the desktop sessions that can be started here
     Sessions,
-    /// Print the environment for graphical programs (use: eval "$(termux-wayland env)")
-    Env,
+    /// Print the environment for graphical programs (use: eval "$(termux-wayland env)"). Safe for every shell: the GPU variables (library preload,
+    /// Zink, driver) are only printed with --gpu, which `run` and the sessions use
+    Env {
+        #[arg(long)]
+        gpu: bool,
+    },
     /// (used by the app) start the session if autostart is on and none runs
     #[command(hide = true)]
     Autostart,
@@ -156,8 +160,11 @@ fn main() {
                 println!("{} {:<8} {}{}", if session::available(d) { "*" } else { " " }, d.name, d.title, if session::available(d) { String::new() } else { format!("   (install: {})", d.install_hint) });
             }
         }
-        Some(Cmd::Env) => {
-            let e = env::client_env(&paths, &cfg, &env::helper_dirs());
+        Some(Cmd::Env { gpu }) => {
+            let mut e = env::client_env(&paths, &cfg, &env::helper_dirs());
+            if !gpu {
+                e = e.without_gpu();
+            }
             for k in &e.unset {
                 println!("unset {k}");
             }
