@@ -1,0 +1,68 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# twl <command>  --  one entry point for Termux:Wayland.
+#
+#   twl start            open the Termux:Wayland app (starts the compositor)
+#   twl stop             stop the compositor (what the notification's Stop button does)
+#   twl status           is the compositor running, and the socket
+#   twl env              print the environment programs need (use: eval "$(twl env)")
+#   twl run <cmd> ...    run a program on the compositor (see twl-run; TWL_GPU=1 for the GPU path)
+#   twl desktop [xfce|x11 [cmd]|stop]   an XFCE panel session (default) or software X11 (twl-x11)
+#   twl doctor           check the setup and say what is missing
+#
+# The helper scripts (twl-run, twl-xfce, twl-x11) are looked up next to this one.
+PREFIX=${PREFIX:-/data/data/com.termux/files/usr}
+XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-$PREFIX/tmp}; WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0}
+SOCK=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY
+HERE=$(cd "$(dirname "$0")" && pwd)
+helper() { if [ -x "$HERE/$1" ]; then echo "$HERE/$1"; else command -v "$1"; fi; }
+running() {
+  [ -S "$SOCK" ] || return 1
+  command -v python3 >/dev/null || return 0   # no python: trust the socket file
+  python3 -c "import socket,sys;s=socket.socket(socket.AF_UNIX);s.settimeout(1);s.connect(sys.argv[1])" "$SOCK" 2>/dev/null
+}
+
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+
+case ${1:-} in
+  start)
+    running && { echo "twl: already running ($SOCK)"; exit 0; }
+    am start -n com.termux.wayland/.MainActivity >/dev/null 2>&1 || { echo "twl: could not start com.termux.wayland (is the app installed?)" >&2; exit 1; }
+    i=0; while [ $i -lt 20 ]; do running && { echo "twl: running ($SOCK)"; exit 0; }; sleep 0.5; i=$((i+1)); done
+    echo "twl: the app started but no socket appeared at $SOCK" >&2; exit 1 ;;
+  stop)
+    am startservice -n com.termux.wayland/.CompositorService -a com.termux.wayland.STOP >/dev/null 2>&1 || am start-foreground-service -n com.termux.wayland/.CompositorService -a com.termux.wayland.STOP >/dev/null 2>&1
+    echo "twl: stop sent" ;;
+  status)
+    if running; then echo "twl: running ($SOCK)"; else echo "twl: not running"; exit 1; fi ;;
+  env)
+    echo "export XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR WAYLAND_DISPLAY=$WAYLAND_DISPLAY"
+    echo "export MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland ELECTRON_OZONE_PLATFORM_HINT=wayland"
+    echo "unset DISPLAY MESA_VK_WSI_PRESENT_MODE" ;;
+  run)
+    shift; [ $# -ge 1 ] || usage; exec "$(helper twl-run)" "$@" ;;
+  desktop)
+    shift
+    case ${1:-xfce} in
+      xfce) shift 2>/dev/null; running || "$0" start || exit 1; exec "$(helper twl-xfce)" start ;;
+      x11) shift; running || "$0" start || exit 1; exec "$(helper twl-x11)" start "$@" ;;
+      stop) "$(helper twl-xfce)" stop; "$(helper twl-x11)" stop ;;
+      *) usage ;;
+    esac ;;
+  doctor)
+    bad=0
+    ok() { echo "  ok       $1"; }; warn() { echo "  missing  $1"; bad=1; }; opt() { echo "  optional $1"; }
+    echo "twl doctor"
+    running && ok "compositor running ($SOCK)" || warn "compositor not running (twl start; install the Termux:Wayland APK if it does not open)"
+    for h in twl-run twl-xfce twl-x11; do [ -n "$(helper $h)" ] && ok "$h" || warn "$h not found"; done
+    dir=${TWL_SHIM_DIR:-$PREFIX/lib/twl}
+    [ -f "$dir/libtwl-drm.so" ] && ok "render-node shim in $dir (TWL_GPU=1)" || opt "render-node shim not in $dir (only needed for TWL_GPU=1)"
+    if command -v vulkaninfo >/dev/null; then
+      if ( vulkaninfo --summary 2>/dev/null | grep -qi "panvk\|mali" ) 2>/dev/null; then ok "Vulkan driver reports PanVK/Mali"; else opt "vulkaninfo does not show PanVK (or crashed): check the driver"; fi
+    else opt "vulkaninfo not installed"; fi
+    for b in foot xfce4-panel dbus-run-session Xwayland wlr-randr; do command -v $b >/dev/null && ok "$b" || opt "$b not installed"; done
+    [ -n "${DISPLAY:-}" ] && opt "DISPLAY is set ($DISPLAY): Wayland programs may pick X11; twl run unsets it"
+    [ -n "${PANVK_KBASE_DRI3:-}" ] && opt "PANVK_KBASE_DRI3=$PANVK_KBASE_DRI3 is exported in your shell (twl run sets what it needs)"
+    exit $bad ;;
+  -h|--help|help) usage 0 ;;
+  *) usage ;;
+esac
