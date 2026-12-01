@@ -40,6 +40,12 @@ impl RealConn {
             .map_err(|e| e.to_string())?
             .check()
             .map_err(|e| format!("another window manager is running ({e})"))?;
+        // rootless Xwayland creates a wl_surface only for windows that are redirected (manual: we do not composite, the compositor draws the surface)
+        {
+            use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
+            let _ = conn.composite_query_version(0, 4).map_err(|e| e.to_string())?.reply().map_err(|e| format!("no Composite extension ({e})"))?;
+            conn.composite_redirect_subwindows(root, Redirect::MANUAL).map_err(|e| e.to_string())?.check().map_err(|e| format!("redirect: {e}"))?;
+        }
         // EWMH: say who we are and what we understand
         let check = conn.generate_id().map_err(|e| e.to_string())?;
         let _ = conn.create_window(0, check, root, -1, -1, 1, 1, 0, xproto::WindowClass::INPUT_ONLY, 0, &Default::default());
@@ -156,6 +162,7 @@ impl XwmHandle {
             while let Ok(ev) = reader.wait_for_event() {
                 let mut wm = wm2.lock().unwrap();
                 if let Some(x) = wm.conn.decode(ev) {
+                    log::info!("x11: {x:?}");
                     wm.event(x);
                     let out = wm.drain();
                     drop(wm);

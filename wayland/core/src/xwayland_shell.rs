@@ -69,6 +69,7 @@ impl Dispatch<XwaylandSurfaceV1, XwlData> for State {
                     return res.post_error(xwayland_surface_v1::Error::AlreadyAssociated, "the surface already has a serial");
                 }
                 x.serial = Some(serial);
+                log::info!("xwayland_shell: surface serial {serial}");
                 drop(s);
                 state.xwayland_serials.push((serial, data.0.clone()));
                 state.xwm_pair_all();

@@ -49,6 +49,7 @@ pub fn on_commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
 }
 
 fn map(state: &mut State, surface: &WlSurface, s: &mut Surf, w: XId) {
+    log::info!("xwm: showing X window {w} ({}x{})", s.size.0, s.size.1);
     let Some(win) = state.xwm.wins.get(&w) else { return };
     let (managed, info) = (win.managed, win.info.clone());
     s.xwl.as_mut().unwrap().mapped = true;
@@ -103,6 +104,7 @@ impl State {
                     _ => continue,
                 }
             }
+            log::info!("xwm: X window {w} paired with a surface (serial {serial})");
             // the table knows the pair before anything is shown (showing a window moves the focus, which looks the window up)
             if let Some(win) = self.xwm.wins.get_mut(&w) {
                 win.surface = Some(surface.clone());
@@ -126,6 +128,7 @@ impl State {
 
     /// A message from the X11 window manager.
     pub fn xwm_event(&mut self, ev: ToComp) {
+        log::info!("xwm: {ev:?}");
         match ev {
             ToComp::Added { w, managed, info } => {
                 self.xwm.wins.insert(w, XWin { managed, info, serial: None, surface: None, last_conf: None });

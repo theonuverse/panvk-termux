@@ -17,7 +17,7 @@ dma-bufs) on the phone, usable as a desktop (XFCE panel, windows, input modes, c
 | 5 | M4b foreign-toplevel (wlr + ext list), ext-workspace, session-lock, window titles (font), tiling swap | done except `xdg-toplevel-drag` |
 | 6 | M5b screencopy (wlr + ext_image_copy_capture), wlr-output-management | done (device case `screencopy`) |
 | 6b | real XFCE panel session | done (`scripts/twl/twl-xfce`, case `xfce-panel-native`) |
-| 7 | M7 Xwayland | **spike only**: the accelerated (glamor/DRI3) stall is inside the X server (12 s gaps), not the compositor; software rootful works (`scripts/twl/twl-x11`, case `xwayland-xeyes`). Rootless + built-in X11 WM (x11rb) not started |
+| 7 | M7 Xwayland | **rootless works** (`twl desktop x11-rootless`, `docs/XWM.md`, case `xwayland-rootless`: xeyes as a window with title bar, focus, close); input, menus, clipboard and scale of X windows are not verified yet. Earlier spike notes: the accelerated (glamor/DRI3) stall is inside the X server (12 s gaps), not the compositor; software rootful works (`scripts/twl/twl-x11`, case `xwayland-xeyes`). Rootless + built-in X11 WM (x11rb) not started |
 | 8 | GPU apps: Chromium GPU stall (~1 pass in 5), Firefox WebRender, Electron | not started |
 | 9 | M8 product polish: settings UI, `twl` CLI (`doctor`, `desktop`), external display | settings UI done (`SettingsActivity`, Compose Material 3 Expressive, app icon from the archive); `twl` script done (`scripts/twl/twl`: start, stop, status, env, run, desktop, doctor; checked on the phone); external display not started |
 | 10 | M9 release: explicit sync, wp_fifo/commit_timing, more dmabuf formats, damage tracking, CI, signed release | not started |

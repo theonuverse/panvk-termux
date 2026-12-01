@@ -13,7 +13,10 @@ Goal: X11 programs appear as ordinary windows of the compositor (title bars, mov
 - `x11rb` (pure Rust, `x11rb` 0.14 from crates.io) is the X11 client library. No Xwayland on the dev host, so the X side is tested against a mock behind a trait.
 
 ## Stages
-Status: stages 1-3 and the launcher are written and host-tested (`tests/xwayland_shell.rs`, `tests/xwayland_wm.rs`, mock tests in `xwm.rs`); the real X connection (`xconn.rs`) and the device case `xwayland-rootless` have not run on the phone yet.
+Status (2026-12-01): works on the phone (device case `xwayland-rootless`, xeyes as a compositor window with title bar, focus border, close from the compositor). Host tests: `tests/xwayland_shell.rs`, `tests/xwayland_wm.rs`, mock tests in `xwm.rs`.
+
+Found on the device: rootless Xwayland creates a wl_surface only for windows that are Composite-redirected, so the window manager must call `composite_redirect_subwindows(root, Manual)` (done in `xconn.rs`); without it no `xwayland_surface` is ever created. Termux's Xwayland is 24.1.15 and supports `xwayland_shell_v1`.
+Not verified yet: keyboard and pointer input into X windows, menus (override-redirect), clipboard X <-> Wayland, scale (X windows are drawn at 1 X pixel = 1 logical unit).
 
 1. **done** `xwayland_shell_v1` global, serial store, host tests (`tests/xwayland_shell.rs`).
 2. **X11 WM thread** (`core/src/xwm.rs`): connect to `$XDG_RUNTIME_DIR/.X11-unix/X<n>` (retry while Xwayland starts), take SubstructureRedirect on root, set EWMH

@@ -6,7 +6,7 @@
 #   twl status           is the compositor running, and the socket
 #   twl env              print the environment programs need (use: eval "$(twl env)")
 #   twl run <cmd> ...    run a program on the compositor (see twl-run; TWL_GPU=1 for the GPU path)
-#   twl desktop [xfce|x11 [cmd]|stop]   an XFCE panel session (default) or software X11 (twl-x11)
+#   twl desktop [xfce|x11 [cmd]|x11-rootless [cmd]|stop]   an XFCE panel session (default), software X11 in one window, or X programs as ordinary windows (twl-x11)
 #   twl doctor           check the setup and say what is missing
 #
 # The helper scripts (twl-run, twl-xfce, twl-x11) are looked up next to this one.
@@ -44,6 +44,7 @@ case ${1:-} in
     shift
     case ${1:-xfce} in
       xfce) shift 2>/dev/null; running || "$0" start || exit 1; exec "$(helper twl-xfce)" start ;;
+      x11-rootless) shift; running || "$0" start || exit 1; exec "$(helper twl-x11)" rootless "$@" ;;
       x11) shift; running || "$0" start || exit 1; exec "$(helper twl-x11)" start "$@" ;;
       stop) "$(helper twl-xfce)" stop; "$(helper twl-x11)" stop ;;
       *) usage ;;

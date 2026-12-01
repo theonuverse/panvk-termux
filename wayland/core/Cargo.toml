@@ -18,7 +18,7 @@ ash = { version = "0.38", default-features = false, features = ["loaded", "std"]
 libc = "0.2"
 log = "0.4"
 memmap2 = "0.9"
-x11rb = "0.14"
+x11rb = { version = "0.14", features = ["composite"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
