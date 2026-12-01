@@ -90,6 +90,8 @@ pub enum Item {
     Solid { rect: Rect, rgba: [u8; 4], hit: Option<(WlSurface, Part)> },
     /// A window's main surface scaled into `rect` (switcher thumbnail).
     Scaled { surface: WlSurface, rect: Rect },
+    /// The wallpaper, covering `rect` (drawn from `State::wallpaper_texture`).
+    Image { rect: Rect },
     /// Text from the embedded font: glyph quads in logical coordinates (x, y, w, h) with their atlas rectangle; `alpha` dims it.
     Text { glyphs: Vec<([f32; 4], [f32; 4])>, alpha: f32 },
 }
@@ -425,16 +427,8 @@ impl State {
         }
         let mut items: Vec<Item> = vec![];
         if self.wallpaper {
-            // the default wallpaper: a dark blue gradient behind everything (a desktop's own background covers it). Solid strips, no texture needed.
             let (ow, oh) = self.logical_output();
-            const STRIPS: i32 = 24;
-            for i in 0..STRIPS {
-                let (y0, y1) = (oh * i / STRIPS, oh * (i + 1) / STRIPS);
-                let t = i as f32 / (STRIPS - 1) as f32;
-                let lerp = |a: f32, b: f32| (a + (b - a) * t) as u8;
-                // BGRA: top #1a2e52, bottom #080d21
-                items.push(Item::Solid { rect: (0, y0, ow, y1 - y0), rgba: [lerp(0x52 as f32, 0x21 as f32), lerp(0x2e as f32, 0x0d as f32), lerp(0x1a as f32, 0x08 as f32), 0xff], hit: None });
-            }
+            items.push(Item::Image { rect: (0, 0, ow, oh) });
         }
         let mut surfaces: Vec<Placed> = vec![];
         self.push_layers(&[BACKGROUND_LAYER, BOTTOM_LAYER], &mut surfaces);
@@ -888,10 +882,7 @@ impl State {
         }
         let win = self.focused_window();
         match (name, arg) {
-            ("wallpaper", on) => {
-                self.wallpaper = on == "on";
-                self.dirty = true;
-            }
+            ("wallpaper", spec) => self.set_wallpaper(spec),
             ("mode", "full") => self.set_mode(Mode::Full),
             ("mode", "floating") => self.set_mode(Mode::Floating),
             ("mode", "tiling") => self.set_mode(Mode::Tiling),
@@ -952,8 +943,10 @@ impl State {
 
     /// `xdg_toplevel.move` / `.resize`: the client asks for a grab while a button is down.
     pub fn begin_client_grab(&mut self, win: &WlSurface, edges: u32) {
+        log::info!("client move/resize request: edges {edges}, buttons down {}, mode {:?}, maximized {}", self.seat.buttons_down, self.wm.mode as u8, surf(win).xdg.win.maximized);
         if self.seat.buttons_down > 0 {
             self.start_drag(win, edges);
+            log::info!("grab started: {}", self.wm.drag.is_some());
             return;
         }
         // no button: a finger on the window asks for the same grab (a GTK header bar dragged by touch)

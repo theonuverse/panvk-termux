@@ -16,12 +16,13 @@ pub struct Config {
     /// "auto" or a percentage like 150
     pub scale: String,
     /// the compositor draws a default wallpaper (a gradient) behind the windows
-    pub wallpaper: bool,
+    /// "on" (the built-in one), "off", or the path of a png / jpeg
+    pub wallpaper: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { session: "xfce".into(), autostart: true, gpu: true, touch: "trackpad".into(), scale: "auto".into(), wallpaper: true }
+        Config { session: "xfce".into(), autostart: true, gpu: true, touch: "trackpad".into(), scale: "auto".into(), wallpaper: "on".into() }
     }
 }
 
@@ -71,7 +72,12 @@ impl Config {
             }
             "autostart" => self.autostart = on_off(value).ok_or("autostart is on or off")?,
             "gpu" => self.gpu = on_off(value).ok_or("gpu is on or off")?,
-            "wallpaper" => self.wallpaper = on_off(value).ok_or("wallpaper is on or off")?,
+            "wallpaper" => {
+                if value != "on" && value != "off" && !std::path::Path::new(value).is_file() {
+                    return Err("wallpaper is on, off, or the path of an image file (png or jpeg) that exists".into());
+                }
+                self.wallpaper = value.into();
+            }
             "touch" => match value {
                 "trackpad" | "direct" | "auto" => self.touch = value.into(),
                 _ => return Err("touch is trackpad, direct or auto".into()),
@@ -92,7 +98,7 @@ impl Config {
             "session" => self.session.clone(),
             "autostart" => if self.autostart { "on" } else { "off" }.into(),
             "gpu" => if self.gpu { "on" } else { "off" }.into(),
-            "wallpaper" => if self.wallpaper { "on" } else { "off" }.into(),
+            "wallpaper" => self.wallpaper.clone(),
             "touch" => self.touch.clone(),
             "scale" => self.scale.clone(),
             _ => return None,

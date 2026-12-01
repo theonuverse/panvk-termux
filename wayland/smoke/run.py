@@ -161,15 +161,9 @@ def preflight(adb):
             problems.append("the driver staged on the phone differs from dist/termux-wl (use --push-driver)")
     adb.sh(f"pm grant {adblib.APP} android.permission.POST_NOTIFICATIONS")  # the foreground service notification must be visible
     # persisted UI settings of earlier manual use change the screen geometry (extra-keys bar) or draw a pointer (trackpad mode): start from the defaults
-    # the app's config (shared with the termux-wayland command): remember it, and make sure no desktop session autostarts into the tests
-    adb.run("logcat", "-c", check=False)
-    adb.sh(f"am broadcast -a {adblib.APP}.CONFIG_GET -p {adblib.APP}")
-    time.sleep(1.5)
-    got = adb.logcat("-s", "twl-config").strip().splitlines()
-    if got:
-        SAVED_CONFIG.update(kv.split("=", 1) for kv in got[-1].split(": ", 1)[-1].split() if "=" in kv)
-    adb.sh(f"am broadcast -a {adblib.APP}.CONFIG_SET -p {adblib.APP} --es key autostart --es value off")
-    adb.sh(f"am broadcast -a {adblib.APP}.CONFIG_SET -p {adblib.APP} --es key wallpaper --es value off")  # pixel checks expect a black background
+    # the app's config (shared with the termux-wayland command) is the owner's: tests run in the app's test mode (clean values, nothing written);
+    # the flag expires by itself, so an aborted run cannot leave the app in test mode
+    adb.sh(f"settings put global twl_test_until {int(time.time() * 1000) + 45 * 60 * 1000}")
     adb.sh(f"am broadcast -a {adblib.APP}.EXTRA_KEYS -p {adblib.APP} --ez on false")
     adb.sh(f"am broadcast -a {adblib.APP}.TOUCH_MODE -p {adblib.APP} --es mode direct")
     adb.sh(f"am broadcast -a {adblib.APP}.WM -p {adblib.APP} --es cmd mode:full")
@@ -351,8 +345,7 @@ def main():
         # restore the phone: rotation settings, leave the compositor app running
         adb.setting("user_rotation", rot[1])
         adb.setting("accelerometer_rotation", rot[0])
-        for k, v in SAVED_CONFIG.items():  # the user's own config comes back
-            adb.sh(f"am broadcast -a {adblib.APP}.CONFIG_SET -p {adblib.APP} --es key {k} --es value {v}")
+        adb.sh("settings delete global twl_test_until")  # the app's real config applies again
         (out / "report.json").write_text(json.dumps(report, indent=2))
         text = summary(report)
         if args.baseline and Path(args.baseline).exists():

@@ -452,6 +452,14 @@ impl State {
                         draws.push(Draw { tex, rect: [p.pos.0 as f32 * k, p.pos.1 as f32 * k, w as f32 * k, h as f32 * k], uv: s.uv(), alpha: s.alpha });
                     }
                 }
+                crate::windows::Item::Image { rect } => {
+                    if let Some((tex, (iw, ih))) = self.wallpaper_texture() {
+                        // cover: the image fills the screen, the overflow of the longer side is cropped evenly
+                        let (sa, ia) = (rect.2 as f32 / rect.3.max(1) as f32, iw as f32 / ih.max(1) as f32);
+                        let uv = if ia > sa { let du = sa / ia; [(1.0 - du) / 2.0, 0.0, du, 1.0] } else { let dv = ia / sa; [0.0, (1.0 - dv) / 2.0, 1.0, dv] };
+                        draws.push(Draw { tex, rect: [rect.0 as f32 * k, rect.1 as f32 * k, rect.2 as f32 * k, rect.3 as f32 * k], uv, alpha: 1.0 });
+                    }
+                }
                 crate::windows::Item::Solid { rect, rgba, .. } => {
                     if rgba[3] == 0 {
                         continue; // a hit zone only

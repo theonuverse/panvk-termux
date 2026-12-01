@@ -110,6 +110,8 @@ struct Dest {
 pub struct Renderer {
     /// the Vulkan device's name (shown by `termux-wayland status`)
     pub device_name: String,
+    /// the Vulkan API version the driver reports, "1.4"
+    pub vulkan: String,
     _entry: Entry,
     instance: Instance,
     dev: Device,
@@ -330,6 +332,7 @@ impl Renderer {
             pd,
             mem_props: instance.get_physical_device_memory_properties(pd),
             device_name: unsafe { std::ffi::CStr::from_ptr(instance.get_physical_device_properties(pd).device_name.as_ptr()) }.to_string_lossy().into_owned(),
+            vulkan: { let v = instance.get_physical_device_properties(pd).api_version; format!("{}.{}", vk::api_version_major(v), vk::api_version_minor(v)) },
             _entry: entry,
             instance,
             dev,

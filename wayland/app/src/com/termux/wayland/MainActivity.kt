@@ -1,7 +1,7 @@
 package com.termux.wayland
 
 import android.Manifest
-import android.app.Activity
+import androidx.activity.ComponentActivity
 import android.content.Intent
 import android.os.Bundle
 import android.view.InputDevice
@@ -14,7 +14,8 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 
 /** Full-screen SurfaceView that shows the compositor (Rust) and forwards input to it; the soft keyboard is toggled with a three-finger tap. */
-class MainActivity : Activity(), SurfaceHolder.Callback {
+class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
+    private lateinit var menu: FloatingMenu
     private var buttons = 0
     private lateinit var view: ImeSurfaceView
     private lateinit var extra: ExtraKeys
@@ -54,6 +55,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        TwlConfigAndroid.init(this)
         instance = this
         // the compositor lives in a foreground service; this activity only shows it
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -100,6 +102,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             background = android.graphics.drawable.GradientDrawable().apply { setColor(0xCC202030.toInt()); cornerRadius = 36f }
         }
         container.addView(hint, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, android.view.Gravity.CENTER).apply { setMargins(48, 48, 48, 48) })
+        menu = FloatingMenu(this, onMode = { toggleTouchMode() }, onKeyboard = { view.toggleKeyboard() }, onExtraKeys = { setExtraKeysPinned(!keysPinned) },
+            onLayout = { cycleWindowMode(); menu.setLayout(getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "full") ?: "full") },
+            onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) })
+        menu.setTrackpad(trackpadMode)
+        menu.setExtraKeysShown(keysPinned)
+        menu.setLayout(getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "full") ?: "full")
+        container.addView(menu, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         setContentView(container)
         view.requestFocus()
         if (intent?.action == ACTION_TOGGLE_KEYBOARD) view.post { view.toggleKeyboard() }
@@ -133,6 +142,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     fun setExtraKeysPinned(on: Boolean) {
         keysPinned = on
+        if (::menu.isInitialized) menu.setExtraKeysShown(on)
         getSharedPreferences("settings", MODE_PRIVATE).edit().putBoolean("extra_keys", on).apply()
         layoutKeys()
     }
@@ -277,6 +287,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun onTouch(e: MotionEvent) {
+        if (e.actionMasked == MotionEvent.ACTION_UP) maybeShowKeyboard()
         if (e.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS || (e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER && !trackpadMode)) showCursor(false)
         if (isStylus(e)) return stylus(e)
         if (e.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE && threeFingerTap(e)) return
@@ -316,14 +327,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         showCursor(true)
         val t = e.eventTime
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> trackpad.down(e.getPointerId(e.actionIndex), e.getX(e.actionIndex), e.getY(e.actionIndex), t)
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                trackpad.down(e.getPointerId(e.actionIndex), e.getX(e.actionIndex), e.getY(e.actionIndex), t)
+                // a finger that stays still holds the left button (drag by holding)
+                handler.removeCallbacks(holdTick)
+                if (e.pointerCount == 1) handler.postDelayed(holdTick, Trackpad.HOLD_MS)
+            }
             MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) trackpad.move(e.getPointerId(i), e.getX(i), e.getY(i), t)
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                handler.removeCallbacks(holdTick)
                 trackpad.up(e.getPointerId(e.actionIndex), t)
                 if (trackpad.flinging) { handler.removeCallbacks(flingTick); handler.postDelayed(flingTick, 16) }
             }
-            MotionEvent.ACTION_CANCEL -> trackpad.cancel()
+            MotionEvent.ACTION_CANCEL -> { handler.removeCallbacks(holdTick); trackpad.cancel() }
         }
+    }
+
+    private val holdTick = Runnable {
+        if (trackpad.holdCheck(android.os.SystemClock.uptimeMillis())) view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
     }
 
     /** Direct touch <-> trackpad (a four-finger tap); remembered. */
@@ -335,6 +356,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         getSharedPreferences("settings", MODE_PRIVATE).edit().putString("touch_mode", if (trackpadMode) "trackpad" else "direct").apply()
         if (TwlConfig.load()["touch"] != "auto") TwlConfig.set("touch", if (trackpadMode) "trackpad" else "direct")
         showCursor(trackpadMode)
+        if (::menu.isInitialized) menu.setTrackpad(trackpadMode)
         android.widget.Toast.makeText(this, if (trackpadMode) "Trackpad mode" else "Touch mode", android.widget.Toast.LENGTH_SHORT).show()
     }
 
@@ -390,9 +412,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
             // Android scrolls up for positive AXIS_VSCROLL, Wayland scrolls down for positive values
             MotionEvent.ACTION_SCROLL -> Native.pointerAxis(e.getAxisValue(MotionEvent.AXIS_HSCROLL) * 10f, -e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 10f)
+            // some mice and Android versions report button changes only here, not as touch events: buttons() sends what changed, so both paths together are safe
+            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> { showCursor(true); Native.pointerMotion(e.x, e.y); buttons(e) }
             else -> return false
         }
         return true
+    }
+
+    /** A hardware keyboard is attached: Android's soft keyboard is not wanted unless asked for. */
+    private fun hardKeyboardAttached() = InputDevice.getDeviceIds().any { id ->
+        InputDevice.getDevice(id)?.let { d -> !d.isVirtual && d.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC && d.sources and InputDevice.SOURCE_KEYBOARD == InputDevice.SOURCE_KEYBOARD } == true
+    }
+
+    /**
+     * After a tap or click: if a text field is active and the keyboard is down (the user hid it, or moved between fields without the text input
+     * being switched off and on), bring it back. Without this the keyboard only appeared when a text input first turned on.
+     */
+    private fun maybeShowKeyboard() {
+        if (!ImeBridge.state.enabled || hardKeyboardAttached()) return
+        handler.postDelayed({
+            if (ImeBridge.state.enabled && !view.keyboardShown()) { view.showKeyboard() }
+        }, 200)
     }
 
 

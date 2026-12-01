@@ -3,6 +3,7 @@ mod config;
 mod ctl;
 mod doctor;
 mod env;
+mod identity;
 mod paths;
 mod session;
 mod tui;

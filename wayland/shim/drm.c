@@ -90,8 +90,58 @@ static void fake_stat(struct stat *st) {
     st->st_nlink = 1;
 }
 
+// ---- /proc/cpuinfo: Android's has no marketing name (about dialogs show "Mt6993"). With TWL_CPU_NAME set, the file a program reads names the SoC
+// ("MediaTek Dimensity 9500"): `model name` after every processor line and `Hardware`, the rest unchanged. Works for every program that runs
+// with the preload, GPU shim active or not.
+static int cpuinfo_fd(void) {
+    const char *name = getenv("TWL_CPU_NAME");
+    if (!name || !*name) return -1;
+    int rfd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/cpuinfo", O_RDONLY, 0);
+    if (rfd < 0) return -1;
+    const size_t cap = 1 << 16;
+    char *in = malloc(cap);
+    if (!in) { syscall(SYS_close, rfd); return -1; }
+    ssize_t n = 0, r;
+    while (n < (ssize_t)cap - 1 && (r = read(rfd, in + n, cap - 1 - n)) > 0) n += r;
+    syscall(SYS_close, rfd);
+    in[n > 0 ? n : 0] = 0;
+    int mfd = (int)syscall(SYS_memfd_create, "cpuinfo", 0);
+    if (mfd < 0) { free(in); return -1; }
+    char line[512];
+    for (char *p = in; *p;) {
+        char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len >= sizeof line - 1) len = sizeof line - 2;
+        memcpy(line, p, len);
+        line[len] = 0;
+        p += len + (e ? 1 : 0);
+        if (strncmp(line, "Hardware", 8) == 0 || strncmp(line, "model name", 10) == 0) continue;   // replaced below
+        dprintf(mfd, "%s\n", line);
+        if (strncmp(line, "processor", 9) == 0) dprintf(mfd, "model name\t: %s\n", name);
+    }
+    dprintf(mfd, "Hardware\t: %s\n", name);
+    free(in);
+    lseek(mfd, 0, SEEK_SET);
+    return mfd;
+}
+static int is_cpuinfo(const char *p) { return p && strcmp(p, "/proc/cpuinfo") == 0; }
+
+// ---- OpenGL's renderer string: with TWL_GL_RENDERER set, glGetString(GL_RENDERER) reports it ("Mali G1 Ultra MC12 (zink Vulkan 1.4, Mesa PanVK-KBase-Mali)")
+// instead of Mesa's own wording. Only programs that call glGetString through the dynamic linker see it (not those that look the function up in a handle).
+EXPORT const unsigned char *glGetString(unsigned int name) {
+    static const unsigned char *(*real)(unsigned int);
+    if (!real) real = dlsym(RTLD_NEXT, "glGetString");
+    const char *over = getenv("TWL_GL_RENDERER");
+    if (name == 0x1F01 && over && *over) return (const unsigned char *)over;   // GL_RENDERER
+    return real ? real(name) : NULL;
+}
+
 // ---- open: the node is /dev/null
 static int do_openat(int dfd, const char *p, int flags, mode_t mode) {
+    if (is_cpuinfo(p)) {
+        int f = cpuinfo_fd();
+        if (f >= 0) return f;
+    }
     if (is_node(p)) {
         int fd = (int)syscall(SYS_openat, AT_FDCWD, "/dev/null", flags, mode);
         mark(fd);
@@ -192,6 +242,10 @@ static FILE *fake_uevent(const char *mode) {
     return fmemopen((void *)uevent, sizeof uevent - 1, "r");
 }
 EXPORT FILE *fopen(const char *p, const char *mode) {
+    if (is_cpuinfo(p) && mode && mode[0] == 'r') {
+        int f = cpuinfo_fd();
+        if (f >= 0) return fdopen(f, "r");
+    }
     if (debug() && p && strncmp(p, "/sys/dev/char", 13) == 0) dprintf(2, "twl-drm: fopen %s\n", p);
     if (active && p && strcmp(p, SYS "/uevent") == 0) return fake_uevent(mode);
     return real_fopen(p, mode);

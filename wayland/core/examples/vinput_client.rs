@@ -70,8 +70,33 @@ fn main() {
             queue.roundtrip(&mut app).unwrap();
             println!("vinput: pointed");
         }
+        Some("drag") => {
+            // vinput_client drag <x0> <y0> <x1> <y1>: percentages of the screen: press at the first point, move to the second in steps, release
+            let mgr: ZwlrVirtualPointerManagerV1 = globals.bind(&qh, 1..=2, ()).expect("zwlr_virtual_pointer_manager_v1");
+            let vp = mgr.create_virtual_pointer(Some(&seat), &qh, ());
+            let n: Vec<f64> = args[2..6].iter().map(|a| a.parse().unwrap()).collect();
+            vp.motion_absolute(ms(), (n[0] * 10.0) as u32, (n[1] * 10.0) as u32, 1000, 1000);
+            vp.frame();
+            queue.roundtrip(&mut app).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            vp.button(ms(), 0x110, ButtonState::Pressed);
+            vp.frame();
+            queue.roundtrip(&mut app).unwrap();
+            let steps = 30;
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                vp.motion_absolute(ms(), ((n[0] + (n[2] - n[0]) * t) * 10.0) as u32, ((n[1] + (n[3] - n[1]) * t) * 10.0) as u32, 1000, 1000);
+                vp.frame();
+                queue.roundtrip(&mut app).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            vp.button(ms(), 0x110, ButtonState::Released);
+            vp.frame();
+            queue.roundtrip(&mut app).unwrap();
+            println!("vinput: dragged");
+        }
         _ => {
-            eprintln!("usage: vinput_client type <text> | point");
+            eprintln!("usage: vinput_client type <text> | point | drag <x0%> <y0%> <x1%> <y1%>");
             std::process::exit(2);
         }
     }

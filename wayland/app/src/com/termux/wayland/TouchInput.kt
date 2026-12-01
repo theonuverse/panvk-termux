@@ -6,6 +6,7 @@ package com.termux.wayland
  *
  *  - one finger moves the pointer (speed-dependent acceleration), tap = left click
  *  - tap then touch again within 300 ms = button held while that finger moves (drag); a still second touch is a double click
+ *  - a finger held still for 450 ms holds the left button too (drag by holding: moves a window by its title bar)
  *  - two fingers: moving together scrolls (content follows the fingers, with fling), spreading or pinching is a pinch gesture
  *    (scale, rotation), a quick still tap = right click
  *  - three fingers: a tap is handled by the activity (keyboard); moving them is a swipe gesture (`swipeMove`); four fingers: mode switch (activity)
@@ -38,7 +39,8 @@ class Trackpad(private val sink: Sink, var density: Float = 1f) {
     private var lastTapUp = -1000L
     private var lastTapX = 0f
     private var lastTapY = 0f
-    private var dragging = false    // left button held by tap-and-drag
+    private var dragging = false    // left button held by tap-and-drag, or by holding a finger still
+    private var holdFired = false
     private var scrolling = false
     private var lastMove = 0L
     private var vx = 0f             // scroll velocity (px/ms) for the fling
@@ -109,6 +111,7 @@ class Trackpad(private val sink: Sink, var density: Float = 1f) {
             travelled = 0f
             maxFingers = 0
             scrolling = false
+            holdFired = false
             // second touch soon after a tap near the first: hold the button now
             if (time - lastTapUp < dragWindow && Math.hypot((px - lastTapX).toDouble(), (py - lastTapY).toDouble()) < 40 * density) {
                 dragging = true
@@ -222,6 +225,19 @@ class Trackpad(private val sink: Sink, var density: Float = 1f) {
         flingLast = time
     }
 
+    /**
+     * A finger held still for [HOLD_MS] presses the left button (drag by holding: the finger then moves the held button, a title bar follows).
+     * The activity calls this once, that long after a single finger went down. Returns true when the button went down (give feedback).
+     */
+    fun holdCheck(time: Long): Boolean {
+        if (fingers.size != 1 || maxFingers != 1 || dragging || holdFired || scrolling) return false
+        if (travelled >= slop || time - gestureStart < HOLD_MS - 20) return false
+        holdFired = true
+        dragging = true
+        sink.button(PRIMARY, true)
+        return true
+    }
+
     /** Call about every 16 ms while it returns true: advances the fling. */
     fun tick(time: Long): Boolean {
         if (!flingActive) return false
@@ -240,6 +256,8 @@ class Trackpad(private val sink: Sink, var density: Float = 1f) {
     companion object {
         const val PRIMARY = 1   // MotionEvent.BUTTON_PRIMARY
         const val SECONDARY = 2 // MotionEvent.BUTTON_SECONDARY
+        /** a finger held still this long (ms) holds the left button */
+        const val HOLD_MS = 450L
         /** scroll units (Wayland axis value) per finger pixel */
         const val SCROLL_GAIN = 0.6f
     }

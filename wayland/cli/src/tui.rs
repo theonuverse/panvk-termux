@@ -118,8 +118,11 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('s') => self.toggle_session(),
             KeyCode::Char('r') => {
+                // restart: stop for real, forget the stale state of the last refresh (toggle would take it for "running" and only stop again)
                 session::stop(&self.paths);
+                self.session = None;
                 self.toggle_session();
+                self.note = format!("restarting {} ...", self.cfg.session);
             }
             KeyCode::Char('d') => self.cycle_session(),
             KeyCode::Char('a') => self.toggle_autostart(),
@@ -301,7 +304,7 @@ mod tests {
     fn the_screen_shows_the_state_the_windows_and_the_keys() {
         let mut a = app();
         a.status = Status {
-            running: true, version: "0.1".into(), uptime_s: 125, width: 1280, height: 2772, scale: 2.0, refresh_hz: 120.0, gpu: "Mali-G1 Ultra".into(), fps: 118,
+            running: true, version: "0.1".into(), uptime_s: 125, width: 1280, height: 2772, scale: 2.0, refresh_hz: 120.0, gpu: "Mali-G1 Ultra".into(), vulkan: "1.4".into(), fps: 118,
             mode: "floating".into(), workspace: 1, clients: 2,
             windows: vec![Window { title: "foot".into(), app_id: "foot".into(), focused: true, workspace: 1, width: 640, height: 1386, ..Default::default() }, Window { title: "xterm".into(), x11: true, ..Default::default() }],
         };
@@ -321,6 +324,17 @@ mod tests {
         for want in ["running", "1280x2772", "Mali-G1", "Terminal", "s session", "q quit", "autostart"] {
             assert!(s.contains(want), "missing {want:?} in\n{s}");
         }
+    }
+
+    #[test]
+    fn restart_does_not_just_stop() {
+        let mut a = app();
+        a.cfg.session = "none".into();
+        // a stale "running" state from the last refresh must not turn the restart into a plain stop
+        a.session = Some(session::State { pid: 1, name: "xfce".into() });
+        a.key(KeyCode::Char('r'));
+        assert!(a.session.is_none(), "the old state is dropped");
+        assert!(!a.note.contains("stopped"), "{}", a.note);
     }
 
     #[test]

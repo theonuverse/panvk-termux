@@ -21,6 +21,16 @@ fun main() {
         check("tap = left click", buttons(r) == listOf("b1d", "b1u")) }
     run { val (t, r) = mk(); t.down(1, 100f, 100f, 0); t.up(1, 400)
         check("slow press is not a tap", buttons(r).isEmpty()) }
+    run { val (t, r) = mk(); t.down(1, 100f, 100f, 0)
+        check("a finger held still presses the button after 450 ms", t.holdCheck(460) && buttons(r) == listOf("b1d"))
+        t.move(1, 160f, 140f, 500); t.up(1, 700)
+        check("moving drags with the button held, lifting releases it, no extra click", buttons(r) == listOf("b1d", "b1u")) }
+    run { val (t, r) = mk(); t.down(1, 100f, 100f, 0); t.move(1, 150f, 100f, 100)
+        check("a finger that moved first does not hold", !t.holdCheck(460) && buttons(r).isEmpty()) }
+    run { val (t, r) = mk(); t.down(1, 100f, 100f, 0)
+        check("too early does not hold", !t.holdCheck(200) && buttons(r).isEmpty()) }
+    run { val (t, r) = mk(); t.down(1, 100f, 100f, 0); t.down(2, 300f, 100f, 50)
+        check("two fingers never hold", !t.holdCheck(460) && buttons(r).isEmpty()) }
     run { val (t, r) = mk(); t.down(1, 100f, 100f, 0); t.move(1, 150f, 100f, 16); t.up(1, 40)
         check("moved finger moves pointer, no click", buttons(r).isEmpty() && t.x > 500f && t.y == 1000f) }
     run { val (t, r) = mk(); t.down(1, 0f, 0f, 0); t.move(1, 2000f, 5000f, 16)

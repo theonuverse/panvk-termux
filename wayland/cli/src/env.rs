@@ -68,6 +68,18 @@ pub fn client_env(paths: &Paths, cfg: &Config, helper: &[PathBuf]) -> ClientEnv 
     e.put("MOZ_ENABLE_WAYLAND", "1");
     e.put("ELECTRON_OZONE_PLATFORM_HINT", "auto");
     e.put("XDG_SESSION_TYPE", "wayland");
+    // hardware names: the shim shows this SoC name in /proc/cpuinfo (about dialogs); Mesa's renderer string is set in ~/.config/drirc.d
+    if let Some(n) = crate::identity::cpu_name() {
+        e.put("TWL_CPU_NAME", n);
+    }
+    let st = crate::ctl::Status::fetch(&paths.ctl_socket());
+    if let Some(r) = crate::identity::gl_renderer(&st.gpu, &st.vulkan) {
+        e.put("TWL_GL_RENDERER", r);
+    }
+    // the soft keyboard: GTK and Qt only talk to the compositor's text-input protocol when asked to; without this tapping a text field
+    // would not bring the keyboard up
+    e.put("GTK_IM_MODULE", "wayland");
+    e.put("QT_IM_MODULE", "wayland");
     match rootless_display(paths) {
         Some(d) => e.put("DISPLAY", d),
         None => e.unset.push("DISPLAY".into()),
@@ -127,6 +139,7 @@ mod tests {
         assert_eq!(e.get("WAYLAND_DISPLAY"), Some("wayland-0"));
         assert_eq!(e.get("GDK_BACKEND"), Some("wayland,x11"));
         assert_eq!(e.get("QT_QPA_PLATFORM"), Some("wayland;xcb"));
+        assert_eq!(e.get("GTK_IM_MODULE"), Some("wayland"), "the soft keyboard follows text fields");
         assert!(e.unset.contains(&"DISPLAY".to_string()), "no X server running: DISPLAY is removed");
     }
 

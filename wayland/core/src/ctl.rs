@@ -15,17 +15,43 @@ use std::time::Duration;
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::Resource;
 
-/// Starts the control socket at `path` (a stale file is replaced). The thread ends with the compositor (when its channel is closed).
+/// Starts the control socket at `path` (a stale file is replaced). The socket is bound again when its file is deleted (Termux clears its `tmp`
+/// directory when it starts), noticed through an inotify watch on the directory, without polling.
 pub fn serve(path: PathBuf, tx: Sender<Input>) {
     let _ = std::fs::remove_file(&path);
-    let listener = match UnixListener::bind(&path) {
-        Ok(l) => l,
-        Err(e) => return log::warn!("control socket {}: {e}", path.display()),
-    };
+    let bind = |p: &PathBuf| UnixListener::bind(p).map_err(|e| log::warn!("control socket {}: {e}", p.display())).ok();
+    let Some(mut listener) = bind(&path) else { return };
     let _ = std::thread::Builder::new().name("twl-ctl".into()).spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let tx = tx.clone();
-            let _ = std::thread::Builder::new().name("twl-ctl-conn".into()).spawn(move || connection(stream, tx));
+        use std::os::fd::AsRawFd;
+        let ino = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        let watching = ino >= 0
+            && path.parent().and_then(|d| std::ffi::CString::new(d.as_os_str().as_encoded_bytes()).ok()).is_some_and(|d| unsafe { libc::inotify_add_watch(ino, d.as_ptr(), libc::IN_DELETE | libc::IN_MOVED_FROM) } >= 0);
+        loop {
+            let mut fds = [libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: if watching { ino } else { -1 }, events: libc::POLLIN, revents: 0 }];
+            // a timeout also ends the thread once the compositor is gone (its channel closed)
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, 5000) };
+            if n < 0 {
+                continue;
+            }
+            if fds[0].revents & libc::POLLIN != 0 {
+                if let Ok((stream, _)) = listener.accept() {
+                    let tx = tx.clone();
+                    let _ = std::thread::Builder::new().name("twl-ctl-conn".into()).spawn(move || connection(stream, tx));
+                }
+            }
+            if watching && fds[1].revents & libc::POLLIN != 0 {
+                let mut buf = [0u8; 4096];
+                while unsafe { libc::read(ino, buf.as_mut_ptr() as *mut _, buf.len()) } > 0 {}
+            }
+            if !path.exists() {
+                if let Some(l) = bind(&path) {
+                    log::info!("the control socket was deleted: bound again");
+                    listener = l;
+                }
+            }
+            if n == 0 && tx.send(Input::Inspect(Inspector::new(|_| ()))).is_err() {
+                break;
+            }
         }
     });
 }
@@ -96,6 +122,7 @@ impl State {
             "uptime_s": self.started.elapsed().as_secs(),
             "output": {"width": self.output_size.0, "height": self.output_size.1, "scale": self.output_scale120 as f64 / 120.0, "refresh_hz": self.output_refresh_mhz as f64 / 1000.0},
             "gpu": self.renderer.as_ref().map(|r| r.device_name.clone()).unwrap_or_default(),
+            "vulkan": self.renderer.as_ref().map(|r| r.vulkan.clone()).unwrap_or_default(),
             "fps": self.fps,
             "mode": mode,
             "workspace": self.wm.workspace as i64 + 1,

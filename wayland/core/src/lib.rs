@@ -47,6 +47,7 @@ pub mod workspaces;
 pub mod xdg_output;
 pub mod xdg;
 pub mod ctl;
+pub mod wallpaper;
 pub mod xwayland_shell;
 pub mod xwm;
 pub mod xconn;
@@ -62,20 +63,80 @@ use std::sync::Arc;
 use wayland_server::{Display, ListeningSocket};
 
 /// Serve the Wayland socket at `socket` (absolute path) until `State::quit` is set.
+///
+/// The socket file can be deleted from under the compositor: Termux clears its `tmp` directory when it starts, which is where the socket lives, and
+/// the compositor often starts first. A directory watch (inotify, no polling) notices the deletion and binds the socket again at once.
 pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, input: Channel<Input>) -> std::io::Result<()> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
     let io = |e: &dyn std::fmt::Display| std::io::Error::other(e.to_string());
-    let socket = ListeningSocket::bind_absolute(socket.to_path_buf()).map_err(|e| io(&e))?;
     let mut ev: EventLoop<(State, Display<State>)> = EventLoop::try_new()?;
     let handle = ev.handle();
 
-    handle
-        .insert_source(Generic::new(socket, Interest::READ, Mode::Level), |_, sock, (_, display)| {
-            while let Ok(Some(stream)) = sock.accept() {
-                let _ = display.handle().insert_client(stream, Arc::new(state::Client));
-            }
-            Ok(PostAction::Continue)
-        })
-        .map_err(|e| io(&e))?;
+    type Token = Rc<RefCell<Option<calloop::RegistrationToken>>>;
+    let token: Token = Rc::new(RefCell::new(None));
+    fn listen<'l>(handle: &calloop::LoopHandle<'l, (State, Display<State>)>, path: &std::path::Path, token: &Token) -> std::io::Result<()> {
+        // the old listener goes first: dropping it unlinks the socket path, which must not hit the new socket
+        if let Some(old) = token.borrow_mut().take() {
+            handle.remove(old);
+        }
+        let sock = ListeningSocket::bind_absolute(path.to_path_buf()).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let t = handle
+            .insert_source(Generic::new(sock, Interest::READ, Mode::Level), |_, sock, (_, display)| {
+                while let Ok(Some(stream)) = sock.accept() {
+                    let _ = display.handle().insert_client(stream, Arc::new(state::Client));
+                }
+                Ok(PostAction::Continue)
+            })
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        *token.borrow_mut() = Some(t);
+        Ok(())
+    }
+    listen(&handle, socket, &token)?;
+
+    // watch the socket's directory for the deletion of the socket (or its lock file)
+    if let (Some(dir), Some(name)) = (socket.parent(), socket.file_name()) {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        let dirc = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok();
+        if fd >= 0 && dirc.as_ref().is_some_and(|d| unsafe { libc::inotify_add_watch(fd, d.as_ptr(), libc::IN_DELETE | libc::IN_MOVED_FROM) } >= 0) {
+            let watch = unsafe { OwnedFd::from_raw_fd(fd) };
+            let (path, name, handle2, token2) = (socket.to_path_buf(), name.to_string_lossy().into_owned(), handle.clone(), token.clone());
+            handle
+                .insert_source(Generic::new(watch, Interest::READ, Mode::Level), move |_, fd, _| {
+                    use std::os::fd::AsRawFd;
+                    let mut buf = [0u8; 4096];
+                    let mut gone = false;
+                    loop {
+                        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr() as *mut _, buf.len()) };
+                        if n <= 0 {
+                            break;
+                        }
+                        // inotify_event: wd, mask, cookie, len (4 x u32), then `len` bytes of name
+                        let mut off = 0usize;
+                        while off + 16 <= n as usize {
+                            let len = u32::from_ne_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+                            let nm = &buf[off + 16..(off + 16 + len).min(n as usize)];
+                            let nm = nm.split(|b| *b == 0).next().unwrap_or(&[]);
+                            if nm == name.as_bytes() || nm == format!("{name}.lock").as_bytes() {
+                                gone = true;
+                            }
+                            off += 16 + len;
+                        }
+                    }
+                    if gone && !path.exists() {
+                        match listen(&handle2, &path, &token2) {
+                            Ok(()) => log::info!("the socket {} was deleted: bound again", path.display()),
+                            Err(e) => log::warn!("the socket {} was deleted and cannot be bound again: {e}", path.display()),
+                        }
+                    }
+                    Ok(PostAction::Continue)
+                })
+                .map_err(|e| io(&e))?;
+        } else if fd >= 0 {
+            unsafe { libc::close(fd) };
+        }
+    }
 
     handle
         .insert_source(input, |ev, _, (state, _)| {

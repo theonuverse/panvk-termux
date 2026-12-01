@@ -19,6 +19,7 @@ import android.util.Log
  */
 class DebugReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        TwlConfigAndroid.init(context)
         ClipboardBridge.init(context)
         when (intent.action) {
             "com.termux.wayland.CLIP_SET" -> ClipboardBridge.debugSet(intent.getStringExtra("text") ?: "")

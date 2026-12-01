@@ -27,9 +27,22 @@ object TwlConfig {
     fun format(m: Map<String, String>): String =
         "# termux-wayland: change with `termux-wayland config set <key> <value>` or in the text UI\n" + defaults.keys.joinToString("") { "$it=${m[it] ?: defaults[it]}\n" }
 
-    fun load(): Map<String, String> = try { parse(file.readText()) } catch (e: Exception) { LinkedHashMap(defaults) }
+    /**
+     * The device test runner (wayland/smoke) turns test mode on (see [TwlConfigAndroid]): until it ends the config reads as a clean test
+     * configuration (no autostart, direct touch, no wallpaper) and nothing is written, so a test run can never change the owner's file.
+     */
+    @Volatile var testModeCheck: () -> Boolean = { false }
+    fun testMode(): Boolean = testModeCheck()
+
+    private val testValues = mapOf("session" to "none", "autostart" to "off", "touch" to "direct", "wallpaper" to "off", "scale" to "auto")
+
+    fun load(): Map<String, String> {
+        if (testMode()) return LinkedHashMap(defaults).also { it.putAll(testValues) }
+        return try { parse(file.readText()) } catch (e: Exception) { LinkedHashMap(defaults) }
+    }
 
     fun set(key: String, value: String) {
+        if (testMode()) return
         val m = load().toMutableMap()
         m[key] = value
         try { file.parentFile?.mkdirs(); file.writeText(format(m)) } catch (_: Exception) {}

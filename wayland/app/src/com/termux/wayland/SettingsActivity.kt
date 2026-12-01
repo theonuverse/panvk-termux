@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 class SettingsActivity : ComponentActivity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        TwlConfigAndroid.init(this)
         enableEdgeToEdge()
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
         setContent {

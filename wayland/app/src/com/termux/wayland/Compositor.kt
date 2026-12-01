@@ -28,6 +28,7 @@ object Compositor {
     }
 
     fun start(context: Context): Boolean {
+        TwlConfigAndroid.init(context)
         appContext = context.applicationContext
         val bounds = context.getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
         return Native.start(SOCKET, bounds.width(), bounds.height(), scale(context))

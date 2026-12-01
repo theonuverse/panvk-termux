@@ -40,6 +40,9 @@ pub struct State {
     pub stats: Stats,
     /// draw the default wallpaper behind the windows (the config's `wallpaper=on`; off in tests so their pixel checks see black)
     pub wallpaper: bool,
+    /// "" = the built-in wallpaper, else the path of an image (png / jpeg)
+    pub wallpaper_spec: String,
+    pub wall_tex: Option<(crate::render::TexId, (u32, u32))>,
     /// frames submitted in the last full second (status socket, `termux-wayland`)
     pub fps: u32,
     pub started: Instant,
@@ -197,6 +200,8 @@ impl State {
             stats: Stats { trace: 40, ..Default::default() },
             fps: 0,
             wallpaper: false,
+            wallpaper_spec: String::new(),
+            wall_tex: None,
             started: Instant::now(),
             quit: false,
             output_size,

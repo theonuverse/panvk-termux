@@ -27,6 +27,8 @@ pub struct Status {
     pub scale: f64,
     pub refresh_hz: f64,
     pub gpu: String,
+    /// the Vulkan version of the driver ("1.4")
+    pub vulkan: String,
     pub fps: u32,
     pub mode: String,
     pub workspace: i64,
@@ -73,6 +75,7 @@ impl Status {
             scale: v["output"]["scale"].as_f64().unwrap_or(1.0),
             refresh_hz: v["output"]["refresh_hz"].as_f64().unwrap_or(0.0),
             gpu: v["gpu"].as_str().unwrap_or("").into(),
+            vulkan: v["vulkan"].as_str().unwrap_or("").into(),
             fps: v["fps"].as_u64().unwrap_or(0) as u32,
             mode: v["mode"].as_str().unwrap_or("").into(),
             workspace: v["workspace"].as_i64().unwrap_or(1),
