@@ -82,9 +82,37 @@ pub fn command_for(name: &str) -> Result<(String, Option<&'static Desktop>), Str
     command_for_in(&std::env::var("PATH").unwrap_or_default(), name)
 }
 
+/// Where a proot-distro guest's root file system is (Termux side).
+fn guest_root(distro: &str) -> Option<std::path::PathBuf> {
+    let prefix = std::env::var("PREFIX").ok()?;
+    let d = Path::new(&prefix).join("var/lib/proot-distro/installed-rootfs").join(distro);
+    d.is_dir().then_some(d)
+}
+
+/// `guest:<distro>[:<session>]` (for example `guest:fedora`): the desktop of a proot-distro guest, started from Termux. The guest runs its own
+/// build of this command (`termux-wayland run-session`), so its programs get the guest's glibc shim and driver, exactly like native ones.
+pub fn guest_command(path: &str, spec: &str) -> Result<String, String> {
+    let (distro, inner) = spec.split_once(':').unwrap_or((spec, "xfce"));
+    if distro.is_empty() || !distro.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || inner.is_empty() || inner.contains(char::is_whitespace) {
+        return Err(format!("guest sessions are written guest:<distro> or guest:<distro>:<session>, not guest:{spec}"));
+    }
+    if which_in(path, "proot-distro").is_none() {
+        return Err("guest sessions need proot-distro (pkg install proot-distro)".into());
+    }
+    if let Some(root) = guest_root(distro) {
+        if !root.join("usr/local/bin/termux-wayland").exists() {
+            return Err(format!("{distro} has no termux-wayland yet: install the guest build (scripts/guest/install.sh) into it"));
+        }
+    }
+    Ok(format!("exec proot-distro login {distro} --shared-tmp -- termux-wayland run-session {inner}"))
+}
+
 pub fn command_for_in(path: &str, name: &str) -> Result<(String, Option<&'static Desktop>), String> {
     if let Some(c) = name.strip_prefix("custom:") {
         return Ok((format!("exec {c}"), None));
+    }
+    if let Some(g) = name.strip_prefix("guest:") {
+        return guest_command(path, g).map(|c| (c, None));
     }
     let d = find(name).ok_or_else(|| format!("unknown session {name:?} (known: {})", DESKTOPS.iter().map(|d| d.name).collect::<Vec<_>>().join(", ")))?;
     if let Some(missing) = d.needs.iter().find(|n| which_in(path, n).is_none()) {
@@ -158,6 +186,18 @@ pub fn stop(paths: &Paths) -> bool {
     true
 }
 
+/// `exec` a session's command here, in the foreground, with the client environment: what a guest runs for `guest:<distro>`.
+pub fn exec_here(paths: &Paths, cfg: &Config, name: &str) -> std::io::Error {
+    let cmd = match command_for(name) {
+        Ok((c, _)) => c,
+        Err(e) => return std::io::Error::other(e),
+    };
+    let mut c = Command::new("sh");
+    c.arg("-c").arg(cmd);
+    client_env(paths, cfg, &helper_dirs()).apply(&mut c);
+    c.exec()
+}
+
 /// `exec` a program with the client environment (and the browser flags when it is one).
 pub fn run_program(paths: &Paths, cfg: &Config, argv: &[String]) -> std::io::Error {
     let mut c = Command::new(&argv[0]);
@@ -175,6 +215,20 @@ mod tests {
         assert!(command_for_in("/x", "nope").unwrap_err().contains("known:"));
         let e = command_for_in("/nonexistent", "plasma").unwrap_err();
         assert!(e.contains("not installed") && e.contains("install:"), "{e}");
+    }
+
+    #[test]
+    fn guest_sessions_name_a_distribution_and_say_what_is_missing() {
+        assert!(guest_command("/nonexistent", "fedora").unwrap_err().contains("proot-distro"));
+        assert!(guest_command("/nonexistent", "").unwrap_err().contains("guest:<distro>"));
+        assert!(guest_command("/nonexistent", "fed ora").unwrap_err().contains("guest:<distro>"));
+        let dir = std::env::temp_dir().join(format!("twl-guest-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("proot-distro"), b"").unwrap();
+        let p = dir.to_str().unwrap();
+        assert_eq!(guest_command(p, "fedora").unwrap(), "exec proot-distro login fedora --shared-tmp -- termux-wayland run-session xfce");
+        assert_eq!(guest_command(p, "debian:plasma").unwrap(), "exec proot-distro login debian --shared-tmp -- termux-wayland run-session plasma");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

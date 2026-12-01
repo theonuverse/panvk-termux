@@ -25,7 +25,7 @@ struct Cli {
 enum Cmd {
     /// Start the compositor (the app) and the configured desktop session
     Start {
-        /// a session name instead of the configured one (xfce, plasma, sway, custom:<command>)
+        /// a session name instead of the configured one (xfce, plasma, sway, guest:<distro>, custom:<command>)
         session: Option<String>,
         /// only the compositor, no session
         #[arg(long)]
@@ -46,6 +46,11 @@ enum Cmd {
     Run {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
+    },
+    /// (used by a proot-distro guest session) run a desktop session here, in the foreground
+    #[command(hide = true)]
+    RunSession {
+        name: String,
     },
     /// Check the setup and say what is missing
     Doctor,
@@ -129,6 +134,11 @@ fn main() {
         Some(Cmd::Run { cmd }) => {
             let e = session::run_program(&paths, &cfg, &cmd);
             eprintln!("termux-wayland: cannot run {}: {e}", cmd[0]);
+            std::process::exit(127);
+        }
+        Some(Cmd::RunSession { name }) => {
+            let e = session::exec_here(&paths, &cfg, &name);
+            eprintln!("termux-wayland: cannot run the {name} session: {e}");
             std::process::exit(127);
         }
         Some(Cmd::Doctor) => std::process::exit(if doctor::print(&doctor::run(&paths, &cfg)) { 0 } else { 1 }),

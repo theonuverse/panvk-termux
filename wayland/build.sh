@@ -33,11 +33,15 @@ cp core/target/aarch64-linux-android/release/examples/vinput_client $OUT/vinput_
 cp core/target/aarch64-linux-android/release/examples/capture_client $OUT/capture_client
 cp core/target/aarch64-linux-android/release/examples/input_client $OUT/input_client
 
-echo "== termux-wayland command (bionic for Termux, static musl for any distribution in a proot guest)"
+echo "== termux-wayland command (bionic for Termux, glibc and static musl for proot-distro guests)"
 (cd cli && cargo build --release --target aarch64-linux-android)
 cp cli/target/aarch64-linux-android/release/termux-wayland $OUT/termux-wayland
 if rustup target list --installed 2>/dev/null | grep -q aarch64-unknown-linux-musl; then
   (cd cli && RUSTFLAGS="-C linker=rust-lld" cargo build --release --target aarch64-unknown-linux-musl) && cp cli/target/aarch64-unknown-linux-musl/release/termux-wayland $OUT/termux-wayland-static
+fi
+# glibc: the guest layout of a distribution with glibc 2.39 or newer (Fedora 40+, Debian 13, Ubuntu 24.04); older ones take the static build
+if rustup target list --installed 2>/dev/null | grep -q aarch64-unknown-linux-gnu && command -v aarch64-linux-gnu-gcc >/dev/null; then
+  (cd cli && cargo build --release --target aarch64-unknown-linux-gnu) && cp cli/target/aarch64-unknown-linux-gnu/release/termux-wayland $OUT/termux-wayland-glibc
 fi
 
 echo "== app (Gradle: Kotlin + Compose Material 3 Expressive)"
