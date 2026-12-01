@@ -6,14 +6,15 @@ use twl_core::Input;
 fn destination_size_scales_the_hit_area() {
     let server = common::spawn_server("twl-vp-hit", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(100, 50, 0xFF404040);
+    // the viewport is set before the first buffer: the window is placed (centred) at its final size
+    let win = c.bare_toplevel_filling();
     let vp = c.viewporter.clone().expect("viewporter").get_viewport(&win.surface, &c.qh(), ());
     vp.set_destination(200, 100);
     c.attach(&win.surface, 100, 50, 0xFF404040); // commit applies it
     c.wait("kb", |a| a.has("kb.enter"));
     // without the viewport a 100x50 window would end at x=150
     server.tx.send(Input::PointerMotion { time: 1, x: 190.0, y: 90.0 }).unwrap();
-    c.wait("pointer inside the scaled surface", |a| a.has("ptr.enter 190 90"));
+    c.wait("pointer inside the scaled surface", |a| a.has("ptr.motion 190 90"));
     server.alive();
 }
 
@@ -21,7 +22,8 @@ fn destination_size_scales_the_hit_area() {
 fn gpu_crop_and_scale_reach_the_framebuffer() {
     let server = common::spawn_server("twl-vp-gpu", (128, 128), true);
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(100, 50, 0xFF000000);
+    // the viewport is set before the first buffer: the window is placed (centred) at its final size
+    let win = c.bare_toplevel_filling();
     let vp = c.viewporter.clone().expect("viewporter").get_viewport(&win.surface, &c.qh(), ());
     vp.set_source(0.0, 0.0, 50.0, 50.0); // the red left half only
     vp.set_destination(64, 64);
@@ -68,7 +70,7 @@ fn every_viewport_error_is_a_protocol_error() {
         let sock: &'static str = Box::leak(format!("twl-vp-err{i}").into_boxed_str());
         let server = common::spawn_server(sock, (200, 100), false);
         let mut c = common::Client::connect(&server, false);
-        let w = c.toplevel(100, 50, 0xFF404040);
+        let w = c.toplevel_filling(100, 50, 0xFF404040);
         f(&mut c, &w);
         assert!(c.queue.roundtrip(&mut c.app).is_err(), "{name}");
         server.alive();
@@ -79,16 +81,17 @@ fn every_viewport_error_is_a_protocol_error() {
 fn destroying_the_viewport_restores_the_surface() {
     let server = common::spawn_server("twl-vp-destroy", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(100, 50, 0xFF404040);
+    // the viewport is set before the first buffer: the window is placed (centred) at its final size
+    let win = c.bare_toplevel_filling();
     let vp = viewport_for(&mut c, &win.surface);
     vp.set_destination(200, 100);
     c.attach(&win.surface, 100, 50, 0xFF404040);
     c.wait("kb", |a| a.has("kb.enter"));
     server.tx.send(Input::PointerMotion { time: 1, x: 190.0, y: 90.0 }).unwrap();
-    c.wait("inside the scaled window", |a| a.has("ptr.enter 190 90"));
+    c.wait("inside the scaled window", |a| a.has("ptr.motion 190 90"));
 
     vp.destroy();
-    c.attach(&win.surface, 100, 50, 0xFF404040); // commit: the surface is 100x50 again, centred at (50, 25)
+    c.attach(&win.surface, 100, 50, 0xFF404040); // commit: the surface is 100x50 again, at the window's origin (0, 0)
     server.tx.send(Input::PointerMotion { time: 2, x: 190.0, y: 90.0 }).unwrap();
     c.wait("outside again", |a| a.has("ptr.leave"));
     server.alive();
@@ -98,7 +101,7 @@ fn destroying_the_viewport_restores_the_surface() {
 fn a_fractional_source_with_a_destination_is_accepted() {
     let server = common::spawn_server("twl-vp-frac", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(100, 50, 0xFF404040);
+    let win = c.toplevel_filling(100, 50, 0xFF404040);
     let vp = viewport_for(&mut c, &win.surface);
     vp.set_source(0.5, 0.5, 49.5, 24.5);
     vp.set_destination(100, 50);
@@ -111,7 +114,7 @@ fn a_fractional_source_with_a_destination_is_accepted() {
 fn the_source_rectangle_is_in_surface_units_with_a_buffer_scale() {
     let server = common::spawn_server("twl-vp-bscale", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(100, 50, 0xFF404040);
+    let win = c.toplevel_filling(100, 50, 0xFF404040);
     win.surface.set_buffer_scale(2);
     let vp = viewport_for(&mut c, &win.surface);
     vp.set_source(0.0, 0.0, 50.0, 25.0); // fits the 100x50 surface (200x100 buffer pixels)
@@ -130,7 +133,8 @@ fn gpu_destination_is_in_logical_units_so_the_output_scale_multiplies_it() {
     let mut c = common::Client::connect(&server, false);
     server.tx.send(Input::Window { ptr: 0, width: 128, height: 128, scale: 240 }).unwrap(); // logical 64x64
     c.wait("scale", |a| a.has("output.scale 2"));
-    let win = c.toplevel(100, 50, 0xFF000000);
+    // the viewport is set before the first buffer: the window is placed (centred) at its final size
+    let win = c.bare_toplevel_filling();
     let vp = viewport_for(&mut c, &win.surface);
     vp.set_destination(40, 20); // logical: 80x40 pixels, centred at logical (12, 22) = pixel (24, 44)
     c.attach_halves(&win.surface, 100, 50, 0xFFFF0000, 0xFFFF0000);
@@ -149,7 +153,7 @@ fn gpu_destination_is_in_logical_units_so_the_output_scale_multiplies_it() {
 fn a_larger_source_with_a_larger_buffer_in_the_same_commit_is_valid() {
     let server = common::spawn_server("twl-vp-resize", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(100, 50, 0xFF404040);
+    let win = c.toplevel_filling(100, 50, 0xFF404040);
     let vp = viewport_for(&mut c, &win.surface);
     vp.set_source(0.0, 0.0, 100.0, 50.0);
     vp.set_destination(100, 50);

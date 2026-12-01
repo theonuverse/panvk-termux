@@ -106,13 +106,10 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
         container.addView(hint, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, android.view.Gravity.CENTER).apply { setMargins(48, 48, 48, 48) })
         menu = FloatingMenu(this, onMode = { toggleTouchMode() }, onKeyboard = { view.toggleKeyboard() }, onExtraKeys = { setExtraKeysPinned(!keysPinned) },
-            onLayout = { cycleWindowMode(); menu.setLayout(getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "floating") ?: "full") },
             onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
-            onLaunch = { cmd -> TermuxBridge.run(this, "run", "sh", "-c", cmd) },
             onMouseButton = { button, pressed -> Native.pointerButton(button, pressed) })
         menu.setTrackpad(trackpadMode)
         menu.setExtraKeysShown(keysPinned)
-        menu.setLayout(getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "floating") ?: "full")
         container.addView(menu, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         setContentView(container)
         view.requestFocus()
@@ -122,21 +119,6 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.action == ACTION_TOGGLE_KEYBOARD) view.toggleKeyboard()
-        if (intent.action == ACTION_CYCLE_MODE) cycleWindowMode()
-    }
-
-    /** Full -> floating -> tiling -> full (the notification's Windows button); the choice is remembered. */
-    /** The empty desktop was right-clicked: the application menu opens at that point. */
-    fun showDesktopMenu(x: Float, y: Float) { if (::menu.isInitialized) menu.showDesktopMenu(x, y) }
-
-    fun refreshMenuLayout() { if (::menu.isInitialized) menu.setLayout(getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "floating") ?: "floating") }
-
-    fun cycleWindowMode() {
-        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
-        // windowed (floating) <-> one app fills the screen; tiling stays available from the keyboard (Super+T)
-        val next = if (prefs.getString("wm_mode", "floating") == "full") "floating" else "full"
-        prefs.edit().putString("wm_mode", next).apply()
-        Native.wm("mode:$next")
     }
 
     /** The extra-keys bar shows above the soft keyboard (or always when pinned); the compositor's window shrinks above both. */
@@ -203,6 +185,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (::menu.isInitialized) {
             applyDisplaySettings()
             menu.showMouseButtons(p.getBoolean("mouse_buttons", false))
+            menu.showItems(p.getString("menu_items", null)?.split(',')?.toSet() ?: FloatingMenu.DEFAULT_ITEMS)
         }
     }
 
@@ -258,8 +241,6 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (!Compositor.start(this)) return
         Native.refreshRate(Math.round(display.refreshRate * 1000f))
         Layouts.apply(this)
-        Native.wm("mode:" + getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "floating"))
-        Native.wm("wallpaper:" + (TwlConfig.load()["wallpaper"] ?: "on"))
         val first = trackpad.width <= 1
         trackpad.width = width
         trackpad.height = height
@@ -491,7 +472,6 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         /** Sent by the notification's Keyboard button (the activity is a singleTask: onNewIntent). */
         const val ACTION_TOGGLE_KEYBOARD = "com.termux.wayland.TOGGLE_KEYBOARD"
         /** Sent by the notification's Windows button */
-        const val ACTION_CYCLE_MODE = "com.termux.wayland.CYCLE_MODE"
         /** the running activity, for KeyCaptureService and the debug receiver */
         @Volatile var instance: MainActivity? = null
     }

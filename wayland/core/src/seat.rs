@@ -365,6 +365,20 @@ impl State {
         }
     }
 
+    /// The scene changed under a stationary pointer (a surface mapped, unmapped or moved): the surface now under it gets the pointer focus,
+    /// as in every compositor. Without this a desktop that starts under the pointer never sees it, and a click goes nowhere.
+    pub(crate) fn refresh_pointer_focus(&mut self) {
+        if self.drag.is_some() || self.wm.drag.is_some() || self.seat.pointers.is_empty() {
+            return;
+        }
+        let (x, y) = self.seat.pos;
+        let now = self.surface_at(x, y).map(|h| h.0);
+        if now != self.seat.ptr_focus {
+            let t = self.start.elapsed().as_millis() as u32;
+            self.pointer_motion(t, x, y);
+        }
+    }
+
     pub(crate) fn pointer_motion(&mut self, time: u32, x: f64, y: f64) {
         let (dx, dy) = (x - self.seat.pos.0, y - self.seat.pos.1);
         // a lock keeps the pointer where it is, a confine keeps it inside its region; relative motion still flows
@@ -435,13 +449,6 @@ impl State {
         }
         let hit = self.surface_at(self.seat.pos.0, self.seat.pos.1).map(|h| h.0);
         if pressed {
-            // a right click on the bare desktop: the app offers its application menu there
-            if button == 0x111 && hit.is_none() {
-                if let Some(out) = &self.desktop_menu_out {
-                    let k = self.scale_f();
-                    out((self.seat.pos.0 * k) as f32, (self.seat.pos.1 * k) as f32);
-                }
-            }
             self.dismiss_popups_unless(hit.as_ref());
             // clicking a popup keeps the keyboard where it is; clicking the toplevel focuses it
             if let Some(h) = hit.as_ref().filter(|h| self.toplevels.contains(h) || self.layer_takes_click_focus(h)) {
@@ -616,8 +623,20 @@ impl State {
             }
             return;
         }
-        let Some((s, lx, ly)) = self.surface_at(x, y) else { return };
+        let Some((s, lx, ly)) = self.surface_at(x, y) else {
+            // a finger on nothing ends popup grabs too
+            self.dismiss_popups_unless(None);
+            return;
+        };
         if self.client_has_touch(&s) {
+            // the same rules as a click (xdg-shell popup grabs, click to focus and raise): a touch outside a grabbed popup dismisses it,
+            // a touch on a window brings it to the front and gives it the keyboard
+            self.dismiss_popups_unless(Some(&s));
+            if let Some(w) = self.window_of(&s) {
+                self.focus_window(&w);
+            } else if self.layer_takes_click_focus(&s) {
+                set_keyboard_focus(self, Some(s.clone()));
+            }
             let pos = (x - lx, y - ly);
             self.seat.touch_targets.insert(id, (s.clone(), (pos.0 as i32, pos.1 as i32)));
             let serial = self.next_serial();

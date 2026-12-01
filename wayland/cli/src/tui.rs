@@ -2,7 +2,7 @@
 
 use crate::compositor;
 use crate::config::Config;
-use crate::ctl::{self, Status};
+use crate::ctl::Status;
 use crate::paths::Paths;
 use crate::session::{self, installed};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -106,13 +106,6 @@ impl App {
         self.note = format!("touch: {}", self.cfg.touch);
     }
 
-    pub fn next_layout(&mut self) {
-        self.note = match ctl::wm(&self.paths.ctl_socket(), "mode:next") {
-            Ok(()) => "layout changed".into(),
-            Err(e) => e,
-        };
-    }
-
     pub fn key(&mut self, code: KeyCode) {
         match code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
@@ -128,7 +121,6 @@ impl App {
             KeyCode::Char('a') => self.toggle_autostart(),
             KeyCode::Char('g') => self.toggle_gpu(),
             KeyCode::Char('t') => self.cycle_touch(),
-            KeyCode::Char('m') => self.next_layout(),
             KeyCode::Char('c') => {
                 self.note = if self.status.running { compositor::stop(&self.paths).map(|_| "compositor stopping".to_string()).unwrap_or_else(|e| e) } else { compositor::front(&self.paths).map(|_| "compositor starting".to_string()).unwrap_or_else(|e| e) };
             }
@@ -165,7 +157,7 @@ fn display_lines(app: &App) -> Vec<Line<'static>> {
     vec![
         kv("output", if st.running { format!("{}x{} @{:.0} Hz", st.width, st.height, st.refresh_hz) } else { "-".into() }, None),
         kv("scale", if st.running { format!("{:.2}x", st.scale) } else { "-".into() }, None),
-        kv("layout", if st.running { format!("{} (workspace {})", st.mode, st.workspace) } else { "-".into() }, None),
+        kv("workspace", if st.running { format!("{}", st.workspace) } else { "-".into() }, None),
         kv("clients", st.clients.to_string(), None),
     ]
 }
@@ -213,7 +205,7 @@ fn window_lines(app: &App, width: u16) -> Vec<Line<'static>> {
 pub fn draw(f: &mut Frame, app: &App) {
     let narrow = f.area().width < 80;
     let st = &app.status;
-    let (keys1, keys2) = (" s session  r restart  d desktop  a autostart", " g gpu  t touch  m layout  c app  q quit");
+    let (keys1, keys2) = (" s session  r restart  d desktop  a autostart", " g gpu  t touch  c app  q quit");
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints(if narrow {
@@ -305,12 +297,12 @@ mod tests {
         let mut a = app();
         a.status = Status {
             running: true, version: "0.1".into(), uptime_s: 125, width: 1280, height: 2772, scale: 2.0, refresh_hz: 120.0, gpu: "Mali-G1 Ultra".into(), vulkan: "1.4".into(), fps: 118,
-            mode: "floating".into(), workspace: 1, clients: 2,
+            workspace: 1, clients: 2,
             windows: vec![Window { title: "foot".into(), app_id: "foot".into(), focused: true, workspace: 1, width: 640, height: 1386, ..Default::default() }, Window { title: "xterm".into(), x11: true, ..Default::default() }],
         };
         a.fps_history = vec![100, 118, 120];
         let s = render(&a, 110, 28);
-        for want in ["running", "1280x2772", "2.00x", "floating", "Mali-G1 Ultra", "118", "foot", "xterm", "X11", "s session", "q quit", "autostart"] {
+        for want in ["running", "1280x2772", "2.00x", "workspace", "Mali-G1 Ultra", "118", "foot", "xterm", "X11", "s session", "q quit", "autostart"] {
             assert!(s.contains(want), "missing {want:?} in\n{s}");
         }
     }
@@ -318,7 +310,7 @@ mod tests {
     #[test]
     fn a_phone_sized_screen_gets_one_readable_column() {
         let mut a = app();
-        a.status = Status { running: true, width: 1280, height: 2772, scale: 2.0, refresh_hz: 120.0, gpu: "Mali-G1".into(), fps: 60, mode: "full".into(), workspace: 1, clients: 1,
+        a.status = Status { running: true, width: 1280, height: 2772, scale: 2.0, refresh_hz: 120.0, gpu: "Mali-G1".into(), fps: 60, workspace: 1, clients: 1,
             windows: vec![Window { title: "Terminal".into(), focused: true, workspace: 1, ..Default::default() }], ..Default::default() };
         let s = render(&a, 46, 36);
         for want in ["running", "1280x2772", "Mali-G1", "Terminal", "s session", "q quit", "autostart"] {

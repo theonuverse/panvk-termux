@@ -6,7 +6,7 @@ use wayland_client::protocol::wl_shm::Format;
 fn gpu_a_client_copies_the_whole_output_and_a_region() {
     let server = common::spawn_server("twl-copy", (200, 100), true);
     let mut app = common::Client::connect(&server, false);
-    app.toplevel(200, 100, 0xFF00FF00); // green
+    app.toplevel_filling(200, 100, 0xFF00FF00); // green
     app.wait("focus", |a| a.has("kb.enter"));
     std::thread::sleep(std::time::Duration::from_millis(300));
 

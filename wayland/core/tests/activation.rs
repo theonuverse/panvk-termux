@@ -13,10 +13,10 @@ fn token(c: &mut common::Client) -> String {
 fn a_token_raises_the_window_and_is_single_use() {
     let server = common::spawn_server("twl-act", (200, 100), false);
     let mut a = common::Client::connect(&server, false);
-    let wa = a.toplevel(100, 50, 0xFF202020);
+    let wa = a.toplevel_filling(100, 50, 0xFF202020);
     a.wait("a focused", |x| x.has("kb.enter"));
     let mut b = common::Client::connect(&server, false);
-    let _wb = b.toplevel(100, 50, 0xFF303030);
+    let _wb = b.toplevel_filling(100, 50, 0xFF303030);
     b.wait("b focused", |x| x.has("kb.enter"));
     a.wait("a lost the focus", |x| x.has("kb.leave"));
 
@@ -37,14 +37,14 @@ fn a_token_raises_the_window_and_is_single_use() {
 fn unknown_tokens_and_unmapped_surfaces_are_ignored() {
     let server = common::spawn_server("twl-act-bad", (200, 100), false);
     let mut a = common::Client::connect(&server, false);
-    let wa = a.toplevel(100, 50, 0xFF202020);
+    let wa = a.toplevel_filling(100, 50, 0xFF202020);
     let mut b = common::Client::connect(&server, false);
-    let wb = b.toplevel(100, 50, 0xFF303030);
+    let wb = b.toplevel_filling(100, 50, 0xFF303030);
     b.wait("b focused", |x| x.has("kb.enter"));
     a.activation.clone().unwrap().activate("not-a-token".into(), &wa.surface);
     a.pump();
     let t = token(&mut a);
-    let bare = a.bare_toplevel(); // not mapped yet
+    let bare = a.bare_toplevel_filling(); // not mapped yet
     a.activation.clone().unwrap().activate(t, &bare.surface);
     a.pump();
     b.wait_absent("b lost the focus", 150, |x| x.has("kb.leave"));

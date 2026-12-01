@@ -9,8 +9,8 @@ fn toplevel_configure_decoration_keymap_and_focus() {
     let server = common::spawn_server("twl-xdg", (200, 100), false);
     let mut c = common::Client::connect(&server, true);
     c.toplevel(100, 50, 0xFF00FF00);
-    // maximized (1) + activated (4) at the output size
-    c.wait("configure", |a| a.has("tl.configure 200 100 [1, 4]"));
+    // a window chooses its own size (0 x 0), and the compositor offers server-side decorations
+    c.wait("configure", |a| a.has("tl.configure 0 0"));
     assert!(c.app.has("ServerSide"));
     c.wait("keyboard focus", |a| a.has("kb.enter"));
     // the keymap arrives through a memfd, complete and with nothing left to include from the system
@@ -26,7 +26,7 @@ fn keyboard_and_pointer_events() {
     let server = common::spawn_server("twl-input", (200, 100), false);
     let tx = &server.tx;
     let mut c = common::Client::connect(&server, false);
-    c.toplevel(100, 50, 0xFF0000FF);
+    c.toplevel_filling(100, 50, 0xFF0000FF);
     c.wait("keyboard focus", |a| a.has("kb.enter"));
 
     tx.send(Input::Key { time: 1, key: 30, pressed: true }).unwrap(); // A
@@ -52,7 +52,7 @@ fn touch_goes_to_wl_touch_or_emulates_the_pointer() {
     let server = common::spawn_server("twl-touch", (200, 100), false);
     let tx = &server.tx;
     let mut with = common::Client::connect(&server, true);
-    with.toplevel(100, 50, 0xFF222222);
+    with.toplevel_filling(100, 50, 0xFF222222);
     with.pump();
     tx.send(Input::TouchDown { time: 1, id: 7, x: 80.0, y: 45.0 }).unwrap();
     tx.send(Input::TouchMotion { time: 2, id: 7, x: 81.0, y: 46.0 }).unwrap();
@@ -62,8 +62,9 @@ fn touch_goes_to_wl_touch_or_emulates_the_pointer() {
 
     // a second compositor-side client without wl_touch: same compositor, so use a new client on the same server
     let mut without = common::Client::connect(&server, false);
-    without.toplevel(100, 50, 0xFF444444); // newest toplevel is the one shown
+    without.toplevel_filling(100, 50, 0xFF444444); // newest toplevel is the one on top
     without.pump();
+    server.center_windows();
     tx.send(Input::TouchDown { time: 4, id: 1, x: 90.0, y: 55.0 }).unwrap();
     tx.send(Input::TouchUp { time: 5, id: 1 }).unwrap();
     without.wait("emulated pointer", |a| a.has("ptr.enter 40 30") && a.has(&format!("ptr.button {BTN_LEFT} down")) && a.has(&format!("ptr.button {BTN_LEFT} up")));
@@ -75,7 +76,7 @@ fn popup_is_placed_hit_tested_and_dismissed() {
     let server = common::spawn_server("twl-popup", (200, 100), false);
     let tx = &server.tx;
     let mut c = common::Client::connect(&server, false);
-    let parent = c.toplevel(150, 80, 0xFF000000);
+    let parent = c.toplevel_filling(150, 80, 0xFF000000);
     c.pump();
     let _popup = c.popup(&parent, 30, 30, 0xFFFFFFFF);
     // anchor rect (10,10,20,20), bottom-right anchor, bottom-right gravity: top-left at (30,30)
@@ -93,7 +94,7 @@ fn popup_is_placed_hit_tested_and_dismissed() {
 fn output_resize_reconfigures_the_toplevel() {
     let server = common::spawn_server("twl-resize", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    c.toplevel(100, 50, 0xFF123456);
+    c.toplevel_maximized(100, 50, 0xFF123456);
     c.wait("first configure", |a| a.has("tl.configure 200 100"));
     server.tx.send(Input::Window { ptr: 0, width: 300, height: 150, scale: 120 }).unwrap();
     c.wait("resized configure", |a| a.has("tl.configure 300 150"));
@@ -107,7 +108,7 @@ fn seat_events_follow_the_bound_version() {
     for (name, ver, newer_expected) in [("twl-seat-v1", 1u32, false), ("twl-seat-v7", 7, true)] {
         let server = common::spawn_server(name, (200, 100), false);
         let mut c = common::Client::connect_seat_version(&server, false, ver);
-        c.toplevel(100, 50, 0xFF202020);
+        c.toplevel_filling(100, 50, 0xFF202020);
         c.wait("keyboard focus", |a| a.has("kb.enter"));
         server.tx.send(Input::PointerMotion { time: 1, x: 70.0, y: 35.0 }).unwrap();
         c.wait("pointer", |a| a.has("ptr.motion"));
@@ -127,8 +128,7 @@ fn output_scale_and_centering() {
     server.tx.send(Input::Window { ptr: 0, width: 400, height: 200, scale: 240 }).unwrap();
     c.wait("scaled configure", |a| a.has("output.scale 2"));
     // 400x200 px at scale 2 = 200x100 logical; a 100x50 window (buffer scale 1) is centred at (50, 25)
-    c.toplevel(100, 50, 0xFF303030);
-    c.wait("configure", |a| a.has("tl.configure 200 100"));
+    c.toplevel_filling(100, 50, 0xFF303030);
     c.wait("keyboard focus", |a| a.has("kb.enter"));
     // pixel (140, 70) = logical (70, 35) = window-local (20, 10)
     server.tx.send(Input::PointerMotion { time: 1, x: 140.0, y: 70.0 }).unwrap();

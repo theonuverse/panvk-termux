@@ -5,7 +5,7 @@ mod common;
 fn gpu_toplevel_reaches_the_framebuffer() {
     let server = common::spawn_server("twl-render", (128, 128), true);
     let mut c = common::Client::connect(&server, false);
-    c.toplevel(100, 50, 0xFFFF0000); // opaque red, smaller than the output
+    c.toplevel_filling(100, 50, 0xFFFF0000); // opaque red, smaller than the output
 
     let (w, h, px) = server.snapshot.lock().unwrap().clone().expect("a frame was rendered");
     let at = |x: usize, y: usize| -> [u8; 4] { let i = (y * w as usize + x) * 4; px[i..i + 4].try_into().unwrap() };

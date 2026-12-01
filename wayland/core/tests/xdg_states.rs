@@ -9,9 +9,9 @@ const ARGB_GREY: u32 = 0xFF303030;
 fn configure_then_buffer_maps_and_focuses() {
     let server = common::spawn_server("twl-xs-map", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let w = c.bare_toplevel();
-    // the first configure announces the output size with maximized + activated, and nothing is focused yet
-    common::assert_order(&c.app.log, &["tl.configure 200 100 [1, 4]", "xdg.configure"]);
+    let w = c.bare_toplevel_filling();
+    // the first configure lets the window choose its own size (0 x 0), and nothing is focused yet
+    common::assert_order(&c.app.log, &["tl.configure 0 0", "xdg.configure"]);
     c.wait_absent("keyboard focus before a buffer", 100, |a| a.has("kb.enter"));
     c.commit_buffer(&w.surface, 100, 50, ARGB_GREY);
     c.wait("mapped: keyboard focus", |a| a.has("kb.enter"));
@@ -22,7 +22,7 @@ fn configure_then_buffer_maps_and_focuses() {
 fn unmap_then_remap_follows_the_initial_commit_cycle() {
     let server = common::spawn_server("twl-xs-remap", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let w = c.bare_toplevel();
+    let w = c.bare_toplevel_filling();
     c.commit_buffer(&w.surface, 100, 50, ARGB_GREY);
     c.wait("mapped", |a| a.has("kb.enter"));
 
@@ -45,7 +45,7 @@ fn unmap_then_remap_follows_the_initial_commit_cycle() {
 fn a_buffer_alone_does_not_remap_an_unmapped_toplevel() {
     let server = common::spawn_server("twl-xs-remap-alone", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let w = c.bare_toplevel();
+    let w = c.bare_toplevel_filling();
     c.commit_buffer(&w.surface, 100, 50, ARGB_GREY);
     c.wait("mapped", |a| a.has("kb.enter"));
     w.surface.attach(None, 0, 0);
@@ -65,7 +65,7 @@ fn a_buffer_alone_does_not_remap_an_unmapped_toplevel() {
 fn buffer_before_the_first_configure_is_an_error() {
     let server = common::spawn_server("twl-xs-unconf", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let w = c.bare_toplevel();
+    let w = c.bare_toplevel_filling();
     // a fresh surface: attach + commit before any configure
     let s2 = c.plain_surface();
     let _ = &w;
@@ -79,17 +79,16 @@ fn buffer_before_the_first_configure_is_an_error() {
 fn fullscreen_and_maximize_requests_get_a_configure_with_the_right_states() {
     let server = common::spawn_server("twl-xs-states", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let w = c.toplevel(100, 50, ARGB_GREY);
+    let w = c.toplevel_filling(100, 50, ARGB_GREY);
     let tl = w.toplevel.as_ref().unwrap();
-    let n0 = c.count("tl.configure");
-
     tl.set_fullscreen(None);
-    c.wait("fullscreen configure", |a| a.has("tl.configure 200 100 [1, 4, 2]")); // + Fullscreen (2)
+    c.wait("fullscreen configure", |a| a.has("tl.configure 200 100 [1, 4, 2]")); // maximized (1) + activated (4) + Fullscreen (2)
     tl.unset_fullscreen();
-    c.wait("back", |a| a.count_prefix_after("tl.configure 200 100 [1, 4]", n0 + 1));
+    c.wait("back to its own size", |a| a.log.iter().filter(|l| l.starts_with("tl.configure 100 50 [4]")).count() >= 2);
     tl.set_maximized();
+    c.wait("maximized: the usable area", |a| a.has("tl.configure 200 100 [1, 4]"));
     tl.unset_maximized();
-    c.wait("answers to maximize requests", |a| a.log.iter().filter(|l| l.starts_with("tl.configure")).count() >= n0 + 4);
+    c.wait("restored", |a| a.log.iter().filter(|l| l.starts_with("tl.configure 100 50 [4]")).count() >= 3);
     server.alive();
 }
 
@@ -97,12 +96,12 @@ fn fullscreen_and_maximize_requests_get_a_configure_with_the_right_states() {
 fn closing_the_top_toplevel_returns_focus_and_clipboard_to_the_one_below() {
     let server = common::spawn_server("twl-xs-stack", (200, 100), false);
     let mut a = common::Client::connect(&server, false);
-    a.toplevel(100, 50, ARGB_GREY);
+    a.toplevel_filling(100, 50, ARGB_GREY);
     a.wait("a focused", |x| x.has("kb.enter"));
     a.set_clipboard("from a");
 
     let mut b = common::Client::connect(&server, false);
-    let wb = b.toplevel(100, 50, 0xFF404040);
+    let wb = b.toplevel_filling(100, 50, 0xFF404040);
     b.wait("b focused", |x| x.has("kb.enter"));
     a.wait("a lost focus", |x| x.has("kb.leave"));
     let selections = a.count("data.selection");
@@ -118,25 +117,17 @@ fn closing_the_top_toplevel_returns_focus_and_clipboard_to_the_one_below() {
 }
 
 #[test]
-fn output_resize_reconfigures_the_visible_toplevel_and_the_one_that_returns() {
+fn output_resize_reconfigures_the_maximized_windows() {
     let server = common::spawn_server("twl-xs-resize", (200, 100), false);
     let mut a = common::Client::connect(&server, false);
-    a.toplevel(100, 50, ARGB_GREY);
+    a.toplevel_maximized(100, 50, ARGB_GREY);
     a.wait("a mapped", |x| x.has("kb.enter"));
     let mut b = common::Client::connect(&server, false);
-    let wb = b.toplevel(100, 50, 0xFF404040);
+    b.toplevel_maximized(100, 50, 0xFF404040);
     b.wait("b mapped", |x| x.has("kb.enter"));
-
     server.tx.send(Input::Window { ptr: 0, width: 300, height: 150, scale: 120 }).unwrap();
-    b.wait("the visible toplevel is reconfigured", |x| x.has("tl.configure 300 150"));
-    a.wait_absent("a hidden toplevel is not reconfigured", 100, |x| x.has("tl.configure 300 150"));
-
-    // when b goes away, a shows again and learns the new size
-    wb.toplevel.as_ref().unwrap().destroy();
-    wb.xdg.destroy();
-    wb.surface.destroy();
-    b.pump();
-    a.wait("a catches up", |x| x.has("tl.configure 300 150"));
+    a.wait("a is reconfigured", |x| x.has("tl.configure 300 150"));
+    b.wait("b is reconfigured", |x| x.has("tl.configure 300 150"));
     server.alive();
 }
 
@@ -144,13 +135,13 @@ fn output_resize_reconfigures_the_visible_toplevel_and_the_one_that_returns() {
 fn window_geometry_shifts_the_surface_and_the_hit_coordinates() {
     let server = common::spawn_server("twl-xs-geo", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let w = c.toplevel(100, 50, ARGB_GREY);
+    let w = c.toplevel_filling(100, 50, ARGB_GREY);
     c.wait("mapped", |a| a.has("kb.enter"));
-    // geometry (10,5) 80x40 inside the 100x50 buffer: centred as an 80x40 window at (60,30); the surface origin is (50,25)
+    // geometry (10,5) 80x40 inside the 100x50 buffer: the window was placed (centred) at (50,25), and its geometry origin stays there
     w.xdg.set_window_geometry(10, 5, 80, 40);
     w.surface.commit();
     c.pump();
-    server.tx.send(Input::PointerMotion { time: 1, x: 60.0, y: 30.0 }).unwrap();
+    server.tx.send(Input::PointerMotion { time: 1, x: 50.0, y: 25.0 }).unwrap();
     c.wait("pointer at the geometry corner", |a| a.has("ptr.enter 10 5"));
     server.alive();
 }
@@ -182,7 +173,7 @@ fn role_errors_are_protocol_errors() {
 fn ack_of_an_unknown_serial_is_an_error() {
     let server = common::spawn_server("twl-xs-badack", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let w = c.bare_toplevel();
+    let w = c.bare_toplevel_filling();
     w.xdg.ack_configure(0xdead_beef);
     assert!(c.queue.roundtrip(&mut c.app).is_err());
     server.alive();

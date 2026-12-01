@@ -1,4 +1,4 @@
-//! Window management: floating and tiling layouts, stacking and focus, borders and title bars, move/resize by pointer and keyboard,
+//! Window management (floating, like xfwm4/mutter): stacking and focus, borders and title bars, move/resize by pointer and keyboard,
 //! maximize / minimize / fullscreen, workspaces and the Alt+Tab switcher.
 mod common;
 use twl_core::compositor::SurfaceData;
@@ -12,7 +12,6 @@ const KEY_SHIFT: u32 = 42;
 const KEY_TAB: u32 = 15;
 const KEY_UP: u32 = 103;
 const KEY_RIGHT: u32 = 106;
-const KEY_T: u32 = 20;
 
 // BGRA bytes of the compositor's colours
 const ACCENT: [u8; 4] = [0xff, 0x9e, 0x4a, 0xff];
@@ -21,11 +20,6 @@ const RED: u32 = 0xFFFF0000;
 const GREEN: u32 = 0xFF00FF00;
 
 type R = (i32, i32, i32, i32);
-
-fn mode(server: &common::Server, m: &str) {
-    server.tx.send(Input::Wm(format!("mode:{m}"))).unwrap();
-    server.inspect(|_| ());
-}
 
 fn key(server: &common::Server, k: u32, down: bool) {
     server.tx.send(Input::Key { time: 1, key: k, pressed: down }).unwrap();
@@ -84,18 +78,53 @@ fn wait_pixel(server: &common::Server, x: usize, y: usize, want: [u8; 4]) {
     panic!("pixel ({x}, {y}) is {:?}, wanted {want:?}", have.then(|| at(server, x, y)));
 }
 
-/// A mapped window of `w` x `h` (floating mode: the compositor chooses the place).
+/// A mapped window of `w` x `h`, put where the older tests expect it: (24, 46), then 28 px further down and right per window
+/// (the compositor's own placement, centred, has a test of its own below).
 fn window(server: &common::Server, w: i32, h: i32, argb: u32) -> (common::Client, common::Window) {
     let mut c = common::Client::connect(server, false);
     let win = c.toplevel(w, h, argb);
     c.wait("focus", |a| a.has("kb.enter"));
+    put(server, w, h);
     (c, win)
+}
+
+/// Puts the newest window at the old cascade position for its number.
+fn put(server: &common::Server, w: i32, h: i32) {
+    let n = server.inspect(|s| s.toplevels.len()) as i32 - 1;
+    server.inspect(move |s| {
+        let t = s.toplevels.last().cloned().unwrap();
+        t.data::<SurfaceData>().unwrap().0.lock().unwrap().xdg.win.rect = (24 + 28 * n, 46 + 28 * n, w, h);
+        s.dirty = true;
+    });
+}
+
+#[test]
+fn new_windows_are_centred_then_cascade_and_never_leave_the_usable_area() {
+    let server = common::spawn_server("twl-wm-place", (400, 300), false);
+    let mut a = common::Client::connect(&server, false);
+    let _wa = a.toplevel(100, 60, RED);
+    a.wait("focus", |x| x.has("kb.enter"));
+    // with a title bar (server-side decorations): centred in the area below the bar, the bar's 26 px above the content
+    let r = rects(&server)[0];
+    assert_eq!((r.0, r.2, r.3), (150, 100, 60), "centred horizontally");
+    assert_eq!(r.1, 26 + (300 - 26 - 60) / 2, "centred below the bar");
+    let mut b = common::Client::connect(&server, false);
+    let _wb = b.toplevel(100, 60, GREEN);
+    b.wait("focus", |x| x.has("kb.enter"));
+    let r2 = rects(&server)[1];
+    assert_eq!((r2.0 - r.0, r2.1 - r.1), (28, 28), "the second window cascades");
+    // a window larger than the area is cut to it
+    let mut c = common::Client::connect(&server, false);
+    let _wc = c.toplevel(900, 900, 0xFF0000FF);
+    c.wait("focus", |x| x.has("kb.enter"));
+    let r3 = rects(&server)[2];
+    assert!(r3.0 >= 0 && r3.1 >= 26 && r3.0 + r3.2 <= 400 && r3.1 + r3.3 <= 300, "inside: {r3:?}");
+    server.alive();
 }
 
 #[test]
 fn floating_windows_cascade_stack_and_get_borders_and_bars() {
     let server = common::spawn_server("twl-wm-float", (256, 256), true);
-    mode(&server, "floating");
     let (_a, _wa) = window(&server, 80, 60, RED);
     let (_b, _wb) = window(&server, 80, 60, GREEN);
     // cascade: (24, 46) and (52, 74); the newest is on top
@@ -112,7 +141,6 @@ fn floating_windows_cascade_stack_and_get_borders_and_bars() {
 #[test]
 fn clicking_a_window_raises_and_focuses_it() {
     let server = common::spawn_server("twl-wm-click", (256, 256), true);
-    mode(&server, "floating");
     let (mut a, _wa) = window(&server, 80, 60, RED);
     let (mut b, _wb) = window(&server, 80, 60, GREEN);
     a.wait("a lost focus", |x| x.has("kb.leave"));
@@ -130,31 +158,8 @@ fn clicking_a_window_raises_and_focuses_it() {
 }
 
 #[test]
-fn tiling_gives_the_master_the_left_and_stacks_the_rest() {
-    let server = common::spawn_server("twl-wm-tile", (400, 300), false);
-    mode(&server, "tiling");
-    let (mut a, _wa) = window(&server, 100, 80, RED);
-    // one window: the whole area (gap 6, border 2, title bar 26): 400 - 12 - 4 = 384 x 300 - 12 - 4 - 26 = 258
-    a.wait("alone", |x| last_conf(x) == Some((384, 258)));
-    let (mut b, _wb) = window(&server, 100, 80, GREEN);
-    // two windows: halves (388 - 6) / 2 = 191 wide tiles; content 187 x 258
-    a.wait("master", |x| last_conf(x) == Some((187, 258)));
-    b.wait("stack", |x| last_conf(x) == Some((187, 258)));
-    let (mut c, _wc) = window(&server, 100, 80, 0xFF0000FF);
-    // three: the stack splits in two, tile height (288 - 6) / 2 = 141, content 141 - 4 - 26 = 111
-    a.wait("master still", |x| last_conf(x) == Some((187, 258)));
-    b.wait("upper", |x| last_conf(x) == Some((187, 111)));
-    c.wait("lower", |x| last_conf(x) == Some((187, 111)));
-    // closing one gives the space back
-    c.disconnect();
-    b.wait("stack grows again", |x| last_conf(x) == Some((187, 258)));
-    server.alive();
-}
-
-#[test]
 fn maximize_restores_and_the_keyboard_moves_and_resizes() {
     let server = common::spawn_server("twl-wm-keys", (400, 300), false);
-    mode(&server, "floating");
     let (mut a, _wa) = window(&server, 120, 80, RED);
     assert_eq!(rects(&server), [(24, 46, 120, 80)]);
     // Super+Up maximizes: the usable area minus the title bar
@@ -177,7 +182,6 @@ fn maximize_restores_and_the_keyboard_moves_and_resizes() {
 #[test]
 fn the_title_bar_moves_the_window_and_the_border_resizes_it() {
     let server = common::spawn_server("twl-wm-drag", (400, 300), false);
-    mode(&server, "floating");
     let (mut a, _wa) = window(&server, 120, 80, RED); // content (24, 46, 120, 80), bar y 20..46
     // drag the bar by (30, 20)
     motion(&server, 60.0, 30.0);
@@ -211,7 +215,6 @@ fn touch(server: &common::Server, kind: u8, x: f64, y: f64) {
 #[test]
 fn a_finger_on_the_title_bar_moves_the_window_and_on_the_border_resizes_it() {
     let server = common::spawn_server("twl-wm-touchdrag", (400, 300), false);
-    mode(&server, "floating");
     let (_a, _wa) = window(&server, 120, 80, RED); // content (24, 46, 120, 80), bar y 20..46
     touch(&server, 0, 60.0, 30.0);
     touch(&server, 1, 90.0, 50.0);
@@ -229,10 +232,10 @@ fn a_finger_on_the_title_bar_moves_the_window_and_on_the_border_resizes_it() {
 #[test]
 fn a_client_can_ask_for_a_move_while_a_finger_is_down() {
     let server = common::spawn_server("twl-wm-touchmove", (400, 300), false);
-    mode(&server, "floating");
     let mut a = common::Client::connect(&server, true);
     let wa = a.toplevel(120, 80, RED);
     a.wait("focus", |x| x.has("kb.enter"));
+    put(&server, 120, 80);
     touch(&server, 0, 80.0, 80.0);
     a.wait("the client gets the touch", |x| x.has("touch.down 3"));
     wa.toplevel.as_ref().unwrap()._move(&a.seat, 1);
@@ -247,7 +250,6 @@ fn a_client_can_ask_for_a_move_while_a_finger_is_down() {
 #[test]
 fn super_drag_moves_a_window_from_anywhere() {
     let server = common::spawn_server("twl-wm-superdrag", (400, 300), false);
-    mode(&server, "floating");
     let (mut a, _wa) = window(&server, 120, 80, RED);
     motion(&server, 80.0, 80.0);
     a.wait("enter", |x| x.has("ptr.enter"));
@@ -265,7 +267,6 @@ fn super_drag_moves_a_window_from_anywhere() {
 #[test]
 fn a_client_can_ask_for_a_move_while_a_button_is_down() {
     let server = common::spawn_server("twl-wm-clientmove", (400, 300), false);
-    mode(&server, "floating");
     let (mut a, wa) = window(&server, 120, 80, RED);
     motion(&server, 80.0, 80.0);
     a.wait("enter", |x| x.has("ptr.enter"));
@@ -289,7 +290,6 @@ fn a_client_can_ask_for_a_move_while_a_button_is_down() {
 #[test]
 fn title_bar_buttons_close_minimize_and_maximize() {
     let server = common::spawn_server("twl-wm-buttons", (400, 300), false);
-    mode(&server, "floating");
     let (mut a, _wa) = window(&server, 120, 80, RED); // bar y 20..46, x 24..144; close at x 124..138, max 104..118, min 84..98 (y 26..40)
     let (mut b, _wb) = window(&server, 120, 80, GREEN); // (52, 74): bar y 48..74, x 52..172
     // minimize b: its button at x = 52 + 120 - 6 - 14 - 20 - 20 = 112..126, y = 48 + 6 = 54..68
@@ -316,7 +316,6 @@ fn title_bar_buttons_close_minimize_and_maximize() {
 #[test]
 fn alt_tab_switches_to_the_previous_window_on_release() {
     let server = common::spawn_server("twl-wm-switch", (400, 300), false);
-    mode(&server, "floating");
     let (mut a, _wa) = window(&server, 100, 60, RED);
     let (b, _wb) = window(&server, 100, 60, GREEN);
     let (mut c, _wc) = window(&server, 100, 60, 0xFF0000FF);
@@ -351,7 +350,6 @@ fn alt_tab_switches_to_the_previous_window_on_release() {
 #[test]
 fn workspaces_hide_and_show_windows_and_new_windows_join_the_current_one() {
     let server = common::spawn_server("twl-wm-ws", (400, 300), false);
-    mode(&server, "floating");
     let (mut a, _wa) = window(&server, 100, 60, RED);
     assert_eq!(visible(&server), 1);
     tap(&server, &[KEY_SUPER], 3); // Super+2
@@ -369,27 +367,23 @@ fn workspaces_hide_and_show_windows_and_new_windows_join_the_current_one() {
 }
 
 #[test]
-fn fullscreen_covers_the_output_and_mode_changes_go_back_and_forth() {
+fn fullscreen_covers_the_output_and_goes_back() {
     let server = common::spawn_server("twl-wm-full", (400, 300), false);
-    mode(&server, "floating");
     let (mut a, wa) = window(&server, 120, 80, RED);
     wa.toplevel.as_ref().unwrap().set_fullscreen(None);
     a.wait("fullscreen = the whole output", |x| last_conf(x) == Some((400, 300)));
     wa.toplevel.as_ref().unwrap().unset_fullscreen();
     a.wait("back", |x| last_conf(x) == Some((120, 80)));
-    // the full layout (Super+T cycles floating -> tiling -> full): the usable area, one window at a time
+    // there is no tiling or "one window at a time" layout: Super+T is just a key for the client
     let (_b, _wb) = window(&server, 100, 60, GREEN);
-    tap(&server, &[KEY_SUPER], KEY_T);
-    tap(&server, &[KEY_SUPER], KEY_T);
-    assert_eq!(server.inspect(|s| s.wm.mode), twl_core::windows::Mode::Full);
-    assert_eq!(visible(&server), 1, "only the newest window in the full layout");
+    tap(&server, &[KEY_SUPER], 20);
+    assert_eq!(visible(&server), 2, "both windows stay on screen");
     server.alive();
 }
 
 #[test]
-fn a_panel_shrinks_the_tiles_and_a_client_side_window_gets_no_bar() {
+fn a_panel_shrinks_the_maximized_window_and_a_client_side_window_gets_no_bar() {
     let server = common::spawn_server("twl-wm-panel", (400, 300), false);
-    mode(&server, "tiling");
     let mut p = common::Client::connect(&server, false);
     use common::small::{Anchor, Layer};
     let _panel = p.layer_surface({
@@ -397,10 +391,11 @@ fn a_panel_shrinks_the_tiles_and_a_client_side_window_gets_no_bar() {
         o.exclusive = 30;
         o
     });
-    let (mut a, _wa) = window(&server, 100, 80, RED);
-    // area = usable (30..300) with the gap: 258 high; content = 258 - 4 - 26 = 228
-    a.wait("below the panel", |x| last_conf(x) == Some((384, 228)));
-    // a client that says "client side" gets no title bar: its content is the whole tile
+    let (mut a, wa) = window(&server, 100, 80, RED);
+    wa.toplevel.as_ref().unwrap().set_maximized();
+    // maximized = the usable area (30..300) minus the 26 px title bar
+    a.wait("below the panel", |x| last_conf(x) == Some((400, 244)));
+    // a client that says "client side" gets no title bar
     let mut c = common::Client::connect(&server, false);
     let w = c.bare_toplevel();
     server.inspect(|_| ());
@@ -428,7 +423,6 @@ fn text_pixels(server: &common::Server, x: usize, y: usize, w: usize) -> usize {
 #[test]
 fn gpu_title_text_is_drawn_in_the_bar_and_follows_the_title() {
     let server = common::spawn_server("twl-wm-title", (400, 256), true);
-    mode(&server, "floating");
     let (mut a, wa) = window(&server, 240, 60, RED);
     // no title: nothing but the bar colour and buttons (the buttons are coloured, not light)
     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -451,34 +445,24 @@ fn gpu_title_text_is_drawn_in_the_bar_and_follows_the_title() {
     server.alive();
 }
 
+
+/// Click to focus, for fingers: a touch on a window brings it to the front and gives it the keyboard (wl_touch clients included).
 #[test]
-fn dragging_a_tile_by_its_bar_onto_another_swaps_them() {
-    let server = common::spawn_server("twl-wm-swap", (400, 300), false);
-    mode(&server, "tiling");
-    let (mut a, _wa) = window(&server, 100, 80, RED);
-    let (mut b, _wb) = window(&server, 100, 80, GREEN);
-    let (mut c, _wc) = window(&server, 100, 80, 0xFF0000FF);
-    // a is the master (187 x 258), b the upper and c the lower stack tile (187 x 111)
-    a.wait("master", |x| last_conf(x) == Some((187, 258)));
-    b.wait("upper", |x| last_conf(x) == Some((187, 111)));
-    // pick a up by its title bar (content (8, 34), bar 26 above it) and drop it on b's bar
-    motion(&server, 50.0, 20.0);
-    button(&server, true);
-    motion(&server, 250.0, 20.0);
-    button(&server, false);
-    server.inspect(|_| ());
-    a.wait("a is now in the stack", |x| last_conf(x) == Some((187, 111)));
-    b.wait("b is the master", |x| last_conf(x) == Some((187, 258)));
-    // releasing over empty space swaps nothing
-    let before = (last_conf(&a.app), last_conf(&b.app), last_conf(&c.app));
-    motion(&server, 6.0, 290.0);
-    button(&server, true);
-    motion(&server, 3.0, 295.0);
-    button(&server, false);
-    server.inspect(|_| ());
-    a.pump();
-    b.pump();
-    c.pump();
-    assert_eq!(before, (last_conf(&a.app), last_conf(&b.app), last_conf(&c.app)));
+fn a_touch_on_a_window_focuses_and_raises_it() {
+    let server = common::spawn_server("twl-wm-touchfocus", (400, 300), false);
+    let mut a = common::Client::connect(&server, true);
+    let _wa = a.toplevel(100, 60, RED);
+    a.wait("focus", |x| x.has("kb.enter"));
+    server.place_window(0, (20, 60, 100, 60));
+    let mut b = common::Client::connect(&server, true);
+    let _wb = b.toplevel(100, 60, GREEN);
+    b.wait("focus", |x| x.has("kb.enter"));
+    server.place_window(1, (250, 60, 100, 60));
+    a.wait("a lost focus", |x| x.has("kb.leave"));
+    touch(&server, 0, 60.0, 90.0); // on a
+    touch(&server, 2, 0.0, 0.0);
+    a.wait("a has the keyboard again", |x| x.count("kb.enter") == 2);
+    b.wait("b lost it", |x| x.has("kb.leave"));
+    assert_eq!(server.inspect(|s| s.toplevels.last().map(|t| *t == s.focused_window().unwrap())), Some(true));
     server.alive();
 }

@@ -6,7 +6,6 @@
 
 use crate::compositor::{Surf, SurfaceData};
 use crate::state::State;
-use crate::windows::Mode;
 use crate::xwm::{FromComp, Rect as XRect, ToComp, WinInfo, XId};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -169,13 +168,13 @@ impl State {
                         let free = {
                             let mut s = surf(&surface);
                             let free = !s.xdg.win.maximized && !s.xdg.fullscreen;
-                            if free && self.wm.mode == Mode::Floating {
+                            if free {
                                 let r = s.xdg.win.rect;
                                 s.xdg.win.rect = (r.0, r.1, rect.w as i32, rect.h as i32);
                             }
                             free
                         };
-                        if free && self.wm.mode == Mode::Floating {
+                        if free {
                             self.configure_window(&surface, false);
                             self.relayout = true;
                         }
@@ -211,7 +210,7 @@ impl State {
     /// `configure_window` of an X11 toplevel: the window's rectangle goes to X (logical coordinates are X coordinates).
     pub fn xwayland_configure(&mut self, surface: &WlSurface, force: bool) {
         let Some(w) = self.x11_window_of(surface) else { return };
-        let free = self.wm.mode == Mode::Floating && !surf(surface).xdg.win.placed;
+        let free = !surf(surface).xdg.win.placed;
         let Some((rect, _)) = self.content_rect_of(surface) else { return };
         if free {
             return;

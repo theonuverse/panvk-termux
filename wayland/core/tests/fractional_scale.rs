@@ -10,7 +10,7 @@ fn with_scale(server: &common::Server, w: i32, h: i32, scale120: i32) {
 fn preferred_scale_is_sent_on_creation_and_on_every_change() {
     let server = common::spawn_server("twl-fs-events", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(100, 50, 0xFF202020);
+    let win = c.toplevel_filling(100, 50, 0xFF202020);
     let fs = c.fractional_mgr.clone().expect("fractional scale manager").get_fractional_scale(&win.surface, &c.qh(), ());
     c.wait("the current scale at once", |a| a.has("fscale 120"));
     with_scale(&server, 375, 188, 225); // 1.875
@@ -21,7 +21,7 @@ fn preferred_scale_is_sent_on_creation_and_on_every_change() {
     assert_eq!(c.count("fscale"), 3, "{:?}", c.app.log);
     // a client that binds later is told the current scale
     let mut d = common::Client::connect(&server, false);
-    let w2 = d.toplevel(10, 10, 0xFF202020);
+    let w2 = d.toplevel_filling(10, 10, 0xFF202020);
     d.fractional_mgr.clone().unwrap().get_fractional_scale(&w2.surface, &d.qh(), ());
     d.wait("late binder", |a| a.has("fscale 240"));
     fs.destroy();
@@ -33,7 +33,7 @@ fn preferred_scale_is_sent_on_creation_and_on_every_change() {
 fn a_second_fractional_scale_object_for_one_surface_is_an_error() {
     let server = common::spawn_server("twl-fs-twice", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(100, 50, 0xFF202020);
+    let win = c.toplevel_filling(100, 50, 0xFF202020);
     let m = c.fractional_mgr.clone().unwrap();
     let _a = m.get_fractional_scale(&win.surface, &c.qh(), ());
     let _b = m.get_fractional_scale(&win.surface, &c.qh(), ());
@@ -45,14 +45,14 @@ fn a_second_fractional_scale_object_for_one_surface_is_an_error() {
 fn logical_size_and_wl_output_follow_the_fractional_scale() {
     let server = common::spawn_server("twl-fs-logical", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    c.toplevel(100, 50, 0xFF202020);
+    c.toplevel_maximized(100, 50, 0xFF202020);
     // 1500x750 px at 1.5 = 1000x500 logical; wl_output.scale is the integer ceiling (2)
     with_scale(&server, 1500, 750, 180);
     c.wait("integer scale for old clients", |a| a.has("output.scale 2"));
     c.wait("configure in logical units", |a| a.log.iter().any(|l| l.starts_with("tl.configure 1000 500")));
-    // pointer pixels are divided by the exact scale: pixel (750, 375) = logical (500, 250), the middle of the centred 100x50 window (origin 450, 225)
-    server.tx.send(Input::PointerMotion { time: 1, x: 750.0, y: 375.0 }).unwrap();
-    c.wait("pointer in logical coordinates", |a| a.has("ptr.enter 50 25"));
+    // pointer pixels are divided by the exact scale: pixel (75, 37.5) = logical (50, 25); the maximized window starts at the origin
+    server.tx.send(Input::PointerMotion { time: 1, x: 75.0, y: 37.5 }).unwrap();
+    c.wait("pointer in logical coordinates", |a| a.has("ptr.motion 50 25"));
     server.alive();
 }
 
@@ -64,7 +64,7 @@ fn gpu_fractional_scale_places_and_sizes_the_surface_in_pixels() {
     let mut c = common::Client::connect(&server, false);
     with_scale(&server, 192, 96, 180);
     c.wait("scale", |a| a.has("fscale 180") || a.has("output.scale 2"));
-    let win = c.toplevel(48, 24, 0xFF000000);
+    let win = c.bare_toplevel_filling(); // the viewport comes before the first buffer: the window is placed at its final size
     let vp = c.viewporter.clone().unwrap().get_viewport(&win.surface, &c.qh(), ());
     vp.set_destination(32, 16);
     c.attach_halves(&win.surface, 48, 24, 0xFFFF0000, 0xFFFF0000);

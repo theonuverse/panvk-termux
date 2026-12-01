@@ -27,7 +27,7 @@ impl Dispatch<ZxdgOutputManagerV1, ()> for State {
             xo.logical_size(w, h);
             // name and description are version 2 events; from version 3 on `wl_output.done` ends an update instead of `done`
             if xo.version() >= 2 {
-                xo.name("TWL-1".into());
+                xo.name(crate::output::OUTPUT_NAME.into());
                 xo.description("Termux Wayland output".into());
             }
             if xo.version() < 3 {

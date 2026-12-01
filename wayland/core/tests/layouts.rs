@@ -5,7 +5,7 @@ use twl_core::{keymap, Input};
 
 fn focused(server: &common::Server) -> common::Client {
     let mut c = common::Client::connect(server, false);
-    c.toplevel(100, 50, 0xFF202020);
+    c.toplevel_filling(100, 50, 0xFF202020);
     c.wait("focus", |a| a.has("kb.enter"));
     c
 }

@@ -119,7 +119,7 @@ fn wl_seat_events_per_version() {
     let server = common::spawn_server("twl-ver-seat", (200, 100), false);
     for v in 1..=7u32 {
         let mut c = common::Client::connect_seat_version(&server, false, v);
-        c.toplevel(100, 50, 0xFF202020);
+        c.toplevel_filling(100, 50, 0xFF202020);
         c.wait("keyboard focus", |a| a.has("kb.enter"));
         server.tx.send(twl_core::Input::PointerMotion { time: 1, x: 70.0, y: 35.0 }).unwrap();
         c.wait("pointer", |a| a.has("ptr.motion"));

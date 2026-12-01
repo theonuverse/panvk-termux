@@ -13,7 +13,7 @@ fn pixel(server: &common::Server, x: usize, y: usize) -> Option<[u8; 4]> {
 fn gpu_frame_callbacks_keep_coming_without_a_window_at_a_timer_pace() {
     let server = common::spawn_server("twl-bg-pace", (128, 128), true);
     let mut c = common::Client::connect(&server, false);
-    let w = c.toplevel(100, 50, 0xFF202020);
+    let w = c.toplevel_filling(100, 50, 0xFF202020);
     server.lose_window();
 
     // ten commits, each waiting for its frame callback (attach() waits): a stalled client would time out here
@@ -31,7 +31,7 @@ fn gpu_frame_callbacks_keep_coming_without_a_window_at_a_timer_pace() {
 fn gpu_content_committed_in_the_background_shows_when_the_window_returns() {
     let server = common::spawn_server("twl-bg-return", (128, 128), true);
     let mut c = common::Client::connect(&server, false);
-    let w = c.toplevel(100, 50, 0xFFFF0000); // red
+    let w = c.toplevel_filling(100, 50, 0xFFFF0000); // red
     server.lose_window();
     c.attach(&w.surface, 100, 50, 0xFF0000FF); // blue, committed while away
     server.window_back(128, 128);
@@ -56,7 +56,7 @@ fn gpu_content_committed_in_the_background_shows_when_the_window_returns() {
 fn gpu_dmabuf_buffers_are_released_while_in_the_background() {
     let server = common::spawn_gpu_dmabuf_server("twl-bg-dmabuf", (128, 128));
     let mut c = common::Client::connect(&server, false);
-    let w = c.toplevel(10, 10, 0xFF000000);
+    let w = c.toplevel_filling(10, 10, 0xFF000000);
     c.wait("mapped", |a| a.has("kb.enter"));
     server.lose_window();
     c.app.log.clear();
@@ -74,7 +74,7 @@ fn gpu_dmabuf_buffers_are_released_while_in_the_background() {
 fn gpu_presentation_feedback_is_discarded_in_the_background() {
     let server = common::spawn_server("twl-bg-fb", (128, 128), true);
     let mut c = common::Client::connect(&server, false);
-    let w = c.toplevel(100, 50, 0xFF202020);
+    let w = c.toplevel_filling(100, 50, 0xFF202020);
     server.lose_window();
     c.presentation.clone().unwrap().feedback(&w.surface, &c.qh(), ());
     c.attach(&w.surface, 100, 50, 0xFF303030);

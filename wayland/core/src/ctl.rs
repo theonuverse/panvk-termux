@@ -4,7 +4,6 @@
 
 use crate::seat::Inspector;
 use crate::state::State;
-use crate::windows::Mode;
 use crate::{Input, Sender};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -111,11 +110,6 @@ impl State {
     /// What `termux-wayland status` shows.
     pub fn ctl_status(&self) -> Value {
         let windows: Vec<Value> = self.toplevels.iter().map(|s| self.window_json(s)).collect();
-        let mode = match self.wm.mode {
-            Mode::Full => "full",
-            Mode::Floating => "floating",
-            Mode::Tiling => "tiling",
-        };
         json!({
             "ok": true,
             "version": env!("CARGO_PKG_VERSION"),
@@ -124,7 +118,6 @@ impl State {
             "gpu": self.renderer.as_ref().map(|r| r.device_name.clone()).unwrap_or_default(),
             "vulkan": self.renderer.as_ref().map(|r| r.vulkan.clone()).unwrap_or_default(),
             "fps": self.fps,
-            "mode": mode,
             "workspace": self.wm.workspace as i64 + 1,
             "clients": crate::state::CLIENTS.load(std::sync::atomic::Ordering::Relaxed),
             "x11_windows": self.xwm.wins.len(),

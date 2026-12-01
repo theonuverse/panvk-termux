@@ -26,7 +26,7 @@ const BLUE: [u8; 4] = [0xFF, 0x00, 0x00, 0xFF];
 fn gpu_a_locked_session_shows_only_the_lock_surface_and_unlocks() {
     let server = common::spawn_server("twl-lock", (200, 100), true);
     let mut app = common::Client::connect(&server, false);
-    app.toplevel(200, 100, 0xFF00FF00); // a green window fills the output
+    app.toplevel_filling(200, 100, 0xFF00FF00); // a green window fills the output
     app.wait("focus", |a| a.has("kb.enter"));
     wait_pixel(&server, 100, 50, GREEN);
 
@@ -72,7 +72,7 @@ fn unlocking_before_the_session_is_locked_is_an_error() {
 fn gpu_a_locker_that_dies_leaves_the_screen_locked_until_the_emergency_unlock() {
     let server = common::spawn_server("twl-lock-dead", (200, 100), true);
     let mut app = common::Client::connect(&server, false);
-    app.toplevel(200, 100, 0xFF00FF00);
+    app.toplevel_filling(200, 100, 0xFF00FF00);
     app.wait("focus", |a| a.has("kb.enter"));
     let mut locker = common::Client::connect(&server, false);
     let (_lock, _ls, _s) = locker.lock_session(0xFF0000FF);

@@ -47,7 +47,6 @@ pub mod workspaces;
 pub mod xdg_output;
 pub mod xdg;
 pub mod ctl;
-pub mod wallpaper;
 pub mod xwayland_shell;
 pub mod xwm;
 pub mod xconn;

@@ -21,6 +21,9 @@ use wayland_protocols::xdg::shell::client::{
 #[derive(Default)]
 pub struct App {
     pub log: Vec<String>,
+    /// the wl_output model and name the compositor sent
+    pub output_model: Option<String>,
+    pub output_name: Option<String>,
     pub keymap: Option<String>,
     /// every keymap the compositor sent, in order
     pub keymaps: Vec<String>,
@@ -127,10 +130,10 @@ impl Dispatch<wayland_client::protocol::wl_output::WlOutput, ()> for App {
         use wayland_client::protocol::wl_output::Event;
         match e {
             Event::Scale { factor } => app.log.push(format!("output.scale {factor}")),
-            Event::Geometry { .. } => app.log.push("output.geometry".into()),
+            Event::Geometry { model, .. } => { app.log.push("output.geometry".into()); app.output_model = Some(model); }
             Event::Mode { width, height, refresh, .. } => app.log.push(format!("output.mode {width} {height} {refresh}")),
             Event::Done => app.log.push("output.done".into()),
-            Event::Name { .. } => app.log.push("output.name".into()),
+            Event::Name { name } => { app.log.push("output.name".into()); app.output_name = Some(name); }
             Event::Description { .. } => app.log.push("output.description".into()),
             _ => {}
         }
@@ -1233,12 +1236,33 @@ impl Client {
     }
 
     /// Creates a toplevel, waits for its configure, attaches a `w` x `h` solid buffer and commits.
+    /// Like `toplevel`, for a toolkit that draws its own frame (GTK, Qt): client-side decorations, so the window is centred with no compositor title bar.
+    pub fn toplevel_filling(&mut self, w: i32, h: i32, argb: u32) -> Window {
+        self.toplevel_with(w, h, argb, 1)
+    }
+
+    /// Like `toplevel_filling`, for a client that also asks to be maximized: it gets the whole usable area as its size.
+    pub fn toplevel_maximized(&mut self, w: i32, h: i32, argb: u32) -> Window {
+        self.toplevel_with(w, h, argb, 2)
+    }
+
     pub fn toplevel(&mut self, w: i32, h: i32, argb: u32) -> Window {
+        self.toplevel_with(w, h, argb, 0)
+    }
+
+    fn toplevel_with(&mut self, w: i32, h: i32, argb: u32, kind: u8) -> Window {
         let surface = self.compositor.create_surface(&self.qh, ());
         let xdg = self.wm.get_xdg_surface(&surface, &self.qh, ());
         let tl = xdg.get_toplevel(&self.qh, ());
+        if kind == 2 {
+            tl.set_maximized();
+        }
         if let Some(d) = &self.deco {
             let d = d.get_toplevel_decoration(&tl, &self.qh, ());
+            if kind >= 1 {
+                // a toolkit that draws its own frame (GTK, Qt): no compositor title bar
+                d.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
+            }
             self.keep.push(Box::new(d));
         }
         surface.commit();
@@ -1251,6 +1275,14 @@ impl Client {
     /// Creates xdg_surface + toplevel, commits (no buffer) and waits for the first configure, which the client acks.
     /// Nothing is attached: tests drive mapping themselves.
     pub fn bare_toplevel(&mut self) -> Window {
+        self.bare_toplevel_with(false)
+    }
+
+    pub fn bare_toplevel_filling(&mut self) -> Window {
+        self.bare_toplevel_with(true)
+    }
+
+    fn bare_toplevel_with(&mut self, _unused: bool) -> Window {
         let surface = self.compositor.create_surface(&self.qh, ());
         let xdg = self.wm.get_xdg_surface(&surface, &self.qh, ());
         let tl = xdg.get_toplevel(&self.qh, ());
@@ -1433,6 +1465,33 @@ pub struct Server {
 }
 
 impl Server {
+    /// Puts toplevel number `index` (mapping order) at `rect` (logical pixels), the way a user dragging it there would.
+    pub fn place_window(&self, index: usize, rect: (i32, i32, i32, i32)) {
+        use wayland_server::Resource;
+        self.inspect(move |s| {
+            let t = s.toplevels[index].clone();
+            t.data::<twl_core::compositor::SurfaceData>().unwrap().0.lock().unwrap().xdg.win.rect = rect;
+            s.relayout = true;
+            s.dirty = true;
+        });
+    }
+
+    /// Moves every toplevel to the middle of the output (the place a lone window gets): tests that map several windows and then point at
+    /// one spot want them stacked there, not cascaded.
+    pub fn center_windows(&self) {
+        use wayland_server::Resource;
+        self.inspect(|s| {
+            let (ow, oh) = s.logical_output();
+            for t in s.toplevels.clone() {
+                let mut d = t.data::<twl_core::compositor::SurfaceData>().unwrap().0.lock().unwrap();
+                let (_, _, w, h) = d.xdg.win.rect;
+                d.xdg.win.rect = ((ow - w) / 2, (oh - h) / 2, w, h);
+            }
+            s.relayout = true;
+            s.dirty = true;
+        });
+    }
+
     /// Runs `f` on the compositor's state (on its thread) and returns the result.
     pub fn inspect<R: Send + 'static>(&self, f: impl FnOnce(&mut State) -> R + Send + 'static) -> R {
         let (tx, rx) = std::sync::mpsc::channel();

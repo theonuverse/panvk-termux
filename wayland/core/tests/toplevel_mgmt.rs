@@ -17,7 +17,7 @@ fn a_taskbar_sees_windows_titles_and_state_changes() {
     panel.pump();
 
     let mut a = common::Client::connect(&server, false);
-    let wa = a.toplevel(100, 50, 0xFF101010);
+    let wa = a.toplevel_filling(100, 50, 0xFF101010);
     wa.toplevel.as_ref().unwrap().set_title("First".into());
     wa.toplevel.as_ref().unwrap().set_app_id("org.example.first".into());
     a.wait("focus", |x| x.has("kb.enter"));
@@ -33,7 +33,7 @@ fn a_taskbar_sees_windows_titles_and_state_changes() {
 
     // a second window takes the activated state
     let mut b = common::Client::connect(&server, false);
-    let wb = b.toplevel(100, 50, 0xFF202020);
+    let wb = b.toplevel_filling(100, 50, 0xFF202020);
     wb.toplevel.as_ref().unwrap().set_title("Second".into());
     b.wait("b focus", |x| x.has("kb.enter"));
     panel.wait("second window", |x| x.has("wlr.title Second") && x.has("ext.identifier twl-2"));
@@ -64,7 +64,7 @@ fn a_taskbar_sees_windows_titles_and_state_changes() {
 fn a_taskbar_that_starts_late_gets_the_existing_windows() {
     let server = common::spawn_server("twl-ftl-late", (400, 300), false);
     let mut a = common::Client::connect(&server, false);
-    let wa = a.toplevel(100, 50, 0xFF101010);
+    let wa = a.toplevel_filling(100, 50, 0xFF101010);
     wa.toplevel.as_ref().unwrap().set_title("Early".into());
     a.wait("focus", |x| x.has("kb.enter"));
     let mut panel = common::Client::connect(&server, false);

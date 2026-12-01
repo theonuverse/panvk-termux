@@ -41,7 +41,7 @@ fn an_inhibitor_delays_the_notification_but_not_the_input_variant() {
     let s = seen.clone();
     let server = common::spawn_with("twl-idle-inhibit", (200, 100), move |st| st.idle_inhibit_out = Some(Arc::new(move |on| s.lock().unwrap().push(on))));
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(100, 50, 0xFF202020);
+    let win = c.toplevel_filling(100, 50, 0xFF202020);
     let inh = c.idle_inhibit_mgr.clone().expect("idle inhibit").create_inhibitor(&win.surface, &c.qh(), ());
     let n = c.idle_notifier.clone().unwrap();
     let _plain = n.get_idle_notification(60, &c.seat, &c.qh(), ());
@@ -63,7 +63,7 @@ fn an_inhibitor_on_a_surface_without_content_does_nothing() {
     let s = seen.clone();
     let server = common::spawn_with("twl-idle-hidden", (200, 100), move |st| st.idle_inhibit_out = Some(Arc::new(move |on| s.lock().unwrap().push(on))));
     let mut c = common::Client::connect(&server, false);
-    let bare = c.bare_toplevel(); // no buffer yet
+    let bare = c.bare_toplevel_filling(); // no buffer yet
     let _inh = c.idle_inhibit_mgr.clone().unwrap().create_inhibitor(&bare.surface, &c.qh(), ());
     c.pump();
     server.inspect(|_| ());

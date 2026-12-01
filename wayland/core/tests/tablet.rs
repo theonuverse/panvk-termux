@@ -11,7 +11,7 @@ fn pen(phase: Phase, x: f64, y: f64, pressure: f64, buttons: u32) -> Input {
 fn tablet_client_gets_proximity_motion_pressure_and_buttons() {
     let server = common::spawn_server("twl-tablet", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let _win = c.toplevel(100, 50, 0xFF181818); // origin (50, 25)
+    let _win = c.toplevel_filling(100, 50, 0xFF181818); // origin (50, 25)
     c.wait("kb", |a| a.has("kb.enter"));
     let seat = c.tablet_mgr.clone().expect("tablet manager").get_tablet_seat(&c.seat, &c.qh(), ());
     let _ = seat;
@@ -37,7 +37,7 @@ fn tablet_client_gets_proximity_motion_pressure_and_buttons() {
 fn eraser_is_its_own_tool() {
     let server = common::spawn_server("twl-eraser", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let _win = c.toplevel(100, 50, 0xFF181818);
+    let _win = c.toplevel_filling(100, 50, 0xFF181818);
     c.wait("kb", |a| a.has("kb.enter"));
     let _seat = c.tablet_mgr.clone().unwrap().get_tablet_seat(&c.seat, &c.qh(), ());
     c.wait("tools", |a| a.count("tablet.tool_added") == 2);
@@ -53,7 +53,7 @@ fn eraser_is_its_own_tool() {
 fn client_without_a_tablet_seat_gets_a_mouse() {
     let server = common::spawn_server("twl-stylus-mouse", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let _win = c.toplevel(100, 50, 0xFF181818);
+    let _win = c.toplevel_filling(100, 50, 0xFF181818);
     c.wait("kb", |a| a.has("kb.enter"));
     server.tx.send(pen(Phase::Hover, 70.0, 35.0, 0.0, 0)).unwrap();
     c.wait("hover moves the pointer", |a| a.has("ptr.enter 20 10"));

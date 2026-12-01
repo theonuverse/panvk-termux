@@ -31,7 +31,7 @@ fn wait_pixel(server: &common::Server, x: usize, y: usize, want: [u8; 4]) {
 fn setup(name: &'static str) -> (common::Server, common::Client, common::Window) {
     let server = common::spawn_server(name, (128, 128), true);
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(64, 64, GREY);
+    let win = c.toplevel_filling(64, 64, GREY);
     c.wait("focus", |a| a.has("kb.enter"));
     server.tx.send(Input::ShowCursor(true)).unwrap();
     server.tx.send(Input::PointerMotion { time: 1, x: 50.0, y: 50.0 }).unwrap();
@@ -52,7 +52,7 @@ fn gpu_the_default_arrow_is_drawn_at_the_pointer() {
 fn gpu_the_pointer_is_not_drawn_until_a_pointing_device_is_in_use() {
     let server = common::spawn_server("twl-cd-hidden", (128, 128), true);
     let mut c = common::Client::connect(&server, false);
-    let _w = c.toplevel(64, 64, GREY);
+    let _w = c.toplevel_filling(64, 64, GREY);
     server.tx.send(Input::PointerMotion { time: 1, x: 50.0, y: 50.0 }).unwrap();
     c.wait("enter", |a| a.has("ptr.enter"));
     wait_pixel(&server, 50, 50, BG);
@@ -117,7 +117,7 @@ fn gpu_the_cursor_is_sharp_at_a_higher_output_scale() {
     let mut c = common::Client::connect(&server, false);
     server.tx.send(Input::Window { ptr: 0, width: 256, height: 256, scale: 240 }).unwrap(); // logical 128x128
     c.wait("scale", |a| a.has("output.scale 2"));
-    let _w = c.toplevel(64, 64, GREY); // 128x128 pixels at (64, 64)
+    let _w = c.toplevel_filling(64, 64, GREY); // 128x128 pixels at (64, 64)
     server.tx.send(Input::ShowCursor(true)).unwrap();
     server.tx.send(Input::PointerMotion { time: 1, x: 100.0, y: 100.0 }).unwrap(); // logical (50, 50)
     wait_pixel(&server, 100, 100, BLACK);

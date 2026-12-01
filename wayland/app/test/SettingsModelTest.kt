@@ -11,7 +11,6 @@ fun main() {
     check("speed 1.0 is the default index", M.speeds[M.nearestSpeed(1f)] == 1f)
     check("speed snaps", M.speeds[M.nearestSpeed(1.6f)] == 1.5f)
     check("speed label", M.speedLabel(0.75f) == "75 %")
-    check("mode labels", M.modes.all { M.modeLabel(it) != it })
     if (failed > 0) { println("$failed failed"); System.exit(1) }
     println("all ok")
 }

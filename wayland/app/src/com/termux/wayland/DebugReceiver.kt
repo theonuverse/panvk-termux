@@ -33,10 +33,6 @@ class DebugReceiver : BroadcastReceiver() {
             "com.termux.wayland.CLIP_GET" -> Log.i("twl-clip", "text=" + ClipboardBridge.debugGet())
             "com.termux.wayland.WM" -> {
                 val cmd = intent.getStringExtra("cmd").orEmpty()
-                // a layout change is remembered like the notification button does
-                if (cmd.startsWith("mode:") && cmd.substring(5) in listOf("full", "floating", "tiling")) {
-                    context.getSharedPreferences("settings", Context.MODE_PRIVATE).edit().putString("wm_mode", cmd.substring(5)).apply()
-                }
                 Native.wm(cmd)
             }
             "com.termux.wayland.TOUCH_MODE" -> {

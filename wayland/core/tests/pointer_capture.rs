@@ -16,7 +16,7 @@ fn calls(c: &std::sync::Arc<std::sync::Mutex<Vec<bool>>>) -> Vec<bool> {
 fn ready(name: &'static str) -> (common::Server, common::Client, common::Window, std::sync::Arc<std::sync::Mutex<Vec<bool>>>, wayland_client::protocol::wl_pointer::WlPointer) {
     let (server, cap) = common::spawn_capture_server(name, (200, 100));
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(100, 50, 0xFF181818);
+    let win = c.toplevel_filling(100, 50, 0xFF181818);
     c.wait("kb", |a| a.has("kb.enter"));
     let pointer = c.app.pointer.clone().expect("wl_pointer");
     let _ = c.rel_mgr.clone().unwrap().get_relative_pointer(&pointer, &c.qh(), ());

@@ -43,7 +43,7 @@ fn two_surfaces_cannot_share_a_serial() {
 fn a_surface_with_a_role_cannot_become_an_x11_window() {
     let server = common::spawn_server("twl-xwl-role", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let win = c.bare_toplevel();
+    let win = c.bare_toplevel_filling();
     c.xwl_shell.clone().unwrap().get_xwayland_surface(&win.surface, &c.qh(), ());
     assert!(c.queue.roundtrip(&mut c.app).is_err(), "role");
     server.alive();

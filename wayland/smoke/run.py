@@ -166,7 +166,6 @@ def preflight(adb):
     adb.sh(f"settings put global twl_test_until {int(time.time() * 1000) + 45 * 60 * 1000}")
     adb.sh(f"am broadcast -a {adblib.APP}.EXTRA_KEYS -p {adblib.APP} --ez on false")
     adb.sh(f"am broadcast -a {adblib.APP}.TOUCH_MODE -p {adblib.APP} --es mode direct")
-    adb.sh(f"am broadcast -a {adblib.APP}.WM -p {adblib.APP} --es cmd mode:full")
     for script in sorted((HERE / "device").glob("*.sh")):  # every Termux-side script of the suite
         adb.push(str(script), f"{adblib.DEVICE_DIR}/{script.name}", "755")
     xfce = REPO / "scripts" / "twl" / "twl-xfce"  # the XFCE session script is part of the repo, always the current one

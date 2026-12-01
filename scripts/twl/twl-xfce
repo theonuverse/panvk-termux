@@ -1,10 +1,10 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# twl-xfce [start|stop|status]  --  an XFCE session on the Termux:Wayland compositor (panel with taskbar, pager, clock; optional wallpaper).
+# twl-xfce [start|stop|status]  --  an XFCE session on the Termux:Wayland compositor (panel with taskbar, pager, clock, desktop with wallpaper and icons).
 #
 #   twl-xfce            start it (returns at once; the session runs in the background)
 #   twl-xfce stop       end it
 #   twl-xfce status
-#   TWL_XFCE_DESKTOP=1 twl-xfce   also start xfdesktop (wallpaper, desktop icons; needs a layer-shell capable build)
+#   (xfdesktop, the wallpaper, desktop icons and the right-click menu, always starts when it is installed)
 #
 # There is no window manager to start: the compositor is the window manager (Super+T cycles full / floating / tiling).
 # The panel's window buttons come from the compositor's foreign-toplevel protocol, the pager from ext-workspace.
@@ -38,7 +38,7 @@ export XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
 nohup dbus-run-session -- sh -c '
   xfsettingsd &
   xfce4-panel &
-  [ "${TWL_XFCE_DESKTOP:-0}" = 1 ] && xfdesktop &
+  command -v xfdesktop >/dev/null && xfdesktop &
   wait' >"$LOG" 2>&1 &
 echo $! >"$PIDF"
 echo "twl-xfce: started (log $LOG)"

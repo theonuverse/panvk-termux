@@ -30,7 +30,6 @@ pub struct Status {
     /// the Vulkan version of the driver ("1.4")
     pub vulkan: String,
     pub fps: u32,
-    pub mode: String,
     pub workspace: i64,
     pub clients: i64,
     pub windows: Vec<Window>,
@@ -77,7 +76,6 @@ impl Status {
             gpu: v["gpu"].as_str().unwrap_or("").into(),
             vulkan: v["vulkan"].as_str().unwrap_or("").into(),
             fps: v["fps"].as_u64().unwrap_or(0) as u32,
-            mode: v["mode"].as_str().unwrap_or("").into(),
             workspace: v["workspace"].as_i64().unwrap_or(1),
             clients: v["clients"].as_i64().unwrap_or(0),
             windows,
@@ -102,7 +100,7 @@ mod tests {
     #[test]
     fn status_parses_the_compositor_reply() {
         let v = json!({"ok": true, "version": "0.1", "uptime_s": 61, "output": {"width": 1280, "height": 2772, "scale": 2.0, "refresh_hz": 120.0},
-            "gpu": "Mali-G1", "fps": 118, "mode": "floating", "workspace": 2, "clients": 3,
+            "gpu": "Mali-G1", "fps": 118, "workspace": 2, "clients": 3,
             "windows": [{"title": "foot", "app_id": "foot", "focused": true, "minimized": false, "workspace": 2, "width": 640, "height": 1386, "x11": false}]});
         let s = Status::from_json(&v);
         assert!(s.running);

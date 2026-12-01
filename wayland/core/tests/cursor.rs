@@ -17,7 +17,7 @@ fn cursor(server: &common::Server) -> Cursor {
 fn set_cursor_with_a_surface_a_hidden_cursor_and_the_reset_on_focus_change() {
     let server = common::spawn_server("twl-cur", (200, 100), false);
     let mut a = common::Client::connect(&server, false);
-    let _wa = a.toplevel(100, 50, 0xFF202020);
+    let _wa = a.toplevel_filling(100, 50, 0xFF202020);
     a.wait("kb", |x| x.has("kb.enter"));
     motion(&server, 100.0, 50.0);
     a.wait("pointer enter", |x| x.has("ptr.enter"));
@@ -43,9 +43,9 @@ fn set_cursor_with_a_surface_a_hidden_cursor_and_the_reset_on_focus_change() {
 fn a_client_without_pointer_focus_cannot_set_the_cursor() {
     let server = common::spawn_server("twl-cur-focus", (200, 100), false);
     let mut a = common::Client::connect(&server, false);
-    let _wa = a.toplevel(100, 50, 0xFF202020);
+    let _wa = a.toplevel_filling(100, 50, 0xFF202020);
     let mut b = common::Client::connect(&server, false);
-    let _wb = b.toplevel(100, 50, 0xFF303030);
+    let _wb = b.toplevel_filling(100, 50, 0xFF303030);
     b.wait("kb", |x| x.has("kb.enter"));
     motion(&server, 100.0, 50.0); // over b (the newest window)
     b.wait("enter", |x| x.has("ptr.enter"));
@@ -60,7 +60,7 @@ fn a_client_without_pointer_focus_cannot_set_the_cursor() {
 fn cursor_shapes_are_stored() {
     let server = common::spawn_server("twl-cur-shape", (200, 100), false);
     let mut a = common::Client::connect(&server, false);
-    let _wa = a.toplevel(100, 50, 0xFF202020);
+    let _wa = a.toplevel_filling(100, 50, 0xFF202020);
     a.wait("kb", |x| x.has("kb.enter"));
     motion(&server, 100.0, 50.0);
     a.wait("enter", |x| x.has("ptr.enter"));

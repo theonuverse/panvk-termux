@@ -8,7 +8,7 @@ const GREY: u32 = 0xFF303030;
 
 fn focused(server: &common::Server) -> common::Client {
     let mut c = common::Client::connect(server, false);
-    c.toplevel(100, 50, GREY);
+    c.toplevel_filling(100, 50, GREY);
     c.wait("focused", |a| a.has("kb.enter") && a.has("ti.enter"));
     c
 }
@@ -22,7 +22,7 @@ fn enter_and_leave_follow_the_keyboard_focus() {
     let server = common::spawn_server("twl-ti-focus", (200, 100), false);
     let mut a = focused(&server);
     let mut b = common::Client::connect(&server, false);
-    b.toplevel(100, 50, GREY);
+    b.toplevel_filling(100, 50, GREY);
     b.wait("b entered", |x| x.has("ti.enter"));
     a.wait("a left", |x| x.has("ti.leave"));
     common::assert_order(&a.app.log, &["ti.enter", "ti.leave"]);

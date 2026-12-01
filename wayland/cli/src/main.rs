@@ -49,7 +49,7 @@ enum Cmd {
     },
     /// Check the setup and say what is missing
     Doctor,
-    /// Show or change the options (keys: session, autostart, gpu, touch, scale, wallpaper, menu)
+    /// Show or change the options (keys: session, autostart, gpu, touch, scale, menu)
     Config {
         /// `get <key>`, `set <key> <value>` or nothing to show all
         args: Vec<String>,
@@ -117,7 +117,7 @@ fn main() {
                     println!("compositor: not running");
                     std::process::exit(1);
                 }
-                println!("compositor: running, up {}s, {}x{} @{:.0} Hz, scale {:.2}, {} fps, {}", s.uptime_s, s.width, s.height, s.refresh_hz, s.scale, s.fps, s.mode);
+                println!("compositor: running, up {}s, {}x{} @{:.0} Hz, scale {:.2}, {} fps", s.uptime_s, s.width, s.height, s.refresh_hz, s.scale, s.fps);
                 println!("gpu:        {}", s.gpu);
                 println!("session:    {}", session::running(&paths).map(|x| format!("{} (pid {})", x.name, x.pid)).unwrap_or_else(|| "none".into()));
                 println!("windows:    {}", s.windows.len());

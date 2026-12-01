@@ -1,10 +1,7 @@
-//! Window management: three layouts (`Mode`), per-window state, borders and title bars, move/resize grabs, shortcuts, workspaces and the
-//! Alt+Tab switcher.
-//!
-//! * `Mode::Full` is the phone behaviour and the default: the newest window fills the usable area (output minus panels), nothing is drawn around it.
-//! * `Mode::Floating`: every window of the current workspace at its own rectangle, stacked in focus order, with a border (accent colour on the
-//!   focused one) and, for windows that negotiated server-side decorations, a title bar with minimize / maximize / close buttons.
-//! * `Mode::Tiling`: master and stack: the oldest window left, the others stacked on the right.
+//! Window management, the way a floating (stacking) Wayland compositor does it: every window of the current workspace at its own rectangle,
+//! stacked in focus order. Windows that negotiated server-side decorations (xdg-decoration) get a title bar with minimize / maximize / close
+//! buttons and a border; windows that draw their own frame keep it, with invisible resize zones around them. Move/resize grabs, shortcuts,
+//! workspaces and the Alt+Tab switcher live here too.
 //!
 //! Everything that is drawn or hit-tested comes from `frame_items`: surfaces, solid rectangles (borders, bars, buttons; some with a hit meaning,
 //! some only a resize zone) and scaled thumbnails (switcher).
@@ -34,8 +31,6 @@ pub const EDGE_L: u32 = 1;
 pub const EDGE_R: u32 = 2;
 pub const EDGE_T: u32 = 4;
 pub const EDGE_B: u32 = 8;
-/// `Drag::edges` of a tiling swap drag
-const SWAP: u32 = 0x100;
 
 const ACCENT: [u8; 4] = [0xff, 0x9e, 0x4a, 0xff]; // BGRA: #4a9eff
 const BORDER_IDLE: [u8; 4] = [0x55, 0x55, 0x55, 0xff];
@@ -47,14 +42,6 @@ const BTN_MIN: [u8; 4] = [0x7b, 0xc0, 0xe5, 0xff];
 const DIM: [u8; 4] = [0x00, 0x00, 0x00, 0xa0];
 const PANEL: [u8; 4] = [0x2b, 0x2f, 0x3a, 0xff];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Mode {
-    #[default]
-    Full,
-    Floating,
-    Tiling,
-}
-
 /// What the window manager keeps per toplevel (in `XdgState`).
 #[derive(Clone, Default)]
 pub struct WinState {
@@ -64,9 +51,9 @@ pub struct WinState {
     pub workspace: u8,
     pub maximized: bool,
     pub minimized: bool,
-    /// floating: a rectangle was chosen (at the first buffer)
+    /// a rectangle was chosen (at the first buffer)
     pub placed: bool,
-    /// the floating rectangle to go back to after maximizing
+    /// the rectangle to go back to after maximizing
     pub saved: Option<Rect>,
     /// the server-side decoration mode was negotiated: the compositor draws the title bar
     pub deco_server: bool,
@@ -90,8 +77,6 @@ pub enum Item {
     Solid { rect: Rect, rgba: [u8; 4], hit: Option<(WlSurface, Part)> },
     /// A window's main surface scaled into `rect` (switcher thumbnail).
     Scaled { surface: WlSurface, rect: Rect },
-    /// The wallpaper, covering `rect` (drawn from `State::wallpaper_texture`).
-    Image { rect: Rect },
     /// Text from the embedded font: glyph quads in logical coordinates (x, y, w, h) with their atlas rectangle; `alpha` dims it.
     Text { glyphs: Vec<([f32; 4], [f32; 4])>, alpha: f32 },
 }
@@ -116,7 +101,6 @@ pub struct Switcher {
 
 #[derive(Default)]
 pub struct Wm {
-    pub mode: Mode,
     pub workspace: u8,
     pub seq: u64,
     pub drag: Option<Drag>,
@@ -132,9 +116,6 @@ fn surf(s: &WlSurface) -> std::sync::MutexGuard<'_, Surf> {
     s.data::<SurfaceData>().expect("wl_surface data").0.lock().unwrap()
 }
 
-fn inset(r: Rect, d: i32) -> Rect {
-    (r.0 + d, r.1 + d, (r.2 - 2 * d).max(1), (r.3 - 2 * d).max(1))
-}
 
 fn contains(r: Rect, x: f64, y: f64) -> bool {
     x >= r.0 as f64 && y >= r.1 as f64 && x < (r.0 + r.2) as f64 && y < (r.1 + r.3) as f64
@@ -148,22 +129,22 @@ pub fn init_window(state: &mut State, s: &mut Surf) {
     s.xdg.win.minimized = false;
     let (w, h) = s.xdg.geometry.map(|g| (g.2, g.3)).unwrap_or_else(|| s.logical_size());
     let (ux, uy, uw, uh) = state.usable_area();
-    let (w, h) = (w.min(uw).max(1), h.min(uh).max(1));
-    // cascade: every window a little further down and right
+    let bar = if s.xdg.win.deco_server { TITLE_H } else { 0 };
+    let (w, h) = (w.min(uw).max(1), h.min(uh - bar).max(1));
+    // like xfwm4 and mutter: the first window is centred in the usable area, each further one a little further down and right
     let k = (state.toplevels.len() as i32 - 1).max(0).rem_euclid(6); // the window is already in the list
-    let (x, y) = (ux + 24 + 28 * k, uy + TITLE_H + 20 + 28 * k);
+    let x = ux + (uw - w) / 2 + 28 * k;
+    let y = uy + bar + (uh - bar - h).max(0) / 2 + 28 * k;
     let x = x.min(ux + uw - w).max(ux);
-    let y = y.min(uy + uh - h).max(uy + TITLE_H);
+    let y = y.min(uy + uh - h).max(uy + bar);
     s.xdg.win.rect = (x, y, w, h);
     s.xdg.win.placed = true;
 }
 
-/// The first configure of a toplevel (its first commit, with the surface locked): the full layout gives it the usable area, a floating window
-/// is free to choose its size.
+/// The first configure of a toplevel (its first commit, with the surface locked): a window is free to choose its size.
 pub fn initial_configure(state: &mut State, surface: &WlSurface, s: &mut Surf) {
     let serial = state.next_serial();
-    let (_, _, uw, uh) = state.usable_area();
-    let size = if state.wm.mode == Mode::Floating { (0, 0) } else { (uw, uh) };
+    let size = (0, 0);
     let Role::Toplevel(tl) = s.xdg.role_clone() else { return };
     let states = state.window_states(surface, s, &tl);
     let flags = states.iter().fold(0u32, |a, v| a | (1 << (*v).min(31)));
@@ -175,81 +156,37 @@ pub fn initial_configure(state: &mut State, surface: &WlSurface, s: &mut Surf) {
 impl State {
     // ---- which windows are shown, where ------------------------------------------------------------------------------------------------
 
-    /// Toplevels shown now, back to front: the current workspace, not minimized. In `Full` only the newest.
+    /// Toplevels shown now, back to front: the current workspace, not minimized.
     pub fn visible_windows(&self) -> Vec<WlSurface> {
-        let v: Vec<WlSurface> = self.toplevels.iter().filter(|s| {
+        self.toplevels.iter().filter(|s| {
             let st = surf(s);
             st.xdg.win.workspace == self.wm.workspace && !st.xdg.win.minimized
-        }).cloned().collect();
-        if self.wm.mode == Mode::Full {
-            v.last().cloned().into_iter().collect()
-        } else {
-            v
-        }
+        }).cloned().collect()
     }
 
     fn wants_bar(&self, s: &Surf) -> bool {
-        self.wm.mode != Mode::Full && s.xdg.win.deco_server && !s.xdg.fullscreen
+        s.xdg.win.deco_server && !s.xdg.fullscreen
     }
 
     /// Content rectangle (and whether a title bar goes above it) of every shown window, back to front.
     pub fn layout_rects(&self) -> Vec<(WlSurface, Rect, bool)> {
-        let vis = self.visible_windows();
         let (ow, oh) = self.logical_output();
         let usable = self.usable_area();
         let mut out = vec![];
-        match self.wm.mode {
-            Mode::Full | Mode::Floating => {
-                for s in vis {
-                    let st = surf(&s);
-                    if st.xdg.fullscreen {
-                        out.push((s.clone(), (0, 0, ow, oh), false));
-                        continue;
-                    }
-                    let bar = self.wants_bar(&st);
-                    let r = if self.wm.mode == Mode::Full {
-                        usable
-                    } else if st.xdg.win.maximized {
-                        let t = if bar { TITLE_H } else { 0 };
-                        (usable.0, usable.1 + t, usable.2, (usable.3 - t).max(1))
-                    } else {
-                        st.xdg.win.rect
-                    };
-                    out.push((s.clone(), r, bar));
-                }
+        for s in self.visible_windows() {
+            let st = surf(&s);
+            if st.xdg.fullscreen {
+                out.push((s.clone(), (0, 0, ow, oh), false));
+                continue;
             }
-            Mode::Tiling => {
-                let mut tiled: Vec<(u64, WlSurface)> = vis.iter().map(|s| (surf(s).xdg.win.seq, s.clone())).collect();
-                tiled.sort_by_key(|t| t.0);
-                let area = inset(usable, GAP);
-                let n = tiled.len() as i32;
-                let mut tiles: Vec<(WlSurface, Rect)> = vec![];
-                for (i, (_, s)) in tiled.iter().enumerate() {
-                    let i = i as i32;
-                    let r = if n == 1 {
-                        area
-                    } else if i == 0 {
-                        (area.0, area.1, (area.2 - GAP) / 2, area.3)
-                    } else {
-                        let x = area.0 + (area.2 - GAP) / 2 + GAP;
-                        let h = (area.3 - (n - 2) * GAP) / (n - 1);
-                        (x, area.1 + (i - 1) * (h + GAP), area.0 + area.2 - x, h)
-                    };
-                    tiles.push((s.clone(), r));
-                }
-                for s in vis {
-                    let st = surf(&s);
-                    let tile = tiles.iter().find(|t| t.0 == s).map(|t| t.1).unwrap_or(usable);
-                    if st.xdg.fullscreen {
-                        out.push((s.clone(), (0, 0, ow, oh), false));
-                        continue;
-                    }
-                    let bar = self.wants_bar(&st);
-                    let c = inset(tile, BORDER);
-                    let t = if bar { TITLE_H } else { 0 };
-                    out.push((s.clone(), (c.0, c.1 + t, c.2, (c.3 - t).max(1)), bar));
-                }
-            }
+            let bar = self.wants_bar(&st);
+            let r = if st.xdg.win.maximized {
+                let t = if bar { TITLE_H } else { 0 };
+                (usable.0, usable.1 + t, usable.2, (usable.3 - t).max(1))
+            } else {
+                st.xdg.win.rect
+            };
+            out.push((s.clone(), r, bar));
         }
         out
     }
@@ -265,23 +202,15 @@ impl State {
     // ---- configure ---------------------------------------------------------------------------------------------------------------------
 
     /// The states a window is configured with.
-    fn window_states(&self, surface: &WlSurface, s: &Surf, tl: &xdg_toplevel::XdgToplevel) -> Vec<u32> {
+    fn window_states(&self, surface: &WlSurface, s: &Surf, _tl: &xdg_toplevel::XdgToplevel) -> Vec<u32> {
         use xdg_toplevel::State as S;
         let focused = self.seat.keyboard_focus() == Some(surface);
         let mut v = vec![];
-        if self.wm.mode == Mode::Full {
+        if s.xdg.win.maximized || s.xdg.fullscreen {
             v.push(S::Maximized as u32);
+        }
+        if focused {
             v.push(S::Activated as u32);
-        } else {
-            if s.xdg.win.maximized || s.xdg.fullscreen {
-                v.push(S::Maximized as u32);
-            }
-            if focused {
-                v.push(S::Activated as u32);
-            }
-            if self.wm.mode == Mode::Tiling && tl.version() >= 2 {
-                v.extend([S::TiledLeft as u32, S::TiledRight as u32, S::TiledTop as u32, S::TiledBottom as u32]);
-            }
         }
         if s.xdg.fullscreen {
             v.push(S::Fullscreen as u32);
@@ -295,7 +224,7 @@ impl State {
             return self.xwayland_configure(surface, force);
         }
         let target = self.content_rect(surface);
-        let floating_free = self.wm.mode == Mode::Floating && !surf(surface).xdg.win.placed;
+        let floating_free = !surf(surface).xdg.win.placed;
         let size = if floating_free { (0, 0) } else { target.map(|t| (t.0 .2, t.0 .3)).unwrap_or_else(|| {
             let (_, _, w, h) = self.usable_area();
             (w, h)
@@ -329,28 +258,25 @@ impl State {
     /// that is being committed may still be locked.
     pub fn windows_focus_changed(&mut self, _old: Option<&WlSurface>, new: Option<&WlSurface>) {
         self.xwayland_focus(new);
-        if self.wm.mode != Mode::Full {
-            self.relayout = true;
-            self.dirty = true;
-        }
+        self.relayout = true;
+        self.dirty = true;
     }
 
     // ---- what is on screen -------------------------------------------------------------------------------------------------------------
 
     fn push_window(&self, surface: &WlSurface, rect: Rect, bar: bool, out: &mut Vec<Item>) {
         let focused = self.seat.keyboard_focus() == Some(surface);
-        let (full, maximized, fullscreen, geo, size) = {
+        let (maximized, fullscreen, geo, size) = {
             let s = surf(surface);
-            (self.wm.mode == Mode::Full, s.xdg.win.maximized, s.xdg.fullscreen, s.xdg.geometry, s.logical_size())
+            (s.xdg.win.maximized, s.xdg.fullscreen, s.xdg.geometry, s.logical_size())
         };
-        if !full && !fullscreen {
+        if !fullscreen {
             let colour = if focused { ACCENT } else { BORDER_IDLE };
             let top = if bar { TITLE_H } else { 0 };
             let outer = (rect.0 - BORDER, rect.1 - top - BORDER, rect.2 + 2 * BORDER, rect.3 + top + 2 * BORDER);
             // the four borders: only around windows the compositor decorates; a window that draws its own frame (GTK, Qt client-side
             // decorations) keeps that look, with invisible resize zones around it
-            // (tiling has no bars: the border is the only focus indicator there)
-            if bar || self.wm.mode == Mode::Tiling {
+            if bar {
                 out.push(Item::Solid { rect: (outer.0, outer.1, outer.2, BORDER), rgba: colour, hit: None });
                 out.push(Item::Solid { rect: (outer.0, outer.1 + outer.3 - BORDER, outer.2, BORDER), rgba: colour, hit: None });
                 out.push(Item::Solid { rect: (outer.0, outer.1, BORDER, outer.3), rgba: colour, hit: None });
@@ -383,7 +309,7 @@ impl State {
                 }
             }
             // resize zones around the floating, not maximized window (corners first: they win)
-            if self.wm.mode == Mode::Floating && !maximized {
+            if !maximized {
                 let o = (outer.0 - GRAB, outer.1 - GRAB, outer.2 + 2 * GRAB, outer.3 + 2 * GRAB);
                 let c = 2 * GRAB + BORDER;
                 let zones = [
@@ -405,7 +331,8 @@ impl State {
         // the surface tree
         let g = geo.map(|g| (g.0, g.1)).unwrap_or((0, 0));
         let gsize = geo.map(|g| (g.2, g.3)).unwrap_or(size);
-        let origin = if full { (rect.0 + ((rect.2 - gsize.0) / 2).max(0), rect.1 + ((rect.3 - gsize.1) / 2).max(0)) } else { (rect.0, rect.1) };
+        let _ = gsize;
+        let origin = (rect.0, rect.1);
         let mut placed = vec![];
         crate::subsurface::expand(surface, (origin.0 - g.0, origin.1 - g.1), origin, &mut placed);
         out.extend(placed.into_iter().map(Item::Surface));
@@ -426,10 +353,6 @@ impl State {
             return items;
         }
         let mut items: Vec<Item> = vec![];
-        if self.wallpaper {
-            let (ow, oh) = self.logical_output();
-            items.push(Item::Image { rect: (0, 0, ow, oh) });
-        }
         let mut surfaces: Vec<Placed> = vec![];
         self.push_layers(&[BACKGROUND_LAYER, BOTTOM_LAYER], &mut surfaces);
         items.extend(surfaces.drain(..).map(Item::Surface));
@@ -655,11 +578,8 @@ impl State {
         self.dirty = true;
     }
 
-    /// Floating: the window takes the left or right half of the usable area.
+    /// The window takes the left or right half of the usable area.
     fn snap(&mut self, surface: &WlSurface, right: bool) {
-        if self.wm.mode != Mode::Floating {
-            return;
-        }
         let (ux, uy, uw, uh) = self.usable_area();
         {
             let mut s = surf(surface);
@@ -672,11 +592,8 @@ impl State {
         self.dirty = true;
     }
 
-    /// Floating: moves or resizes the focused window by a fixed step.
+    /// Moves or resizes the focused window by a fixed step.
     fn nudge(&mut self, surface: &WlSurface, dx: i32, dy: i32, resize: bool) {
-        if self.wm.mode != Mode::Floating {
-            return;
-        }
         {
             let mut s = surf(surface);
             let r = &mut s.xdg.win.rect;
@@ -689,30 +606,6 @@ impl State {
             }
         }
         self.configure_window(surface, true);
-        self.dirty = true;
-    }
-
-    pub fn set_mode(&mut self, mode: Mode) {
-        if self.wm.mode == mode {
-            return;
-        }
-        self.wm.mode = mode;
-        self.wm.drag = None;
-        self.wm.switcher = None;
-        // windows that mapped while the layout was "full" never chose a rectangle: do it now
-        for s in self.toplevels.clone() {
-            let mut st = surf(&s);
-            if !st.xdg.win.placed {
-                let (ux, uy, uw, uh) = self.usable_area();
-                let (w, h) = st.xdg.geometry.map(|g| (g.2, g.3)).unwrap_or_else(|| st.logical_size());
-                let (w, h) = (w.min(uw).max(1), h.min(uh).max(1));
-                st.xdg.win.rect = (ux + (uw - w) / 2, uy + TITLE_H + (uh - h - TITLE_H).max(0) / 2, w, h);
-                st.xdg.win.placed = true;
-            }
-        }
-        for s in self.toplevels.clone() {
-            self.configure_window(&s, true);
-        }
         self.dirty = true;
     }
 
@@ -822,11 +715,6 @@ impl State {
                 if let Some(w) = self.focused_window() { self.toggle_fullscreen(&w); }
                 true
             }
-            20 => { // T
-                let next = match self.wm.mode { Mode::Full => Mode::Floating, Mode::Floating => Mode::Tiling, Mode::Tiling => Mode::Full };
-                self.set_mode(next);
-                true
-            }
             103 if !shift && !ctrl => { // up
                 if let Some(w) = self.focused_window() { self.toggle_maximize(&w); }
                 true
@@ -840,7 +728,7 @@ impl State {
                 match (shift, ctrl, self.focused_window()) {
                     (true, false, Some(w)) => self.nudge(&w, if right { STEP } else { -STEP }, 0, false),
                     (false, true, Some(w)) => self.nudge(&w, if right { STEP } else { -STEP }, 0, true),
-                    (false, false, Some(w)) if self.wm.mode == Mode::Floating => self.snap(&w, right),
+                    (false, false, Some(w)) => self.snap(&w, right),
                     (false, false, _) => self.cycle_focus(right),
                     _ => {}
                 }
@@ -870,7 +758,7 @@ impl State {
         handled
     }
 
-    /// Commands from outside the keyboard (Android buttons, gestures, tests): "mode:floating", "window:next", "workspace:2" ...
+    /// Commands from outside the keyboard (Android buttons, gestures, tests): "window:next", "workspace:2" ...
     pub fn wm_command(&mut self, cmd: &str) {
         let (name, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
         // the way out of a lock whose locker died (nothing else may change the windows while locked)
@@ -882,14 +770,6 @@ impl State {
         }
         let win = self.focused_window();
         match (name, arg) {
-            ("wallpaper", spec) => self.set_wallpaper(spec),
-            ("mode", "full") => self.set_mode(Mode::Full),
-            ("mode", "floating") => self.set_mode(Mode::Floating),
-            ("mode", "tiling") => self.set_mode(Mode::Tiling),
-            ("mode", "next") => {
-                let next = match self.wm.mode { Mode::Full => Mode::Floating, Mode::Floating => Mode::Tiling, Mode::Tiling => Mode::Full };
-                self.set_mode(next);
-            }
             ("window", "next") => self.cycle_focus(true),
             ("window", "prev") => self.cycle_focus(false),
             ("window", "close") => if let Some(w) = win { self.close_window(&w) },
@@ -910,26 +790,7 @@ impl State {
 
     // ---- pointer -----------------------------------------------------------------------------------------------------------------------
 
-    /// Tiling: two windows trade places (their creation order decides who is master and who is where in the stack).
-    pub fn swap_tiles(&mut self, a: &WlSurface, b: &WlSurface) {
-        let (sa, sb) = (surf(a).xdg.win.seq, surf(b).xdg.win.seq);
-        surf(a).xdg.win.seq = sb;
-        surf(b).xdg.win.seq = sa;
-        self.configure_all();
-        self.dirty = true;
-    }
-
     fn start_drag(&mut self, win: &WlSurface, edges: u32) {
-        if self.wm.mode == Mode::Tiling && edges == 0 {
-            // tiling: dragging by the bar picks the window up; releasing over another tile swaps the two
-            let rect = surf(win).xdg.win.rect;
-            self.focus_window(win);
-            self.wm.drag = Some(Drag { win: win.clone(), edges: SWAP, start: self.seat.pos, rect });
-            return;
-        }
-        if self.wm.mode != Mode::Floating {
-            return;
-        }
         let rect = {
             let s = surf(win);
             if s.xdg.win.maximized || s.xdg.fullscreen {
@@ -943,10 +804,8 @@ impl State {
 
     /// `xdg_toplevel.move` / `.resize`: the client asks for a grab while a button is down.
     pub fn begin_client_grab(&mut self, win: &WlSurface, edges: u32) {
-        log::info!("client move/resize request: edges {edges}, buttons down {}, mode {:?}, maximized {}", self.seat.buttons_down, self.wm.mode as u8, surf(win).xdg.win.maximized);
         if self.seat.buttons_down > 0 {
             self.start_drag(win, edges);
-            log::info!("grab started: {}", self.wm.drag.is_some());
             return;
         }
         // no button: a finger on the window asks for the same grab (a GTK header bar dragged by touch)
@@ -968,18 +827,7 @@ impl State {
         const BTN_LEFT: u32 = 0x110;
         const BTN_RIGHT: u32 = 0x111;
         if !pressed {
-            let Some(d) = self.wm.drag.take() else { return false };
-            if d.edges == SWAP {
-                let (x, y) = self.seat.pos;
-                let target = self.hit_test(x, y).and_then(|h| match h {
-                    Hit::Deco(w, _) => Some(w),
-                    Hit::Surface(s, _, _) => self.window_of(&s),
-                });
-                if let Some(t) = target.filter(|t| *t != d.win && self.toplevels.contains(t)) {
-                    self.swap_tiles(&d.win, &t);
-                }
-            }
-            return true;
+            return self.wm.drag.take().is_some();
         }
         let (x, y) = self.seat.pos;
         if self.wm.switcher.is_some() {
@@ -1018,7 +866,7 @@ impl State {
                     Part::Bar => {
                         let double = self.wm.last_click.as_ref().is_some_and(|(t, s)| s == &w && t.elapsed() < Duration::from_millis(400));
                         self.wm.last_click = Some((Instant::now(), w.clone()));
-                        if double && self.wm.mode == Mode::Floating {
+                        if double {
                             self.toggle_maximize(&w);
                         } else {
                             self.start_drag(&w, 0);
@@ -1057,9 +905,6 @@ impl State {
 
     /// Pointer motion for the window manager: drags and the resize cursor. Returns true while a drag owns the pointer.
     pub fn wm_pointer_motion(&mut self, x: f64, y: f64) -> bool {
-        if self.wm.drag.as_ref().is_some_and(|d| d.edges == SWAP) {
-            return true; // the picked-up window follows nothing: the pointer is only choosing a target
-        }
         if let Some(d) = &self.wm.drag {
             let (dx, dy) = ((x - d.start.0).round() as i32, (y - d.start.1).round() as i32);
             let (win, edges, r0) = (d.win.clone(), d.edges, d.rect);

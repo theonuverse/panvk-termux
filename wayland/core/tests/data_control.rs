@@ -17,7 +17,7 @@ fn wlr_manager_sees_a_clients_selection_and_reads_it() {
     mgr.wait("empty selection at bind", |a| a.has("wlr.selection false"));
 
     let mut a = common::Client::connect(&server, false);
-    a.toplevel(100, 50, 0xFF101010);
+    a.toplevel_filling(100, 50, 0xFF101010);
     a.wait("focus", |x| x.has("kb.enter"));
     a.set_clipboard_mimes("from a", &["text/plain;charset=utf-8", "text/html"]);
     mgr.wait("selection seen without focus", |x| x.has("wlr.selection true"));
@@ -40,7 +40,7 @@ fn wlr_manager_sees_a_clients_selection_and_reads_it() {
 fn wlr_manager_sets_the_selection_for_the_focused_client() {
     let server = common::spawn_server("twl-dc-set", (200, 100), false);
     let mut a = common::Client::connect(&server, false);
-    a.toplevel(100, 50, 0xFF101010);
+    a.toplevel_filling(100, 50, 0xFF101010);
     a.wait("focus", |x| x.has("kb.enter"));
     let mut mgr = common::Client::connect(&server, false);
     let dev = mgr.wlr_dc.clone().unwrap().get_data_device(&mgr.seat, &mgr.qh(), ());
@@ -65,7 +65,7 @@ fn ext_manager_works_the_same() {
     let mut mgr = common::Client::connect(&server, false);
     let _dev = mgr.ext_dc.clone().expect("ext data control").get_data_device(&mgr.seat, &mgr.qh(), ());
     let mut a = common::Client::connect(&server, false);
-    a.toplevel(100, 50, 0xFF101010);
+    a.toplevel_filling(100, 50, 0xFF101010);
     a.wait("focus", |x| x.has("kb.enter"));
     a.set_clipboard("ext text");
     mgr.wait("selection", |x| x.has("ext.selection true"));

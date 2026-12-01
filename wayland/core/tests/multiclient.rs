@@ -7,8 +7,9 @@ const GREY: u32 = 0xFF303030;
 
 fn mapped(server: &common::Server, color: u32) -> (common::Client, common::Window) {
     let mut c = common::Client::connect(server, false);
-    let w = c.toplevel(100, 50, color);
+    let w = c.toplevel_filling(100, 50, color);
     c.wait("mapped and focused", |a| a.has("kb.enter"));
+    server.center_windows(); // every window in the same place, so the tests can point at one spot
     (c, w)
 }
 
@@ -133,7 +134,7 @@ fn a_pointer_lock_does_not_outlive_its_client() {
     a.wait("a is on top and focused", |x| x.count("kb.enter") == 2);
     // a stale lock would swallow this motion
     server.tx.send(Input::PointerMotion { time: 2, x: 72.0, y: 36.0 }).unwrap();
-    a.wait("a's pointer moves", |x| x.has("ptr.enter 22 11"));
+    a.wait("a's pointer moves", |x| x.has("ptr.motion 22 11"));
     server.alive();
 }
 
@@ -141,10 +142,10 @@ fn a_pointer_lock_does_not_outlive_its_client() {
 fn touch_goes_to_wl_touch_of_the_top_client_or_is_emulated_for_one_without() {
     let server = common::spawn_server("twl-mc-touch", (200, 100), false);
     let mut a = common::Client::connect(&server, true); // has wl_touch
-    a.toplevel(100, 50, GREY);
+    a.toplevel_filling(100, 50, GREY);
     a.wait("a mapped", |x| x.has("kb.enter"));
     let mut b = common::Client::connect(&server, false); // pointer only, on top
-    b.toplevel(100, 50, 0xFF404040);
+    b.toplevel_filling(100, 50, 0xFF404040);
     b.wait("b mapped", |x| x.has("kb.enter"));
 
     server.tx.send(Input::TouchDown { time: 1, id: 1, x: 90.0, y: 55.0 }).unwrap();

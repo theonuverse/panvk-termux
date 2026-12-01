@@ -16,9 +16,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -44,48 +41,36 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 
 /**
- * The on-screen control hub (ported from the earlier app): a round, draggable button that opens a panel with what is needed during a session:
- * the soft keyboard, touch / trackpad mode, the extra keys bar, the window layout and the settings. Only the button and the panel take touches;
- * everything else falls through to the desktop below.
+ * The one thing the app adds to the desktop: a round, draggable button that opens a small panel with what a phone needs during a session
+ * (soft keyboard, touch / trackpad mode, extra keys bar, settings). Which entries it shows is a setting; Settings and Close are always there.
+ * Only the button and the panel take touches; everything else falls through to the desktop below.
  */
 class FloatingMenu(
     ctx: Context,
     private val onMode: () -> Unit,
     private val onKeyboard: () -> Unit,
     private val onExtraKeys: () -> Unit,
-    private val onLayout: () -> Unit,
     private val onSettings: () -> Unit,
-    /** run a command of the application menu (through Termux) */
-    private val onLaunch: (String) -> Unit,
     /** the on-screen mouse buttons: Android button bit (1 left, 2 right), pressed */
     private val onMouseButton: (Int, Boolean) -> Unit,
 ) : FrameLayout(ctx) {
     private var mouseButtons by mutableStateOf(false)
     fun showMouseButtons(on: Boolean) { mouseButtons = on }
 
-    private var deskAt by mutableStateOf<IntOffset?>(null)
-    private var deskApps by mutableStateOf<List<AppEntry>>(emptyList())
-
-    /** The empty desktop was right-clicked at (x, y) device pixels: the application menu opens there. */
-    fun showDesktopMenu(x: Float, y: Float) {
-        if (deskApps.isEmpty()) deskApps = DesktopEntries.scan()
-        deskAt = IntOffset(x.roundToInt(), y.roundToInt())
-    }
-
     private var trackpadOn by mutableStateOf(false)
     private var keysOn by mutableStateOf(false)
-    private var layoutName by mutableStateOf("full")
+    private var items by mutableStateOf(DEFAULT_ITEMS)
 
     fun setTrackpad(on: Boolean) { trackpadOn = on }
     fun setExtraKeysShown(on: Boolean) { keysOn = on }
-    fun setLayout(name: String) { layoutName = name }
+    /** the entries the panel shows (see `DEFAULT_ITEMS`) */
+    fun showItems(shown: Set<String>) { items = shown }
 
     init {
         val cv = ComposeView(ctx)
         cv.setContent {
             TwlTheme {
               Box(Modifier.fillMaxSize()) {
-                DesktopMenu()
                 if (mouseButtons) MouseButtons()
                 var open by remember { mutableStateOf(false) }
                 var off by remember { mutableStateOf(IntOffset(0, 0)) }
@@ -128,18 +113,16 @@ class FloatingMenu(
                         if (!open) {
                             TextButton(onClick = { open = true }, modifier = Modifier.size(52.dp)) { Text("☰", style = MaterialTheme.typography.titleLarge) }
                         } else {
+                            val entries = buildList<@Composable () -> Unit> {
+                                if ("keyboard" in items) add { Action("Keyboard") { onKeyboard() } }
+                                if ("touch" in items) add { Action(if (trackpadOn) "Trackpad" else "Touch", active = trackpadOn) { onMode() } }
+                                if ("keys" in items) add { Action("Keys", active = keysOn) { onExtraKeys() } }
+                                add { Action("Settings") { open = false; onSettings() } }
+                                add { Action("Close") { open = false } }
+                            }
                             Column(Modifier.padding(10.dp), verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
-                                Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
-                                    Action("Keyboard") { onKeyboard() }
-                                    Action(if (trackpadOn) "Trackpad" else "Touch", active = trackpadOn) { onMode() }
-                                }
-                                Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
-                                    Action("Keys", active = keysOn) { onExtraKeys() }
-                                    Action("Windowed", active = layoutName != "full") { onLayout() }
-                                }
-                                Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
-                                    Action("Settings") { open = false; onSettings() }
-                                    Action("Close") { open = false }
+                                entries.chunked(2).forEach { row ->
+                                    Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) { row.forEach { it() } }
                                 }
                             }
                         }
@@ -172,31 +155,13 @@ class FloatingMenu(
     }
 
     @Composable
-    private fun DesktopMenu() {
-        val at = deskAt ?: return
-        var section by remember(at) { mutableStateOf<String?>(null) }
-        val groups = remember(deskApps) { DesktopEntries.grouped(deskApps) }
-        Box(Modifier.offset { at }) {
-            DropdownMenu(expanded = true, onDismissRequest = { deskAt = null }) {
-                val close = { deskAt = null }
-                if (section == null) {
-                    DesktopEntries.quick(deskApps).forEach { a -> DropdownMenuItem(text = { Text(a.name) }, onClick = { close(); onLaunch(a.exec) }) }
-                    if (DesktopEntries.quick(deskApps).isNotEmpty()) HorizontalDivider()
-                    if (groups.isEmpty()) DropdownMenuItem(text = { Text("No applications found") }, onClick = close)
-                    groups.forEach { (name, apps) -> DropdownMenuItem(text = { Text("$name  \u25B8") }, onClick = { section = name }) }
-                    HorizontalDivider()
-                    DropdownMenuItem(text = { Text("Settings") }, onClick = { close(); onSettings() })
-                } else {
-                    DropdownMenuItem(text = { Text("\u25C2  $section") }, onClick = { section = null })
-                    HorizontalDivider()
-                    (groups.firstOrNull { it.first == section }?.second ?: emptyList()).forEach { a -> DropdownMenuItem(text = { Text(a.name) }, onClick = { close(); onLaunch(a.exec) }) }
-                }
-            }
-        }
-    }
-
-    @Composable
     private fun Action(label: String, active: Boolean = false, click: () -> Unit) {
         if (active) FilledTonalButton(onClick = click) { Text(label, maxLines = 1) } else OutlinedButton(onClick = click) { Text(label, maxLines = 1) }
+    }
+
+    companion object {
+        /** the entries that can be shown or hidden (Settings and Close are always shown) */
+        val ALL_ITEMS = listOf("keyboard" to "Keyboard", "touch" to "Touch / trackpad mode", "keys" to "Extra keys")
+        val DEFAULT_ITEMS = ALL_ITEMS.map { it.first }.toSet()
     }
 }

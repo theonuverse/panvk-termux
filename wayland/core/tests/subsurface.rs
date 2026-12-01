@@ -6,7 +6,7 @@ use twl_core::Input;
 fn gpu_subsurface_is_drawn_at_its_position_and_can_go_below() {
     let server = common::spawn_server("twl-sub-gpu", (128, 128), true);
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(100, 50, 0xFF0000FF); // blue parent, centred: origin (14, 39)
+    let win = c.toplevel_filling(100, 50, 0xFF0000FF); // blue parent, centred: origin (14, 39)
     let sub = c.plain_surface();
     let rel = c.subcompositor.clone().expect("subcompositor").get_subsurface(&sub, &win.surface, &c.qh(), ());
     rel.set_position(10, 5); // lands at (24, 44), 20x20 green
@@ -33,7 +33,7 @@ fn gpu_subsurface_is_drawn_at_its_position_and_can_go_below() {
 fn pointer_enters_the_subsurface_with_its_own_coordinates() {
     let server = common::spawn_server("twl-sub-hit", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(100, 50, 0xFF202020); // origin (50, 25)
+    let win = c.toplevel_filling(100, 50, 0xFF202020); // origin (50, 25)
     let sub = c.plain_surface();
     let rel = c.subcompositor.clone().expect("subcompositor").get_subsurface(&sub, &win.surface, &c.qh(), ());
     rel.set_position(10, 5);
@@ -66,7 +66,7 @@ fn sub_of(c: &mut common::Client, parent: &wayland_client::protocol::wl_surface:
 
 fn mapped_parent(server: &common::Server) -> (common::Client, common::Window) {
     let mut c = common::Client::connect(server, false);
-    let w = c.toplevel(100, 50, 0xFF202020); // origin (50, 25) in a 200x100 output
+    let w = c.toplevel_filling(100, 50, 0xFF202020); // origin (50, 25) in a 200x100 output
     c.wait("mapped", |a| a.has("kb.enter"));
     (c, w)
 }
@@ -156,7 +156,7 @@ fn destroying_the_parent_first_leaves_the_compositor_running() {
     c.pump();
     // a new client can still map a window
     let mut d = common::Client::connect(&server, false);
-    d.toplevel(100, 50, 0xFF404040);
+    d.toplevel_filling(100, 50, 0xFF404040);
     d.wait("a new window maps", |a| a.has("kb.enter"));
     server.alive();
 }
@@ -175,7 +175,7 @@ fn frame_callbacks_work_on_a_subsurface() {
 fn gpu_desync_subsurface_commit_shows_without_a_parent_commit() {
     let server = common::spawn_server("twl-sub-desync", (128, 128), true);
     let mut c = common::Client::connect(&server, false);
-    let w = c.toplevel(100, 50, 0xFF0000FF); // origin (14, 39)
+    let w = c.toplevel_filling(100, 50, 0xFF0000FF); // origin (14, 39)
     let (child, rel) = sub_of(&mut c, &w.surface, (10, 5), (20, 20), 0xFF00FF00); // abs (24, 44)
     rel.set_desync();
     c.attach(&child, 20, 20, 0xFFFF0000); // red, no parent commit
@@ -191,7 +191,7 @@ fn gpu_desync_subsurface_commit_shows_without_a_parent_commit() {
 fn gpu_sync_subsurface_commit_waits_for_the_parent() {
     let server = common::spawn_server("twl-sub-sync", (128, 128), true);
     let mut c = common::Client::connect(&server, false);
-    let w = c.toplevel(100, 50, 0xFF0000FF);
+    let w = c.toplevel_filling(100, 50, 0xFF0000FF);
     let (child, rel) = sub_of(&mut c, &w.surface, (10, 5), (20, 20), 0xFF00FF00);
     rel.set_sync();
     c.attach(&child, 20, 20, 0xFFFF0000); // cached

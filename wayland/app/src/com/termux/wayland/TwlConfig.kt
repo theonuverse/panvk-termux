@@ -8,7 +8,7 @@ import java.io.File
  */
 object TwlConfig {
     val file = File("/data/data/com.termux/files/home/.config/termux-wayland/config")
-    val defaults = linkedMapOf("session" to "xfce", "autostart" to "on", "gpu" to "on", "touch" to "trackpad", "scale" to "auto", "wallpaper" to "on", "menu" to "on")
+    val defaults = linkedMapOf("session" to "xfce", "autostart" to "on", "gpu" to "on", "touch" to "trackpad", "scale" to "auto", "menu" to "on")
 
     fun parse(text: String): Map<String, String> {
         val m = LinkedHashMap(defaults)
@@ -29,12 +29,12 @@ object TwlConfig {
 
     /**
      * The device test runner (wayland/smoke) turns test mode on (see [TwlConfigAndroid]): until it ends the config reads as a clean test
-     * configuration (no autostart, direct touch, no wallpaper) and nothing is written, so a test run can never change the owner's file.
+     * configuration (no autostart, direct touch) and nothing is written, so a test run can never change the owner's file.
      */
     @Volatile var testModeCheck: () -> Boolean = { false }
     fun testMode(): Boolean = testModeCheck()
 
-    private val testValues = mapOf("session" to "none", "autostart" to "off", "touch" to "direct", "wallpaper" to "off", "scale" to "auto", "menu" to "off")
+    private val testValues = mapOf("session" to "none", "autostart" to "off", "touch" to "direct", "scale" to "auto", "menu" to "off")
 
     fun load(): Map<String, String> {
         if (testMode()) return LinkedHashMap(defaults).also { it.putAll(testValues) }

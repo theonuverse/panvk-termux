@@ -20,7 +20,7 @@ fn advertises_formats_with_linear_and_invalid_modifiers() {
 fn immed_buffer_is_shown_and_released() {
     let server = common::spawn_dmabuf_server("twl-dma-show", (200, 100));
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(10, 10, 0xFF000000);
+    let win = c.toplevel_filling(10, 10, 0xFF000000);
     c.wait("keyboard focus", |a| a.has("kb.enter")); // mapped
     c.app.log.clear();
     let buf = c.dmabuf_immed(64, 32, ARGB8888);
@@ -68,7 +68,7 @@ fn protocol_errors_kill_the_client() {
 fn gpu_lazy_import_releases_replaced_and_failed_buffers() {
     let server = common::spawn_gpu_dmabuf_server("twl-dma-lazy", (200, 100));
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(10, 10, 0xFF000000);
+    let win = c.toplevel_filling(10, 10, 0xFF000000);
     c.wait("mapped", |a| a.has("kb.enter"));
     c.app.log.clear();
     for _ in 0..3 {
@@ -125,7 +125,7 @@ fn params_protocol_errors() {
 fn gpu_a_burst_of_dmabuf_commits_releases_every_buffer() {
     let server = common::spawn_gpu_dmabuf_server("twl-dma-burst", (200, 100));
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(10, 10, 0xFF000000);
+    let win = c.toplevel_filling(10, 10, 0xFF000000);
     c.wait("mapped", |a| a.has("kb.enter"));
     c.app.log.clear();
     for _ in 0..50 {

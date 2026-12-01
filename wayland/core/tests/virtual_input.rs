@@ -19,7 +19,7 @@ fn memfd_with(text: &str) -> (OwnedFd, u32) {
 fn virtual_pointer_moves_clicks_and_scrolls() {
     let server = common::spawn_server("twl-vptr", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let _win = c.toplevel(100, 50, 0xFF181818); // origin (50, 25)
+    let _win = c.toplevel_filling(100, 50, 0xFF181818); // origin (50, 25)
     c.wait("kb", |a| a.has("kb.enter"));
     let vp = c.vp_mgr.clone().expect("virtual pointer manager").create_virtual_pointer(None, &c.qh(), ());
     // absolute: the middle of the output is the middle of the window
@@ -48,7 +48,7 @@ fn virtual_pointer_moves_clicks_and_scrolls() {
 fn virtual_keyboard_brings_its_keymap_and_gives_the_seat_keymap_back() {
     let server = common::spawn_server("twl-vkb", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let _win = c.toplevel(100, 50, 0xFF181818);
+    let _win = c.toplevel_filling(100, 50, 0xFF181818);
     c.wait("kb", |a| a.has("kb.enter"));
     let seat_keymaps = c.app.keymaps.len();
     let vk = c.vk_mgr.clone().expect("virtual keyboard manager").create_virtual_keyboard(&c.seat, &c.qh(), ());
@@ -81,7 +81,7 @@ fn virtual_keyboard_key_before_keymap_is_an_error() {
 fn gestures_reach_the_client_under_the_pointer() {
     let server = common::spawn_server("twl-gest", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let _win = c.toplevel(100, 50, 0xFF181818);
+    let _win = c.toplevel_filling(100, 50, 0xFF181818);
     c.wait("kb", |a| a.has("kb.enter"));
     let pointer = c.app.pointer.clone().expect("wl_pointer");
     let g = c.gestures_mgr.clone().expect("pointer gestures");

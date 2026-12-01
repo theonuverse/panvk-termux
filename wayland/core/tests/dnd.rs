@@ -13,17 +13,17 @@ fn button(server: &common::Server, down: bool) {
     server.tx.send(Input::PointerButton { time: 1, button: LEFT, pressed: down }).unwrap();
 }
 
-/// Two clients side by side (tiling: a on the left, b on the right) in a 400x200 output.
+/// Two clients side by side (a on the left at x 20..120, b on the right at x 200..300) in a 400x200 output.
 fn two_clients(name: &'static str) -> (common::Server, common::Client, common::Client, common::Window) {
     let server = common::spawn_server(name, (400, 200), false);
     let mut a = common::Client::connect(&server, false);
-    let wa = a.toplevel(100, 50, 0xFF101010);
+    let wa = a.toplevel_filling(100, 50, 0xFF101010);
     a.wait("a focus", |x| x.has("kb.enter"));
     let mut b = common::Client::connect(&server, false);
-    b.toplevel(100, 50, 0xFF202020);
+    b.toplevel_filling(100, 50, 0xFF202020);
     b.wait("b focus", |x| x.has("kb.enter"));
-    server.tx.send(Input::Wm("mode:tiling".into())).unwrap();
-    server.inspect(|_| ());
+    server.place_window(0, (20, 30, 100, 50));
+    server.place_window(1, (200, 30, 100, 50));
     a.pump();
     b.pump();
     (server, a, b, wa)

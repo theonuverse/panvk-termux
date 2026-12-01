@@ -16,7 +16,7 @@ struct Session {
 type Step = (&'static str, fn(&mut Session, &common::Server));
 
 const STEPS: &[Step] = &[
-    ("create the toplevel", |s, _| s.top = Some(s.c.bare_toplevel())),
+    ("create the toplevel", |s, _| s.top = Some(s.c.bare_toplevel_filling())),
     ("map it", |s, _| {
         let w = s.top.as_ref().unwrap();
         s.c.commit_buffer(&w.surface, 100, 50, 0xFF202020);
@@ -74,13 +74,14 @@ const STEPS: &[Step] = &[
 /// `at` is a point inside the fresh 100x50 window (centred in this server's output) and `local` the expected surface-local coordinates.
 fn fresh_client_works(server: &common::Server, round: &str, at: (f64, f64), local: &str) {
     let mut f = common::Client::connect(server, false);
-    f.toplevel(100, 50, 0xFF505050);
+    f.toplevel_filling(100, 50, 0xFF505050);
     f.wait(&format!("[{round}] a fresh client is focused"), |a| a.has("kb.enter"));
+    server.center_windows(); // survivors of earlier rounds would have it cascade
     server.tx.send(Input::Key { time: 1, key: 30, pressed: true }).unwrap();
     server.tx.send(Input::Key { time: 2, key: 30, pressed: false }).unwrap();
     f.wait(&format!("[{round}] and gets keys"), |a| a.has("kb.key 30 up"));
     server.tx.send(Input::PointerMotion { time: 3, x: at.0, y: at.1 }).unwrap();
-    f.wait(&format!("[{round}] and pointer events (no stale lock or grab)"), |a| a.has(&format!("ptr.enter {local}")));
+    f.wait(&format!("[{round}] and pointer events (no stale lock or grab)"), |a| a.has(&format!("ptr.enter {local}")) || a.has(&format!("ptr.motion {local}")));
     f.disconnect();
     server.alive();
 }
@@ -104,7 +105,7 @@ fn a_client_dying_while_a_dmabuf_commit_and_feedback_are_pending() {
     // lavapipe cannot import: every dma-buf import fails, which exercises the release and discard paths
     let server = common::spawn_gpu_dmabuf_server("twl-dc-dmabuf", (128, 128));
     let mut c = common::Client::connect(&server, false);
-    let w = c.toplevel(100, 50, 0xFF202020);
+    let w = c.toplevel_filling(100, 50, 0xFF202020);
     let pres = c.presentation.clone().unwrap();
     for _ in 0..5 {
         let buf = c.dmabuf_immed(64, 32, 0x3432_5241);
@@ -121,11 +122,11 @@ fn a_client_dying_while_a_dmabuf_commit_and_feedback_are_pending() {
 fn a_client_dying_with_a_clipboard_transfer_in_flight() {
     let server = common::spawn_server("twl-dc-xfer", (200, 100), false);
     let mut a = common::Client::connect(&server, false);
-    a.toplevel(100, 50, 0xFF202020);
+    a.toplevel_filling(100, 50, 0xFF202020);
     a.wait("a focused", |x| x.has("kb.enter"));
     a.set_clipboard("data");
     let mut b = common::Client::connect(&server, false);
-    b.toplevel(100, 50, 0xFF303030);
+    b.toplevel_filling(100, 50, 0xFF303030);
     b.wait("b offered", |x| x.has("data.selection true"));
     let offer = b.app.selection.clone().unwrap();
     // b asks for the data and the owner dies before answering

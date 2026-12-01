@@ -41,7 +41,7 @@ fn wait_pixel(server: &common::Server, x: usize, y: usize, want: [u8; 4]) {
 fn a_top_panel_is_stretched_and_takes_its_exclusive_zone_from_the_window() {
     let server = common::spawn_server("twl-ls-top", (200, 100), false);
     let mut w = common::Client::connect(&server, false);
-    let _win = w.toplevel(100, 50, 0xFF202020);
+    let _win = w.toplevel_maximized(100, 50, 0xFF202020);
     assert_eq!(tl_size(&w), Some((200, 100)), "the window fills the output");
     let mut p = common::Client::connect(&server, false);
     let panel = p.layer_surface(bar(Layer::Top, Anchor::Top | Anchor::Left | Anchor::Right, (0, 30), 30));
@@ -54,7 +54,7 @@ fn a_top_panel_is_stretched_and_takes_its_exclusive_zone_from_the_window() {
 fn exclusive_zones_of_several_panels_add_up_and_a_destroyed_panel_gives_the_space_back() {
     let server = common::spawn_server("twl-ls-zones", (200, 100), false);
     let mut w = common::Client::connect(&server, false);
-    let _win = w.toplevel(100, 50, 0xFF202020);
+    let _win = w.toplevel_maximized(100, 50, 0xFF202020);
     let mut a = common::Client::connect(&server, false);
     let top = a.layer_surface(bar(Layer::Top, Anchor::Top | Anchor::Left | Anchor::Right, (0, 20), 20));
     let mut b = common::Client::connect(&server, false);
@@ -85,7 +85,7 @@ fn a_zone_of_minus_one_ignores_other_panels_and_zero_does_not_reserve() {
     let dock = d.layer_surface(bar(Layer::Top, Anchor::Bottom, (50, 20), 0));
     assert_eq!(dock.size, (50, 20));
     let mut w = common::Client::connect(&server, false);
-    let _win = w.toplevel(100, 50, 0xFF202020);
+    let _win = w.toplevel_maximized(100, 50, 0xFF202020);
     assert_eq!(tl_size(&w), Some((200, 70)), "only the panel with a zone reserves space");
     server.alive();
 }
@@ -118,7 +118,7 @@ fn layers_are_drawn_background_window_top_overlay() {
     o.exclusive = -1;
     let _bg = bg.layer_surface(o);
     let mut w = common::Client::connect(&server, false);
-    let _win = w.toplevel(64, 64, 0xFF00FF00); // green window, centred (32..96)
+    let _win = w.toplevel_filling(64, 64, 0xFF00FF00); // green window, centred (32..96)
     let mut top = common::Client::connect(&server, false);
     let _t = top.layer_surface(LayerOpts::new(Layer::Top, Anchor::empty(), (32, 32), 0xFF0000FF)); // blue, centred (48..80): over the window
     wait_pixel(&server, 64, 64, [0xFF, 0x00, 0x00, 0xFF]);
@@ -144,7 +144,7 @@ fn a_size_of_zero_without_both_anchors_is_an_error() {
 fn a_layer_role_cannot_be_given_to_a_surface_with_another_role_or_a_buffer() {
     let server = common::spawn_server("twl-ls-role", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(100, 50, 0xFF202020);
+    let win = c.toplevel_maximized(100, 50, 0xFF202020);
     c.layer_mgr.clone().unwrap().get_layer_surface(&win.surface, None, Layer::Top, "x".into(), &c.qh(), ());
     assert!(c.queue.roundtrip(&mut c.app).is_err(), "role");
     let mut d = common::Client::connect(&server, false);
@@ -159,7 +159,7 @@ fn a_layer_role_cannot_be_given_to_a_surface_with_another_role_or_a_buffer() {
 fn an_exclusive_layer_takes_the_keyboard_and_gives_it_back() {
     let server = common::spawn_server("twl-ls-kb", (200, 100), false);
     let mut w = common::Client::connect(&server, false);
-    let _win = w.toplevel(100, 50, 0xFF202020);
+    let _win = w.toplevel_maximized(100, 50, 0xFF202020);
     w.wait("window focus", |a| a.has("kb.enter"));
     let mut l = common::Client::connect(&server, false);
     let mut o = bar(Layer::Overlay, Anchor::empty(), (50, 20), 0);
@@ -169,7 +169,7 @@ fn an_exclusive_layer_takes_the_keyboard_and_gives_it_back() {
     w.wait("the window lost it", |a| a.has("kb.leave"));
     // a window that maps now does not take the keyboard from an exclusive layer
     let mut w2 = common::Client::connect(&server, false);
-    let _win2 = w2.toplevel(100, 50, 0xFF303030);
+    let _win2 = w2.toplevel_maximized(100, 50, 0xFF303030);
     w2.wait_absent("a second window took the focus", 200, |a| a.has("kb.enter"));
     lock.layer.destroy();
     l.pump();
@@ -181,7 +181,7 @@ fn an_exclusive_layer_takes_the_keyboard_and_gives_it_back() {
 fn an_on_demand_layer_gets_the_keyboard_when_clicked_and_a_none_layer_never() {
     let server = common::spawn_server("twl-ls-demand", (200, 100), false);
     let mut w = common::Client::connect(&server, false);
-    let _win = w.toplevel(100, 50, 0xFF202020);
+    let _win = w.toplevel_maximized(100, 50, 0xFF202020);
     w.wait("focus", |a| a.has("kb.enter"));
     let mut p = common::Client::connect(&server, false);
     let mut o = bar(Layer::Top, Anchor::Top | Anchor::Left | Anchor::Right, (0, 20), 20);

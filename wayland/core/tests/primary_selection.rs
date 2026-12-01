@@ -3,7 +3,7 @@ mod common;
 
 fn mapped(server: &common::Server, color: u32) -> (common::Client, common::Window) {
     let mut c = common::Client::connect(server, false);
-    let w = c.toplevel(100, 50, color);
+    let w = c.toplevel_filling(100, 50, color);
     c.wait("focus", |x| x.has("kb.enter"));
     (c, w)
 }

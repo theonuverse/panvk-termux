@@ -12,7 +12,7 @@ fn server(name: &'static str) -> (common::Server, Arc<Mutex<Vec<bool>>>) {
 fn the_inhibitor_is_active_with_focus_and_inactive_without() {
     let (server, calls) = server("twl-sh-focus");
     let mut a = common::Client::connect(&server, false);
-    let wa = a.toplevel(100, 50, 0xFF202020);
+    let wa = a.toplevel_filling(100, 50, 0xFF202020);
     a.wait("focus", |x| x.has("kb.enter"));
     let seat = a.seat.clone();
     let _inh = a.shortcuts_mgr.clone().expect("shortcuts manager").inhibit_shortcuts(&wa.surface, &seat, &a.qh(), ());
@@ -21,7 +21,7 @@ fn the_inhibitor_is_active_with_focus_and_inactive_without() {
     assert_eq!(*calls.lock().unwrap(), [true]);
 
     let mut b = common::Client::connect(&server, false);
-    let _wb = b.toplevel(100, 50, 0xFF303030);
+    let _wb = b.toplevel_filling(100, 50, 0xFF303030);
     a.wait("inactive when b takes the focus", |x| x.has("inhibit.inactive"));
     assert_eq!(*calls.lock().unwrap(), [true, false]);
     server.alive();
@@ -31,9 +31,9 @@ fn the_inhibitor_is_active_with_focus_and_inactive_without() {
 fn an_inhibitor_created_without_focus_activates_later_and_a_second_one_is_an_error() {
     let (server, calls) = server("twl-sh-later");
     let mut a = common::Client::connect(&server, false);
-    let wa = a.toplevel(100, 50, 0xFF202020);
+    let wa = a.toplevel_filling(100, 50, 0xFF202020);
     let mut b = common::Client::connect(&server, false);
-    let _wb = b.toplevel(100, 50, 0xFF303030); // b has the focus
+    let _wb = b.toplevel_filling(100, 50, 0xFF303030); // b has the focus
     b.wait("b focus", |x| x.has("kb.enter"));
     let seat = a.seat.clone();
     let m = a.shortcuts_mgr.clone().unwrap();
@@ -50,7 +50,7 @@ fn an_inhibitor_created_without_focus_activates_later_and_a_second_one_is_an_err
 fn destroying_an_active_inhibitor_tells_android() {
     let (server, calls) = server("twl-sh-destroy");
     let mut a = common::Client::connect(&server, false);
-    let wa = a.toplevel(100, 50, 0xFF202020);
+    let wa = a.toplevel_filling(100, 50, 0xFF202020);
     a.wait("focus", |x| x.has("kb.enter"));
     let seat = a.seat.clone();
     let inh = a.shortcuts_mgr.clone().unwrap().inhibit_shortcuts(&wa.surface, &seat, &a.qh(), ());

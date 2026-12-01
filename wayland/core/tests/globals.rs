@@ -51,3 +51,14 @@ fn old_wl_output_version_gets_only_its_events() {
     assert_eq!(log.0, ["geometry", "mode", "scale", "done"]);
     server.alive();
 }
+
+/// The Xfce settings dialog names a monitor by the wl_output model, xfdesktop by its connector name: both must be the same string.
+#[test]
+fn the_output_model_equals_its_connector_name() {
+    let server = common::spawn_server("twl-out-name", (200, 100), false);
+    let mut c = common::Client::connect(&server, false);
+    c.wait("output described", |a| a.has("output.name") && a.has("output.geometry"));
+    let (name, model) = (c.app.output_name.clone().expect("a name"), c.app.output_model.clone().expect("a model"));
+    assert_eq!(model, name, "the Xfce settings dialog (model) and xfdesktop (connector) must name the same monitor");
+    server.alive();
+}

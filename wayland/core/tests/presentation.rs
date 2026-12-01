@@ -6,7 +6,7 @@ fn feedback_is_presented_or_discarded() {
     let server = common::spawn_server("twl-pres", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
     c.wait("clock", |a| a.has("pres.clock 1")); // CLOCK_MONOTONIC
-    let win = c.toplevel(100, 50, 0xFF181818);
+    let win = c.toplevel_filling(100, 50, 0xFF181818);
     let pres = c.presentation.clone().expect("wp_presentation");
 
     // new content: presented, with a timestamp

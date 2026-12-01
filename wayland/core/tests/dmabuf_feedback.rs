@@ -26,7 +26,7 @@ fn default_feedback_announces_the_render_device_and_every_format() {
 fn surface_feedback_is_the_same_and_can_be_asked_for_repeatedly() {
     let server = common::spawn_dmabuf_server("twl-fb-surface", (200, 100));
     let mut c = common::Client::connect(&server, false);
-    let win = c.toplevel(100, 50, 0xFF202020);
+    let win = c.toplevel_filling(100, 50, 0xFF202020);
     let a = c.dmabuf_feedback(Some(&win.surface));
     c.wait("surface feedback", |x| x.has("fb.done"));
     let b = c.dmabuf_feedback(None);

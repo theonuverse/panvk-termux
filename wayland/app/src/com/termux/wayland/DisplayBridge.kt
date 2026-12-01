@@ -17,12 +17,6 @@ object DisplayBridge {
     fun keepScreenOn(context: Context): Boolean =
         inhibited || context.getSharedPreferences("settings", Context.MODE_PRIVATE).getBoolean("keep_screen_on", true)
 
-    /** Called from the compositor thread (JNI): the bare desktop was right-clicked at (x, y) pixels. */
-    @JvmStatic
-    fun onDesktopMenu(x: Float, y: Float) {
-        main.post { activity?.showDesktopMenu(x, y) }
-    }
-
     @JvmStatic
     fun onIdleInhibit(on: Boolean) {
         inhibited = on

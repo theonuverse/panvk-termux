@@ -18,7 +18,7 @@ fn motion(server: &common::Server, x: f64, y: f64) {
 fn popup_of_a_popup_is_placed_relative_to_its_parent_popup() {
     let server = common::spawn_server("twl-pop-nested", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let top = c.toplevel(150, 80, 0xFF101010); // origin (25, 10)
+    let top = c.toplevel_filling(150, 80, 0xFF101010); // origin (25, 10)
     c.wait("mapped", |a| a.has("kb.enter"));
     let p1 = c.popup_with(&top.xdg, PopupOpts { size: (40, 30), ..Default::default() }, 0xFF202020); // (30,30) -> abs (55,40)
     let p2 = c.popup_with(&p1.xdg, PopupOpts { size: (20, 20), anchor_rect: (0, 0, 10, 10), ..Default::default() }, 0xFF303030);
@@ -34,7 +34,7 @@ fn popup_of_a_popup_is_placed_relative_to_its_parent_popup() {
 fn nested_grabs_are_dismissed_topmost_first_by_an_outside_click() {
     let server = common::spawn_server("twl-pop-grab", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let top = c.toplevel(150, 80, 0xFF101010);
+    let top = c.toplevel_filling(150, 80, 0xFF101010);
     c.wait("mapped", |a| a.has("kb.enter"));
     let p1 = c.popup_with(&top.xdg, PopupOpts { size: (40, 30), ..Default::default() }, 0xFF202020);
     let p2 = c.popup_with(&p1.xdg, PopupOpts { size: (20, 20), anchor_rect: (0, 0, 10, 10), ..Default::default() }, 0xFF303030);
@@ -58,7 +58,7 @@ fn nested_grabs_are_dismissed_topmost_first_by_an_outside_click() {
 fn a_popup_without_grab_survives_an_outside_click() {
     let server = common::spawn_server("twl-pop-nograb", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let top = c.toplevel(150, 80, 0xFF101010);
+    let top = c.toplevel_filling(150, 80, 0xFF101010);
     c.wait("mapped", |a| a.has("kb.enter"));
     let _p = c.popup_with(&top.xdg, PopupOpts { grab: false, ..Default::default() }, 0xFF202020);
     motion(&server, 170.0, 85.0);
@@ -71,7 +71,7 @@ fn a_popup_without_grab_survives_an_outside_click() {
 fn reposition_answers_with_repositioned_and_a_new_configure() {
     let server = common::spawn_server("twl-pop-repos", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let top = c.toplevel(150, 80, 0xFF101010);
+    let top = c.toplevel_filling(150, 80, 0xFF101010);
     let p = c.popup_with(&top.xdg, PopupOpts::default(), 0xFF202020);
     let pos = c.positioner(PopupOpts { anchor_rect: (50, 20, 10, 10), ..Default::default() });
     p.popup.as_ref().unwrap().reposition(&pos, 7);
@@ -85,7 +85,7 @@ fn reposition_answers_with_repositioned_and_a_new_configure() {
 fn slide_constraints_keep_a_popup_inside_at_all_four_edges() {
     let server = common::spawn_server("twl-pop-slide", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let top = c.toplevel(200, 100, 0xFF101010); // fills the output: origin (0, 0)
+    let top = c.toplevel_filling(200, 100, 0xFF101010); // fills the output: origin (0, 0)
     c.wait("mapped", |a| a.has("kb.enter"));
     let slide = 1 | 2; // slide_x | slide_y
     for (anchor_rect, gravity, want) in [
@@ -105,14 +105,14 @@ fn slide_constraints_keep_a_popup_inside_at_all_four_edges() {
 fn popups_follow_the_parents_window_geometry() {
     let server = common::spawn_server("twl-pop-geo", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let top = c.toplevel(100, 50, 0xFF101010);
+    let top = c.toplevel_filling(100, 50, 0xFF101010);
     c.wait("mapped", |a| a.has("kb.enter"));
-    top.xdg.set_window_geometry(10, 5, 80, 40); // an 80x40 window at (60, 30)
+    top.xdg.set_window_geometry(10, 5, 80, 40); // an 80x40 window whose geometry origin is where the window was placed: (50, 25)
     top.surface.commit();
     c.pump();
     let _p = c.popup_with(&top.xdg, PopupOpts { size: (20, 20), anchor_rect: (0, 0, 10, 10), grab: false, ..Default::default() }, 0xFF202020);
-    // popup geometry origin = geometry origin (60, 30) + rect (10, 10) = (70, 40); local (5, 5) is at (75, 45)
-    motion(&server, 75.0, 45.0);
+    // popup geometry origin = geometry origin (50, 25) + rect (10, 10) = (60, 35); local (5, 5) is at (65, 40)
+    motion(&server, 65.0, 40.0);
     c.wait("pointer in the popup", |a| a.has("ptr.enter 5 5"));
     server.alive();
 }
@@ -121,7 +121,7 @@ fn popups_follow_the_parents_window_geometry() {
 fn popups_end_with_their_toplevel_and_closing_one_does_not_reconfigure_it() {
     let server = common::spawn_server("twl-pop-life", (200, 100), false);
     let mut c = common::Client::connect(&server, false);
-    let top = c.toplevel(150, 80, 0xFF101010);
+    let top = c.toplevel_filling(150, 80, 0xFF101010);
     c.wait("mapped", |a| a.has("kb.enter"));
     let configures = c.count("tl.configure");
 
@@ -138,5 +138,25 @@ fn popups_end_with_their_toplevel_and_closing_one_does_not_reconfigure_it() {
     top.surface.attach(None, 0, 0);
     top.surface.commit();
     c.wait("popup_done when the parent unmaps", |a| a.has("popup.done"));
+    server.alive();
+}
+
+/// xdg-shell: a grabbed popup is dismissed by input outside it, and fingers are input too (a tap outside a menu closes it).
+#[test]
+fn a_touch_outside_a_grabbed_popup_dismisses_it_and_a_touch_inside_does_not() {
+    let server = common::spawn_server("twl-pop-touch", (200, 100), false);
+    let mut c = common::Client::connect(&server, true);
+    let top = c.toplevel_filling(150, 80, 0xFF101010); // origin (25, 10)
+    c.wait("mapped", |a| a.has("kb.enter"));
+    let _p = c.popup_with(&top.xdg, PopupOpts { size: (40, 30), ..Default::default() }, 0xFF202020); // abs (55, 40) .. (95, 70)
+    // inside the popup: it stays
+    server.tx.send(Input::TouchDown { time: 1, id: 1, x: 60.0, y: 45.0 }).unwrap();
+    server.tx.send(Input::TouchUp { time: 2, id: 1 }).unwrap();
+    c.pump();
+    assert!(!c.app.has("popup.done"), "a tap inside the menu keeps it open: {:?}", c.app.log);
+    // outside: it is dismissed
+    server.tx.send(Input::TouchDown { time: 3, id: 2, x: 120.0, y: 30.0 }).unwrap(); // on the toplevel, outside the popup
+    server.tx.send(Input::TouchUp { time: 4, id: 2 }).unwrap();
+    c.wait("popup_done", |a| a.has("popup.done"));
     server.alive();
 }

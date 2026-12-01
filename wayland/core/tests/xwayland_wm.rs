@@ -10,10 +10,9 @@ fn info(title: &str, x: i32, y: i32, w: u32, h: u32) -> WinInfo {
     WinInfo { title: title.into(), class: "XTerm".into(), transient_for: None, rect: Rect { x, y, w, h }, delete: true }
 }
 
-/// A server in floating mode that records what the compositor tells X.
+/// A server that records what the compositor tells X.
 fn server(name: &'static str) -> (common::Server, Arc<Mutex<Vec<FromComp>>>) {
     let server = common::spawn_server(name, (400, 300), false);
-    server.tx.send(Input::Wm("mode:floating".into())).unwrap();
     let log: Arc<Mutex<Vec<FromComp>>> = Default::default();
     let l = log.clone();
     server.inspect(move |s| s.xwm.out = Some(Arc::new(move |c| l.lock().unwrap().push(c))));

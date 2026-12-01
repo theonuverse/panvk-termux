@@ -8,11 +8,16 @@ pub fn init(dh: &DisplayHandle) {
     dh.create_global::<State, WlOutput, ()>(4, ());
 }
 
+/// The one output's connector name.
+pub const OUTPUT_NAME: &str = "TWL-1";
+
 impl GlobalDispatch<WlOutput, ()> for State {
     fn bind(state: &mut Self, _: &DisplayHandle, _: &Client, res: New<WlOutput>, _: &(), init: &mut DataInit<'_, Self>) {
         let o = init.init(res, ());
         let (w, h) = state.output_size;
-        o.geometry(0, 0, 0, 0, Subpixel::Unknown, "panvk-termux".into(), "output".into(), Transform::Normal);
+        // the model is the connector name too: xfdesktop keys its wallpaper settings by the connector (wl_output.name), the Xfce settings dialog
+        // by the model (GDK), and the two must name the same monitor or a changed wallpaper is never seen
+        o.geometry(0, 0, 0, 0, Subpixel::Unknown, "Termux:Wayland".into(), OUTPUT_NAME.into(), Transform::Normal);
         o.mode(Mode::Current | Mode::Preferred, w, h, state.output_refresh_mhz);
         // only events the bound version has: a client with an older listener table aborts on unknown opcodes
         let v = o.version();
@@ -20,7 +25,7 @@ impl GlobalDispatch<WlOutput, ()> for State {
             o.scale((state.output_scale120 + 119) / 120);
         }
         if v >= 4 {
-            o.name("TWL-1".into());
+            o.name(OUTPUT_NAME.into());
             o.description("Termux Wayland output".into());
         }
         if v >= 2 {

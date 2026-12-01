@@ -1,5 +1,5 @@
 //! Desktop sessions. A session is a command (or a few) that runs against the compositor; the compositor itself is the window manager, so a session
-//! only brings up what lives around the windows (panel, settings daemon, wallpaper). Which sessions are offered depends on what is installed,
+//! only brings up what lives around the windows (panel, settings daemon, desktop). Which sessions are offered depends on what is installed,
 //! in Termux or in whatever distribution the guest is.
 
 use crate::config::Config;
@@ -27,12 +27,11 @@ pub const DESKTOPS: &[Desktop] = &[
         name: "xfce",
         title: "XFCE panel and settings (the compositor is the window manager)",
         needs: &["xfce4-panel", "xfsettingsd", "dbus-run-session"],
-        // xfconf-query first: it activates xfconfd and waits, the others fail when they race it. xfdesktop (wallpaper and icons) is left out: on
-        // this compositor it paints an opaque black layer and never its image or colour, which would hide the compositor's own wallpaper.
-        // TWL_XFDESKTOP=1 starts it anyway (desktop icons).
+        // xfconf-query first: it activates xfconfd and waits, the others fail when they race it. xfdesktop is the real desktop: the wallpaper
+        // (a layer-shell background), the icons and the right-click menu are all its own.
         command: "exec dbus-run-session -- sh -c 'xfconf-query -c xsettings -l >/dev/null 2>&1; xfsettingsd & xfce4-panel & \\
-                  [ \"$TWL_XFDESKTOP\" = 1 ] && command -v xfdesktop >/dev/null && xfdesktop & wait'",
-        install_hint: "xfce4-panel xfce4-settings dbus",
+                  command -v xfdesktop >/dev/null && xfdesktop & wait'",
+        install_hint: "xfce4-panel xfce4-settings xfdesktop dbus",
     },
     Desktop {
         name: "plasma",

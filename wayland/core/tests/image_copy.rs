@@ -6,7 +6,7 @@ use wayland_client::protocol::wl_shm::Format;
 fn gpu_a_session_describes_its_buffers_and_a_frame_is_captured() {
     let server = common::spawn_server("twl-icc", (200, 100), true);
     let mut app = common::Client::connect(&server, false);
-    app.toplevel(200, 100, 0xFF00FF00);
+    app.toplevel_filling(200, 100, 0xFF00FF00);
     app.wait("focus", |a| a.has("kb.enter"));
     std::thread::sleep(std::time::Duration::from_millis(300));
 
