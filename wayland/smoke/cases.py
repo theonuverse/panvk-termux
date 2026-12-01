@@ -997,3 +997,26 @@ def xwayland_rootless(ctx):
         wm(ctx, "window:next")
     ctx.check("closing a window from the compositor ends the X client", ctx.wait_marker("xr", "xeyes gone", 10) is not None, "; ".join(ctx.lines("xr")[-4:]))
     ctx.termux_run("sh", f"{DEV}/run_xr.sh", "stop")
+
+
+@case("xwayland-keyboard", "desktop", "keyboard input reaches an X client in rootless Xwayland: text typed on the Android keyboard path runs a command in xterm")
+def xwayland_keyboard(ctx):
+    ctx.need_tool("Xwayland")
+    ctx.need_tool("xterm")
+    ctx.start_compositor()
+    ctx.adb.broadcast("com.termux.wayland.WM", cmd="mode:floating")
+    ctx.termux_run("XR_CLIENT=xterm", "sh", f"{DEV}/run_xr.sh", "60")
+    ctx.front()
+    ctx.check("the rootless X server starts", ctx.wait_marker("xr", "xserver socket", 30) is not None, "; ".join(ctx.lines("xr")[-3:]))
+    time.sleep(14)  # the window manager attaches, xterm starts and maps
+    img = ctx.shot("xterm")
+    w, h = img.size
+    accent = (0x4a, 0x9e, 0xff)
+    ctx.check("the xterm window is managed and focused (title bar and focus border)", near(img, (0, 0, w, h // 2), accent, 40, 2) > 150, "no focus border")
+    ctx.adb.logcat_clear()
+    ctx.adb.text("/system/bin/log -t xrtype typed-in-xterm")
+    ctx.adb.key(66)
+    time.sleep(3)
+    got = ctx.adb.logcat("-s", "xrtype")
+    ctx.check("the typed command ran inside xterm (the X client got the key events)", "typed-in-xterm" in got, got.strip()[-200:] or "no line with tag xrtype")
+    ctx.termux_run("sh", f"{DEV}/run_xr.sh", "stop")
