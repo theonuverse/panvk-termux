@@ -1,6 +1,6 @@
-# Status and handoff (2026-12-01, HEAD 22c8a16)
+# Status and handoff (2026-12-01)
 
-Read this first in a new session. Details per feature: `docs/ROADMAP.md` (milestones M0-M9, with status notes), `wayland/README.md` (protocol matrix,
+Read this first in a new session. **`docs/RELEASE-PLAN.md` says how far the project is and what is left to a 1.0** (public release chosen on 2026-12-01); `docs/USER-GUIDE.md` is the user-facing doc. Details per feature: `docs/ROADMAP.md` (milestones M0-M9, with status notes), `wayland/README.md` (protocol matrix,
 what each part does), `docs/LESSONS.md` (device facts, traps), `docs/EVALUATION.md` (the 2026-11-29 rating, written before M3-M7 work).
 
 ## Goal
@@ -22,29 +22,24 @@ dma-bufs) on the phone, usable as a desktop (XFCE panel, windows, input modes, c
 | 9 | M8 product polish: settings UI, `twl` CLI (`doctor`, `desktop`), external display | settings UI done (`SettingsActivity`, Compose Material 3 Expressive, app icon from the archive); `twl` script done (`scripts/twl/twl`: start, stop, status, env, run, desktop, doctor; checked on the phone); external display not started |
 | 10 | M9 release: explicit sync, wp_fifo/commit_timing, more dmabuf formats, damage tracking, CI, signed release | not started |
 
-## Rating (estimates, not re-measured; axes from EVALUATION.md)
-Core protocol 8 -> 8 | desktop protocol breadth 3 -> ~8 | window management 1 -> ~8 | input 6 -> ~9 | clipboard/DnD 3 -> ~7 | rendering 9 | GPU GL/browsers 2 -> ~5 |
-X11 0 -> ~4 | Android integration 6 -> ~7 | tests 9. Update EVALUATION.md after a full re-run when convenient.
+## Rating
+See the table in `docs/RELEASE-PLAN.md` (it replaces the older per-axis estimates).
 
-## Open items (most useful first)
-1. (done) Hardware-key capture was checked on 2026-12-01: with the accessibility service enabled, `adb logcat -s twl-keys` logs Super+T/D and Alt+Tab. Reinstalling the APK turns the service off again.
-2. Device cases added on 2026-12-01 and green: `stylus`, `dnd` (touch drag inside one client, `input_client dnd`), png clipboard both ways, ext capture (`capture_client ext`),
-   `multitouch` (a uinput touch screen, `smoke/device/uimt.c`; it switches HyperOS's own three-finger gesture off for one step and back). The multitouch case found and fixed a bug:
-   the three-finger swipe sent its begin event but never any updates. Still missing: Android-side DnD, window/dma-buf capture, hardware keys (needs a person).
-3. Not done: `xdg-toplevel-drag`, window/dma-buf capture sources, `text/uri-list` + Android DnD, primary selection in data-control.
-4. M7 rootless Xwayland + built-in X11 WM; the DRI3 stall needs driver-side digging (kbase job/fence state while stuck).
-5. (settings screen is done, see step 9; the list below is what it covers) scale (`scale120` pref; wlr-randr also sets it), trackpad speed (`trackpad_speed`), extra-keys pin (`extra_keys`), touch mode (`touch_mode`),
-   layout, wm mode (`wm_mode`), all in SharedPreferences "settings"; today only reachable through debug broadcasts (see `DebugReceiver.kt`).
-6. Known quirks: the soft keyboard pops up on the first key typed into a terminal (text-input enabled) and can reorder the first keys; a session lock whose
-   locker died stays locked (`Input::Wm("session:unlock")` / debug WM command `session:unlock` is the way out).
+## Open items (most useful first; the full plan is `docs/RELEASE-PLAN.md`)
+1. Release engineering: CI and release workflows exist (`.github/workflows/`) but have never run (not pushed); the release one needs secrets `TWL_KEYSTORE_B64`, `TWL_KS_PASS`.
+2. Verify in real use: an hour-long XFCE session, X menus (override-redirect) and clipboard X <-> Wayland, several X windows, X scale (X windows are 1 X pixel = 1 logical unit, drawn upscaled).
+3. GPU apps: Chromium GPU stall (~1 in 5 runs), Firefox WebRender, Electron: not started. Software mode is the supported one.
+4. Not done: `xdg-toplevel-drag`, window/dma-buf capture, Android-side DnD (`text/uri-list`), primary selection in data-control, external display, explicit sync, damage tracking (idle CPU is already 0.03 %).
+5. Known quirks: the soft keyboard pops up on the first key typed into a terminal (text-input enabled) and can reorder the first keys; a session lock whose locker died stays locked (`session:unlock` WM command is the way out).
+6. Verified so far on one phone only (Xiaomi 17T Pro, HyperOS, Android 16).
 
 ## How to work (tests, build, phone)
-- Host: `scripts/test.sh` (full) or `--quick` (skips tests named `gpu_`; those need lavapipe). Runs Rust tests (~226), Kotlin logic tests (`app/test/`, pure Kotlin,
+- Host: `scripts/test.sh` (full) or `--quick` (skips tests named `gpu_`; those need lavapipe). Runs Rust tests (~220), Kotlin logic tests (`app/test/`, pure Kotlin,
   no Android types), Android cross-check (must be warning free), shim, smoke-runner self tests, clippy (informational).
 - Build the APK: `cd wayland && KEY=testkey.jks TWL_KS_PASS=<password> ./build.sh` (the password of Termux's public test key is in termux-app's `app/build.gradle`
   (also in `~/panvk-termux-archive/ref/termux-x11/lorie-app/build.gradle`); never commit it). Output `wayland/out/`.
 - Phone: adb is Windows-side (see the memory `phone-test-workflow`); set `ADB`, `SMOKE_STAGE_WIN=C:\Users\<you>\x`, `SMOKE_STAGE_WSL=/mnt/c/Users/<you>/x`.
-  `python3 wayland/smoke/run.py [--cases glob] [--experimental]` (full run ~17 min, 29 cases green at c572ec7). Turn Do Not Disturb on for full runs
+  `python3 wayland/smoke/run.py [--cases glob] [--experimental]` (full run ~25 min, 33+ cases green; see `smoke-out/` reports). Turn Do Not Disturb on for full runs
   (`adb shell cmd notification set_dnd priority`, off again afterwards): a notification banner fails pixel checks. Do not leave test clients running in Termux
   (kill `foot`) or the next case sees their exit. The runner resets persisted UI prefs (extra-keys bar, trackpad mode, layout) at its start.
 - Debug broadcasts (`am broadcast -a com.termux.wayland.<X> -p com.termux.wayland`): CLIP_SET/CLIP_SET_HTML/CLIP_GET, WM (`--es cmd mode:floating`), LAYOUT,

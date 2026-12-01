@@ -18,6 +18,9 @@ Honest estimate from what is verified on the one test phone (Xiaomi 17T Pro, Mal
 
 **Overall:** technically a late alpha / early beta for its author's phone: roughly 60 % of the way to something other people can install and use. The engine is the strong part; what is left is verification in real use, battery/robustness, a handful of X11 and GPU-app gaps, and packaging.
 
+## Progress since the assessment (same day)
+Done: xterm installed, X keyboard input verified (`xwayland-keyboard`); robustness cases `stress-cycles` (app kill + restart, 8 background cycles, 6 rotations) and `idle-power` (0.03 % CPU idle) pass; user guide, `install-termux.sh`, CI + release workflows (untested), first-run hint in the app. Damage tracking is now low priority (idle cost is already negligible).
+
 ## Plan to finish ("1.0")
 ### Phase 1: use it for real, find what breaks (verification, ~1 week of sessions)
 1. Dogfood: an XFCE session on the phone for an hour or more with foot, mousepad, a browser (software), gtk4 apps; write down every problem (`docs/DOGFOOD.md`).
