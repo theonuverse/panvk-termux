@@ -19,6 +19,13 @@
 | Defaults that need no tuning (scale, touch mode, layout, session) | partly (auto scale + layout); touch default and session default to decide |
 | GPU acceleration "for everything" | GL apps via Zink: yes. Browsers: software stable, GPU flaky; X11 apps: software only (DRI3 stall) |
 
+## Compatibility strategy (decided 2026-12-01)
+Termux packages are sometimes missing or modified, and many Termux graphical programs are X11 builds from `x11-repo`. The answer is two tiers, not rebuilding the world:
+1. **Termux native (bionic):** XFCE panel + Wayland-capable apps (GTK3/4, foot, Qt with the wayland plugin, Chromium/Electron via ozone) + **X11-only apps as windows through the rootless Xwayland and the built-in X11 window manager** (works, verified with xeyes and xterm). Fastest, lightest, full GPU.
+2. **glibc guest (proot-distro, Fedora first, Debian optional):** unmodified distro packages for everything Termux lacks: KDE Plasma (`kwin_wayland` runs nested as a client of our compositor; inside it kwin's own Xwayland serves X11 apps), GNOME apps, Firefox, Steam-style stacks. Needs the glibc driver + shim, the proot launch with `nokompat` (stock proot is far too slow in syscalls), and the compositor socket + `/dev/mali0` bound in.
+Not planned: compiling KDE/Plasma for bionic (no `kwin_wayland` in Termux; hundreds of packages to maintain). We only build our own parts: driver, shim, compositor, CLI.
+To check on the phone: which Termux Qt/GTK/Electron packages have a Wayland backend (decides what runs native vs through Xwayland), which guests exist.
+
 ## Architecture
 1. **`termux-wayland` (Rust crate `wayland/cli`, built for bionic and glibc).** Subcommands: `start`, `stop`, `status`, `run <cmd>`, `desktop <name>`, `doctor`, `config`, `install-desktop`; no arguments = the TUI. Aliases installed as symlinks: `startxfce` (and `startplasma` when available). Ported from the archive CLI, using this repo's `twl*` scripts as the reference for env/GPU flags.
 2. **Control socket in the compositor** (`$PREFIX/tmp/termux-wayland.ctl`, one JSON object per line): `status` (output size/scale/refresh, mode, window list with titles, client count, fps, frame times, GPU/driver name), `wm <cmd>`, `set <key> <value>`, `reload`. The TUI and CLI use it; the debug broadcasts stay for the test runner.
