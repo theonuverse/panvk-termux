@@ -252,6 +252,10 @@ impl State {
         out
     }
 
+    pub(crate) fn content_rect_of(&self, surface: &WlSurface) -> Option<(Rect, bool)> {
+        self.content_rect(surface)
+    }
+
     fn content_rect(&self, surface: &WlSurface) -> Option<(Rect, bool)> {
         self.layout_rects().into_iter().find(|l| &l.0 == surface).map(|l| (l.1, l.2))
     }
@@ -285,6 +289,9 @@ impl State {
 
     /// Sends the toplevel configure for the window's current target size; unless `force`, only when size or states changed.
     pub fn configure_window(&mut self, surface: &WlSurface, force: bool) {
+        if surf(surface).xwl.is_some() {
+            return self.xwayland_configure(surface, force);
+        }
         let target = self.content_rect(surface);
         let floating_free = self.wm.mode == Mode::Floating && !surf(surface).xdg.win.placed;
         let size = if floating_free { (0, 0) } else { target.map(|t| (t.0 .2, t.0 .3)).unwrap_or_else(|| {
@@ -318,7 +325,8 @@ impl State {
 
     /// The keyboard focus moved between windows: their Activated state changes. Deferred to the next tick: this runs while a window
     /// that is being committed may still be locked.
-    pub fn windows_focus_changed(&mut self, _old: Option<&WlSurface>, _new: Option<&WlSurface>) {
+    pub fn windows_focus_changed(&mut self, _old: Option<&WlSurface>, new: Option<&WlSurface>) {
+        self.xwayland_focus(new);
         if self.wm.mode != Mode::Full {
             self.relayout = true;
             self.dirty = true;
@@ -420,6 +428,12 @@ impl State {
         }
         self.push_layers(&[TOP_LAYER, OVERLAY_LAYER], &mut surfaces);
         items.extend(surfaces.drain(..).map(Item::Surface));
+        // override-redirect X11 windows (menus, tooltips) sit where X put them
+        for (u, r) in self.unmanaged_x11() {
+            let mut placed = vec![];
+            crate::subsurface::expand(&u, (r.x, r.y), (r.x, r.y), &mut placed);
+            items.extend(placed.into_iter().map(Item::Surface));
+        }
         // popups hang below their parent's place in the tree: found through the items so far
         for p in &self.popups {
             let (parent, rect) = match &surf(p).xdg.role {
@@ -586,6 +600,9 @@ impl State {
     // ---- window actions ----------------------------------------------------------------------------------------------------------------
 
     pub fn close_window(&mut self, surface: &WlSurface) {
+        if self.xwayland_close(surface) {
+            return;
+        }
         if let Role::Toplevel(tl) = &surf(surface).xdg.role {
             tl.close();
         }

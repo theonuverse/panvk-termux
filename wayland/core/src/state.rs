@@ -54,6 +54,8 @@ pub struct State {
     pub gesture_surface: Option<WlSurface>,
     /// (serial, surface) pairs from xwayland_surface_v1.set_serial, for the X11 window manager to match
     pub xwayland_serials: Vec<(u64, WlSurface)>,
+    /// X11 windows of the rootless Xwayland (docs/XWM.md)
+    pub xwm: crate::xwayland_wm::XwmState,
     pub tablet: crate::tablet::TabletState,
     /// foreign-toplevel handles for taskbars
     pub tl: crate::toplevel_mgmt::ToplevelMgmt,
@@ -207,6 +209,7 @@ impl State {
             gestures: Vec::new(),
             gesture_surface: None,
             xwayland_serials: Vec::new(),
+            xwm: Default::default(),
             tablet: Default::default(),
             tl: Default::default(),
             font_tex: None,

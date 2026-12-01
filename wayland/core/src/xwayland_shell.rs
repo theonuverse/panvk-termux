@@ -23,6 +23,10 @@ pub fn init(dh: &DisplayHandle) {
 pub struct XwlSurf {
     /// the serial given by `set_serial`; final once set
     pub serial: Option<u64>,
+    /// the X window paired with this surface (by serial), once the window manager has reported both halves
+    pub x11: Option<crate::xwm::XId>,
+    /// shown (as a window or an override-redirect surface)
+    pub mapped: bool,
 }
 
 pub struct XwlData(WlSurface);
@@ -67,6 +71,7 @@ impl Dispatch<XwaylandSurfaceV1, XwlData> for State {
                 x.serial = Some(serial);
                 drop(s);
                 state.xwayland_serials.push((serial, data.0.clone()));
+                state.xwm_pair_all();
             }
             xwayland_surface_v1::Request::Destroy => {}
             _ => {}

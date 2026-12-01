@@ -319,6 +319,7 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
         }
     }
     crate::xdg::on_commit(state, surface, s);
+    crate::xwayland_wm::on_commit(state, surface, s);
     crate::layer::on_commit(state, s);
     crate::session_lock::on_commit(state, s, surface);
     state.dirty = true;

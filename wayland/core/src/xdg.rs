@@ -448,7 +448,7 @@ impl State {
         }
     }
 
-    fn remove_from_lists(&mut self, surface: &WlSurface) {
+    pub(crate) fn remove_from_lists(&mut self, surface: &WlSurface) {
         let was_toplevel = self.toplevels.contains(surface);
         self.toplevels.retain(|s| s != surface);
         if was_toplevel {

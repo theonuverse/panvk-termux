@@ -48,6 +48,8 @@ pub enum Input {
     Gesture { time: u32, kind: crate::gestures::GestureKind, phase: crate::gestures::GesturePhase },
     /// A window manager command: "mode:floating", "window:next", "workspace:2", "switcher:open" ... (see `windows::wm_command`).
     Wm(String),
+    /// a message from the X11 window manager (rootless Xwayland, docs/XWM.md)
+    Xwm(crate::xwm::ToComp),
     /// The keyboard layout (an id of `keymap::LAYOUTS`, e.g. "de"); unknown ids are ignored.
     Layout(String),
     /// A pointing device is in use (true) or only touch (false): the compositor draws the pointer image or not.
@@ -296,7 +298,7 @@ impl State {
 
     pub fn input(&mut self, ev: Input) {
         // anything a person does (not the compositor's own bookkeeping) ends idleness
-        if !matches!(ev, Input::Window { .. } | Input::WindowLost(_) | Input::Clipboard(_) | Input::ClipboardData(_) | Input::Inspect(_) | Input::Quit) {
+        if !matches!(ev, Input::Window { .. } | Input::WindowLost(_) | Input::Clipboard(_) | Input::ClipboardData(_) | Input::Inspect(_) | Input::Xwm(_) | Input::Quit) {
             self.note_activity();
         }
         match ev {
@@ -336,6 +338,7 @@ impl State {
                     f(self);
                 }
             }
+            Input::Xwm(ev) => self.xwm_event(ev),
             Input::Quit => self.quit = true,
         }
     }
