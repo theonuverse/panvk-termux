@@ -199,6 +199,51 @@ fn the_title_bar_moves_the_window_and_the_border_resizes_it() {
     server.alive();
 }
 
+fn touch(server: &common::Server, kind: u8, x: f64, y: f64) {
+    let ev = match kind {
+        0 => Input::TouchDown { time: 1, id: 3, x, y },
+        1 => Input::TouchMotion { time: 1, id: 3, x, y },
+        _ => Input::TouchUp { time: 1, id: 3 },
+    };
+    server.tx.send(ev).unwrap();
+}
+
+#[test]
+fn a_finger_on_the_title_bar_moves_the_window_and_on_the_border_resizes_it() {
+    let server = common::spawn_server("twl-wm-touchdrag", (400, 300), false);
+    mode(&server, "floating");
+    let (_a, _wa) = window(&server, 120, 80, RED); // content (24, 46, 120, 80), bar y 20..46
+    touch(&server, 0, 60.0, 30.0);
+    touch(&server, 1, 90.0, 50.0);
+    touch(&server, 2, 0.0, 0.0);
+    server.inspect(|_| ());
+    assert_eq!(rects(&server), [(54, 66, 120, 80)], "the bar moves it");
+    touch(&server, 0, 178.0, 100.0);
+    touch(&server, 1, 198.0, 100.0);
+    touch(&server, 2, 0.0, 0.0);
+    server.inspect(|_| ());
+    assert_eq!(rects(&server), [(54, 66, 140, 80)], "the border resizes it");
+    server.alive();
+}
+
+#[test]
+fn a_client_can_ask_for_a_move_while_a_finger_is_down() {
+    let server = common::spawn_server("twl-wm-touchmove", (400, 300), false);
+    mode(&server, "floating");
+    let mut a = common::Client::connect(&server, true);
+    let wa = a.toplevel(120, 80, RED);
+    a.wait("focus", |x| x.has("kb.enter"));
+    touch(&server, 0, 80.0, 80.0);
+    a.wait("the client gets the touch", |x| x.has("touch.down 3"));
+    wa.toplevel.as_ref().unwrap()._move(&a.seat, 1);
+    a.pump();
+    touch(&server, 1, 110.0, 90.0);
+    touch(&server, 2, 0.0, 0.0);
+    server.inspect(|_| ());
+    assert_eq!(rects(&server), [(54, 56, 120, 80)], "the window followed the finger");
+    server.alive();
+}
+
 #[test]
 fn super_drag_moves_a_window_from_anywhere() {
     let server = common::spawn_server("twl-wm-superdrag", (400, 300), false);

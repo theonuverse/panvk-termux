@@ -15,15 +15,17 @@ pub struct Config {
     pub touch: String,
     /// "auto" or a percentage like 150
     pub scale: String,
+    /// the compositor draws a default wallpaper (a gradient) behind the windows
+    pub wallpaper: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { session: "xfce".into(), autostart: true, gpu: true, touch: "trackpad".into(), scale: "auto".into() }
+        Config { session: "xfce".into(), autostart: true, gpu: true, touch: "trackpad".into(), scale: "auto".into(), wallpaper: true }
     }
 }
 
-pub const KEYS: &[&str] = &["session", "autostart", "gpu", "touch", "scale"];
+pub const KEYS: &[&str] = &["session", "autostart", "gpu", "touch", "scale", "wallpaper"];
 
 fn on_off(v: &str) -> Option<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
@@ -69,6 +71,7 @@ impl Config {
             }
             "autostart" => self.autostart = on_off(value).ok_or("autostart is on or off")?,
             "gpu" => self.gpu = on_off(value).ok_or("gpu is on or off")?,
+            "wallpaper" => self.wallpaper = on_off(value).ok_or("wallpaper is on or off")?,
             "touch" => match value {
                 "trackpad" | "direct" | "auto" => self.touch = value.into(),
                 _ => return Err("touch is trackpad, direct or auto".into()),
@@ -89,6 +92,7 @@ impl Config {
             "session" => self.session.clone(),
             "autostart" => if self.autostart { "on" } else { "off" }.into(),
             "gpu" => if self.gpu { "on" } else { "off" }.into(),
+            "wallpaper" => if self.wallpaper { "on" } else { "off" }.into(),
             "touch" => self.touch.clone(),
             "scale" => self.scale.clone(),
             _ => return None,

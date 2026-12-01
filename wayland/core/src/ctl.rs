@@ -78,6 +78,7 @@ impl State {
             "width": w,
             "height": h,
             "x11": g.xwl.is_some(),
+            "dmabuf": g.dmabuf_content,
         })
     }
 

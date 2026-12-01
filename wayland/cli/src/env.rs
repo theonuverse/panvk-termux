@@ -80,13 +80,16 @@ pub fn client_env(paths: &Paths, cfg: &Config, helper: &[PathBuf]) -> ClientEnv 
             let preload = std::env::var("LD_PRELOAD").ok().filter(|v| !v.is_empty());
             e.put("TWL_DRM", "1");
             e.put("LD_PRELOAD", match preload { Some(p) => format!("{}:{p}", shim.display()), None => shim.display().to_string() });
-            e.put("LD_LIBRARY_PATH", match std::env::var("LD_LIBRARY_PATH").ok().filter(|v| !v.is_empty()) { Some(p) => format!("{dir}:{p}"), None => dir });
+            // only our directory: a shell profile's old library path (an X11 setup) would shadow the Wayland driver's libraries
+            e.put("LD_LIBRARY_PATH", dir);
             e.put("LIBGL_ALWAYS_SOFTWARE", "1");
             e.put("MESA_LOADER_DRIVER_OVERRIDE", "zink");
             e.put("PANVK_KBASE_DRI3", "1");
         }
         // a guest has no system ICD manifest for our driver: point the Vulkan loader at the one we installed
-        if let Some(icd) = find_in(helper, "icd.json") {
+        // Wayland programs need the Wayland build of the driver (its WSI differs from the X11 build the system manifest points at)
+        let wl_icd = std::env::var("PREFIX").ok().map(|p| Path::new(&p).join("share/vulkan/wl_icd.json")).filter(|p| p.exists());
+        if let Some(icd) = find_in(helper, "icd.json").or(wl_icd) {
             e.put("VK_DRIVER_FILES", icd.display().to_string());
             e.put("VK_ICD_FILENAMES", icd.display().to_string());
         }

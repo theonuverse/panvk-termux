@@ -77,6 +77,8 @@ pub struct Surf {
     /// wp_content_type_v1: an object exists, and what it says (0 none, 1 photo, 2 video, 3 game)
     /// xwayland_surface_v1 role: this surface is an X11 window's
     pub xwl: Option<crate::xwayland_shell::XwlSurf>,
+    /// the last buffer was a dma-buf (the client renders on the GPU and hands the picture over without a copy); false: shared memory (CPU)
+    pub dmabuf_content: bool,
     pub has_alpha_modifier: bool,
     /// wp_alpha_modifier_v1 multiplier (1.0 = opaque), applied at commit
     pub alpha: f32,
@@ -276,6 +278,7 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
         }
         Some(Some(buf)) => {
             if let Some(shm) = buf.data::<ShmBuffer>() {
+                s.dmabuf_content = false;
                 drop_dma(state, s);
                 s.size = (shm.width, shm.height);
                 if let Some(r) = state.renderer.as_mut() {
@@ -296,6 +299,7 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
                 buf.release();
             } else if let Some(dma) = buf.data::<DmabufBuffer>() {
                 s.size = (dma.width, dma.height);
+                s.dmabuf_content = true;
                 if state.renderer.is_some() {
                     // lazy: a frame replaced before it is drawn is never imported (a fresh import costs ~260 us)
                     if let Some(old) = s.dma_pending.replace(buf.clone()) {

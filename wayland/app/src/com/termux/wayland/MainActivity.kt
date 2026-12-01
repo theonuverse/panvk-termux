@@ -198,6 +198,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         Native.refreshRate(Math.round(display.refreshRate * 1000f))
         Layouts.apply(this)
         Native.wm("mode:" + getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "full"))
+        Native.wm("wallpaper:" + (TwlConfig.load()["wallpaper"] ?: "on"))
         val first = trackpad.width <= 1
         trackpad.width = width
         trackpad.height = height

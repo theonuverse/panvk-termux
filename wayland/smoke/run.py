@@ -169,6 +169,7 @@ def preflight(adb):
     if got:
         SAVED_CONFIG.update(kv.split("=", 1) for kv in got[-1].split(": ", 1)[-1].split() if "=" in kv)
     adb.sh(f"am broadcast -a {adblib.APP}.CONFIG_SET -p {adblib.APP} --es key autostart --es value off")
+    adb.sh(f"am broadcast -a {adblib.APP}.CONFIG_SET -p {adblib.APP} --es key wallpaper --es value off")  # pixel checks expect a black background
     adb.sh(f"am broadcast -a {adblib.APP}.EXTRA_KEYS -p {adblib.APP} --ez on false")
     adb.sh(f"am broadcast -a {adblib.APP}.TOUCH_MODE -p {adblib.APP} --es mode direct")
     adb.sh(f"am broadcast -a {adblib.APP}.WM -p {adblib.APP} --es cmd mode:full")

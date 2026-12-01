@@ -38,6 +38,8 @@ pub struct Stats {
 pub struct State {
     pub dh: DisplayHandle,
     pub stats: Stats,
+    /// draw the default wallpaper behind the windows (the config's `wallpaper=on`; off in tests so their pixel checks see black)
+    pub wallpaper: bool,
     /// frames submitted in the last full second (status socket, `termux-wayland`)
     pub fps: u32,
     pub started: Instant,
@@ -194,6 +196,7 @@ impl State {
             dh: dh.clone(),
             stats: Stats { trace: 40, ..Default::default() },
             fps: 0,
+            wallpaper: false,
             started: Instant::now(),
             quit: false,
             output_size,

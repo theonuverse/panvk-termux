@@ -345,11 +345,15 @@ impl State {
             let colour = if focused { ACCENT } else { BORDER_IDLE };
             let top = if bar { TITLE_H } else { 0 };
             let outer = (rect.0 - BORDER, rect.1 - top - BORDER, rect.2 + 2 * BORDER, rect.3 + top + 2 * BORDER);
-            // the four borders
-            out.push(Item::Solid { rect: (outer.0, outer.1, outer.2, BORDER), rgba: colour, hit: None });
-            out.push(Item::Solid { rect: (outer.0, outer.1 + outer.3 - BORDER, outer.2, BORDER), rgba: colour, hit: None });
-            out.push(Item::Solid { rect: (outer.0, outer.1, BORDER, outer.3), rgba: colour, hit: None });
-            out.push(Item::Solid { rect: (outer.0 + outer.2 - BORDER, outer.1, BORDER, outer.3), rgba: colour, hit: None });
+            // the four borders: only around windows the compositor decorates; a window that draws its own frame (GTK, Qt client-side
+            // decorations) keeps that look, with invisible resize zones around it
+            // (tiling has no bars: the border is the only focus indicator there)
+            if bar || self.wm.mode == Mode::Tiling {
+                out.push(Item::Solid { rect: (outer.0, outer.1, outer.2, BORDER), rgba: colour, hit: None });
+                out.push(Item::Solid { rect: (outer.0, outer.1 + outer.3 - BORDER, outer.2, BORDER), rgba: colour, hit: None });
+                out.push(Item::Solid { rect: (outer.0, outer.1, BORDER, outer.3), rgba: colour, hit: None });
+                out.push(Item::Solid { rect: (outer.0 + outer.2 - BORDER, outer.1, BORDER, outer.3), rgba: colour, hit: None });
+            }
             if bar {
                 let b = (rect.0, rect.1 - TITLE_H, rect.2, TITLE_H);
                 out.push(Item::Solid { rect: b, rgba: if focused { BAR_FOCUS } else { BAR_IDLE }, hit: Some((surface.clone(), Part::Bar)) });
@@ -420,6 +424,18 @@ impl State {
             return items;
         }
         let mut items: Vec<Item> = vec![];
+        if self.wallpaper {
+            // the default wallpaper: a dark blue gradient behind everything (a desktop's own background covers it). Solid strips, no texture needed.
+            let (ow, oh) = self.logical_output();
+            const STRIPS: i32 = 24;
+            for i in 0..STRIPS {
+                let (y0, y1) = (oh * i / STRIPS, oh * (i + 1) / STRIPS);
+                let t = i as f32 / (STRIPS - 1) as f32;
+                let lerp = |a: f32, b: f32| (a + (b - a) * t) as u8;
+                // BGRA: top #1a2e52, bottom #080d21
+                items.push(Item::Solid { rect: (0, y0, ow, y1 - y0), rgba: [lerp(0x52 as f32, 0x21 as f32), lerp(0x2e as f32, 0x0d as f32), lerp(0x1a as f32, 0x08 as f32), 0xff], hit: None });
+            }
+        }
         let mut surfaces: Vec<Placed> = vec![];
         self.push_layers(&[BACKGROUND_LAYER, BOTTOM_LAYER], &mut surfaces);
         items.extend(surfaces.drain(..).map(Item::Surface));
@@ -872,6 +888,10 @@ impl State {
         }
         let win = self.focused_window();
         match (name, arg) {
+            ("wallpaper", on) => {
+                self.wallpaper = on == "on";
+                self.dirty = true;
+            }
             ("mode", "full") => self.set_mode(Mode::Full),
             ("mode", "floating") => self.set_mode(Mode::Floating),
             ("mode", "tiling") => self.set_mode(Mode::Tiling),
@@ -934,6 +954,19 @@ impl State {
     pub fn begin_client_grab(&mut self, win: &WlSurface, edges: u32) {
         if self.seat.buttons_down > 0 {
             self.start_drag(win, edges);
+            return;
+        }
+        // no button: a finger on the window asks for the same grab (a GTK header bar dragged by touch)
+        if self.seat_wm_touch_busy() {
+            return;
+        }
+        if let Some((id, pos)) = self.seat_touch_of_client(win) {
+            self.seat.pos = pos;
+            self.start_drag(win, edges);
+            if self.wm.drag.is_some() {
+                self.seat_set_wm_touch(id, pos);
+                self.seat_cancel_touch(id);
+            }
         }
     }
 

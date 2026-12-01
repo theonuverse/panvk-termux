@@ -44,6 +44,8 @@ pub struct Window {
     pub width: i64,
     pub height: i64,
     pub x11: bool,
+    /// the client hands over GPU-rendered pictures (dma-buf); false = it draws on the CPU into shared memory
+    pub dmabuf: bool,
 }
 
 impl Status {
@@ -60,6 +62,7 @@ impl Status {
             width: w["width"].as_i64().unwrap_or(0),
             height: w["height"].as_i64().unwrap_or(0),
             x11: w["x11"].as_bool().unwrap_or(false),
+            dmabuf: w["dmabuf"].as_bool().unwrap_or(false),
         }).collect()).unwrap_or_default();
         Status {
             running: true,

@@ -95,6 +95,10 @@ pub struct SeatState {
     touch_targets: HashMap<i32, (WlSurface, (i32, i32))>,
     /// touch id of the finger currently emulating the pointer
     emulating: Option<i32>,
+    /// where every touch point is now (a client's move request needs the finger's position)
+    touch_pos: HashMap<i32, (f64, f64)>,
+    /// the finger that drives a window-manager drag (title bar, border, or a client's move/resize request)
+    wm_touch: Option<i32>,
     /// the focused client's keyboards hold a virtual keyboard's keymap instead of the seat's
     pub(crate) vk_active: bool,
 }
@@ -116,6 +120,8 @@ impl SeatState {
             pressed: vec![],
             touch_targets: HashMap::new(),
             emulating: None,
+            touch_pos: HashMap::new(),
+            wm_touch: None,
             vk_active: false,
         })
     }
@@ -498,6 +504,21 @@ impl State {
         self.seat.touch_targets.iter().find(|(_, (t, _))| t == s).map(|(id, _)| *id)
     }
 
+    /// A touch point (id, position) of the client that owns `s`: a window's move/resize request by finger.
+    pub(crate) fn seat_touch_of_client(&self, s: &WlSurface) -> Option<(i32, (f64, f64))> {
+        let (id, _) = self.seat.touch_targets.iter().find(|(_, (t, _))| same_client(t, s))?;
+        Some((*id, *self.seat.touch_pos.get(id)?))
+    }
+
+    pub(crate) fn seat_wm_touch_busy(&self) -> bool {
+        self.seat.wm_touch.is_some()
+    }
+
+    pub(crate) fn seat_set_wm_touch(&mut self, id: i32, pos: (f64, f64)) {
+        self.seat.wm_touch = Some(id);
+        self.seat.pos = pos;
+    }
+
     /// A drag took the touch point: the client's wl_touch is told it is cancelled.
     pub(crate) fn seat_cancel_touch(&mut self, id: i32) {
         if let Some((s, _)) = self.seat.touch_targets.remove(&id) {
@@ -578,6 +599,16 @@ impl State {
     }
 
     fn touch_down(&mut self, time: u32, id: i32, x: f64, y: f64) {
+        self.seat.touch_pos.insert(id, (x, y));
+        // a finger on a window's frame (title bar, border, buttons) is a click for the window manager: move, resize, close ...
+        if let Some(crate::windows::Hit::Deco(..)) = self.hit_test(x, y) {
+            if self.seat.wm_touch.is_none() {
+                self.seat.wm_touch = Some(id);
+                self.seat.pos = (x, y);
+                self.wm_pointer_button(0x110, true);
+            }
+            return;
+        }
         let Some((s, lx, ly)) = self.surface_at(x, y) else { return };
         if self.client_has_touch(&s) {
             let pos = (x - lx, y - ly);
@@ -596,6 +627,12 @@ impl State {
     }
 
     fn touch_motion(&mut self, time: u32, id: i32, x: f64, y: f64) {
+        self.seat.touch_pos.insert(id, (x, y));
+        if self.seat.wm_touch == Some(id) {
+            self.seat.pos = (x, y);
+            self.wm_pointer_motion(x, y);
+            return;
+        }
         if self.drag.as_ref().is_some_and(|d| d.touch == Some(id)) {
             return self.drag_motion(time, x, y);
         }
@@ -610,6 +647,12 @@ impl State {
     }
 
     fn touch_up(&mut self, time: u32, id: i32) {
+        self.seat.touch_pos.remove(&id);
+        if self.seat.wm_touch == Some(id) {
+            self.seat.wm_touch = None;
+            self.wm_pointer_button(0x110, false);
+            return;
+        }
         if self.drag.as_ref().is_some_and(|d| d.touch == Some(id)) {
             return self.drag_drop();
         }

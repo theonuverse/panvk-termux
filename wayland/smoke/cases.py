@@ -1100,3 +1100,26 @@ def idle_power(ctx):
     ctx.check("idle CPU use is under 2 % of one core", ticks / 30.0 < 2.0, f"{ticks / 30.0:.1f} %", "warn")
     ctx.check("idle CPU use is under 5 % of one core", ticks / 30.0 < 5.0, f"{ticks / 30.0:.1f} %")
     ctx.kill_clients("foot")
+
+
+@case("touch-move", "windows", "a finger drags a floating window by its title bar (compositor bar for foot, the window's own header for a GTK terminal)")
+def touch_move(ctx):
+    ctx.need_tool("foot")
+    ctx.start_compositor()
+    ctx.adb.broadcast("com.termux.wayland.TOUCH_MODE", mode="direct")
+    ctx.adb.broadcast("com.termux.wayland.WM", cmd="mode:floating")
+    ctx.termux_run("sh", f"{DEV}/run_app.sh", "foot", "foot")
+    ctx.wait_marker("foot", "started", 20)
+    ctx.front()
+    time.sleep(5)
+    a = ctx.shot("before")
+    w, h = a.size
+    # the floating window starts near the top left: its compositor title bar is a thin strip at about y = 70..110 px, x from 40
+    ctx.adb.sh(f"input swipe 300 95 {min(900, w - 300)} 700 700")
+    time.sleep(2)
+    b = ctx.shot("after")
+    diff = ImageChops.difference(a.convert("L"), b.convert("L"))
+    changed = sum(1 for v in diff.getdata() if v > 40)
+    ctx.metric("pixels_changed", changed)
+    ctx.check("a finger on the title bar moves the window", changed > 20000, f"{changed} pixels changed")
+    ctx.kill_clients("foot")

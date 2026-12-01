@@ -27,9 +27,11 @@ pub const DESKTOPS: &[Desktop] = &[
         name: "xfce",
         title: "XFCE panel and settings (the compositor is the window manager)",
         needs: &["xfce4-panel", "xfsettingsd", "dbus-run-session"],
-        // xfconf-query first: it activates xfconfd and waits, the others fail when they race it
-        command: "exec dbus-run-session -- sh -c 'xfconf-query -c xsettings -l >/dev/null 2>&1; xfsettingsd & xfce4-panel & \
-                  command -v xfdesktop >/dev/null && xfdesktop & wait'",
+        // xfconf-query first: it activates xfconfd and waits, the others fail when they race it. xfdesktop (wallpaper and icons) is left out: on
+        // this compositor it paints an opaque black layer and never its image or colour, which would hide the compositor's own wallpaper.
+        // TWL_XFDESKTOP=1 starts it anyway (desktop icons).
+        command: "exec dbus-run-session -- sh -c 'xfconf-query -c xsettings -l >/dev/null 2>&1; xfsettingsd & xfce4-panel & \\
+                  [ \"$TWL_XFDESKTOP\" = 1 ] && command -v xfdesktop >/dev/null && xfdesktop & wait'",
         install_hint: "xfce4-panel xfce4-settings dbus",
     },
     Desktop {

@@ -27,6 +27,9 @@ pub fn run(paths: &Paths, cfg: &Config) -> Vec<Check> {
     let helper = helper_dirs();
     let shim = helper.iter().map(|d| d.join("libtwl-drm.so")).find(|p| p.exists());
     v.push(c(shim.is_some() || !cfg.gpu, !cfg.gpu, "GPU render-node shim", shim.map(|p| p.display().to_string()).unwrap_or_else(|| "not installed: programs fall back to software OpenGL (see the installer)".into())));
+    let wl_icd = std::env::var("PREFIX").ok().map(|p| std::path::Path::new(&p).join("share/vulkan/wl_icd.json")).filter(|p| p.exists());
+    let icd = helper.iter().map(|d| d.join("icd.json")).find(|p| p.exists()).or(wl_icd);
+    v.push(c(icd.is_some() || !cfg.gpu, !cfg.gpu, "Wayland GPU driver", icd.map(|p| p.display().to_string()).unwrap_or_else(|| "its Vulkan manifest (icd.json / wl_icd.json) is not installed: programs cannot use the GPU on Wayland (see the installer)".into())));
     let vk = which("vulkaninfo").is_some();
     v.push(c(vk, true, "vulkaninfo", if vk { "found (run `vulkaninfo --summary` to see the GPU)" } else { "not installed (optional, for checking the driver)" }));
     v.push(c(true, true, "X11 fallback", match rootless_display(paths) { Some(d) => format!("rootless Xwayland running as {d}"), None => "not running (start it with an X program; needs the xwayland package)".into() }));

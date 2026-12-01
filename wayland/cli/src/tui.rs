@@ -195,9 +195,9 @@ fn window_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         let title = if w.title.is_empty() { "(untitled)" } else { &w.title };
         let wide = width >= 80;
         let text = if wide {
-            format!("{mark}{:<tw$} {:<18} {:>5}x{:<5} ws{} {}", title.chars().take(tw).collect::<String>(), w.app_id.chars().take(18).collect::<String>(), w.width, w.height, w.workspace, if w.x11 { "X11" } else { "" }, tw = tw)
+            format!("{mark}{:<tw$} {:<18} {:>5}x{:<5} ws{} {} {}", title.chars().take(tw).collect::<String>(), w.app_id.chars().take(18).collect::<String>(), w.width, w.height, w.workspace, if w.dmabuf { "GPU" } else { "cpu" }, if w.x11 { "X11" } else { "" }, tw = tw)
         } else {
-            format!("{mark}{:<tw$} ws{}{}", title.chars().take(tw).collect::<String>(), w.workspace, if w.x11 { " X11" } else { "" }, tw = tw)
+            format!("{mark}{:<tw$} {}{}", title.chars().take(tw).collect::<String>(), if w.dmabuf { "GPU" } else { "cpu" }, if w.x11 { " X11" } else { "" }, tw = tw)
         };
         lines.push(Line::from(Span::styled(text, style)));
     }
