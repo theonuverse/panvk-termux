@@ -6,7 +6,6 @@
     android:sharedUserId="com.termux"
     android:versionCode="1"
     android:versionName="0.1">
-    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -34,6 +33,8 @@
                 <action android:name="com.termux.wayland.CLIP_SET" />
                 <action android:name="com.termux.wayland.CLIP_SET_HTML" />
                 <action android:name="com.termux.wayland.CLIP_GET" />
+                <action android:name="com.termux.wayland.CLIP_SET_PNG" />
+                <action android:name="com.termux.wayland.CLIP_GET_IMAGE" />
                 <action android:name="com.termux.wayland.TOUCH_MODE" />
                 <action android:name="com.termux.wayland.EXTRA_KEYS" />
                 <action android:name="com.termux.wayland.SCALE" />

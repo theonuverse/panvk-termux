@@ -25,6 +25,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     // three-finger tap = toggle the soft keyboard
     private var tapStart = 0L
     private var tapArmed = false
+    private var threeDown = false   // three or more fingers are down (a tap candidate or a swipe)
     private var tapSuppress = false
     private var tapX = 0f
     private var tapY = 0f
@@ -198,6 +199,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         when (e.actionMasked) {
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (e.pointerCount == 3) {
+                    threeDown = true
                     tapStart = e.eventTime
                     tapArmed = true
                     tapSuppress = true
@@ -211,11 +213,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     fourStart = e.eventTime
                 } else if (e.pointerCount > 4) fourArmed = false
             }
-            MotionEvent.ACTION_MOVE -> if (tapArmed && e.pointerCount >= 3) {
+            MotionEvent.ACTION_MOVE -> if (threeDown && e.pointerCount >= 3) {
                 val x = (0 until e.pointerCount).map { e.getX(it) }.average().toFloat()
                 val y = (0 until e.pointerCount).map { e.getY(it) }.average().toFloat()
-                if (Math.hypot((x - tapX).toDouble(), (y - tapY).toDouble()) > 40 * resources.displayMetrics.density) tapArmed = false
-                // in trackpad mode three fingers that moved are a swipe gesture
+                if (tapArmed && Math.hypot((x - tapX).toDouble(), (y - tapY).toDouble()) > 40 * resources.displayMetrics.density) tapArmed = false
+                // in trackpad mode three fingers that moved are a swipe gesture (every move after the tap is ruled out is an update)
                 if (trackpadMode && !tapArmed && !fourArmed) trackpad.swipeMove(e.pointerCount, x, y)
             }
             MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
@@ -224,9 +226,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (fourArmed && e.eventTime - fourStart < 400) toggleTouchMode()
                 tapArmed = false
                 fourArmed = false
+                threeDown = false
                 if (e.actionMasked == MotionEvent.ACTION_UP) tapSuppress = false
             }
-            MotionEvent.ACTION_CANCEL -> { tapArmed = false; fourArmed = false; tapSuppress = false }
+            MotionEvent.ACTION_CANCEL -> { tapArmed = false; fourArmed = false; threeDown = false; tapSuppress = false }
         }
         return tapSuppress
     }

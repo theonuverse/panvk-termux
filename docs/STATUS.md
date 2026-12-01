@@ -12,14 +12,14 @@ dma-bufs) on the phone, usable as a desktop (XFCE panel, windows, input modes, c
 |---|---|---|
 | 1 | M3a hardware keys + extra-keys bar | done; **key capture not verified with a real keyboard** (see open items) |
 | 2 | M3b virtual pointer / keyboard, pointer gestures, mouse back/forward | done (device case `virtual-input`) |
-| 3 | M3c stylus as `zwp_tablet_manager_v2` (+ mouse fallback) | done, host tests only (no device case) |
-| 4 | M5a clipboard: DnD, wlr/ext data-control, html/png bridge | done; DnD and png bridge host-tested only |
+| 3 | M3c stylus as `zwp_tablet_manager_v2` (+ mouse fallback) | done (device case `stylus`, `adb input stylus`) |
+| 4 | M5a clipboard: DnD, wlr/ext data-control, html/png bridge | done (device cases `dnd` and `clipboard-bridge` incl. png both ways) |
 | 5 | M4b foreign-toplevel (wlr + ext list), ext-workspace, session-lock, window titles (font), tiling swap | done except `xdg-toplevel-drag` |
 | 6 | M5b screencopy (wlr + ext_image_copy_capture), wlr-output-management | done (device case `screencopy`) |
 | 6b | real XFCE panel session | done (`scripts/twl/twl-xfce`, case `xfce-panel-native`) |
 | 7 | M7 Xwayland | **spike only**: the accelerated (glamor/DRI3) stall is inside the X server (12 s gaps), not the compositor; software rootful works (`scripts/twl/twl-x11`, case `xwayland-xeyes`). Rootless + built-in X11 WM (x11rb) not started |
 | 8 | GPU apps: Chromium GPU stall (~1 pass in 5), Firefox WebRender, Electron | not started |
-| 9 | M8 product polish: settings UI, `twl` CLI (`doctor`, `desktop`), external display | settings UI done (`SettingsActivity`, plain Views in the launcher's Material 3 look, `Palette.kt`, app icon from the archive); `twl` script done (`scripts/twl/twl`: start, stop, status, env, run, desktop, doctor; checked on the phone); external display not started |
+| 9 | M8 product polish: settings UI, `twl` CLI (`doctor`, `desktop`), external display | settings UI done (`SettingsActivity`, Compose Material 3 Expressive, app icon from the archive); `twl` script done (`scripts/twl/twl`: start, stop, status, env, run, desktop, doctor; checked on the phone); external display not started |
 | 10 | M9 release: explicit sync, wp_fifo/commit_timing, more dmabuf formats, damage tracking, CI, signed release | not started |
 
 ## Rating (estimates, not re-measured; axes from EVALUATION.md)
@@ -29,8 +29,9 @@ X11 0 -> ~4 | Android integration 6 -> ~7 | tests 9. Update EVALUATION.md after 
 ## Open items (most useful first)
 1. **Hardware-key capture**: enable *Termux:Wayland key capture* (Android accessibility settings; reinstalling the APK turns it off), press Super+T / Alt+Tab
    on a real keyboard, `adb logcat -s twl-keys` should log them. `adb input` events never reach the accessibility filter, so it cannot be tested over adb.
-2. Device cases still missing: stylus (`adb input stylus`), drag and drop (needs a DnD capable client; foot cannot), png clipboard path, ext capture (the
-   `capture_client` only uses wlr), multi-touch (`uinput`).
+2. Device cases added on 2026-12-01 and green: `stylus`, `dnd` (touch drag inside one client, `input_client dnd`), png clipboard both ways, ext capture (`capture_client ext`),
+   `multitouch` (a uinput touch screen, `smoke/device/uimt.c`; it switches HyperOS's own three-finger gesture off for one step and back). The multitouch case found and fixed a bug:
+   the three-finger swipe sent its begin event but never any updates. Still missing: Android-side DnD, window/dma-buf capture, hardware keys (needs a person).
 3. Not done: `xdg-toplevel-drag`, window/dma-buf capture sources, `text/uri-list` + Android DnD, primary selection in data-control.
 4. M7 rootless Xwayland + built-in X11 WM; the DRI3 stall needs driver-side digging (kbase job/fence state while stuck).
 5. (settings screen is done, see step 9; the list below is what it covers) scale (`scale120` pref; wlr-randr also sets it), trackpad speed (`trackpad_speed`), extra-keys pin (`extra_keys`), touch mode (`touch_mode`),
@@ -51,5 +52,5 @@ X11 0 -> ~4 | Android integration 6 -> ~7 | tests 9. Update EVALUATION.md after 
   KEYBOARD_TOGGLE, IME_*, TOUCH_MODE (`--es mode trackpad|direct`), EXTRA_KEYS (`--ez on true`), SCALE (`--ei scale120 240`, 0 = automatic).
 - Conventions: one module per protocol group in `wayland/core/src`, a global in `EXPECTED_GLOBALS` (`tests/common/mod.rs`) + a behaviour test per protocol, README
   matrix row, ROADMAP note, one commit per sub-step (attribution line `Co-Authored-By: Claude Sonnet 5.5`). `Draw.uv` is `u0, v0, du, dv` (not corners).
-- Idea (not started): move the app to Gradle + Compose Material 3 Expressive like the archive's launcher (nicer UI; costs the custom `build.sh` pipeline and a larger APK).
+- The app is built with Gradle (`wayland/app/build.gradle.kts`, Compose Material 3 Expressive settings screen); `build.sh` runs the Rust build, then Gradle (needs Gradle 9.3, JDK 17 with javac, Android platform 37; see `build.sh` header). R8 keeps `com.termux.wayland.**` because the Rust core calls into it by name.
 - Repo scripts for users: `scripts/twl/twl` (entry point), `scripts/twl/twl-run` (run a program with the Wayland env, `TWL_GPU=1` for the shim + Zink), `twl-xfce`, `twl-x11`.

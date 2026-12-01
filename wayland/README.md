@@ -1,7 +1,7 @@
 # wayland/
 
 Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan renderer, JNI for Android); `app/` is the Kotlin shell
-(one SurfaceView, input forwarding); no Gradle, no Compose.
+(one SurfaceView, input forwarding, a Jetpack Compose Material 3 Expressive settings screen), built with Gradle by `build.sh`.
 
 | Protocol | Status |
 |---|---|
@@ -95,7 +95,8 @@ Panels: `zwlr_layer_shell_v1` surfaces (bars, wallpapers, launchers, lock screen
 ## Build the APK and test on the phone
 
 ```sh
-./setup.sh                          # once: Android SDK + Kotlin into $HOME (accepts the SDK licenses)
+./setup.sh                          # once: Android SDK + Kotlin into $HOME (accepts the SDK licenses); the Kotlin compiler is for the host tests
+# the Gradle build also needs Gradle 9.3 (GRADLE=...), a JDK 17 with javac (JAVA_HOME) and Android platform 37 in ANDROID_SDK (default ~/android/android-sdk)
 KEY=testkey.jks TWL_KS_PASS=<password> ./build.sh   # -> out/termux-wayland.apk, out/phone_client
 ```
 

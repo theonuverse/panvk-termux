@@ -583,6 +583,13 @@ def screencopy(ctx):
     line = ctx.wait_marker("capture", "", 20)
     ctx.check("a region has its own size", line is not None and re.search(r"capture: (\d+)x(\d+)", line) is not None and int(re.search(r"capture: (\d+)x", line).group(1)) < w, line or "no output")
 
+    # the standard protocol too: ext_image_copy_capture_v1 (what newer grim / OBS use)
+    ctx.adb.logcat_clear()
+    ctx.termux_run("sh", f"{DEV}/run_capture.sh", "ext")
+    line = ctx.wait_marker("capture", "", 20)
+    m = re.search(r"capture: (\d+)x(\d+) nonblack=(\d+)", line or "")
+    ctx.check("ext_image_copy_capture gives a frame of the screen's size that is not black", m is not None and (int(m.group(1)), int(m.group(2))) == (w, h) and int(m.group(3)) > 50, line or "no output")
+
     # wlr-randr: the head, then a scale change and back
     if ctx.tools.get("wlr-randr") not in (None, "no"):
         ctx.adb.logcat_clear()
@@ -833,4 +840,115 @@ def clipboard_bridge(ctx):
     ctx.adb.broadcast("com.termux.wayland.CLIP_GET")
     time.sleep(1.5)
     ctx.check("clipboard unchanged by the round trip", "text=rich-says-hi" in ctx.adb.logcat("-s", "twl-clip"))
+
+    # an image: Android copies a PNG (a content URI), the client is offered image/png and the bytes are a valid PNG
+    ctx.adb.broadcast("com.termux.wayland.CLIP_SET_PNG")
+    line = ctx.wait_marker("clip-get", "png: ", 10)
+    types = [l for l in ctx.lines("clip-get") if l.startswith("clip-get: types:")]
+    ctx.check("an Android image copy is offered as image/png with a valid PNG", line is not None and "valid" in line and bool(types) and "image/png" in types[-1], "; ".join(ctx.lines("clip-get")[-4:]))
+    # and back: a client copies image/png, Android's clipboard holds an image
+    ctx.termux_run("pkill", "clip_client")
+    time.sleep(1)
+    ctx.termux_run("sh", f"{DEV}/run_clip.sh", "set-png")
+    ctx.front()
+    ctx.wait_marker("clip-set-png", "set: selection owned", 20)
+    time.sleep(2)
+    ctx.adb.logcat_clear()
+    ctx.adb.broadcast("com.termux.wayland.CLIP_GET_IMAGE")
+    time.sleep(1.5)
+    got = ctx.adb.logcat("-s", "twl-clip")
+    ctx.check("a client's image copy reaches the Android clipboard as a PNG", "image=png" in got and "valid" in got, got.strip().splitlines()[-1] if got.strip() else "no CLIP_GET_IMAGE output")
     ctx.kill_clients("clip_client")
+
+
+@case("stylus", "input", "a stylus (adb input stylus) reaches a client as zwp_tablet_v2 events: proximity, down, motion, up")
+def stylus(ctx):
+    ctx.start_compositor()
+    ctx.termux_run("sh", f"{DEV}/run_input.sh", "tablet")
+    ctx.front()
+    ready = ctx.wait_marker("input-tablet", "tablet: ready", 25)
+    ctx.check("the tablet client mapped its window", ready is not None, "; ".join(ctx.lines("input-tablet")[-3:]))
+    time.sleep(3)
+    announced = "\n".join(ctx.lines("input-tablet"))  # the tool is announced when the client binds, before any stylus event
+    ctx.adb.logcat_clear()
+    ctx.adb.sh("input stylus swipe 300 900 900 1500 600")
+    time.sleep(2)
+    text = "\n".join(ctx.lines("input-tablet"))
+    ctx.check("the tool is announced to the client", "tablet: tool_added" in announced + text, (announced + text)[-300:])
+    ctx.check("it enters proximity and touches down", "tablet: proximity_in" in text and "tablet: down" in text, text[-300:])
+    ctx.check("motion events arrive while it is down", text.count("tablet: motion") >= 3, text[-300:])
+    ctx.check("pressure is reported", "tablet: pressure" in text, text[-300:])
+    ctx.check("it lifts again", "tablet: up" in text, text[-300:])
+    ctx.kill_clients("input_client")
+
+
+@case("dnd", "input", "drag and drop between two halves of one client's window, started by a touch drag: enter, drop, the data arrives, the source is told it finished")
+def dnd(ctx):
+    ctx.start_compositor()
+    ctx.termux_run("sh", f"{DEV}/run_input.sh", "dnd")
+    ctx.front()
+    ready = ctx.wait_marker("input-dnd", "dnd: ready", 25)
+    ctx.check("the client mapped its window", ready is not None, "; ".join(ctx.lines("input-dnd")[-3:]))
+    time.sleep(3)
+    ctx.adb.logcat_clear()
+    ctx.adb.sh("input swipe 250 1200 1000 1200 1200")  # a touch drag from the left half to the right half
+    time.sleep(3)
+    text = "\n".join(ctx.lines("input-dnd"))
+    ctx.check("the drag started from the left half", "dnd: started" in text, text[-300:])
+    ctx.check("the right half was entered", "dnd: enter" in text, text[-300:])
+    ctx.check("the drop arrived with the data", "dnd: drop" in text and "dnd: got dnd-payload" in text, text[-300:])
+    ctx.check("the source was told it finished", "dnd: finished" in text, text[-300:])
+    ctx.kill_clients("input_client")
+
+
+@case("multitouch", "input", "real multi-touch (a uinput touch screen): two fingers are two wl_touch points in direct mode; pinch, two-finger scroll and three-finger swipe become pointer events and gestures in trackpad mode")
+def multitouch(ctx):
+    ctx.start_compositor()
+    ctx.adb.broadcast("com.termux.wayland.TOUCH_MODE", mode="direct")
+    ctx.termux_run("sh", f"{DEV}/run_input.sh", "touch")
+    ctx.front()
+    ctx.check("the client mapped its window", ctx.wait_marker("input-touch", "touch: ready", 25) is not None, "; ".join(ctx.lines("input-touch")[-3:]))
+    time.sleep(3)
+
+    ctx.adb.sh(f"{DEV}/uimt 2 640 1200 400 0 0 12 20", timeout=30)
+    time.sleep(1)
+    text = "\n".join(ctx.lines("input-touch"))
+    downs = {l.split()[-1] for l in text.splitlines() if "touch: down" in l}
+    motions = {l.split()[-1] for l in text.splitlines() if "touch: motion" in l}
+    ctx.check("two fingers are two touch points", len(downs) >= 2, text[-300:])
+    ctx.check("both of them move and lift", len(motions) >= 2 and text.count("touch: up") >= 2, text[-300:])
+
+    ctx.adb.broadcast("com.termux.wayland.TOUCH_MODE", mode="trackpad")
+    time.sleep(2)
+    ctx.adb.sh(f"{DEV}/uimt 1 640 1200 0 0 10 10 8", timeout=30)  # one finger moves the pointer onto the client first, like a user would
+    time.sleep(1)
+    ctx.adb.logcat_clear()
+    ctx.adb.sh(f"{DEV}/uimt 2 640 1200 160 12 0 0 20", timeout=30)  # the fingers move apart: a pinch
+    time.sleep(1)
+    text = "\n".join(ctx.lines("input-touch"))
+    ctx.check("a pinch reaches the client as a pinch gesture", "gesture: pinch begin 2" in text and "gesture: pinch update" in text and "gesture: pinch end" in text, text[-300:])
+    scales = [float(l.split()[-1]) for l in text.splitlines() if "gesture: pinch update" in l]
+    ctx.check("spreading the fingers grows the scale", bool(scales) and scales[-1] > 1.3, str(scales[-3:]))
+
+    ctx.adb.logcat_clear()
+    ctx.adb.sh(f"{DEV}/uimt 2 640 1200 200 0 0 25 20", timeout=30)  # two fingers moving together: scroll
+    time.sleep(1)
+    text = "\n".join(ctx.lines("input-touch"))
+    ctx.check("two-finger drag scrolls", text.count("pointer: axis") >= 3, text[-300:])
+
+    # HyperOS / MIUI take three-finger gestures for themselves (screenshot): switch that off for this step and put it back
+    sys_gesture = ctx.adb.sh("settings get system enable_three_gesture").strip()
+    if sys_gesture == "1":
+        ctx.adb.sh("settings put system enable_three_gesture 0")
+    try:
+        ctx.adb.logcat_clear()
+        ctx.adb.sh(f"{DEV}/uimt 3 640 1200 200 0 -15 0 20", timeout=30)  # three fingers sideways: swipe
+        time.sleep(1)
+    finally:
+        if sys_gesture == "1":
+            ctx.adb.sh("settings put system enable_three_gesture 1")
+    text = "\n".join(ctx.lines("input-touch"))
+    ctx.check("three fingers swipe", "gesture: swipe begin 3" in text and "gesture: swipe end" in text, text[-300:])
+    ctx.check("the swipe reports its motion (leftwards)", text.count("gesture: swipe update") >= 3 and "gesture: swipe update -" in text, text[-300:])
+    ctx.adb.broadcast("com.termux.wayland.TOUCH_MODE", mode="direct")
+    ctx.kill_clients("input_client")

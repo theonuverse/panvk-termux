@@ -208,7 +208,7 @@ def preflight(adb):
 def ensure_artifacts(adb):
     """uihold / uimouse (input injectors, built from device/*.c with the NDK) and the example clients (from wayland/build.sh) must be on the phone."""
     problems = []
-    for tool in ("uihold", "uimouse"):  # input injectors through /dev/uinput, built with the NDK
+    for tool in ("uihold", "uimouse", "uimt"):  # input injectors through /dev/uinput, built with the NDK
         if adb.sh(f"ls {adblib.DEVICE_DIR}/{tool} 2>/dev/null"):
             continue
         ndk = os.environ.get("ANDROID_NDK_ROOT", "/opt/android-sdk/ndk/android-ndk-r30")
@@ -223,8 +223,8 @@ def ensure_artifacts(adb):
         local = REPO / "wayland" / "out" / "shim" / "bionic" / name
         if local.exists():
             adb.push(str(local), f"{adblib.DEVICE_DIR}/{name}", "755")
-    for tool in ("clip_client", "lock_client", "panel_client", "phone_client", "vinput_client", "capture_client"):
-        if adb.sh(f"ls {adblib.DEVICE_DIR}/{tool} 2>/dev/null") and tool not in ("vinput_client", "capture_client"):
+    for tool in ("clip_client", "lock_client", "panel_client", "phone_client", "vinput_client", "capture_client", "input_client"):
+        if adb.sh(f"ls {adblib.DEVICE_DIR}/{tool} 2>/dev/null") and tool not in ("vinput_client", "capture_client", "input_client", "clip_client"):
             continue
         local = REPO / "wayland" / "out" / tool
         if local.exists():

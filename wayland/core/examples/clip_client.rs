@@ -1,5 +1,6 @@
 //! Clipboard test client for the phone: `clip_client set <word>` becomes the selection owner offering <word> as text,
 //! `clip_client get` prints "types: <the offered mime types>" and "clip: <text>" for every selection it is offered. Maps a small window so it gets keyboard focus.
+const PNG: &[u8] = &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xfd, 0xd4, 0x9a, 0x73, 0x00, 0x00, 0x00, 0x10, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x44, 0x0c, 0x10, 0x0a, 0x00, 0x1f, 0xee, 0x03, 0xfd, 0x8b, 0x5f, 0x14, 0xd4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use wayland_client::protocol::{
@@ -80,8 +81,8 @@ impl Dispatch<WlDataOffer, ()> for App {
 impl Dispatch<WlDataSource, ()> for App {
     fn event(app: &mut Self, _: &WlDataSource, e: wl_data_source::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match e {
-            wl_data_source::Event::Send { fd, .. } => {
-                let _ = std::fs::File::from(fd).write_all(app.text.as_bytes());
+            wl_data_source::Event::Send { fd, mime_type } => {
+                let _ = std::fs::File::from(fd).write_all(if mime_type == "image/png" { PNG } else { app.text.as_bytes() });
             }
             wl_data_source::Event::Cancelled => println!("cancelled"),
             _ => {}
@@ -99,8 +100,8 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mode = args.next().unwrap_or_default();
     let text = args.next().unwrap_or_default();
-    if mode != "set" && mode != "get" {
-        eprintln!("usage: clip_client set <word> | get");
+    if mode != "set" && mode != "set-png" && mode != "get" {
+        eprintln!("usage: clip_client set <word> | set-png | get");
         std::process::exit(2);
     }
     let conn = Connection::connect_to_env().expect("WAYLAND_DISPLAY / XDG_RUNTIME_DIR");
@@ -134,11 +135,12 @@ fn main() {
     let mut done_set = false;
     loop {
         queue.blocking_dispatch(&mut app).unwrap();
-        if mode == "set" && !done_set {
+        if (mode == "set" || mode == "set-png") && !done_set {
             if let Some(serial) = app.serial {
                 let src = mgr.create_data_source(&qh, ());
-                for m in ["text/plain;charset=utf-8", "text/plain"] {
-                    src.offer(m.into());
+                let offers: &[&str] = if mode == "set-png" { &["image/png"] } else { &["text/plain;charset=utf-8", "text/plain"] };
+                for m in offers {
+                    src.offer((*m).into());
                 }
                 device.set_selection(Some(&src), serial);
                 std::mem::forget(src);
@@ -150,6 +152,18 @@ fn main() {
             app.changed = false;
             if let Some(offer) = app.selection.clone() {
                 println!("types: {}", app.types.join(","));
+                if app.types.iter().any(|t| t == "image/png") {
+                    let mut fds = [0i32; 2];
+                    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+                    let (r, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+                    offer.receive("image/png".into(), wr.as_fd());
+                    drop(wr);
+                    queue.flush().unwrap();
+                    let mut bytes = Vec::new();
+                    std::fs::File::from(r).read_to_end(&mut bytes).unwrap();
+                    println!("png: {} {}", bytes.len(), if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { "valid" } else { "invalid" });
+                    continue;
+                }
                 let mut fds = [0i32; 2];
                 assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
                 let (r, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };

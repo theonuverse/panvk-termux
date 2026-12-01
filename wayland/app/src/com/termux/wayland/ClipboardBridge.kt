@@ -74,6 +74,27 @@ object ClipboardBridge {
         cm?.setPrimaryClip(ClipData.newHtmlText("debug", text, html))
     }
 
+    /** An image on the Android clipboard (a 16x16 red PNG, through ClipProvider like a real image copy), for the smoke runner. */
+    fun debugSetPng() {
+        val ctx = appContext ?: return
+        val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888).also { it.eraseColor(0xFFFF0000.toInt()) }
+        val png = ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+        cm?.setPrimaryClip(ClipData("debug", arrayOf("image/png"), ClipData.Item(ClipProvider.store(ctx, png))))
+    }
+
+    /** What the Android clipboard holds as an image: "png <bytes> valid|invalid" or "none" (a Wayland image copy arrives as a content URI). */
+    fun debugGetImage(): String {
+        val ctx = appContext ?: return "no-context"
+        val clip = try { cm?.primaryClip } catch (e: SecurityException) { null } ?: return "unreadable"
+        for (i in 0 until clip.itemCount) {
+            val uri = clip.getItemAt(i).uri ?: continue
+            val type = ctx.contentResolver.getType(uri) ?: clip.description.getMimeType(0)
+            val bytes = readImage(ctx, uri, type) ?: continue
+            return "png ${bytes.size} " + if (bytes.size > 8 && bytes[1] == 'P'.code.toByte() && bytes[2] == 'N'.code.toByte()) "valid" else "invalid"
+        }
+        return "none"
+    }
+
     fun pushToWayland() {
         val manager = cm ?: return
         val ctx = appContext ?: return
