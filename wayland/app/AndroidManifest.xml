@@ -37,6 +37,7 @@
                 <action android:name="com.termux.wayland.CLIP_GET" />
                 <action android:name="com.termux.wayland.CLIP_SET_PNG" />
                 <action android:name="com.termux.wayland.CONFIG_SET" />
+                <action android:name="com.termux.wayland.FILE_GET" />
                 <action android:name="com.termux.wayland.CONFIG_GET" />
                 <action android:name="com.termux.wayland.CLIP_GET_IMAGE" />
                 <action android:name="com.termux.wayland.TOUCH_MODE" />

@@ -5,6 +5,7 @@ import android.widget.FrameLayout
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,6 +15,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -50,7 +54,18 @@ class FloatingMenu(
     private val onExtraKeys: () -> Unit,
     private val onLayout: () -> Unit,
     private val onSettings: () -> Unit,
+    /** run a command of the application menu (through Termux) */
+    private val onLaunch: (String) -> Unit,
 ) : FrameLayout(ctx) {
+    private var deskAt by mutableStateOf<IntOffset?>(null)
+    private var deskApps by mutableStateOf<List<AppEntry>>(emptyList())
+
+    /** The empty desktop was right-clicked at (x, y) device pixels: the application menu opens there. */
+    fun showDesktopMenu(x: Float, y: Float) {
+        if (deskApps.isEmpty()) deskApps = DesktopEntries.scan()
+        deskAt = IntOffset(x.roundToInt(), y.roundToInt())
+    }
+
     private var trackpadOn by mutableStateOf(false)
     private var keysOn by mutableStateOf(false)
     private var layoutName by mutableStateOf("full")
@@ -63,6 +78,8 @@ class FloatingMenu(
         val cv = ComposeView(ctx)
         cv.setContent {
             TwlTheme {
+              Box(Modifier.fillMaxSize()) {
+                DesktopMenu()
                 var open by remember { mutableStateOf(false) }
                 var off by remember { mutableStateOf(IntOffset(0, 0)) }
                 BoxWithConstraints(Modifier.fillMaxSize().padding(12.dp), contentAlignment = Alignment.CenterEnd) {
@@ -111,7 +128,7 @@ class FloatingMenu(
                                 }
                                 Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
                                     Action("Keys", active = keysOn) { onExtraKeys() }
-                                    Action("Windows: $layoutName") { onLayout() }
+                                    Action("Windowed", active = layoutName != "full") { onLayout() }
                                 }
                                 Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
                                     Action("Settings") { open = false; onSettings() }
@@ -121,9 +138,34 @@ class FloatingMenu(
                         }
                     }
                 }
+              }
             }
         }
         addView(cv)
+    }
+
+    @Composable
+    private fun DesktopMenu() {
+        val at = deskAt ?: return
+        var section by remember(at) { mutableStateOf<String?>(null) }
+        val groups = remember(deskApps) { DesktopEntries.grouped(deskApps) }
+        Box(Modifier.offset { at }) {
+            DropdownMenu(expanded = true, onDismissRequest = { deskAt = null }) {
+                val close = { deskAt = null }
+                if (section == null) {
+                    DesktopEntries.quick(deskApps).forEach { a -> DropdownMenuItem(text = { Text(a.name) }, onClick = { close(); onLaunch(a.exec) }) }
+                    if (DesktopEntries.quick(deskApps).isNotEmpty()) HorizontalDivider()
+                    if (groups.isEmpty()) DropdownMenuItem(text = { Text("No applications found") }, onClick = close)
+                    groups.forEach { (name, apps) -> DropdownMenuItem(text = { Text("$name  \u25B8") }, onClick = { section = name }) }
+                    HorizontalDivider()
+                    DropdownMenuItem(text = { Text("Settings") }, onClick = { close(); onSettings() })
+                } else {
+                    DropdownMenuItem(text = { Text("\u25C2  $section") }, onClick = { section = null })
+                    HorizontalDivider()
+                    (groups.firstOrNull { it.first == section }?.second ?: emptyList()).forEach { a -> DropdownMenuItem(text = { Text(a.name) }, onClick = { close(); onLaunch(a.exec) }) }
+                }
+            }
+        }
     }
 
     @Composable

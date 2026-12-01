@@ -26,6 +26,8 @@ class DebugReceiver : BroadcastReceiver() {
             "com.termux.wayland.CLIP_SET_HTML" -> ClipboardBridge.debugSetHtml(intent.getStringExtra("text") ?: "", intent.getStringExtra("html") ?: "")
             "com.termux.wayland.CONFIG_SET" -> TwlConfig.set(intent.getStringExtra("key").orEmpty(), intent.getStringExtra("value").orEmpty())
             "com.termux.wayland.CONFIG_GET" -> Log.i("twl-config", TwlConfig.load().entries.joinToString(" ") { "${it.key}=${it.value}" })
+            // diagnostics (adb only): the first lines of a file the app's user (Termux's) can read, logged with tag twl-file
+            "com.termux.wayland.FILE_GET" -> runCatching { java.io.File(intent.getStringExtra("path").orEmpty()).readLines().take(60).forEachIndexed { i, l -> Log.i("twl-file", "${i + 1}: $l") } }.onFailure { Log.i("twl-file", "error: $it") }
             "com.termux.wayland.CLIP_SET_PNG" -> ClipboardBridge.debugSetPng()
             "com.termux.wayland.CLIP_GET_IMAGE" -> Log.i("twl-clip", "image=" + ClipboardBridge.debugGetImage())
             "com.termux.wayland.CLIP_GET" -> Log.i("twl-clip", "text=" + ClipboardBridge.debugGet())

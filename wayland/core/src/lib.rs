@@ -93,6 +93,8 @@ pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, 
         Ok(())
     }
     listen(&handle, socket, &token)?;
+    // raised by the directory watch when the socket file was deleted; the loop below binds again (outside any callback: no reference cycle)
+    let rebind = Rc::new(std::cell::Cell::new(false));
 
     // watch the socket's directory for the deletion of the socket (or its lock file)
     if let (Some(dir), Some(name)) = (socket.parent(), socket.file_name()) {
@@ -101,7 +103,7 @@ pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, 
         let dirc = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok();
         if fd >= 0 && dirc.as_ref().is_some_and(|d| unsafe { libc::inotify_add_watch(fd, d.as_ptr(), libc::IN_DELETE | libc::IN_MOVED_FROM) } >= 0) {
             let watch = unsafe { OwnedFd::from_raw_fd(fd) };
-            let (path, name, handle2, token2) = (socket.to_path_buf(), name.to_string_lossy().into_owned(), handle.clone(), token.clone());
+            let (path, name, flag2) = (socket.to_path_buf(), name.to_string_lossy().into_owned(), rebind.clone());
             handle
                 .insert_source(Generic::new(watch, Interest::READ, Mode::Level), move |_, fd, _| {
                     use std::os::fd::AsRawFd;
@@ -125,10 +127,7 @@ pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, 
                         }
                     }
                     if gone && !path.exists() {
-                        match listen(&handle2, &path, &token2) {
-                            Ok(()) => log::info!("the socket {} was deleted: bound again", path.display()),
-                            Err(e) => log::warn!("the socket {} was deleted and cannot be bound again: {e}", path.display()),
-                        }
+                        flag2.set(true);
                     }
                     Ok(PostAction::Continue)
                 })
@@ -171,6 +170,12 @@ pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, 
             (a, b) => a.or(b),
         };
         ev.dispatch(timeout, &mut data)?;
+        if rebind.replace(false) {
+            match listen(&handle, socket, &token) {
+                Ok(()) => log::info!("the socket {} was deleted: bound again", socket.display()),
+                Err(e) => log::warn!("the socket {} was deleted and cannot be bound again: {e}", socket.display()),
+            }
+        }
         let t_loop = std::time::Instant::now();
         // releases of replaced buffers go out before any (slow) rendering work
         data.1.flush_clients()?;

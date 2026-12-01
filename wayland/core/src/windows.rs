@@ -1088,7 +1088,11 @@ impl State {
                 }
             }
             surf(&win).xdg.win.rect = r;
-            self.configure_window(&win, true);
+            // a pure move changes nothing the client must know (xdg: size and states are the same), so no configure per mouse event: that made
+            // dragging stutter. A resize does need one, and an X11 window is told its new position.
+            if edges != 0 || self.x11_window_of(&win).is_some() {
+                self.configure_window(&win, true);
+            }
             self.dirty = true;
             return true;
         }

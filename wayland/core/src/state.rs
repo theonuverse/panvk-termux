@@ -55,6 +55,8 @@ pub struct State {
     pub xdg_outputs: Vec<(wayland_protocols::xdg::xdg_output::zv1::server::zxdg_output_v1::ZxdgOutputV1, WlOutput)>,
     /// xdg_system_bell: the app vibrates
     pub bell_out: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// the owner right-clicked the empty desktop (no window or panel under the pointer): the app shows its application menu there (device pixels)
+    pub desktop_menu_out: Option<std::sync::Arc<dyn Fn(f32, f32) + Send + Sync>>,
     pub idle_inhibitors: Vec<(wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1, WlSurface)>,
     /// the screen must stay on while an idle inhibitor's surface shows content (Android: FLAG_KEEP_SCREEN_ON)
     pub idle_inhibit_out: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
@@ -242,6 +244,7 @@ impl State {
             pending_lock_focus: None,
             xdg_outputs: Vec::new(),
             bell_out: None,
+            desktop_menu_out: None,
             outputs: Vec::new(),
             surfaces: Vec::new(),
             toplevels: Vec::new(),

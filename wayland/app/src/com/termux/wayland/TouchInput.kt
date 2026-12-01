@@ -41,6 +41,7 @@ class Trackpad(private val sink: Sink, var density: Float = 1f) {
     private var lastTapY = 0f
     private var dragging = false    // left button held by tap-and-drag, or by holding a finger still
     private var holdFired = false
+    private var pinchedThisGesture = false
     private var scrolling = false
     private var lastMove = 0L
     private var vx = 0f             // scroll velocity (px/ms) for the fling
@@ -112,6 +113,7 @@ class Trackpad(private val sink: Sink, var density: Float = 1f) {
             maxFingers = 0
             scrolling = false
             holdFired = false
+            pinchedThisGesture = false
             // second touch soon after a tap near the first: hold the button now
             if (time - lastTapUp < dragWindow && Math.hypot((px - lastTapX).toDouble(), (py - lastTapY).toDouble()) < 40 * density) {
                 dragging = true
@@ -125,6 +127,8 @@ class Trackpad(private val sink: Sink, var density: Float = 1f) {
         fingers[id] = Finger(px, py, time)
         maxFingers = maxOf(maxFingers, fingers.size)
         if (fingers.size == 2) {
+            // a fresh baseline: the first finger settling on the glass must not count against the two-finger tap
+            travelled = 0f
             scrolling = false; vx = 0f; vy = 0f; pinching = false
             pinchStartDist = dist()
             pinchLastAngle = angle()
@@ -163,6 +167,7 @@ class Trackpad(private val sink: Sink, var density: Float = 1f) {
                 if (!scrolling && Math.abs(dist() - pinchStartDist) > slop * 2) {
                     // the fingers moved apart or together more than they moved along: a pinch, not a scroll
                     pinching = true
+                    pinchedThisGesture = true
                     sink.gesture(1, 0, 2f, 0f, 0f, 0f)
                     sink.gesture(1, 1, 0f, 0f, dist() / pinchStartDist, 0f)
                     return
@@ -204,7 +209,7 @@ class Trackpad(private val sink: Sink, var density: Float = 1f) {
                     lastTapX = f.x
                     lastTapY = f.y
                 }
-                maxFingers == 2 && !scrolling && !wasPinch && travelled < slop && time - gestureStart < tapTime -> click(SECONDARY)
+                maxFingers == 2 && !scrolling && !wasPinch && !pinchedThisGesture && travelled < slop * 1.6f && time - gestureStart < TWO_FINGER_TAP_MS -> click(SECONDARY)
                 maxFingers == 2 && scrolling -> startFling(time)
             }
             maxFingers = 0
@@ -258,6 +263,8 @@ class Trackpad(private val sink: Sink, var density: Float = 1f) {
         const val SECONDARY = 2 // MotionEvent.BUTTON_SECONDARY
         /** a finger held still this long (ms) holds the left button */
         const val HOLD_MS = 450L
+        /** a two-finger tap (right click) may take this long, from the first finger down to the last up: real fingers land and lift a little apart */
+        const val TWO_FINGER_TAP_MS = 450L
         /** scroll units (Wayland axis value) per finger pixel */
         const val SCROLL_GAIN = 0.6f
     }

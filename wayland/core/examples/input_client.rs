@@ -134,8 +134,11 @@ impl Dispatch<WlDataSource, ()> for App {
 }
 impl Dispatch<WlPointer, ()> for App {
     fn event(_: &mut Self, _: &WlPointer, e: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_pointer::Event::Axis { value, .. } = e {
-            println!("pointer: axis {}", value as i32);
+        match e {
+            wl_pointer::Event::Axis { value, .. } => println!("pointer: axis {}", value as i32),
+            wl_pointer::Event::Button { button, state, .. } => println!("pointer: button {button} {state:?}"),
+            wl_pointer::Event::Enter { .. } => println!("pointer: enter"),
+            _ => {}
         }
     }
 }

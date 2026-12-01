@@ -37,3 +37,18 @@ fn a_deleted_control_socket_is_bound_again() {
     assert!(wait_connect(&path), "the control socket is back");
     server.alive();
 }
+
+#[test]
+fn a_compositor_can_start_again_after_it_stopped_even_after_a_rebind() {
+    // the app restarts its compositor (service stopped and started): the socket and its lock must be free again. A socket that was re-bound after
+    // a deletion must not leave the old listener alive behind a reference cycle.
+    let first = common::spawn_server("twl-restart-again", (200, 100), false);
+    assert!(wait_connect(&first.socket));
+    std::fs::remove_file(&first.socket).unwrap();
+    assert!(wait_connect(&first.socket), "re-bound once");
+    first.tx.send(twl_core::Input::Quit).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let second = common::spawn_server("twl-restart-again", (200, 100), false);
+    assert!(wait_connect(&second.socket), "a new compositor binds the same socket");
+    second.alive();
+}

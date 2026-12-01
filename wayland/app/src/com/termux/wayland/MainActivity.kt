@@ -103,11 +103,12 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
         container.addView(hint, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, android.view.Gravity.CENTER).apply { setMargins(48, 48, 48, 48) })
         menu = FloatingMenu(this, onMode = { toggleTouchMode() }, onKeyboard = { view.toggleKeyboard() }, onExtraKeys = { setExtraKeysPinned(!keysPinned) },
-            onLayout = { cycleWindowMode(); menu.setLayout(getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "full") ?: "full") },
-            onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) })
+            onLayout = { cycleWindowMode(); menu.setLayout(getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "floating") ?: "full") },
+            onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
+            onLaunch = { cmd -> TermuxBridge.run(this, "run", "sh", "-c", cmd) })
         menu.setTrackpad(trackpadMode)
         menu.setExtraKeysShown(keysPinned)
-        menu.setLayout(getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "full") ?: "full")
+        menu.setLayout(getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "floating") ?: "full")
         container.addView(menu, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         setContentView(container)
         view.requestFocus()
@@ -121,9 +122,15 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     /** Full -> floating -> tiling -> full (the notification's Windows button); the choice is remembered. */
+    /** The empty desktop was right-clicked: the application menu opens at that point. */
+    fun showDesktopMenu(x: Float, y: Float) { if (::menu.isInitialized) menu.showDesktopMenu(x, y) }
+
+    fun refreshMenuLayout() { if (::menu.isInitialized) menu.setLayout(getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "floating") ?: "floating") }
+
     fun cycleWindowMode() {
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
-        val next = when (prefs.getString("wm_mode", "full")) { "full" -> "floating"; "floating" -> "tiling"; else -> "full" }
+        // windowed (floating) <-> one app fills the screen; tiling stays available from the keyboard (Super+T)
+        val next = if (prefs.getString("wm_mode", "floating") == "full") "floating" else "full"
         prefs.edit().putString("wm_mode", next).apply()
         Native.wm("mode:$next")
     }
@@ -208,7 +215,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (!Compositor.start(this)) return
         Native.refreshRate(Math.round(display.refreshRate * 1000f))
         Layouts.apply(this)
-        Native.wm("mode:" + getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "full"))
+        Native.wm("mode:" + getSharedPreferences("settings", MODE_PRIVATE).getString("wm_mode", "floating"))
         Native.wm("wallpaper:" + (TwlConfig.load()["wallpaper"] ?: "on"))
         val first = trackpad.width <= 1
         trackpad.width = width

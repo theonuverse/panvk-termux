@@ -31,6 +31,10 @@ fun main() {
         check("too early does not hold", !t.holdCheck(200) && buttons(r).isEmpty()) }
     run { val (t, r) = mk(); t.down(1, 100f, 100f, 0); t.down(2, 300f, 100f, 50)
         check("two fingers never hold", !t.holdCheck(460) && buttons(r).isEmpty()) }
+    run { val (t, r) = mk(); t.down(1, 100f, 100f, 0); t.move(1, 112f, 106f, 20); t.down(2, 300f, 100f, 80); t.move(2, 306f, 104f, 120); t.up(1, 300); t.up(2, 340)
+        check("a loose two-finger tap (staggered, a little jitter, 340 ms) is a right click", buttons(r) == listOf("b2d", "b2u")) }
+    run { val (t, r) = mk(); t.down(1, 100f, 100f, 0); t.down(2, 300f, 100f, 40); t.move(1, 100f, 160f, 80); t.move(2, 300f, 160f, 80); t.move(1, 100f, 260f, 120); t.move(2, 300f, 260f, 120); t.up(1, 200); t.up(2, 210)
+        check("two fingers that scrolled are not a right click", buttons(r).isEmpty()) }
     run { val (t, r) = mk(); t.down(1, 100f, 100f, 0); t.move(1, 150f, 100f, 16); t.up(1, 40)
         check("moved finger moves pointer, no click", buttons(r).isEmpty() && t.x > 500f && t.y == 1000f) }
     run { val (t, r) = mk(); t.down(1, 0f, 0f, 0); t.move(1, 2000f, 5000f, 16)

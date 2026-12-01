@@ -83,8 +83,9 @@ class SettingsActivity : ComponentActivity() {
                 } }
             }
             Section("Windows") {
-                tile { ChoiceRow("Window mode", SettingsModel.modes.map { SettingsModel.modeShort(it) }, SettingsModel.modes.indexOf(p.getString("wm_mode", "full")).coerceAtLeast(0)) { i ->
-                    p.edit().putString("wm_mode", SettingsModel.modes[i]).apply(); Native.wm("mode:" + SettingsModel.modes[i])
+                tile { SwitchRow("Windowed mode", "Floating windows with title bars you can move and resize. Off: one app fills the screen.", p.getString("wm_mode", "floating") != "full") { on ->
+                    val m = if (on) "floating" else "full"
+                    p.edit().putString("wm_mode", m).apply(); Native.wm("mode:$m"); MainActivity.instance?.refreshMenuLayout()
                 } }
             }
             Section("Pointer") {

@@ -435,6 +435,13 @@ impl State {
         }
         let hit = self.surface_at(self.seat.pos.0, self.seat.pos.1).map(|h| h.0);
         if pressed {
+            // a right click on the bare desktop: the app offers its application menu there
+            if button == 0x111 && hit.is_none() {
+                if let Some(out) = &self.desktop_menu_out {
+                    let k = self.scale_f();
+                    out((self.seat.pos.0 * k) as f32, (self.seat.pos.1 * k) as f32);
+                }
+            }
             self.dismiss_popups_unless(hit.as_ref());
             // clicking a popup keeps the keyboard where it is; clicking the toplevel focuses it
             if let Some(h) = hit.as_ref().filter(|h| self.toplevels.contains(h) || self.layer_takes_click_focus(h)) {
