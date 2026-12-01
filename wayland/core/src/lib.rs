@@ -48,6 +48,7 @@ pub mod xdg_output;
 pub mod xdg;
 pub mod xwayland_shell;
 pub mod xwm;
+pub mod xconn;
 
 pub use seat::Input;
 pub use state::State;
