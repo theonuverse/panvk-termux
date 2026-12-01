@@ -30,6 +30,7 @@ The same desktop runs from a glibc guest, with the GPU. One-time setup for a gue
 2. Copy `termux-wayland-glibc`, `libtwl-drm.so`, `libgbm.so.1` and `scripts/guest/install.sh` into `~/twl-guest` in Termux, and the packed `mesa-src.tar.gz` and `scripts/guest/build-driver.sh` into Termux's home.
 3. In the guest (`proot-distro login fedora --shared-tmp`): install the build packages listed in `scripts/guest/deps-fedora.txt`, run `sh ~/twl-guest/install.sh` (puts `termux-wayland`, the shim in `/usr/local/lib/termux-wayland`), then `sh build-driver.sh` (compiles the Wayland-capable PanVK driver for glibc, about half an hour, and writes `icd.json` next to it).
 4. In Termux: `termux-wayland config set session guest:fedora`. From then on the app starts that desktop by itself, like the native one. `termux-wayland run-session xfce` inside the guest does the same by hand; `termux-wayland doctor` inside the guest says what is missing.
+For KDE Plasma instead of XFCE use `guest:fedora:plasma` (needs `plasma-desktop` in the guest; `kwin` runs nested, fullscreen). The first start writes a light profile (short animations, no blur, no indexing, no screen locker, windows start maximized; `TWL_PLASMA_TUNE=0` keeps Plasma's defaults). Plasma is heavier than XFCE: expect smooth use but a slow first start (about a minute), and close other big apps on the phone to leave RAM for it.
 Note: Fedora's own `xfdesktop` is built without Wayland support, so the guest desktop has no wallpaper or icons until a Wayland build of it is installed there.
 
 ## Windows and keys

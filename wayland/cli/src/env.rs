@@ -13,7 +13,7 @@ pub struct ClientEnv {
 }
 
 /// Variables that change how every program starts (a library preloaded into it) or what GL/Vulkan it uses: never put into a login shell.
-const GPU_VARS: &[&str] = &["LD_PRELOAD", "LD_LIBRARY_PATH", "TWL_DRM", "TWL_CPU_NAME", "TWL_GL_RENDERER", "LIBGL_ALWAYS_SOFTWARE", "MESA_LOADER_DRIVER_OVERRIDE", "PANVK_KBASE_DRI3", "VK_DRIVER_FILES", "VK_ICD_FILENAMES"];
+const GPU_VARS: &[&str] = &["KWIN_RENDER_NODES", "TWL_DRM_APPS", "LD_PRELOAD", "LD_LIBRARY_PATH", "TWL_DRM", "TWL_CPU_NAME", "TWL_GL_RENDERER", "LIBGL_ALWAYS_SOFTWARE", "MESA_LOADER_DRIVER_OVERRIDE", "PANVK_KBASE_DRI3", "VK_DRIVER_FILES", "VK_ICD_FILENAMES"];
 
 impl ClientEnv {
     /// The same environment without the GPU variables (for `termux-wayland env`, which shell profiles evaluate).
@@ -100,6 +100,13 @@ pub fn client_env(paths: &Paths, cfg: &Config, helper: &[PathBuf]) -> ClientEnv 
             let dir = shim.parent().unwrap().to_string_lossy().into_owned();
             let preload = std::env::var("LD_PRELOAD").ok().filter(|v| !v.is_empty());
             e.put("TWL_DRM", "1");
+            // programs besides the browsers that need a render node: KWin's nested Wayland backend (Plasma) opens it, allocates its buffers
+            // through GBM and creates an EGL display on it (the shim maps that to Mesa's surfaceless platform)
+            if std::env::var("TWL_DRM_APPS").map(|v| v.is_empty()).unwrap_or(true) {
+                e.put("TWL_DRM_APPS", "kwin_wayland:kwin_wayland_wrapper");
+            }
+            // KWin finds render nodes through udev, which sees none here: name the (shim faked) node, the compositor offers it as its device
+            e.put("KWIN_RENDER_NODES", "/dev/dri/renderD128");
             e.put("LD_PRELOAD", match preload { Some(p) => format!("{}:{p}", shim.display()), None => shim.display().to_string() });
             // only our directory: a shell profile's old library path (an X11 setup) would shadow the Wayland driver's libraries
             e.put("LD_LIBRARY_PATH", dir);
@@ -161,6 +168,8 @@ mod tests {
         let helper = vec![dir.clone()];
         let on = client_env(&paths(), &Config::default(), &helper);
         assert_eq!(on.get("MESA_LOADER_DRIVER_OVERRIDE"), Some("zink"));
+        assert!(on.get("TWL_DRM_APPS").unwrap().contains("kwin_wayland"), "Plasma's compositor gets the render node");
+        assert_eq!(on.get("KWIN_RENDER_NODES"), Some("/dev/dri/renderD128"), "and is told to use it (udev finds none)");
         assert!(on.get("LD_PRELOAD").unwrap().ends_with("libtwl-drm.so") || on.get("LD_PRELOAD").unwrap().contains("libtwl-drm.so"));
         assert!(on.get("VK_DRIVER_FILES").unwrap().ends_with("icd.json"));
         let mut cfg = Config::default();

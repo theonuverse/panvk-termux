@@ -52,6 +52,11 @@ enum Cmd {
     RunSession {
         name: String,
     },
+    /// (used by sessions) send a window-manager command to the compositor, for example `window:fullscreen`
+    #[command(hide = true)]
+    Wm {
+        cmd: String,
+    },
     /// Check the setup and say what is missing
     Doctor,
     /// Show or change the options (keys: session, autostart, gpu, touch, scale, menu)
@@ -136,6 +141,13 @@ fn main() {
             eprintln!("termux-wayland: cannot run {}: {e}", cmd[0]);
             std::process::exit(127);
         }
+        Some(Cmd::Wm { cmd }) => match ctl::wm(&paths.ctl_socket(), &cmd) {
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        },
         Some(Cmd::RunSession { name }) => {
             let e = session::exec_here(&paths, &cfg, &name);
             eprintln!("termux-wayland: cannot run the {name} session: {e}");

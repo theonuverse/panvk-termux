@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs INSIDE a glibc proot-distro guest (aarch64): installs the glibc termux-wayland command and the glibc render-node shim. The driver is
 # installed by build-driver.sh. Artifacts (from wayland/build.sh and scripts/build-shim.sh glibc) are looked for in the directory given or in
-# ~/twl-guest: termux-wayland-glibc, libtwl-drm.so, libgbm.so.1.
+# ~/twl-guest: termux-wayland-glibc, libtwl-drm.so, libgbm.so.1 (and plasma-session.sh).
 set -eu
 SRC=${1:-${TWL_ARTIFACTS:-/data/data/com.termux/files/home/twl-guest}}
 LIB=${TWL_GUEST_LIB:-/usr/local/lib/termux-wayland}
@@ -13,6 +13,7 @@ inst() { cp "$1" "$2.new" && chmod 755 "$2.new" && mv "$2.new" "$2"; }
 inst "$SRC/termux-wayland-glibc" "$BIN/termux-wayland"
 inst "$SRC/libtwl-drm.so" "$LIB/libtwl-drm.so"
 inst "$SRC/libgbm.so.1" "$LIB/libgbm.so.1"
+[ -f "$SRC/plasma-session.sh" ] && inst "$SRC/plasma-session.sh" "$LIB/plasma-session.sh"
 # an older install in a directory that comes first in PATH would hide this one
 for old in /usr/local/sbin/termux-wayland /usr/sbin/termux-wayland; do
   # (on merged-bin distributions /usr/local/sbin and /usr/sbin are the same directories as the bin ones: never move the file just installed)

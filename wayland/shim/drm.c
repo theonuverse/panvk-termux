@@ -87,6 +87,12 @@ __attribute__((constructor)) static void init(void) {
     real_opendir = dlsym(RTLD_NEXT, "opendir");
     real_readdir = dlsym(RTLD_NEXT, "readdir");
     real_closedir = dlsym(RTLD_NEXT, "closedir");
+    if (getenv("TWL_DRM_DEBUG")) {
+        char exe[256] = "?";
+        ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+        if (n > 0) exe[n] = 0;
+        dprintf(2, "twl-drm: loaded in %s, render node %s\n", exe, active ? "faked" : "not faked");
+    }
 }
 
 static int is_node(const char *p) { return active && p && strcmp(p, NODE) == 0; }
@@ -147,7 +153,9 @@ EXPORT const unsigned char *glGetString(unsigned int name) {
 }
 
 // ---- open: the node is /dev/null
+static int trace_path(const char *p) { return p && (strncmp(p, "/dev/dri", 8) == 0 || strncmp(p, "/sys/dev/char", 13) == 0 || strncmp(p, "/sys/class/drm", 14) == 0 || strncmp(p, "/dev/dma_heap", 13) == 0); }
 static int do_openat(int dfd, const char *p, int flags, mode_t mode) {
+    if (debug() && trace_path(p)) dprintf(2, "twl-drm: open %s\n", p);
     if (is_cpuinfo(p)) {
         int f = cpuinfo_fd();
         if (f >= 0) return f;
@@ -188,6 +196,7 @@ EXPORT int close(int fd) {
 
 // ---- stat family
 EXPORT int fstatat(int dfd, const char *p, struct stat *st, int flags) {
+    if (debug() && trace_path(p)) dprintf(2, "twl-drm: stat %s\n", p);
     if (is_node(p)) { fake_stat(st); return 0; }
     if (active && p && (strcmp(p, SYS "/drm") == 0 || strcmp(p, SYS) == 0)) { // libdrm's drmNodeIsDRM() looks for <device>/drm
         memset(st, 0, sizeof *st);
@@ -261,6 +270,124 @@ EXPORT FILE *fopen(const char *p, const char *mode) {
     return REAL_FOPEN(p, mode);
 }
 EXPORT FILE *fopen64(const char *p, const char *mode) { return fopen(p, mode); }
+
+// ---- EGL on the GBM platform (KWin's nested Wayland backend, wlroots, ...)
+// They open the render node, make a GBM device and ask EGL for a display "on" it. Mesa only accepts its own GBM device there; ours (gbm.c) is a
+// dma-heap based stand-in and EGL would fail with EGL_NOT_INITIALIZED. For our device the request is answered with Mesa's surfaceless platform
+// instead: zink on PanVK, contexts without a window surface, dma-bufs in and out, which is everything such a compositor does with the display.
+#define TWL_EGL_PLATFORM_GBM 0x31D7
+#define TWL_EGL_PLATFORM_SURFACELESS 0x31DD
+static int is_our_gbm(void *dev) {
+    typedef const char *(*name_fn)(void *);
+    name_fn f = (name_fn)dlsym(RTLD_DEFAULT, "gbm_device_get_backend_name");
+    return dev && f && strcmp(f(dev), "termux-wayland") == 0;
+}
+// libglvnd (Fedora, Debian, ...) exports eglGetPlatformDisplay but not the EXT one: the real functions come from the real eglGetProcAddress
+static void (*(*real_gpa)(const char *))(void);
+static void *egl_lib_handle(void) {
+    static void *h;
+    if (!h) h = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    return h;
+}
+static void *real_proc(const char *name) {
+    if (!real_gpa) real_gpa = (void (*(*)(const char *))(void))dlsym(RTLD_NEXT, "eglGetProcAddress");
+    if (!real_gpa && egl_lib_handle()) real_gpa = (void (*(*)(const char *))(void))dlsym(egl_lib_handle(), "eglGetProcAddress");
+    void *f = real_gpa ? (void *)real_gpa(name) : NULL;
+    if (!f) f = dlsym(RTLD_NEXT, name);
+    return f;
+}
+EXPORT void *eglGetPlatformDisplayEXT(unsigned platform, void *native, const int *attribs) {
+    static void *(*real)(unsigned, void *, const int *);
+    if (!real) real = (void *(*)(unsigned, void *, const int *))real_proc("eglGetPlatformDisplayEXT");
+    if (debug()) dprintf(2, "twl-drm: eglGetPlatformDisplayEXT(0x%x, %p)%s\n", platform, native, platform == TWL_EGL_PLATFORM_GBM && is_our_gbm(native) ? " -> surfaceless" : "");
+    if (!real) return NULL;
+    if (platform == TWL_EGL_PLATFORM_GBM && is_our_gbm(native)) return real(TWL_EGL_PLATFORM_SURFACELESS, NULL, NULL);
+    return real(platform, native, attribs);
+}
+EXPORT void *eglGetPlatformDisplay(unsigned platform, void *native, const long *attribs) {
+    static void *(*real)(unsigned, void *, const long *);
+    if (!real) real = (void *(*)(unsigned, void *, const long *))real_proc("eglGetPlatformDisplay");
+    if (debug()) dprintf(2, "twl-drm: eglGetPlatformDisplay(0x%x, %p)\n", platform, native);
+    if (!real) return NULL;
+    if (platform == TWL_EGL_PLATFORM_GBM && is_our_gbm(native)) return real(TWL_EGL_PLATFORM_SURFACELESS, NULL, NULL);
+    return real(platform, native, attribs);
+}
+// KWin matches the EGL device against its GBM device through the DRM node the device reports. With Zink selected by LIBGL_ALWAYS_SOFTWARE
+// Mesa calls the device a software one and reports no node; the node this shim fakes is the one to name.
+#define TWL_EGL_DRM_DEVICE_FILE 0x3233
+#define TWL_EGL_DRM_RENDER_NODE_FILE 0x3377
+#define TWL_EGL_EXTENSIONS 0x3055
+EXPORT const char *eglQueryDeviceStringEXT(void *device, int name) {
+    static const char *(*real)(void *, int);
+    if (!real) real = (const char *(*)(void *, int))real_proc("eglQueryDeviceStringEXT");
+    if (!real) return NULL;
+    const char *r = real(device, name);
+    if (debug()) dprintf(2, "twl-drm: eglQueryDeviceStringEXT(0x%x) = %s\n", name, r ? r : "(null)");
+    if (!active) return r;
+    if ((name == TWL_EGL_DRM_RENDER_NODE_FILE || name == TWL_EGL_DRM_DEVICE_FILE) && !r) return "/dev/dri/renderD128";
+    if (name == TWL_EGL_EXTENSIONS && r && !strstr(r, "EGL_EXT_device_drm ")) {
+        static __thread char buf[512];
+        snprintf(buf, sizeof buf, "%s EGL_EXT_device_drm", r);
+        return buf;
+    }
+    return r;
+}
+// programs usually get these two through eglGetProcAddress
+EXPORT void (*eglGetProcAddress(const char *name))(void) {
+    if (debug() && name && strncmp(name, "egl", 3) == 0) dprintf(2, "twl-drm: eglGetProcAddress(%s)\n", name);
+    if (name && strcmp(name, "eglGetPlatformDisplayEXT") == 0) return (void (*)(void))eglGetPlatformDisplayEXT;
+    if (name && strcmp(name, "eglGetPlatformDisplay") == 0) return (void (*)(void))eglGetPlatformDisplay;
+    if (name && strcmp(name, "eglQueryDeviceStringEXT") == 0) return (void (*)(void))eglQueryDeviceStringEXT;
+    if (!real_gpa) real_gpa = (void (*(*)(const char *))(void))dlsym(RTLD_NEXT, "eglGetProcAddress");
+    return real_gpa ? real_gpa(name) : NULL;
+}
+
+// ---- programs that load libEGL themselves (KWin through libepoxy: dlopen("libEGL.so.1") and dlsym on that handle) do not see the functions
+// above, a preloaded library's symbols are not in the lookup of a handle. dlopen / dlsym are hooked to answer those lookups, only for the handle
+// of libEGL itself: libglvnd's own lookups in the vendor library (libEGL_mesa) must reach the real functions or they would call themselves.
+#ifndef __BIONIC__
+static void *(*real_dlopen)(const char *, int);
+static void *(*real_dlsym)(void *, const char *);
+static void *egl_handles[8];
+static int n_egl_handles;
+static pthread_mutex_t egl_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *libc_sym(const char *name) {
+    // dlsym / dlopen live in libc since glibc 2.34 (version GLIBC_2.34), in libdl before (GLIBC_2.17 on aarch64)
+    void *f = dlvsym(RTLD_NEXT, name, "GLIBC_2.34");
+    if (!f) f = dlvsym(RTLD_NEXT, name, "GLIBC_2.17");
+    if (!f) f = dlvsym(RTLD_NEXT, name, "GLIBC_2.2.5");
+    return f;
+}
+static int is_egl_handle(void *h) {
+    int r = 0;
+    pthread_mutex_lock(&egl_lock);
+    for (int i = 0; i < n_egl_handles; i++) if (egl_handles[i] == h) { r = 1; break; }
+    pthread_mutex_unlock(&egl_lock);
+    return r;
+}
+EXPORT void *dlopen(const char *file, int flags) {
+    if (!real_dlopen) real_dlopen = (void *(*)(const char *, int))libc_sym("dlopen");
+    if (!real_dlopen) return NULL;
+    void *h = real_dlopen(file, flags);
+    if (h && file && strstr(file, "libEGL.so")) {
+        pthread_mutex_lock(&egl_lock);
+        if (n_egl_handles < 8) egl_handles[n_egl_handles++] = h;
+        pthread_mutex_unlock(&egl_lock);
+    }
+    return h;
+}
+EXPORT void *dlsym(void *handle, const char *name) {
+    if (!real_dlsym) real_dlsym = (void *(*)(void *, const char *))libc_sym("dlsym");
+    if (!real_dlsym) return NULL;
+    if (name && name[0] == 'e' && name[1] == 'g' && name[2] == 'l' && is_egl_handle(handle)) {
+        if (strcmp(name, "eglGetProcAddress") == 0) return (void *)eglGetProcAddress;
+        if (strcmp(name, "eglGetPlatformDisplayEXT") == 0) return (void *)eglGetPlatformDisplayEXT;
+        if (strcmp(name, "eglGetPlatformDisplay") == 0) return (void *)eglGetPlatformDisplay;
+        if (strcmp(name, "eglQueryDeviceStringEXT") == 0) return (void *)eglQueryDeviceStringEXT;
+    }
+    return real_dlsym(handle, name);
+}
+#endif
 
 // ---- /dev/dri listing: add renderD128 once per directory stream
 #define MAXDIR 64

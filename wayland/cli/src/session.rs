@@ -37,7 +37,8 @@ pub const DESKTOPS: &[Desktop] = &[
         name: "plasma",
         title: "KDE Plasma (kwin_wayland nested in the compositor; needs a distribution that ships it)",
         needs: &["startplasma-wayland", "kwin_wayland"],
-        command: "exec dbus-run-session -- startplasma-wayland",
+        // the guest installer puts plasma-session.sh next to the shim: it runs kwin nested (startplasma-wayland does not) and tunes Plasma for a phone
+        command: "exec dbus-run-session -- sh -c 'if [ -f /usr/local/lib/termux-wayland/plasma-session.sh ]; then exec sh /usr/local/lib/termux-wayland/plasma-session.sh; else exec startplasma-wayland; fi'",
         install_hint: "plasma-desktop (a glibc guest: Fedora, Arch, Debian, ...)",
     },
     Desktop {
