@@ -1020,3 +1020,83 @@ def xwayland_keyboard(ctx):
     got = ctx.adb.logcat("-s", "xrtype")
     ctx.check("the typed command ran inside xterm (the X client got the key events)", "typed-in-xterm" in got, got.strip()[-200:] or "no line with tag xrtype")
     ctx.termux_run("sh", f"{DEV}/run_xr.sh", "stop")
+
+
+@case("stress-cycles", "lifecycle", "the app is killed and restarted (stale socket), then 8 background/foreground cycles and 6 rotations: a client keeps rendering and typing works")
+def stress_cycles(ctx):
+    ctx.need_tool("foot")
+    ctx.start_compositor()
+    ctx.termux_run("sh", f"{DEV}/run_app.sh", "foot", "foot")
+    ctx.wait_marker("foot", "started", 20)
+    ctx.front()
+    time.sleep(4)
+    # the app process is killed (a crash, or the user swiping it away): the socket file stays behind, the client loses its connection
+    ctx.adb.force_stop(adblib.APP)
+    time.sleep(2)
+    ctx.termux_run("pkill", "foot")
+    ctx.adb.start(adblib.APP_ACTIVITY)
+    time.sleep(4)
+    ctx.adb.logcat_clear()
+    ctx.termux_run("sh", f"{DEV}/run_app.sh", "foot", "foot")
+    ctx.check("after a kill and restart a new client connects", ctx.wait_marker("foot", "started", 20) is not None, "; ".join(ctx.lines("foot")[-3:]))
+    ctx.front()
+    time.sleep(4)
+    bg = shots.dominant_color(ctx.shot("restarted"))
+    ctx.check("and its window is drawn", shots.text_bbox(ctx.shot("restarted-2"), (0, 0, 700, 80), bg) is not None, "no prompt after the restart")
+
+    for i in range(8):
+        ctx.adb.home()
+        time.sleep(1.5)
+        ctx.front()
+        time.sleep(1.5)
+    ctx.check("foot survived 8 background/foreground cycles", ctx.wait_marker("foot", "exit", 0.1) is None, "foot exited")
+    ctx.adb.text("echo after cycles")
+    ctx.adb.key(66)
+    time.sleep(1.5)
+    ctx.check("typing still reaches it", shots.text_bbox(ctx.shot("after-cycles"), (0, 0, 700, 400), bg) is not None, "no text")
+
+    for i in range(3):
+        ctx.adb.setting("user_rotation", "1")
+        time.sleep(3)
+        ctx.adb.setting("user_rotation", "0")
+        time.sleep(3)
+    ctx.adb.text("echo after rotations")
+    ctx.adb.key(66)
+    time.sleep(1.5)
+    img = ctx.shot("after-rotations")
+    ctx.check("after 6 rotations the window is portrait, drawn and takes input", img.size[0] < img.size[1] and shots.text_bbox(img, (0, 0, 700, 600), bg) is not None, f"size {img.size}")
+    ctx.check("foot is still running", ctx.wait_marker("foot", "exit", 0.1) is None, "foot exited")
+    ctx.kill_clients("foot")
+
+
+def cpu_ticks(ctx, pid):
+    """utime + stime (clock ticks) of a process, summed over its threads' process line in /proc/<pid>/stat."""
+    out = ctx.adb.sh(f"cat /proc/{pid}/stat").split()
+    return int(out[13]) + int(out[14]) if len(out) > 15 else None
+
+
+@case("idle-power", "lifecycle", "an idle desktop (a terminal showing a prompt) costs almost no CPU: the compositor does not redraw or wake up while nothing changes")
+def idle_power(ctx):
+    ctx.need_tool("foot")
+    ctx.start_compositor()
+    ctx.termux_run("sh", f"{DEV}/run_app.sh", "foot", "foot")
+    ctx.wait_marker("foot", "started", 20)
+    ctx.front()
+    time.sleep(8)
+    pids = ctx.adb.pidof(adblib.APP)
+    ctx.check("the app process is found", bool(pids), "no pid")
+    if not pids:
+        return
+    pid = pids[0]
+    t0 = cpu_ticks(ctx, pid)
+    time.sleep(30)
+    t1 = cpu_ticks(ctx, pid)
+    if t0 is None or t1 is None:
+        ctx.check("CPU time can be read", False, f"{t0} {t1}")
+        return
+    ticks = t1 - t0  # 100 ticks = 1 s of one core
+    ctx.metric("idle_cpu_ticks_30s", ticks)
+    ctx.metric("idle_cpu_percent", round(ticks / 30.0, 2))
+    ctx.check("idle CPU use is under 2 % of one core", ticks / 30.0 < 2.0, f"{ticks / 30.0:.1f} %", "warn")
+    ctx.check("idle CPU use is under 5 % of one core", ticks / 30.0 < 5.0, f"{ticks / 30.0:.1f} %")
+    ctx.kill_clients("foot")
