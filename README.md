@@ -6,6 +6,8 @@ Goal: run a Termux desktop on the phone's GPU, Wayland first, X11 second. X11 (T
 
 The driver is built from [panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android), which carries the full patch series. This repo has the Termux setup, the Termux-specific tuning patches and the measurements.
 
+**Using it:** the Wayland desktop app and its tools are described in the [user guide](docs/USER-GUIDE.md); this README covers the driver.
+
 **Status:** tested on one phone only: Xiaomi 17T Pro, Mali-G1-Ultra MC12 (arch v14, Dimensity 9500), native Termux (not PRoot) with Termux:X11, vkmark. Other Mali GPUs should work through the same driver but are not tested with this setup. Zink and PRoot are not covered here yet.
 
 ## Setup
