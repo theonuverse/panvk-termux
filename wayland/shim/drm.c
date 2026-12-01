@@ -45,6 +45,16 @@ static FILE *(*real_fopen)(const char *, const char *);
 static DIR *(*real_opendir)(const char *);
 static struct dirent *(*real_readdir)(DIR *);
 static int (*real_closedir)(DIR *);
+// A library that is initialised before this one (libselinux, a dependency of dbus-daemon, reads /proc/mounts in its constructor) can call the hooked
+// functions before init() has resolved the real ones: the pointers are then still NULL. Every hook resolves its function on first use instead.
+static void *lazy(void **slot, const char *name) {
+    if (!*slot) *slot = dlsym(RTLD_NEXT, name);
+    return *slot;
+}
+#define REAL_FOPEN ((FILE *(*)(const char *, const char *))lazy((void **)&real_fopen, "fopen"))
+#define REAL_OPENDIR ((DIR *(*)(const char *))lazy((void **)&real_opendir, "opendir"))
+#define REAL_READDIR ((struct dirent *(*)(DIR *))lazy((void **)&real_readdir, "readdir"))
+#define REAL_CLOSEDIR ((int (*)(DIR *))lazy((void **)&real_closedir, "closedir"))
 // substrings of an executable name that mark a Chromium / Firefox / Electron based program
 static const char *const NAME_PARTS[] = {"chrom", "firefox", "plugin-container", "electron", "brave", "vivaldi", "opera", "msedge", "vesktop", NULL};
 // exact names of Electron apps (their executable carries the app's name)
@@ -248,7 +258,7 @@ EXPORT FILE *fopen(const char *p, const char *mode) {
     }
     if (debug() && p && strncmp(p, "/sys/dev/char", 13) == 0) dprintf(2, "twl-drm: fopen %s\n", p);
     if (active && p && strcmp(p, SYS "/uevent") == 0) return fake_uevent(mode);
-    return real_fopen(p, mode);
+    return REAL_FOPEN(p, mode);
 }
 EXPORT FILE *fopen64(const char *p, const char *mode) { return fopen(p, mode); }
 
@@ -268,9 +278,9 @@ static int dir_slot(DIR *d) {
 
 EXPORT DIR *opendir(const char *p) {
     int is_dri = active && p && (strcmp(p, "/dev/dri") == 0 || strcmp(p, "/dev/dri/") == 0);
-    DIR *d = real_opendir(p);
+    DIR *d = REAL_OPENDIR(p);
     int missing = 0;
-    if (!d && is_dri) { d = real_opendir("/"); missing = 1; }
+    if (!d && is_dri) { d = REAL_OPENDIR("/"); missing = 1; }
     if (debug() && p && strncmp(p, "/dev/dri", 8) == 0) dprintf(2, "twl-drm: opendir %s -> %p%s\n", p, (void *)d, missing ? " (stand-in)" : "");
     if (is_dri && d) {
         pthread_mutex_lock(&dir_lock);
@@ -281,8 +291,8 @@ EXPORT DIR *opendir(const char *p) {
 }
 EXPORT struct dirent *readdir(DIR *d) {
     int s = dir_slot(d);
-    if (s < 0) return real_readdir(d);
-    struct dirent *e = stand_in[s] ? NULL : real_readdir(d);
+    if (s < 0) return REAL_READDIR(d);
+    struct dirent *e = stand_in[s] ? NULL : REAL_READDIR(d);
     if (e) return e;
     if (injected[s]) return NULL;
     injected[s] = 1;
@@ -301,7 +311,7 @@ EXPORT int closedir(DIR *d) {
         dirs[s] = NULL;
         pthread_mutex_unlock(&dir_lock);
     }
-    return real_closedir(d);
+    return REAL_CLOSEDIR(d);
 }
 
 // ---- the few DRM ioctls callers make on the node (drmGetVersion, drmGetCap)

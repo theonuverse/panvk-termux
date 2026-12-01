@@ -69,6 +69,10 @@ if out="$("$ROOT/scripts/build-shim.sh" host 2>&1)"; then
     # shellcheck disable=SC2086
     env $e LD_PRELOAD="$d/libtwl-drm.so" "$d/shimhost" "$mode" >"$LOG.shim" 2>&1 || { echo "   FAILED ($e, $mode)"; cat "$LOG.shim"; shimfail=1; }
   done
+  # a library initialised before the shim must be able to use the hooked functions (it crashed dbus-daemon once)
+  e="$ROOT/wayland/out/shim/early"; mkdir -p "$e"
+  if cc -shared -fPIC -DLATE -o "$e/liblate.so" "$ROOT/wayland/shim/test_early.c" && cc -o "$e/early" "$ROOT/wayland/shim/test_early.c" -L"$e" -llate -Wl,-rpath,"$e" \
+     && [ "$(LD_PRELOAD="$d/libtwl-drm.so" "$e/early" 2>&1)" = "early-ok" ]; then :; else echo "   FAILED (a library initialised before the shim crashes)"; shimfail=1; fi
   "$ROOT/scripts/build-shim.sh" glibc >"$LOG.shim" 2>&1 || { echo "   glibc build FAILED"; tail -5 "$LOG.shim"; shimfail=1; }
   "$ROOT/scripts/build-shim.sh" bionic >"$LOG.shim" 2>&1 || { echo "   bionic build FAILED"; tail -5 "$LOG.shim"; shimfail=1; }
   rm -f "$LOG.shim"
