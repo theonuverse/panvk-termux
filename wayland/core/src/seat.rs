@@ -46,7 +46,7 @@ pub enum Input {
     /// A trackpad gesture (swipe, pinch, hold) in progress; deltas are output pixels.
     Stylus { time: u32, stylus: crate::tablet::Stylus },
     Gesture { time: u32, kind: crate::gestures::GestureKind, phase: crate::gestures::GesturePhase },
-    /// A window manager command: "mode:floating", "window:next", "workspace:2", "switcher:open" ... (see `windows::wm_command`).
+    /// A window manager command: "window:next", "workspace:2", "switcher:open" ... (see `windows::wm_command`).
     Wm(String),
     /// a message from the X11 window manager (rootless Xwayland, docs/XWM.md)
     Xwm(crate::xwm::ToComp),

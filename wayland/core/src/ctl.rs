@@ -1,5 +1,5 @@
 //! The control socket (`termux-wayland.ctl` next to the Wayland socket): one JSON object per line in, one JSON object per line out.
-//! The `termux-wayland` command and its text UI use it. Requests: {"cmd":"ping"}, {"cmd":"status"}, {"cmd":"wm","arg":"mode:floating"}.
+//! The `termux-wayland` command and its text UI use it. Requests: {"cmd":"ping"}, {"cmd":"status"}, {"cmd":"wm","arg":"workspace:2"}.
 //! Everything runs on the compositor's thread through `Input::Inspect`; this thread only does the socket I/O.
 
 use crate::seat::Inspector;

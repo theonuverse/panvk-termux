@@ -85,6 +85,11 @@ else
   fail=1
 fi
 
+echo "== no gimmicks (the owner's rule: behave like real XFCE, nothing of our own)"
+bad=$(grep -rIn -i -E "Mode::Tiling|Mode::Full|fn set_wallpaper|wallpaper_texture|desktop_menu_out|DesktopEntries|\"mode:(tiling|full|floating)|Windowed|cycleWindowMode" \
+  "$ROOT/wayland/core/src" "$ROOT/wayland/cli/src" "$ROOT/wayland/app/src" 2>/dev/null | head -5)
+if [ -n "$bad" ]; then echo "   a removed feature came back:"; echo "$bad"; fail=1; else echo "   ok"; fi
+
 echo "== clippy (informational)"
 n=$(cargo clippy --target aarch64-linux-android --lib 2>&1 | grep -c '^warning')
 echo "   $n warning(s)"

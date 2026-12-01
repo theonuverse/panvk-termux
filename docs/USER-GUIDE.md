@@ -14,25 +14,25 @@ A Wayland desktop on your phone: Linux programs from Termux drawn by the GPU (Pa
 3. Optional, for the GPU path of browsers/Electron apps: the render-node shim (`libtwl-drm.so`, `libgbm.so.1` into `$PREFIX/lib/twl`).
 
 ## First session
-1. `twl start` (or open the Termux:Wayland app). The compositor runs in a foreground service with a notification (Windows, Keyboard, Settings, Stop).
+1. `twl start` (or open the Termux:Wayland app). The compositor runs in a foreground service with a notification (Keyboard, Settings, Stop).
 2. In Termux: `twl run foot`. Switch to the Termux:Wayland app: the terminal is there. Use the **Keyboard** button, or a three-finger tap, for the soft keyboard.
-3. Settings (notification button or the app's second launcher icon): display scale, window mode, touch mode, trackpad speed, keyboard layout, extra-keys bar, keep screen on.
+3. Settings (notification button or the app's second launcher icon): display (scale, fullscreen, orientation, cut-out, refresh rate, keep screen on, picture-in-picture), touch mode and trackpad speed, scrolling direction, optional on-screen mouse buttons, which entries the floating button shows, keyboard layout, extra-keys bar, clipboard sync.
 4. For hardware keyboards enable *Termux:Wayland key capture* in Android's Accessibility settings, so Super and Alt+Tab reach the desktop (a key filter only; it never reads the screen). Reinstalling the app turns it off again.
 
 ## Desktop sessions
-- `twl desktop` : an XFCE panel with a taskbar (needs the xfce packages above). There is no window manager to start: the compositor is the window manager.
+- `twl desktop` : XFCE: panel with taskbar and pager, the desktop with its wallpaper, icons and right-click menu (all XFCE's own; change the wallpaper in *Desktop Settings*). Needs the xfce packages above. There is no window manager to start: the compositor is the window manager.
 - `twl run <program>` : any Wayland program. `TWL_GPU=1 twl run chromium` uses the GPU path (experimental).
 - `twl desktop x11-rootless xterm` : X11 programs as ordinary windows (needs `xwayland`). `twl desktop x11 xterm` runs an X server in one window instead.
 
 ## Windows and keys
-Three layouts, switched with **Super+T** or the notification's Windows button: full (one window fills the screen), floating (title bars, move, resize), tiling.
+Windows float like on any desktop: a title bar to move (also by finger), the border to resize, buttons to minimize / maximize / close, a click or tap to focus and raise.
 
 | Keys | Action |
 |---|---|
 | Alt+Tab / Super+Tab | window switcher (Shift = backwards, Esc = cancel) |
 | Super+Q / Super+F | close / fullscreen |
 | Super+Up / Down | maximize / minimize |
-| Super+Left / Right | snap half (floating) or previous/next window |
+| Super+Left / Right | snap to the left / right half |
 | Super+Shift+arrows, Super+Ctrl+arrows | move, resize |
 | Super+1..4, Super+Shift+1..4 | workspace, send window there |
 
