@@ -972,9 +972,23 @@ def xwayland_rootless(ctx):
     accent = (0x4a, 0x9e, 0xff)
     ctx.metric("accent_pixels", near(img, (0, 0, w, h), accent, 40, 2))
     ctx.check("the X windows have the compositor's border (focus colour or idle grey)", near(img, (0, 0, w, h), accent, 40, 2) > 150, "no focus border: the window manager did not manage the X windows")
-    wm(ctx, "window:next")
-    img2 = ctx.shot("next")
-    ctx.check("window:next moves the focus between X windows", near(img2, (0, 0, w, h), accent, 40, 2) > 150, "no focus border after window:next")
+    # pointer input reaches the X client: xeyes' pupils follow the pointer. Trackpad mode moves a real wl_pointer: it starts at the screen's centre,
+    # a swipe up-left brings it into the window (top left of the screen), a short swipe down-right moves it inside the window
+    ctx.adb.broadcast("com.termux.wayland.TOUCH_MODE", mode="trackpad")
+    time.sleep(1.5)
+    ctx.adb.sh("input swipe 300 1500 100 400 400")
+    time.sleep(1.5)
+    a = ctx.shot("pointer-1")
+    ctx.adb.sh("input swipe 300 1200 450 1500 300")
+    time.sleep(1.5)
+    b = ctx.shot("pointer-2")
+    ctx.adb.broadcast("com.termux.wayland.TOUCH_MODE", mode="direct")
+    from PIL import ImageChops
+    diff = ImageChops.difference(a.convert("L").crop((40, 90, 720, 760)), b.convert("L").crop((40, 90, 720, 760)))
+    changed = sum(1 for v in diff.getdata() if v > 60)
+    ctx.metric("pupil_pixels_changed", changed)
+    ctx.check("the X client sees the pointer (the pupils follow it)", changed > 300, f"{changed} pixels changed")
+    ctx.check("the X window keeps the focus border while the pointer is over it", near(b, (0, 0, w, h // 2), accent, 40, 2) > 150, "the focus border is gone")
     # close whichever has the focus until xeyes is gone (the compositor sends WM_DELETE_WINDOW)
     for _ in range(2):
         wm(ctx, "window:close")
@@ -982,5 +996,4 @@ def xwayland_rootless(ctx):
             break
         wm(ctx, "window:next")
     ctx.check("closing a window from the compositor ends the X client", ctx.wait_marker("xr", "xeyes gone", 10) is not None, "; ".join(ctx.lines("xr")[-4:]))
-    ctx.termux_run("pkill", "Xwayland")
-    ctx.termux_run("pkill", "xeyes")
+    ctx.termux_run("sh", f"{DEV}/run_xr.sh", "stop")
