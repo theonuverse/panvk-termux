@@ -791,13 +791,31 @@ impl State {
     // ---- pointer -----------------------------------------------------------------------------------------------------------------------
 
     fn start_drag(&mut self, win: &WlSurface, edges: u32) {
-        let rect = {
-            let s = surf(win);
-            if s.xdg.win.maximized || s.xdg.fullscreen {
-                return;
+        if surf(win).xdg.fullscreen {
+            return;
+        }
+        // dragging a maximized window by its title restores it and carries it along, as every window manager does: it comes back at its
+        // old size with the pointer on the bar at the same relative place
+        if surf(win).xdg.win.maximized {
+            if edges != 0 {
+                return; // a maximized window has no edges to resize
             }
-            s.xdg.win.rect
-        };
+            let (ux, _, uw, _) = self.usable_area();
+            let (px, py) = self.seat.pos;
+            {
+                let mut s = surf(win);
+                let old = s.xdg.win.saved.take().unwrap_or(s.xdg.win.rect);
+                let rel = ((px - ux as f64) / uw.max(1) as f64).clamp(0.0, 1.0);
+                let bar = if s.xdg.win.deco_server { TITLE_H } else { 0 };
+                let x = (px - rel * old.2 as f64).round() as i32;
+                let y = py.round() as i32 + bar / 2;
+                s.xdg.win.maximized = false;
+                s.xdg.win.rect = (x, y.max(self.usable_area().1 + bar), old.2, old.3);
+            }
+            self.configure_window(win, true);
+            self.dirty = true;
+        }
+        let rect = surf(win).xdg.win.rect;
         self.focus_window(win);
         self.wm.drag = Some(Drag { win: win.clone(), edges, start: self.seat.pos, rect });
     }

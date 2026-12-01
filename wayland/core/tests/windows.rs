@@ -466,3 +466,23 @@ fn a_touch_on_a_window_focuses_and_raises_it() {
     assert_eq!(server.inspect(|s| s.toplevels.last().map(|t| *t == s.focused_window().unwrap())), Some(true));
     server.alive();
 }
+
+/// Like xfwm4, mutter and labwc: dragging a maximized window by its title bar restores it and carries it along.
+#[test]
+fn dragging_the_title_of_a_maximized_window_restores_and_moves_it() {
+    let server = common::spawn_server("twl-wm-unmax", (400, 300), false);
+    let (mut a, _wa) = window(&server, 120, 80, RED);
+    tap(&server, &[KEY_SUPER], KEY_UP);
+    a.wait("maximized", |x| last_conf(x) == Some((400, 274)));
+    // the bar of the maximized window is the top 26 px: grab it at x = 100 (a quarter across)
+    motion(&server, 100.0, 10.0);
+    button(&server, true);
+    motion(&server, 150.0, 60.0);
+    button(&server, false);
+    server.inspect(|_| ());
+    a.wait("restored to its own size", |x| last_conf(x) == Some((120, 80)));
+    // the pointer stayed a quarter across the 120 px bar: x = 100 - 30 = 70, moved by 50; the bar may not leave the usable area, so the
+    // content starts at y = 26 (below the bar) and moves by 50
+    assert_eq!(rects(&server), [(120, 76, 120, 80)]);
+    server.alive();
+}
