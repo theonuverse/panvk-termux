@@ -1,6 +1,0 @@
-# dnf install -y --setopt=install_weak_deps=False $(grep -v '^#' scripts/guest/deps-fedora.txt)   (inside the Fedora guest)
-gcc gcc-c++ clang llvm-devel clang-devel libclc spirv-llvm-translator-devel meson ninja-build python3-mako python3-pyyaml python3-ply
-python3-packaging pkgconf-pkg-config bison flex libdrm-devel wayland-devel wayland-protocols-devel libxcb-devel libX11-devel
-libxshmfence-devel libXrandr-devel libXext-devel libXfixes-devel libzstd-devel zlib-ng-compat-devel expat-devel glslang spirv-tools
-spirv-tools-devel spirv-headers-devel vulkan-headers vulkan-loader vulkan-loader-devel vulkan-tools cmake git patch curl tar xz
-diffutils findutils which file
