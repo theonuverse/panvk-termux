@@ -14,8 +14,8 @@ python3 wayland/smoke/run.py --soak                   # adds the 120 s soak case
 python3 wayland/smoke/run.py --baseline old/report.json   # fps trend against an earlier run (informational)
 ```
 
-Needs: phone connected, unlocked, screen on; Termux:Wayland installed (`wayland/build.sh`, signed with Termux's key); the driver staged in
-`/data/local/tmp/libvulkan_panfrost_wl.so` (`--push-driver` pushes `dist/termux-wl`); in Termux: `vkmark` (and optionally `vkcube`, `foot`,
+Needs: phone connected, unlocked, screen on; Termux:Wayland installed (`wayland/build.sh`, signed with Termux's key); the driver package
+`zenithblue-vulkan-icd-panfrost` installed in Termux (the suite tests that package and copies no driver of its own); in Termux: `vkmark` (and optionally `vkcube`, `foot`,
 `xfce4-terminal`, `mousepad`; cases for missing tools are skipped). The runner builds `device/uihold` with the NDK (`ANDROID_NDK_ROOT`) and
 pushes `phone_client` and `clip_client` from `wayland/out/`. The runner grants the app's notification permission with `pm grant`. The runner takes the phone over for a few minutes (types into Termux, rotates the screen) and restores the
 rotation settings at the end.

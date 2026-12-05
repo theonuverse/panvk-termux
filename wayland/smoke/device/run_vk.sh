@@ -4,10 +4,8 @@
 label=$1; shift
 bin=${BIN:-vkmark}
 pkill $bin 2>/dev/null; sleep 1
-cmp -s /data/local/tmp/libvulkan_panfrost_wl.so $PREFIX/lib/libvulkan_panfrost_wl.so || cp /data/local/tmp/libvulkan_panfrost_wl.so $PREFIX/lib/libvulkan_panfrost_wl.so
-sed 's#libvulkan_panfrost-android-aarch64.so#libvulkan_panfrost_wl.so#' $PREFIX/share/vulkan/icd.d/panfrost_icd.aarch64.json > $PREFIX/share/vulkan/wl_icd.json
-export VK_DRIVER_FILES=$PREFIX/share/vulkan/wl_icd.json VK_ICD_FILENAMES=$PREFIX/share/vulkan/wl_icd.json
-export XDG_RUNTIME_DIR=$PREFIX/tmp WAYLAND_DISPLAY=wayland-0 PANVK_KBASE_DRI3=1
+. /data/local/tmp/driver_env.sh
+export XDG_RUNTIME_DIR=$PREFIX/tmp WAYLAND_DISPLAY=wayland-0
 export VK_LOADER_DEBUG=error
 if [ -n "$KEEP_ENV" ]; then
   $bin "$@" > $HOME/vk.log 2>&1

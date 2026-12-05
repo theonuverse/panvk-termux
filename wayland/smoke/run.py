@@ -2,7 +2,7 @@
 """On-device smoke runner for the Termux:Wayland compositor and the PanVK driver.
 
   python3 wayland/smoke/run.py --list
-  python3 wayland/smoke/run.py [--cases vkmark-*,foot] [--out DIR] [--baseline report.json] [--soak] [--experimental] [--push-driver]
+  python3 wayland/smoke/run.py [--cases vkmark-*,foot] [--out DIR] [--baseline report.json] [--soak] [--experimental]
 
 Needs the phone connected over adb, unlocked, with the Termux:Wayland app installed. Environment: see adb.py.
 Exit code 1 when any hard check fails. Report: <out>/report.json and summary.txt."""
@@ -26,7 +26,6 @@ import logs  # noqa: E402
 import shots  # noqa: E402
 
 REPO = HERE.parent.parent
-DRIVER_SO = REPO.parent / "panvk-kbase-android" / "dist" / "termux-wl" / "libvulkan_panfrost_wl.so"
 
 
 @dataclass
@@ -154,11 +153,6 @@ def preflight(adb):
         problems.append("Termux:Wayland is not installed (run wayland/build.sh, adb install)")
     elif uids.get(adblib.TERMUX) != uids[adblib.APP]:
         problems.append("Termux:Wayland does not share Termux's uid: it is not signed with Termux's key")
-    if DRIVER_SO.exists():
-        local = subprocess.run(["sha256sum", str(DRIVER_SO)], capture_output=True, text=True).stdout.split()[0]
-        remote = adb.sha256(f"{adblib.DEVICE_DIR}/libvulkan_panfrost_wl.so")
-        if remote != local:
-            problems.append("the driver staged on the phone differs from dist/termux-wl (use --push-driver)")
     adb.sh(f"pm grant {adblib.APP} android.permission.POST_NOTIFICATIONS")  # the foreground service notification must be visible
     # persisted UI settings of earlier manual use change the screen geometry (extra-keys bar) or draw a pointer (trackpad mode): start from the defaults
     # the app's config (shared with the termux-wayland command) is the owner's: tests run in the app's test mode (clean values, nothing written);
@@ -190,6 +184,8 @@ def preflight(adb):
         if l.startswith("tool ") and l != "tool done":
             n, _, v = l[5:].partition(": ")
             tools[n] = v
+    if tools.get("driver-version") in (None, "no"):
+        problems.append("the driver package zenithblue-vulkan-icd-panfrost is not installed in Termux (apt install ./that.deb)")
     for need in ("vkmark",):
         if tools.get(need) in (None, "no"):
             problems.append(f"{need} is not installed in Termux (pkg install {need})")
@@ -198,7 +194,8 @@ def preflight(adb):
         "android": adb.getprop("ro.build.version.release"),
         "app_version": adb.sh(f"dumpsys package {adblib.APP} | grep -m1 versionName").split("=")[-1],
         "battery": adb.sh("dumpsys battery | grep -E 'level|temperature' | tr -s ' ' | tr '\\n' ' '"),
-        "driver_sha256": adb.sha256(f"{adblib.DEVICE_DIR}/libvulkan_panfrost_wl.so"),
+        "driver_version": tools.get("driver-version"),
+        "driver_sha256": tools.get("driver-sha256", ""),
         "git": subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(),
         "tools": tools,
     }
@@ -270,7 +267,7 @@ def run_case(adb, out, name, fn, tools, soft_seconds):
 
 def summary(report):
     lines = [f"device: {report['device'].get('model')} android {report['device'].get('android')}  git {report['device'].get('git')}",
-             f"driver sha256 {report['device'].get('driver_sha256', '')[:16]}", ""]
+             f"driver package {report['device'].get('driver_version')} sha256 {report['device'].get('driver_sha256', '')[:16]}", ""]
     for r in report["results"]:
         m = r["metrics"]
         extra = " ".join(f"{k}={v}" for k, v in m.items())
@@ -309,7 +306,6 @@ def main():
     ap.add_argument("--baseline", default=None, help="an earlier report.json to compare fps with")
     ap.add_argument("--soak", action="store_true", help="include the long soak case")
     ap.add_argument("--experimental", action="store_true", help="include cases for features that are not stable yet (they may hang the GPU)")
-    ap.add_argument("--push-driver", action="store_true", help="push dist/termux-wl/libvulkan_panfrost_wl.so to the phone first")
     args = ap.parse_args()
 
     table = cases.CASES
@@ -324,8 +320,6 @@ def main():
         return 2
 
     adb = adblib.Adb()
-    if args.push_driver:
-        adb.push(str(DRIVER_SO), f"{adblib.DEVICE_DIR}/libvulkan_panfrost_wl.so", "755")
     out = Path(args.out) if args.out else REPO / "wayland" / "smoke-out" / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
 

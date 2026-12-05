@@ -21,13 +21,11 @@ if [ "${SHIM:-1}" = 1 ]; then
 fi
 pkill chromium 2>/dev/null; pkill chrome 2>/dev/null; sleep 1
 # the Wayland-enabled driver (as in run_vk.sh) and, for OpenGL, Mesa's Zink on PanVK (driver patch 0187)
-cmp -s /data/local/tmp/libvulkan_panfrost_wl.so $PREFIX/lib/libvulkan_panfrost_wl.so || cp /data/local/tmp/libvulkan_panfrost_wl.so $PREFIX/lib/libvulkan_panfrost_wl.so
-sed 's#libvulkan_panfrost-android-aarch64.so#libvulkan_panfrost_wl.so#' $PREFIX/share/vulkan/icd.d/panfrost_icd.aarch64.json > $PREFIX/share/vulkan/wl_icd.json
+. /data/local/tmp/driver_env.sh
 rm -rf $HOME/chr-prof
 export XDG_RUNTIME_DIR=$PREFIX/tmp WAYLAND_DISPLAY=wayland-0
 (
   if [ "${SHIM:-1}" = 1 ]; then export LD_PRELOAD=$d/libtwl-drm.so LD_LIBRARY_PATH=$d; fi
-  export VK_DRIVER_FILES=$PREFIX/share/vulkan/wl_icd.json VK_ICD_FILENAMES=$PREFIX/share/vulkan/wl_icd.json PANVK_KBASE_DRI3=1
   [ "${ZINK:-1}" = 1 ] && export LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=zink
   env -u DISPLAY -u MESA_VK_WSI_PRESENT_MODE chromium-browser --ozone-platform=wayland --no-sandbox --user-data-dir=$HOME/chr-prof --no-first-run --disable-features=Translate $CHR_FLAGS "$url" > $HOME/chromium.log 2>&1
   rc=$?
