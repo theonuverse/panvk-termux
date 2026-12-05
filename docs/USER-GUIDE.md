@@ -44,7 +44,7 @@ Windows float like on any desktop: a title bar to move (also by finger), the bor
 
 ## Touch, mouse, stylus
 - **Direct touch** (default): your finger is the pointer. **Four-finger tap** switches to **trackpad mode**: one finger moves a pointer, tap = click, tap then drag = drag, two-finger tap = right click, two fingers = scroll, pinch = pinch gesture, three fingers = swipe.
-- **Three-finger tap** toggles the soft keyboard. The extra-keys bar (Esc, Tab, sticky Ctrl/Alt/Shift/Super, arrows, F-keys) sits above it.
+- **Three-finger tap** toggles the soft keyboard. The extra-keys bar (Esc, Tab, sticky Ctrl/Alt/Shift/Super, arrows) sits above it. The round floating button opens an icon menu: keyboard, touch or trackpad, extra-keys bar, F1-F12, settings.
 - A USB/Bluetooth mouse and a stylus (pressure, tilt, eraser) work as such.
 
 ## Clipboard, screenshots

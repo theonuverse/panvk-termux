@@ -17,11 +17,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.ui.res.painterResource
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,7 +46,7 @@ import kotlin.math.roundToInt
 
 /**
  * The one thing the app adds to the desktop: a round, draggable button that opens a small panel with what a phone needs during a session
- * (soft keyboard, touch / trackpad mode, extra keys bar, settings). Which entries it shows is a setting; Settings and Close are always there.
+ * (soft keyboard, touch / trackpad mode, extra keys bar, F1-F12, settings), as icons. Which entries it shows is a setting; Settings and Close are always there.
  * Only the button and the panel take touches; everything else falls through to the desktop below.
  */
 class FloatingMenu(
@@ -51,6 +55,8 @@ class FloatingMenu(
     private val onKeyboard: () -> Unit,
     private val onExtraKeys: () -> Unit,
     private val onSettings: () -> Unit,
+    /** an F key from the panel, 1-12 */
+    private val onFKey: (Int) -> Unit,
     /** the on-screen mouse buttons: Android button bit (1 left, 2 right), pressed */
     private val onMouseButton: (Int, Boolean) -> Unit,
 ) : FrameLayout(ctx) {
@@ -73,6 +79,7 @@ class FloatingMenu(
               Box(Modifier.fillMaxSize()) {
                 if (mouseButtons) MouseButtons()
                 var open by remember { mutableStateOf(false) }
+                var fkeys by remember { mutableStateOf(false) }
                 var off by remember { mutableStateOf(IntOffset(0, 0)) }
                 BoxWithConstraints(Modifier.fillMaxSize().padding(12.dp), contentAlignment = Alignment.CenterEnd) {
                     val maxW = constraints.maxWidth.toFloat()
@@ -85,7 +92,8 @@ class FloatingMenu(
                                 if (open) {
                                     val r = c.boundsInRoot()
                                     val dx = when { r.left < 8f -> 8f - r.left; r.right > maxW + 24f -> maxW + 24f - r.right; else -> 0f }
-                                    if (kotlin.math.abs(dx) > 0.5f) off = IntOffset(off.x + dx.roundToInt(), off.y)
+                                    val dy = when { r.top < 8f -> 8f - r.top; r.bottom > maxH + 24f -> maxH + 24f - r.bottom; else -> 0f }
+                                    if (kotlin.math.abs(dx) > 0.5f || kotlin.math.abs(dy) > 0.5f) off = IntOffset(off.x + dx.roundToInt(), off.y + dy.roundToInt())
                                 }
                             }
                             .pointerInput(Unit) {
@@ -111,18 +119,23 @@ class FloatingMenu(
                         shadowElevation = 4.dp,
                     ) {
                         if (!open) {
-                            TextButton(onClick = { open = true }, modifier = Modifier.size(52.dp)) { Text("☰", style = MaterialTheme.typography.titleLarge) }
+                            IconButton(onClick = { open = true }, modifier = Modifier.size(52.dp)) { Icon(painterResource(R.drawable.ic_menu_grid), "Open menu") }
                         } else {
-                            val entries = buildList<@Composable () -> Unit> {
-                                if ("keyboard" in items) add { Action("Keyboard") { onKeyboard() } }
-                                if ("touch" in items) add { Action(if (trackpadOn) "Trackpad" else "Touch", active = trackpadOn) { onMode() } }
-                                if ("keys" in items) add { Action("Keys", active = keysOn) { onExtraKeys() } }
-                                add { Action("Settings") { open = false; onSettings() } }
-                                add { Action("Close") { open = false } }
-                            }
-                            Column(Modifier.padding(10.dp), verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
-                                entries.chunked(2).forEach { row ->
-                                    Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) { row.forEach { it() } }
+                            Column(Modifier.padding(8.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if ("keyboard" in items) Action(R.drawable.ic_keyboard, "Keyboard") { onKeyboard() }
+                                    if ("touch" in items) Action(if (trackpadOn) R.drawable.ic_mouse else R.drawable.ic_touch, if (trackpadOn) "Trackpad mode" else "Touch mode") { onMode() }
+                                    if ("keys" in items) Action(R.drawable.ic_keys_bar, "Extra keys", active = keysOn) { onExtraKeys() }
+                                    if ("fkeys" in items) Action(R.drawable.ic_fkeys, "F keys", active = fkeys) { fkeys = !fkeys }
+                                    Action(R.drawable.ic_settings, "Settings") { open = false; onSettings() }
+                                    Action(R.drawable.ic_close, "Close menu") { open = false }
+                                }
+                                if (fkeys && "fkeys" in items) (1..12).chunked(6).forEach { row ->
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        row.forEach { i ->
+                                            FilledTonalButton(onClick = { onFKey(i) }, modifier = Modifier.size(48.dp), contentPadding = PaddingValues(0.dp)) { Text("F$i", maxLines = 1) }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -155,13 +168,14 @@ class FloatingMenu(
     }
 
     @Composable
-    private fun Action(label: String, active: Boolean = false, click: () -> Unit) {
-        if (active) FilledTonalButton(onClick = click) { Text(label, maxLines = 1) } else OutlinedButton(onClick = click) { Text(label, maxLines = 1) }
+    private fun Action(icon: Int, name: String, active: Boolean = false, click: () -> Unit) {
+        val content: @Composable () -> Unit = { Icon(painterResource(icon), name) }
+        if (active) FilledTonalIconButton(onClick = click, modifier = Modifier.size(48.dp), content = content) else IconButton(onClick = click, modifier = Modifier.size(48.dp), content = content)
     }
 
     companion object {
         /** the entries that can be shown or hidden (Settings and Close are always shown) */
-        val ALL_ITEMS = listOf("keyboard" to "Keyboard", "touch" to "Touch / trackpad mode", "keys" to "Extra keys")
+        val ALL_ITEMS = listOf("keyboard" to "Keyboard", "touch" to "Touch / trackpad mode", "keys" to "Extra keys", "fkeys" to "F keys")
         val DEFAULT_ITEMS = ALL_ITEMS.map { it.first }.toSet()
     }
 }

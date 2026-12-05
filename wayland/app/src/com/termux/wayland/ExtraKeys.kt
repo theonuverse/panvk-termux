@@ -11,7 +11,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
- * Row of keys a touch screen lacks: Esc, Tab, sticky Ctrl/Alt/Shift/Super, arrows, Home/End/PgUp/PgDn, Del, F1-F12 (the row scrolls).
+ * Row of keys a touch screen lacks: Esc, Tab, sticky Ctrl/Alt/Shift/Super, arrows, Home/End/PgUp/PgDn, Del (the row scrolls). F1-F12 are in the floating menu.
  * It does not take focus, so the soft keyboard stays up. The logic (sticky modifiers) is `StickyKeys`.
  */
 class ExtraKeys(context: Context, private val sticky: StickyKeys) : HorizontalScrollView(context) {
@@ -31,7 +31,6 @@ class ExtraKeys(context: Context, private val sticky: StickyKeys) : HorizontalSc
         key("←", 21); key("↑", 19); key("↓", 20); key("→", 22)
         key("Home", 122); key("End", 123); key("PgUp", 92); key("PgDn", 93); key("Del", 112)
         key("-", 69); key("/", 76); key("|", 0)
-        for (i in 1..12) key("F$i", 130 + i)
     }
 
     private fun button(label: String, code: Int, modifier: Boolean): TextView = TextView(context).apply {

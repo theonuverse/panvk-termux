@@ -107,7 +107,9 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         container.addView(hint, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, android.view.Gravity.CENTER).apply { setMargins(48, 48, 48, 48) })
         menu = FloatingMenu(this, onMode = { toggleTouchMode() }, onKeyboard = { view.toggleKeyboard() }, onExtraKeys = { setExtraKeysPinned(!keysPinned) },
             onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
-            onMouseButton = { button, pressed -> Native.pointerButton(button, pressed) })
+            onMouseButton = { button, pressed -> Native.pointerButton(button, pressed) },
+            // armed modifiers of the keys bar apply (Alt + F4)
+            onFKey = { n -> ImeBridge.sticky.pressKey(android.view.KeyEvent.KEYCODE_F1 + n - 1); extra.refresh() })
         menu.setTrackpad(trackpadMode)
         menu.setExtraKeysShown(keysPinned)
         container.addView(menu, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
@@ -130,6 +132,10 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         val lp = view.layoutParams as FrameLayout.LayoutParams
         lp.bottomMargin = imeBottom + if (show) extra.barHeight else 0
         view.layoutParams = lp
+        // the floating button and its panel stay above the keyboard too
+        if (::menu.isInitialized) {
+            (menu.layoutParams as? FrameLayout.LayoutParams)?.let { it.bottomMargin = lp.bottomMargin; menu.layoutParams = it }
+        }
         if (!show) { ImeBridge.sticky.releaseAll(); extra.refresh() }
     }
 
@@ -145,7 +151,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         val socket = java.io.File(Compositor.SOCKET)
         val text = when {
             !socket.exists() -> "Cannot create the Wayland socket:\n${Compositor.SOCKET}\n\nTermux must be installed (the GitHub build, same signature) and opened once."
-            Native.clientCount() == 0 -> "Termux:Wayland is running.\n\nOpen Termux and run:\n\n    termux-wayland run foot\n\n(first time: run install-termux.sh from the release folder)"
+            Native.clientCount() == 0 -> "Termux:Wayland is running.\n\nOpen Termux and run:\n\n    termux-wayland run foot"
             else -> null
         }
         hint.text = text ?: ""
@@ -185,7 +191,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (::menu.isInitialized) {
             applyDisplaySettings()
             menu.showMouseButtons(p.getBoolean("mouse_buttons", false))
-            menu.showItems(p.getString("menu_items", null)?.split(',')?.toSet() ?: FloatingMenu.DEFAULT_ITEMS)
+            menu.showItems(p.getString("panel_items", null)?.split(',')?.toSet() ?: FloatingMenu.DEFAULT_ITEMS)
         }
     }
 

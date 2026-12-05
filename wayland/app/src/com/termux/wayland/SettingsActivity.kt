@@ -192,13 +192,13 @@ class SettingsActivity : ComponentActivity() {
     /** Which entries the floating button's panel shows (Settings and Close are always there). */
     @Composable
     private fun MenuItemsRow(p: SharedPreferences) {
-        var shown by remember { mutableStateOf(p.getString("menu_items", null)?.split(',')?.toSet() ?: FloatingMenu.DEFAULT_ITEMS) }
+        var shown by remember { mutableStateOf(p.getString("panel_items", null)?.split(',')?.toSet() ?: FloatingMenu.DEFAULT_ITEMS) }
         Column(Modifier.padding(20.dp, 14.dp)) {
             Text("Entries in the button's panel", style = MaterialTheme.typography.titleMedium)
             FloatingMenu.ALL_ITEMS.forEach { (id, label) ->
                 Row(Modifier.fillMaxWidth().clickable {
                     shown = if (id in shown) shown - id else shown + id
-                    p.edit().putString("menu_items", shown.joinToString(",")).apply(); MainActivity.instance?.applyDisplaySettings()
+                    p.edit().putString("panel_items", shown.joinToString(",")).apply(); MainActivity.instance?.applyDisplaySettings()
                 }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Switch(checked = id in shown, onCheckedChange = null)
                     Text(label, Modifier.padding(start = 16.dp), style = MaterialTheme.typography.bodyLarge)
