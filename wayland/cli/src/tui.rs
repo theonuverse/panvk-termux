@@ -247,22 +247,36 @@ pub fn draw(f: &mut Frame, app: &App) {
     f.render_widget(Paragraph::new(vec![Line::styled(format!(" {}", app.note), Style::default().fg(Color::Yellow)), Line::styled(keys1, Style::default().fg(Color::Gray)), Line::styled(keys2, Style::default().fg(Color::Gray))]), rows[4]);
 }
 
+/// True when the other side of the terminal on `fd` is gone (the window was closed, the ssh session dropped).
+fn hung_up(fd: i32) -> bool {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd, no wait
+    unsafe { libc::poll(&mut p, 1, 0) > 0 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 }
+}
+
 /// The interactive loop. Returns the exit code.
 pub fn run(paths: Paths, cfg: Config) -> i32 {
     let mut app = App::new(paths, cfg);
     let mut terminal = ratatui::init();
     let mut last = Instant::now();
-    while !app.quit {
-        let _ = terminal.draw(|f| draw(f, &app));
-        if event::poll(Duration::from_millis(250)).unwrap_or(false) {
-            if let Ok(Event::Key(k)) = event::read() {
-                if k.kind == KeyEventKind::Press {
+    while !app.quit && !hung_up(0) {
+        if terminal.draw(|f| draw(f, &app)).is_err() {
+            break;
+        }
+        match event::poll(Duration::from_millis(250)) {
+            // checked again here: on a terminal that has gone away, reading would never return
+            Ok(true) if !hung_up(0) => match event::read() {
+                Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => {
                     if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
                         break;
                     }
                     app.key(k.code);
                 }
-            }
+                Ok(_) => {}
+                Err(_) => break,
+            },
+            Ok(_) => {}
+            Err(_) => break,
         }
         if last.elapsed() >= Duration::from_secs(1) {
             app.refresh();
@@ -278,6 +292,16 @@ mod tests {
     use super::*;
     use crate::ctl::Window;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn a_closed_terminal_is_noticed() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        assert!(!hung_up(fds[0]));
+        unsafe { libc::close(fds[1]) };
+        assert!(hung_up(fds[0]));
+        unsafe { libc::close(fds[0]) };
+    }
     use ratatui::Terminal;
 
     fn render(app: &App, w: u16, h: u16) -> String {

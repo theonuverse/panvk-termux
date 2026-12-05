@@ -206,6 +206,27 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     fun setTrackpadSpeed(v: Float) { trackpad.speed = v }
 
+    // Programs live in Termux's process group. While this app is in front Android otherwise treats Termux as a background
+    // app, which pins the whole desktop to the little cores. A binding from a visible activity lifts Termux with us.
+    private val termuxLink = object : android.content.ServiceConnection {
+        override fun onServiceConnected(name: android.content.ComponentName?, service: android.os.IBinder?) {}
+        override fun onServiceDisconnected(name: android.content.ComponentName?) {}
+    }
+    private var termuxBound = false
+
+    override fun onStart() {
+        super.onStart()
+        val i = Intent().setClassName("com.termux", "com.termux.app.TermuxService")
+        termuxBound = runCatching { bindService(i, termuxLink, BIND_AUTO_CREATE or BIND_IMPORTANT) }
+            .onFailure { android.util.Log.w("twl", "cannot bind Termux: $it") }.getOrDefault(false)
+    }
+
+    override fun onStop() {
+        if (termuxBound) runCatching { unbindService(termuxLink) }
+        termuxBound = false
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         menu.visibility = if (TwlConfig.load()["menu"] == "off") View.GONE else View.VISIBLE
