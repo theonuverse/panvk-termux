@@ -5,11 +5,12 @@ use crate::config::Config;
 use crate::ctl::Status;
 use crate::paths::Paths;
 use crate::session::{self, installed};
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Sparkline};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Sparkline};
 use ratatui::Frame;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
@@ -23,12 +24,14 @@ pub struct App {
     pub note: String,
     pub log: Vec<String>,
     pub quit: bool,
+    /// the highlighted menu row
+    pub selected: usize,
     pending: Option<Receiver<Result<(), String>>>,
 }
 
 impl App {
     pub fn new(paths: Paths, cfg: Config) -> App {
-        let mut a = App { paths, cfg, status: Status::default(), session: None, fps_history: vec![], note: String::new(), log: vec![], quit: false, pending: None };
+        let mut a = App { paths, cfg, status: Status::default(), session: None, fps_history: vec![], note: String::new(), log: vec![], quit: false, selected: 0, pending: None };
         a.refresh();
         a
     }
@@ -106,8 +109,30 @@ impl App {
         self.note = format!("touch: {}", self.cfg.touch);
     }
 
+    fn activate(&mut self) {
+        let key = MENU[self.selected].key;
+        self.key(KeyCode::Char(key));
+    }
+
+    /// A tap or click: on a menu row it selects and runs it.
+    pub fn click(&mut self, area: Rect, column: u16, row: u16) {
+        let menu = areas(area).menu;
+        let inner = Block::default().borders(Borders::ALL).inner(menu);
+        if !inner.contains(Position { x: column, y: row }) {
+            return;
+        }
+        let i = first_row(self.selected, inner.height) + (row - inner.y) as usize;
+        if i < MENU.len() {
+            self.selected = i;
+            self.activate();
+        }
+    }
+
     pub fn key(&mut self, code: KeyCode) {
         match code {
+            KeyCode::Up | KeyCode::Char('k') => self.selected = (self.selected + MENU.len() - 1) % MENU.len(),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.selected = (self.selected + 1) % MENU.len(),
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right => self.activate(),
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('s') => self.toggle_session(),
             KeyCode::Char('r') => {
@@ -139,112 +164,161 @@ fn uptime(s: u64) -> String {
     if s >= 3600 { format!("{}h{:02}m", s / 3600, s % 3600 / 60) } else { format!("{}m{:02}s", s / 60, s % 60) }
 }
 
+struct Item {
+    /// the shortcut key, also what selecting the row does
+    key: char,
+    help: &'static str,
+}
+
+const MENU: &[Item] = &[
+    Item { key: 's', help: "Start or stop the desktop session" },
+    Item { key: 'r', help: "Stop the session and start it again" },
+    Item { key: 'd', help: "Which desktop to start (next start)" },
+    Item { key: 'c', help: "The display app: open it or stop it" },
+    Item { key: 'a', help: "Start the desktop when the app opens" },
+    Item { key: 'g', help: "GPU for newly started programs" },
+    Item { key: 't', help: "How touch moves the pointer" },
+    Item { key: 'q', help: "Leave this menu (the desktop keeps running)" },
+];
+
+/// A menu row: what it does and the current value.
+fn row(app: &App, key: char) -> (&'static str, String) {
+    let on_off = |b: bool| if b { "on".to_string() } else { "off".to_string() };
+    match key {
+        's' => (if app.session.is_some() { "Stop desktop" } else { "Start desktop" }, String::new()),
+        'r' => ("Restart desktop", String::new()),
+        'd' => ("Desktop", app.cfg.session.clone()),
+        'c' => (if app.status.running { "Stop display app" } else { "Open display app" }, String::new()),
+        'a' => ("Autostart", on_off(app.cfg.autostart)),
+        'g' => ("GPU acceleration", on_off(app.cfg.gpu)),
+        't' => ("Touch mode", app.cfg.touch.clone()),
+        _ => ("Quit", String::new()),
+    }
+}
+
+struct Areas {
+    head: Rect,
+    status: Rect,
+    menu: Rect,
+    windows: Rect,
+    log: Rect,
+    foot: Rect,
+}
+
+fn areas(area: Rect) -> Areas {
+    // on a short screen the log goes first, then the window list; the menu stays usable
+    let log = if area.height >= 32 { 5 } else { 0 };
+    let status = if area.height >= 20 { 6 } else { 0 };
+    let menu = (MENU.len() as u16 + 2).min(area.height.saturating_sub(3 + status + log));
+    let [head, status, menu, windows, log, foot] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(status),
+        Constraint::Length(menu),
+        Constraint::Min(0),
+        Constraint::Length(log),
+        Constraint::Length(2),
+    ])
+    .areas(area);
+    Areas { head, status, menu, windows, log, foot }
+}
+
+/// The first menu row shown when not all fit: the selected one stays visible.
+fn first_row(selected: usize, height: u16) -> usize {
+    (selected + 1).saturating_sub((height as usize).max(1))
+}
+
+const DIM: Color = Color::DarkGray;
+const ACCENT: Color = Color::Cyan;
+
 fn card(title: &str) -> Block<'_> {
-    Block::default().borders(Borders::ALL).title(Span::styled(format!(" {title} "), Style::default().add_modifier(Modifier::BOLD).fg(Color::Cyan)))
+    Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(DIM)).title(Span::styled(format!(" {title} "), Style::default().add_modifier(Modifier::BOLD).fg(ACCENT)))
 }
 
-fn kv(k: &str, v: String, good: Option<bool>) -> Line<'static> {
-    let colour = match good {
-        Some(true) => Color::Green,
-        Some(false) => Color::Red,
-        None => Color::White,
-    };
-    Line::from(vec![Span::styled(format!("{k:<11}"), Style::default().fg(Color::DarkGray)), Span::styled(v, Style::default().fg(colour))])
+fn kv(k: &str, v: String, colour: Color) -> Line<'static> {
+    Line::from(vec![Span::styled(format!(" {k:<9}"), Style::default().fg(DIM)), Span::styled(v, Style::default().fg(colour))])
 }
 
-fn display_lines(app: &App) -> Vec<Line<'static>> {
+fn status_lines(app: &App) -> Vec<Line<'static>> {
     let st = &app.status;
+    let dash = || "-".to_string();
     vec![
-        kv("output", if st.running { format!("{}x{} @{:.0} Hz", st.width, st.height, st.refresh_hz) } else { "-".into() }, None),
-        kv("scale", if st.running { format!("{:.2}x", st.scale) } else { "-".into() }, None),
-        kv("workspace", if st.running { format!("{}", st.workspace) } else { "-".into() }, None),
-        kv("clients", st.clients.to_string(), None),
+        match &app.session {
+            Some(s) => kv("desktop", format!("{} running (pid {})", s.name, s.pid), Color::Green),
+            None => kv("desktop", format!("{} stopped", app.cfg.session), Color::Yellow),
+        },
+        kv("screen", if st.running { format!("{}x{} @{:.0} Hz, scale {:.2}x", st.width, st.height, st.refresh_hz, st.scale) } else { dash() }, Color::Reset),
+        kv("GPU", if st.gpu.is_empty() { dash() } else { st.gpu.chars().take(30).collect() }, Color::Reset),
+        kv("frames/s", if st.running { format!("{}   workspace {}", st.fps, st.workspace) } else { dash() }, Color::Reset),
     ]
 }
 
-fn gpu_lines(app: &App) -> Vec<Line<'static>> {
-    let st = &app.status;
-    vec![
-        kv("device", if st.gpu.is_empty() { "-".into() } else { st.gpu.chars().take(24).collect() }, None),
-        kv("frames/s", st.fps.to_string(), Some(st.fps > 0 || !st.running)),
-        kv("gpu mode", if app.cfg.gpu { "accelerated".into() } else { "off (software)".into() }, Some(app.cfg.gpu)),
-    ]
-}
-
-fn session_lines(app: &App) -> Vec<Line<'static>> {
-    vec![
-        kv("session", app.session.as_ref().map(|s| format!("{} (pid {})", s.name, s.pid)).unwrap_or_else(|| format!("{} (stopped)", app.cfg.session)), Some(app.session.is_some())),
-        kv("autostart", if app.cfg.autostart { "on".into() } else { "off".into() }, None),
-        kv("touch", app.cfg.touch.clone(), None),
-        kv("installed", { let n: Vec<_> = installed().iter().map(|d| d.name).collect(); if n.is_empty() { "none".into() } else { n.join(" ") } }, None),
-    ]
+fn menu_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>> {
+    let width = width as usize;
+    MENU.iter()
+        .enumerate()
+        .skip(first_row(app.selected, height))
+        .map(|(i, item)| {
+            let (label, value) = row(app, item.key);
+            let on = i == app.selected;
+            let left = format!("{}{label}", if on { " ▶ " } else { "   " });
+            let right = format!("{value}  {} ", item.key);
+            let gap = width.saturating_sub(left.chars().count() + right.chars().count()).max(1);
+            let style = if on { Style::default().bg(ACCENT).fg(Color::Black).add_modifier(Modifier::BOLD) } else { Style::default() };
+            Line::from(vec![Span::raw(left), Span::raw(" ".repeat(gap)), Span::raw(right)]).style(style)
+        })
+        .collect()
 }
 
 fn window_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let st = &app.status;
-    let mut lines: Vec<Line> = vec![];
-    let tw = (width as usize).saturating_sub(24).clamp(10, 34);
-    for w in &st.windows {
-        let mark = if w.focused { "▶ " } else { "  " };
-        let style = if w.focused { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else if w.minimized { Style::default().fg(Color::DarkGray) } else { Style::default() };
-        let title = if w.title.is_empty() { "(untitled)" } else { &w.title };
-        let wide = width >= 80;
-        let text = if wide {
-            format!("{mark}{:<tw$} {:<18} {:>5}x{:<5} ws{} {} {}", title.chars().take(tw).collect::<String>(), w.app_id.chars().take(18).collect::<String>(), w.width, w.height, w.workspace, if w.dmabuf { "GPU" } else { "cpu" }, if w.x11 { "X11" } else { "" }, tw = tw)
-        } else {
-            format!("{mark}{:<tw$} {}{}", title.chars().take(tw).collect::<String>(), if w.dmabuf { "GPU" } else { "cpu" }, if w.x11 { " X11" } else { "" }, tw = tw)
-        };
-        lines.push(Line::from(Span::styled(text, style)));
-    }
+    let tw = (width as usize).saturating_sub(14).clamp(10, 40);
+    let mut lines: Vec<Line> = st
+        .windows
+        .iter()
+        .map(|w| {
+            let mark = if w.focused { " ● " } else { "   " };
+            let style = if w.focused { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else if w.minimized { Style::default().fg(DIM) } else { Style::default() };
+            let title: String = if w.title.is_empty() { "(untitled)" } else { &w.title }.chars().take(tw).collect();
+            Line::styled(format!("{mark}{title:<tw$} {}{}", if w.dmabuf { "GPU" } else { "cpu" }, if w.x11 { " X11" } else { "" }), style)
+        })
+        .collect();
     if lines.is_empty() {
-        lines.push(Line::styled(if st.running { "  no windows yet: press s to start the session" } else { "  waiting for the compositor" }, Style::default().fg(Color::DarkGray)));
+        lines.push(Line::styled(if st.running { " no windows yet" } else { " waiting for the display app" }, Style::default().fg(DIM)));
     }
     lines
 }
 
 pub fn draw(f: &mut Frame, app: &App) {
-    let narrow = f.area().width < 80;
+    let a = areas(f.area());
     let st = &app.status;
-    let (keys1, keys2) = (" s session  r restart  d desktop  a autostart", " g gpu  t touch  c app  q quit");
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(if narrow {
-            [Constraint::Length(1), Constraint::Length(13), Constraint::Min(3), Constraint::Length(4), Constraint::Length(3)]
-        } else {
-            [Constraint::Length(1), Constraint::Length(6), Constraint::Min(4), Constraint::Length(6), Constraint::Length(3)]
-        })
-        .split(f.area());
-    // header
-    let head = Line::from(vec![
-        Span::styled(" termux-wayland ", Style::default().add_modifier(Modifier::BOLD).bg(Color::Blue).fg(Color::White)),
-        Span::raw(" "),
-        if st.running { Span::styled(format!("● running  up {}", uptime(st.uptime_s)), Style::default().fg(Color::Green)) } else { Span::styled("○ compositor not running (press c)", Style::default().fg(Color::Red)) },
-    ]);
-    f.render_widget(Paragraph::new(head), rows[0]);
+    let state = if st.running { Span::styled(format!("● running, up {}", uptime(st.uptime_s)), Style::default().fg(Color::Green)) } else { Span::styled("○ not running", Style::default().fg(Color::Red)) };
+    let head = Line::from(vec![Span::styled(" Termux:Wayland ", Style::default().add_modifier(Modifier::BOLD).bg(ACCENT).fg(Color::Black)), Span::raw("  "), state]);
+    f.render_widget(Paragraph::new(head), a.head);
 
-    if narrow {
-        // one column: the three cards stacked as short blocks
-        let mut all = display_lines(app);
-        all.extend(gpu_lines(app));
-        all.extend(session_lines(app));
-        let inner = card("Status");
-        let area = rows[1];
-        f.render_widget(Paragraph::new(all).block(inner), area);
-    } else {
-        let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(34), Constraint::Percentage(33), Constraint::Percentage(33)]).split(rows[1]);
-        f.render_widget(Paragraph::new(display_lines(app)).block(card("Display")), cols[0]);
-        let inner = cols[1].inner(ratatui::layout::Margin { horizontal: 1, vertical: 1 });
-        let gpu_cols = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(3), Constraint::Min(1)]).split(inner);
-        f.render_widget(card("GPU"), cols[1]);
-        f.render_widget(Paragraph::new(gpu_lines(app)), gpu_cols[0]);
-        f.render_widget(Sparkline::default().data(&app.fps_history).style(Style::default().fg(Color::Magenta)), gpu_cols[1]);
-        f.render_widget(Paragraph::new(session_lines(app)).block(card("Session")), cols[2]);
+    if a.status.height > 0 {
+        let block = card("Status");
+        let inner = block.inner(a.status);
+        f.render_widget(block, a.status);
+        // a wide screen has room for the frame rate over time
+        let [text, graph] = Layout::horizontal([Constraint::Min(0), Constraint::Length(if inner.width >= 80 { 32 } else { 0 })]).areas(inner);
+        f.render_widget(Paragraph::new(status_lines(app)), text);
+        f.render_widget(Sparkline::default().data(&app.fps_history).style(Style::default().fg(Color::Magenta)), graph);
     }
 
-    f.render_widget(Paragraph::new(window_lines(app, f.area().width)).block(card("Windows")), rows[2]);
-    let log: Vec<Line> = app.log.iter().rev().take(rows[3].height.saturating_sub(2) as usize).rev().map(|l| Line::styled(l.clone(), Style::default().fg(Color::DarkGray))).collect();
-    f.render_widget(Paragraph::new(log).block(card("Session log")), rows[3]);
-    f.render_widget(Paragraph::new(vec![Line::styled(format!(" {}", app.note), Style::default().fg(Color::Yellow)), Line::styled(keys1, Style::default().fg(Color::Gray)), Line::styled(keys2, Style::default().fg(Color::Gray))]), rows[4]);
+    let menu = card("Menu");
+    let inner = menu.inner(a.menu);
+    f.render_widget(Paragraph::new(menu_lines(app, inner.width, inner.height)).block(menu), a.menu);
+    if a.windows.height >= 3 {
+        f.render_widget(Paragraph::new(window_lines(app, a.windows.width)).block(card("Windows")), a.windows);
+    }
+    if a.log.height > 0 {
+        let log: Vec<Line> = app.log.iter().rev().take(a.log.height.saturating_sub(2) as usize).rev().map(|l| Line::styled(l.clone(), Style::default().fg(DIM))).collect();
+        f.render_widget(Paragraph::new(log).block(card("Session log")), a.log);
+    }
+
+    // the last message, else what the selected row does
+    let message = if app.note.is_empty() { Line::styled(format!(" {}", MENU[app.selected].help), Style::default().fg(Color::Gray)) } else { Line::styled(format!(" {}", app.note), Style::default().fg(Color::Yellow)) };
+    f.render_widget(Paragraph::new(vec![message, Line::styled(" ↑↓ choose · Enter or tap · q quit", Style::default().fg(DIM))]), a.foot);
 }
 
 /// True when the other side of the terminal on `fd` is gone (the window was closed, the ssh session dropped).
@@ -258,6 +332,7 @@ fn hung_up(fd: i32) -> bool {
 pub fn run(paths: Paths, cfg: Config) -> i32 {
     let mut app = App::new(paths, cfg);
     let mut terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableMouseCapture); // taps in Termux arrive as mouse clicks
     let mut last = Instant::now();
     while !app.quit && !hung_up(0) {
         if terminal.draw(|f| draw(f, &app)).is_err() {
@@ -270,7 +345,14 @@ pub fn run(paths: Paths, cfg: Config) -> i32 {
                     if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
                         break;
                     }
+                    app.note.clear();
                     app.key(k.code);
+                }
+                Ok(Event::Mouse(m)) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
+                    if let Ok(size) = terminal.size() {
+                        app.note.clear();
+                        app.click(Rect::new(0, 0, size.width, size.height), m.column, m.row);
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -283,6 +365,7 @@ pub fn run(paths: Paths, cfg: Config) -> i32 {
             last = Instant::now();
         }
     }
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     0
 }
@@ -326,7 +409,7 @@ mod tests {
         };
         a.fps_history = vec![100, 118, 120];
         let s = render(&a, 110, 28);
-        for want in ["running", "1280x2772", "2.00x", "workspace", "Mali-G1 Ultra", "118", "foot", "xterm", "X11", "s session", "q quit", "autostart"] {
+        for want in ["running", "1280x2772", "2.00x", "workspace", "Mali-G1 Ultra", "118", "foot", "xterm", "X11", "Start desktop", "Autostart", "q quit"] {
             assert!(s.contains(want), "missing {want:?} in\n{s}");
         }
     }
@@ -337,7 +420,7 @@ mod tests {
         a.status = Status { running: true, width: 1280, height: 2772, scale: 2.0, refresh_hz: 120.0, gpu: "Mali-G1".into(), fps: 60, workspace: 1, clients: 1,
             windows: vec![Window { title: "Terminal".into(), focused: true, workspace: 1, ..Default::default() }], ..Default::default() };
         let s = render(&a, 46, 36);
-        for want in ["running", "1280x2772", "Mali-G1", "Terminal", "s session", "q quit", "autostart"] {
+        for want in ["running", "1280x2772", "Mali-G1", "Terminal", "Start desktop", "Quit", "Autostart", "q quit"] {
             assert!(s.contains(want), "missing {want:?} in\n{s}");
         }
     }
@@ -356,7 +439,32 @@ mod tests {
     #[test]
     fn a_stopped_compositor_says_how_to_start_it() {
         let s = render(&app(), 100, 24);
-        assert!(s.contains("not running") && s.contains("press c"), "{s}");
+        assert!(s.contains("not running") && s.contains("Open display app"), "{s}");
+    }
+
+    #[test]
+    fn arrows_choose_and_a_tap_runs_the_row() {
+        let mut a = app();
+        a.key(KeyCode::Up);
+        assert_eq!(a.selected, MENU.len() - 1, "wraps around");
+        a.key(KeyCode::Enter);
+        assert!(a.quit, "Enter runs the highlighted row");
+        let mut a = app();
+        let area = Rect::new(0, 0, 46, 36);
+        let screen = render(&a, area.width, area.height);
+        let y = screen.lines().position(|l| l.contains("Quit")).expect("the Quit row") as u16;
+        a.click(area, 5, 0);
+        assert!(!a.quit, "a tap outside the menu does nothing");
+        a.click(area, 5, y);
+        assert!(a.quit && a.selected == MENU.len() - 1);
+    }
+
+    #[test]
+    fn a_short_screen_still_shows_the_selected_row() {
+        let mut a = app();
+        a.selected = MENU.len() - 1;
+        let s = render(&a, 40, 10);
+        assert!(s.contains("▶ Quit"), "{s}");
     }
 
     #[test]
