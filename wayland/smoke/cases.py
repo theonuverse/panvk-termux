@@ -181,6 +181,23 @@ def row_right_edge(img, bg, y0=0, y1=40):
     return None if bb is None else bb[2]
 
 
+@case("key-order", "toolkit", "injected keys reach a terminal complete and in order, from the very first one")
+def key_order(ctx):
+    ctx.need_tool("foot")
+    # no y/z: the phone's keyboard layout may swap them
+    line = "echo hello from clear"
+    for attempt in range(3):  # the keyboard app reordered the first keys of a fresh session, not every time
+        ctx.start_compositor()
+        ctx.termux_run("sh", f"{DEV}/run_keys.sh", f"keys{attempt}")
+        ctx.wait_marker(f"keys{attempt}", "started", 20)
+        ctx.front()
+        time.sleep(5)
+        ctx.adb.text(line)
+        ctx.adb.key(66)
+        got = ctx.wait_marker(f"keys{attempt}", "got", 30)
+        ctx.check(f"session {attempt + 1}: typed text arrives unchanged", got == f"keys{attempt}: got {line}", got or "nothing arrived")
+
+
 @case("foot", "toolkit", "foot terminal: text, key repeat (real held key), rotation both ways")
 def foot(ctx):
     ctx.need_tool("foot")

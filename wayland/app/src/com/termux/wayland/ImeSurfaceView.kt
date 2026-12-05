@@ -20,6 +20,8 @@ class ImeSurfaceView(context: Context) : SurfaceView(context) {
     /** the connection of the running input session (test hooks use it to go through the same code as a real keyboard) */
     @Volatile var connection: CompositorInputConnection? = null
     private var autoShown = false
+    /** takes a key before the keyboard app sees it; true = consumed */
+    var onRawKey: ((KeyEvent) -> Boolean)? = null
 
     init {
         isFocusable = true
@@ -27,6 +29,10 @@ class ImeSurfaceView(context: Context) : SurfaceView(context) {
     }
 
     override fun onCheckIsTextEditor() = true
+
+    // A key from a physical (or injected) keyboard must not detour through the keyboard app: Gboard takes it and sends it
+    // again on its own, and the copies can arrive out of order (a release before its press leaves the key stuck).
+    override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean = onRawKey?.invoke(event) == true || super.onKeyPreIme(keyCode, event)
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
         val s = ImeBridge.state

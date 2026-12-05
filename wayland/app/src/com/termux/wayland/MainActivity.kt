@@ -79,6 +79,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         // draw into the camera cutout area too (otherwise a black strip stays at the top)
         window.attributes = window.attributes.also { it.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS }
         view = ImeSurfaceView(this)
+        view.onRawKey = { e -> !isSystemKey(e.keyCode) && dispatchKeyEvent(e) }
         view.holder.addCallback(this)
         view.setOnTouchListener { _, e -> onTouch(e); true }
         view.setOnGenericMotionListener { _, e -> onGenericMotion(e) }
@@ -279,10 +280,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     override fun surfaceDestroyed(holder: SurfaceHolder) = Native.windowLost()
 
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
-        when (e.keyCode) {
-            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_HOME, KeyEvent.KEYCODE_VOLUME_UP,
-            KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_POWER -> return super.dispatchKeyEvent(e)
-        }
+        if (isSystemKey(e.keyCode)) return super.dispatchKeyEvent(e)
         if (e.action == KeyEvent.ACTION_DOWN || e.action == KeyEvent.ACTION_UP) {
             Native.key(e.keyCode, e.action == KeyEvent.ACTION_DOWN)
             // a key from a hardware keyboard uses up the modifiers armed in the extra-keys bar
@@ -292,6 +290,13 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
         }
         return true
+    }
+
+    /** Keys that stay Android's. */
+    private fun isSystemKey(code: Int) = when (code) {
+        KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_HOME, KeyEvent.KEYCODE_VOLUME_UP,
+        KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_POWER -> true
+        else -> false
     }
 
     /** From KeyCaptureService (an accessibility key filter): Super, Alt+Tab, Esc ... that Android would take for itself. True = consumed. */
