@@ -1,5 +1,4 @@
-//! The compositor is the Termux:Wayland Android app. From Termux it can be started and stopped with `am`; from a guest it cannot (a guest cannot
-//! start Android apps), so there it is only looked for.
+//! The compositor is the Termux:Wayland Android app. From Termux it can be started and stopped with `am`.
 
 use crate::ctl::Status;
 use crate::paths::Paths;
@@ -31,7 +30,7 @@ pub fn ensure(paths: &Paths, timeout: Duration) -> Result<(), String> {
         return Ok(());
     }
     if !paths.native {
-        return Err(format!("no compositor at {}: open the Termux:Wayland app (a guest cannot start it)", paths.runtime.display()));
+        return Err(format!("no compositor at {}: open the Termux:Wayland app", paths.runtime.display()));
     }
     front(paths)?;
     let t0 = Instant::now();

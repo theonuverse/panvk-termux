@@ -65,7 +65,7 @@ impl Config {
         match key {
             "session" => {
                 if value.is_empty() || value.contains(char::is_whitespace) && !value.starts_with("custom:") {
-                    return Err("session is a name like xfce, plasma, none".into());
+                    return Err("session is a name like xfce, sway, none".into());
                 }
                 self.session = value.into();
             }
@@ -130,8 +130,8 @@ mod tests {
 
     #[test]
     fn a_file_overrides_defaults_and_ignores_comments_and_junk() {
-        let c = Config::parse("# hi\nsession = plasma\nautostart=off\n\nbogus line\ntouch=direct\nscale=150\n");
-        assert_eq!((c.session.as_str(), c.autostart, c.touch.as_str(), c.scale.as_str()), ("plasma", false, "direct", "150"));
+        let c = Config::parse("# hi\nsession = sway\nautostart=off\n\nbogus line\ntouch=direct\nscale=150\n");
+        assert_eq!((c.session.as_str(), c.autostart, c.touch.as_str(), c.scale.as_str()), ("sway", false, "direct", "150"));
     }
 
     #[test]

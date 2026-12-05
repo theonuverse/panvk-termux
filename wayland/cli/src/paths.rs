@@ -1,5 +1,4 @@
-//! Where things live, in Termux and in a proot-distro guest alike. The same binary runs in both: it finds the compositor's socket
-//! wherever it is visible (the guest launcher binds Termux's `tmp` directory in).
+//! Where things live. `native` is false outside Termux (tests, a plain Linux), where the Android app cannot be started.
 
 use std::path::{Path, PathBuf};
 
@@ -7,7 +6,7 @@ const TERMUX_PREFIX: &str = "/data/data/com.termux/files/usr";
 
 #[derive(Clone, Debug)]
 pub struct Paths {
-    /// true in Termux itself (the Android app can be started from here), false in a guest or on a plain Linux
+    /// true in Termux itself (the Android app can be started from here), false elsewhere
     pub native: bool,
     /// directory with the Wayland socket and the control socket
     pub runtime: PathBuf,

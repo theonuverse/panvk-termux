@@ -25,7 +25,7 @@ struct Cli {
 enum Cmd {
     /// Start the compositor (the app) and the configured desktop session
     Start {
-        /// a session name instead of the configured one (xfce, plasma, sway, guest:<distro>, custom:<command>)
+        /// a session name instead of the configured one (xfce, sway, lxqt, custom:<command>)
         session: Option<String>,
         /// only the compositor, no session
         #[arg(long)]
@@ -46,11 +46,6 @@ enum Cmd {
     Run {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
-    },
-    /// (used by a proot-distro guest session) run a desktop session here, in the foreground
-    #[command(hide = true)]
-    RunSession {
-        name: String,
     },
     /// (used by sessions) send a window-manager command to the compositor, for example `window:fullscreen`
     #[command(hide = true)]
@@ -102,7 +97,7 @@ fn start(paths: &Paths, cfg: &Config, name: Option<String>, no_session: bool, fr
 fn main() {
     let paths = Paths::detect();
     let cfg = Config::load();
-    // `startxfce` / `startplasma` style aliases (symlinks to this binary)
+    // `startxfce` style aliases (symlinks to this binary)
     if let Some(alias) = std::env::args().next().and_then(|a| std::path::Path::new(&a).file_name().map(|s| s.to_string_lossy().into_owned())) {
         if let Some(name) = alias.strip_prefix("start").filter(|n| session::find(n).is_some()) {
             exit(start(&paths, &cfg, Some(name.to_string()), false, true));
@@ -148,11 +143,6 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        Some(Cmd::RunSession { name }) => {
-            let e = session::exec_here(&paths, &cfg, &name);
-            eprintln!("termux-wayland: cannot run the {name} session: {e}");
-            std::process::exit(127);
-        }
         Some(Cmd::Doctor) => std::process::exit(if doctor::print(&doctor::run(&paths, &cfg)) { 0 } else { 1 }),
         Some(Cmd::Config { args }) => match args.as_slice() {
             [] => print!("{}", cfg.to_text()),
