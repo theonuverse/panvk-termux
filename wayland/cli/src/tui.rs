@@ -229,6 +229,8 @@ fn first_row(selected: usize, height: u16) -> usize {
 
 const DIM: Color = Color::DarkGray;
 const ACCENT: Color = Color::Cyan;
+// Termux themes draw the ANSI "black" as grey, unreadable on the accent colour: ask for real black.
+const ON_ACCENT: Color = Color::Rgb(0, 0, 0);
 
 fn card(title: &str) -> Block<'_> {
     Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(DIM)).title(Span::styled(format!(" {title} "), Style::default().add_modifier(Modifier::BOLD).fg(ACCENT)))
@@ -263,7 +265,7 @@ fn menu_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>> {
             let left = format!("{}{label}", if on { " ▶ " } else { "   " });
             let right = format!("{value}  {} ", item.key);
             let gap = width.saturating_sub(left.chars().count() + right.chars().count()).max(1);
-            let style = if on { Style::default().bg(ACCENT).fg(Color::Black).add_modifier(Modifier::BOLD) } else { Style::default() };
+            let style = if on { Style::default().bg(ACCENT).fg(ON_ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() };
             Line::from(vec![Span::raw(left), Span::raw(" ".repeat(gap)), Span::raw(right)]).style(style)
         })
         .collect()
@@ -292,7 +294,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     let a = areas(f.area());
     let st = &app.status;
     let state = if st.running { Span::styled(format!("● running, up {}", uptime(st.uptime_s)), Style::default().fg(Color::Green)) } else { Span::styled("○ not running", Style::default().fg(Color::Red)) };
-    let head = Line::from(vec![Span::styled(" Termux:Wayland ", Style::default().add_modifier(Modifier::BOLD).bg(ACCENT).fg(Color::Black)), Span::raw("  "), state]);
+    let head = Line::from(vec![Span::styled(" Termux:Wayland ", Style::default().add_modifier(Modifier::BOLD).bg(ACCENT).fg(ON_ACCENT)), Span::raw("  "), state]);
     f.render_widget(Paragraph::new(head), a.head);
 
     if a.status.height > 0 {
