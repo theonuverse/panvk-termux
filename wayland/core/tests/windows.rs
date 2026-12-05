@@ -381,6 +381,28 @@ fn fullscreen_covers_the_output_and_goes_back() {
     server.alive();
 }
 
+fn first_conf(a: &common::App) -> Option<(i32, i32)> {
+    a.log.iter().find_map(|l| {
+        let mut p = l.strip_prefix("tl.configure ")?.split(' ');
+        Some((p.next()?.parse().ok()?, p.next()?.parse().ok()?))
+    })
+}
+
+#[test]
+fn a_window_that_starts_fullscreen_or_maximized_is_told_its_size_in_the_first_configure() {
+    let server = common::spawn_server("twl-wm-start-full", (400, 300), false);
+    let mut a = common::Client::connect(&server, false);
+    let _wa = a.toplevel_fullscreen(400, 300, RED);
+    assert_eq!(first_conf(&a.app), Some((400, 300)), "fullscreen: the whole output");
+    let mut b = common::Client::connect(&server, false);
+    let _wb = b.toplevel_maximized(400, 300, GREEN);
+    assert_eq!(first_conf(&b.app), Some((400, 300)), "maximized with its own frame: the whole usable area");
+    let mut c = common::Client::connect(&server, false);
+    let _wc = c.toplevel(100, 60, GREEN);
+    assert_eq!(first_conf(&c.app), Some((0, 0)), "a floating window chooses its own size");
+    server.alive();
+}
+
 #[test]
 fn a_panel_shrinks_the_maximized_window_and_a_client_side_window_gets_no_bar() {
     let server = common::spawn_server("twl-wm-panel", (400, 300), false);

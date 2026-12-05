@@ -141,10 +141,18 @@ pub fn init_window(state: &mut State, s: &mut Surf) {
     s.xdg.win.placed = true;
 }
 
-/// The first configure of a toplevel (its first commit, with the surface locked): a window is free to choose its size.
+/// The first configure of a toplevel (its first commit, with the surface locked): a floating window is free to choose its size, one that
+/// asked to start fullscreen or maximized is told the size it gets.
 pub fn initial_configure(state: &mut State, surface: &WlSurface, s: &mut Surf) {
     let serial = state.next_serial();
-    let size = (0, 0);
+    let size = if s.xdg.fullscreen {
+        state.logical_output()
+    } else if s.xdg.win.maximized {
+        let (_, _, w, h) = state.usable_area();
+        (w, (h - if s.xdg.win.deco_server { TITLE_H } else { 0 }).max(1))
+    } else {
+        (0, 0)
+    };
     let Role::Toplevel(tl) = s.xdg.role_clone() else { return };
     let states = state.window_states(surface, s, &tl);
     let flags = states.iter().fold(0u32, |a, v| a | (1 << (*v).min(31)));
@@ -224,7 +232,10 @@ impl State {
             return self.xwayland_configure(surface, force);
         }
         let target = self.content_rect(surface);
-        let floating_free = !surf(surface).xdg.win.placed;
+        let floating_free = {
+            let s = surf(surface);
+            !s.xdg.win.placed && !s.xdg.fullscreen && !s.xdg.win.maximized
+        };
         let size = if floating_free { (0, 0) } else { target.map(|t| (t.0 .2, t.0 .3)).unwrap_or_else(|| {
             let (_, _, w, h) = self.usable_area();
             (w, h)

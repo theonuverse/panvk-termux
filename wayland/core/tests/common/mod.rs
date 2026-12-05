@@ -1246,6 +1246,11 @@ impl Client {
         self.toplevel_with(w, h, argb, 2)
     }
 
+    /// A client that asks for fullscreen before its first commit (video players, games).
+    pub fn toplevel_fullscreen(&mut self, w: i32, h: i32, argb: u32) -> Window {
+        self.toplevel_with(w, h, argb, 3)
+    }
+
     pub fn toplevel(&mut self, w: i32, h: i32, argb: u32) -> Window {
         self.toplevel_with(w, h, argb, 0)
     }
@@ -1257,9 +1262,12 @@ impl Client {
         if kind == 2 {
             tl.set_maximized();
         }
+        if kind == 3 {
+            tl.set_fullscreen(None);
+        }
         if let Some(d) = &self.deco {
             let d = d.get_toplevel_decoration(&tl, &self.qh, ());
-            if kind >= 1 {
+            if kind == 1 || kind == 2 {
                 // a toolkit that draws its own frame (GTK, Qt): no compositor title bar
                 d.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
             }
