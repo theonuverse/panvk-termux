@@ -5,7 +5,7 @@ TERMUX_PKG_LICENSE_FILE="docs/license.rst"
 TERMUX_PKG_MAINTAINER="@termux"
 TERMUX_PKG_API_LEVEL=28
 TERMUX_PKG_VERSION="26.3.1"
-TERMUX_PKG_REVISION=1
+TERMUX_PKG_REVISION=2
 TERMUX_PKG_SRCURL=(
 	"https://github.com/zenithblue-oss/panvk-kbase-android/archive/refs/tags/panvk-kbase-v${TERMUX_PKG_VERSION}.tar.gz"
 	"https://gitlab.freedesktop.org/mesa/mesa/-/archive/5a07217f034b3e50d8c7c7794f97a2df1742613b/mesa-5a07217f034b3e50d8c7c7794f97a2df1742613b.tar.gz"

@@ -1,0 +1,227 @@
+From: panvk-termux
+Subject: [PATCH] panvk/kbase: dma-bufs by default, X11 keeps the CPU path
+
+Without PANVK_KBASE_DRI3 every frame was copied by the CPU, on Wayland too.
+Dma-bufs are now the default (PANVK_KBASE_DRI3=0 turns them off); X11 keeps
+its previous behaviour. A missing dma-buf allocator is logged once.
+
+---
+diff --git a/src/panfrost/vulkan/panvk_wsi.c b/src/panfrost/vulkan/panvk_wsi.c
+index 805d0aff..cc6fa02e 100644
+--- a/src/panfrost/vulkan/panvk_wsi.c
++++ b/src/panfrost/vulkan/panvk_wsi.c
+@@ -716,15 +716,19 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
+       termux_raw_dri3 ||
+       (uses_kbase && dri3_option &&
+        (!strcmp(dri3_option, "raw") || !strcmp(dri3_option, "termux")));
++   /* Dma-bufs are the default.  PANVK_KBASE_DRI3=0 turns them off. */
+    const bool kbase_dmabuf =
+ #if defined(HAVE_PAN_KMOD_KBASE)
+-      uses_kbase &&
+-      ((!dri3_option && termux_raw_dri3) ||
+-       (dri3_option && strcmp(dri3_option, "0") != 0)) &&
++      uses_kbase && (!dri3_option || strcmp(dri3_option, "0") != 0) &&
+       kbase_kmod_supports_dmabuf(physical_device->kmod.dev);
+ #else
+       false;
+ #endif
++   /* X11 keeps copying through the CPU unless asked: some Android X servers
++    * advertise DRI3 and then reject the pixmaps. */
++   const bool x11_cpu = uses_kbase && !dri3_option && !termux_raw_dri3;
++   if (uses_kbase && !dri3_option && !kbase_dmabuf)
++      mesa_logw("kbase: no dma-buf allocator, every presented frame is copied by the CPU");
+    VkResult result;
+ 
+    result = wsi_device_init(&physical_device->wsi_device,
+@@ -733,6 +737,7 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
+                             &instance->drirc.options,
+                             &(struct wsi_device_options){
+                                .sw_device = uses_kbase && !kbase_dmabuf,
++                               .x11_sw_device = x11_cpu,
+                                /* Only the raw-FD DRI3 path asks for the
+                                 * fourth image when the server is Xwayland. */
+                                .extra_xwayland_image =
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index 119081f4..239d63b0 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -92,6 +92,7 @@ wsi_device_init(struct wsi_device *wsi,
+    wsi->supports_scanout = true;
+    wsi->sw = device_options->sw_device || (WSI_DEBUG & WSI_DEBUG_SW);
+    wsi->wants_linear = (WSI_DEBUG & WSI_DEBUG_LINEAR) != 0;
++   wsi->x11.sw = wsi->sw || device_options->x11_sw_device;
+    wsi->x11.extra_xwayland_image = device_options->extra_xwayland_image;
+    wsi->wayland.disable_timestamps = (WSI_DEBUG & WSI_DEBUG_NOWLTS) != 0;
+    wsi->emulate_24as32 = device_options->emulate_24as32;
+@@ -2912,7 +2913,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+ #endif
+       }
+ 
+-      if ((wsi->sw || swapchain->cpu_fence_wait_in_present) &&
++      if ((wsi->sw || swapchain->image_info.image_type == WSI_IMAGE_TYPE_CPU ||
++           swapchain->cpu_fence_wait_in_present) &&
+           !swapchain->sw_fence_wait_in_present_thread) {
+          wsi->WaitForFences(vk_device_to_handle(dev),
+                             1, &swapchain->fences[image_index], true, ~0ull);
+@@ -3110,7 +3112,7 @@ wsi_select_host_memory_type(const struct wsi_device *wsi,
+ {
+    VkMemoryPropertyFlags req_props = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+ 
+-   if (wsi->sw)
++   if (wsi->sw || wsi->x11.sw)
+       req_props |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+ 
+    return wsi_select_memory_type(wsi, req_props, 0 /* deny_props */, type_bits);
+@@ -3122,7 +3124,7 @@ static uint32_t
+ wsi_select_cpu_readback_memory_type_mode(const struct wsi_device *wsi,
+                                          uint32_t type_bits, bool cached_mode)
+ {
+-   if (wsi->sw && cached_mode) {
++   if ((wsi->sw || wsi->x11.sw) && cached_mode) {
+       /* The CPU reads every frame back: a cached type that needs an
+        * invalidate beats an uncached coherent one, but a cached coherent
+        * type beats both. */
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index ac648307..307a7e92 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -148,6 +148,9 @@ struct wsi_device {
+       /* adds an extra minImageCount when running under xwayland */
+       bool extra_xwayland_image;
+ 
++      /* wsi_device::sw for X11 alone */
++      bool sw;
++
+       /* Never report VK_SUBOPTIMAL_KHR. Used to workaround
+        * games that cannot handle SUBOPTIMAL correctly. */
+       bool ignore_suboptimal;
+@@ -298,6 +301,8 @@ typedef PFN_vkVoidFunction (VKAPI_PTR *WSI_FN_GetPhysicalDeviceProcAddr)(VkPhysi
+ 
+ struct wsi_device_options {
+    bool sw_device;
++   /* X11 presents through the CPU path while the other platforms do not */
++   bool x11_sw_device;
+    bool extra_xwayland_image;
+    bool emulate_24as32;
+ };
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+index d2949885..006d565a 100644
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -249,7 +249,7 @@ wsi_x11_connection_create(struct wsi_device *wsi_dev,
+    xcb_query_extension_reply_t *dri3_reply, *pres_reply, *randr_reply,
+                                *amd_reply, *nv_reply, *shm_reply = NULL,
+                                *xfixes_reply, *xwl_reply;
+-   bool wants_shm = wsi_dev->sw && !(WSI_DEBUG & WSI_DEBUG_NOSHM) &&
++   bool wants_shm = wsi_dev->x11.sw && !(WSI_DEBUG & WSI_DEBUG_NOSHM) &&
+                     wsi_dev->has_import_memory_host;
+    bool has_dri3_v1_2 = false;
+    bool has_present_v1_2 = false;
+@@ -660,7 +660,7 @@ wsi_GetPhysicalDeviceXcbPresentationSupportKHR(VkPhysicalDevice physicalDevice,
+    if (!wsi_conn)
+       return false;
+ 
+-   if (!wsi_device->sw) {
++   if (!wsi_device->x11.sw) {
+       if (!wsi_x11_check_for_dri3(wsi_conn))
+          return false;
+    }
+@@ -735,7 +735,7 @@ x11_surface_get_support(VkIcdSurfaceBase *icd_surface,
+    if (!wsi_conn)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+-   if (!wsi_device->sw) {
++   if (!wsi_device->x11.sw) {
+       if (!wsi_x11_check_for_dri3(wsi_conn)) {
+          *pSupported = false;
+          return VK_SUCCESS;
+@@ -944,7 +944,7 @@ x11_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface,
+          /* The CPU copy present (x11_present_to_x11_sw) never reports a
+           * present stage, so timing requests would never complete. */
+          if ((!wsi_device->has_host_query_reset && !wsi_conn->is_xwayland) ||
+-             (wsi_device->sw && !wsi_conn->has_mit_shm)) {
++             (wsi_device->x11.sw && !wsi_conn->has_mit_shm)) {
+             /* X11 can sometimes COMPLETE before the GPU is even done.
+              * In this case, we need to observe a reset timestamp when polling,
+              * which requires host query resets. On Xwayland, this cannot happen,
+@@ -2550,7 +2550,7 @@ x11_present_to_x11(struct x11_swapchain *chain, uint32_t image_index,
+    x11_capture_trace(chain);
+ 
+    VkResult result;
+-   if (chain->base.wsi->sw && !chain->has_mit_shm)
++   if (chain->base.wsi->x11.sw && !chain->has_mit_shm)
+       result = x11_present_to_x11_sw(chain, image_index);
+    else
+ #ifdef HAVE_X11_DRM
+@@ -3075,7 +3075,7 @@ x11_manage_present_queue(void *state)
+ 
+       if (chain->images[image_index].present_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
+           ((struct wsi_device *)chain->base.wsi)->x11.mailbox_max_inflight &&
+-          !chain->base.image_info.explicit_sync && !chain->base.wsi->sw &&
++          !chain->base.image_info.explicit_sync && !chain->base.wsi->x11.sw &&
+           !chain->base.present_timing.active &&
+           !x11_mailbox_select(chain, &image_index))
+          break;
+@@ -3093,7 +3093,7 @@ x11_manage_present_queue(void *state)
+       /* sw images are read by the CPU (X server or XPutImage): wait for the
+        * blit here instead of in vkQueuePresentKHR. */
+       bool need_fence_wait =
+-            (chain->base.wsi->sw ||
++            (chain->base.wsi->x11.sw ||
+              x11_needs_wait_for_fences(chain->base.wsi, wsi_conn, present_mode)) &&
+             !chain->base.image_info.explicit_sync;
+ 
+@@ -3296,7 +3296,7 @@ x11_image_init(VkDevice device_h, struct x11_swapchain *chain,
+       return result;
+ 
+    image->update_region = None;
+-   if (chain->base.wsi->sw && !chain->has_mit_shm) {
++   if (chain->base.wsi->x11.sw && !chain->has_mit_shm) {
+       /* Any failure drops the whole chain back to PutImage. */
+       if (chain->sw_shm && !x11_image_init_sw_shm(chain, image))
+          chain->sw_shm = false;
+@@ -3311,7 +3311,7 @@ x11_image_init(VkDevice device_h, struct x11_swapchain *chain,
+    image->update_region = xcb_generate_id(chain->conn);
+    xcb_xfixes_create_region(chain->conn, image->update_region, 0, NULL);
+ 
+-   if (chain->base.wsi->sw) {
++   if (chain->base.wsi->x11.sw) {
+       image->shmseg = xcb_generate_id(chain->conn);
+ 
+       xcb_shm_attach(chain->conn,
+@@ -3453,7 +3453,7 @@ x11_image_finish(struct x11_swapchain *chain,
+                  struct x11_image *image)
+ {
+    xcb_void_cookie_t cookie;
+-   if (!chain->base.wsi->sw || chain->has_mit_shm) {
++   if (!chain->base.wsi->x11.sw || chain->has_mit_shm) {
+ #ifdef HAVE_X11_DRM
+       cookie = xcb_sync_destroy_fence(chain->conn, image->sync_fence);
+       xcb_discard_reply(chain->conn, cookie.sequence);
+@@ -3592,7 +3592,7 @@ wsi_x11_swapchain_query_dri3_modifiers_changed(struct x11_swapchain *chain)
+ {
+    const struct wsi_device *wsi_device = chain->base.wsi;
+ 
+-   if (wsi_device->sw || !use_modifiers(wsi_device))
++   if (wsi_device->x11.sw || !use_modifiers(wsi_device))
+       return false;
+ 
+    struct wsi_drm_image_params drm_image_params;
+@@ -3889,7 +3889,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    struct wsi_base_image_params *image_params = NULL;
+    struct wsi_cpu_image_params cpu_image_params;
+    uint64_t *modifiers[2] = {NULL, NULL};
+-   if (wsi_device->sw) {
++   if (wsi_device->x11.sw) {
+       cpu_image_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+          .alloc_shm = wsi_conn->has_mit_shm ? &alloc_shm : NULL,
+@@ -3968,7 +3968,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    if (cap_hz >= 1.0 && cap_hz <= 100000.0)
+       chain->present_cap_interval_ns = (uint64_t)(1000000000.0 / cap_hz);
+ 
+-   if (wsi_device->sw && !chain->has_mit_shm) {
++   if (wsi_device->x11.sw && !chain->has_mit_shm) {
+       chain->sw_shm = x11_sw_shm_supported(conn);
+       /* The X server's Present (if any) gives no real vblank here; the
+        * launcher passes the display refresh rate. Unset = unpaced FIFO. */

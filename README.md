@@ -12,7 +12,7 @@ The driver is built from [panvk-kbase-android](https://github.com/zenithblue-oss
 
 ## Install as a package (Wayland and X11)
 
-`scripts/build-package.sh` builds `zenithblue-vulkan-icd-panfrost_*.deb` with the official termux-packages Docker builder (recipe from [termux-packages PR 33780](https://github.com/termux/termux-packages/pull/33780), plus the patches here). Copy it to the phone and run `apt install ./zenithblue-vulkan-icd-panfrost_*.deb`; it installs `$PREFIX/lib/libvulkan_panfrost.so` and its ICD manifest. Set `PANVK_KBASE_DRI3=1` (or `raw` for Termux:X11): without it every frame is copied by the CPU. With this package the manual steps below are not needed.
+`scripts/build-package.sh` builds `zenithblue-vulkan-icd-panfrost_*.deb` with the official termux-packages Docker builder (recipe from [termux-packages PR 33780](https://github.com/termux/termux-packages/pull/33780), plus the patches here). Copy it to the phone and run `apt install ./zenithblue-vulkan-icd-panfrost_*.deb`; it installs `$PREFIX/lib/libvulkan_panfrost.so` and its ICD manifest. Wayland programs use dma-bufs without any variable; for Termux:X11 set `PANVK_KBASE_DRI3=raw`, without it X11 frames are copied by the CPU. With this package the manual steps below are not needed.
 
 ## Setup (by hand)
 
