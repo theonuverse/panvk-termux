@@ -431,7 +431,10 @@ def gl_case(name, tool, argv=(), seconds=22, animated=True, fps_floor=None):
         ctx.wait_marker(name, "logdone", seconds + 10)
         lines = ctx.lines(name)
         rows = logs.parse_stats(ctx.adb.logcat("-s", "twl"))
-        ctx.metric("dmabuf_imports", sum(r["imports"] for r in rows))
+        imports = sum(r["imports"] for r in rows)
+        ctx.metric("dmabuf_imports", imports)
+        # a program that silently falls back to software rendering still draws: only the dma-bufs show the GPU was used
+        ctx.check("the frames come from the GPU (dma-bufs reach the compositor)", imports > 0, f"{imports} imports")
         fps = [float(m.group(1)) for l in lines for m in [re.search(r"= ([\d.]+) FPS", l)] if m]
         if fps:
             ctx.metric("fps", round(max(fps), 1))
