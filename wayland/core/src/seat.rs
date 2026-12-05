@@ -56,6 +56,8 @@ pub enum Input {
     ShowCursor(bool),
     /// The display's refresh rate in millihertz (sent before the window).
     Refresh(i32),
+    /// The vendor driver reported a fatal GPU fault (possibly caused by another process): the window is rebuilt.
+    GpuFault,
     /// The window is going away; the sender is signalled once the swapchain is destroyed.
     WindowLost(std::sync::mpsc::Sender<()>),
     /// The Android clipboard changed: this text becomes the Wayland selection.
@@ -304,7 +306,7 @@ impl State {
 
     pub fn input(&mut self, ev: Input) {
         // anything a person does (not the compositor's own bookkeeping) ends idleness
-        if !matches!(ev, Input::Window { .. } | Input::WindowLost(_) | Input::Clipboard(_) | Input::ClipboardData(_) | Input::Inspect(_) | Input::Xwm(_) | Input::Quit) {
+        if !matches!(ev, Input::Window { .. } | Input::WindowLost(_) | Input::GpuFault | Input::Clipboard(_) | Input::ClipboardData(_) | Input::Inspect(_) | Input::Xwm(_) | Input::Quit) {
             self.note_activity();
         }
         match ev {
@@ -343,6 +345,15 @@ impl State {
                     r.clear_window();
                 }
                 let _ = ack.send(());
+            }
+            Input::GpuFault => {
+                if let Some(r) = self.renderer.as_mut() {
+                    match r.rebuild_target() {
+                        Ok(()) => log::warn!("GPU fault: window rebuilt"),
+                        Err(e) => log::error!("GPU fault: rebuilding the window failed: {e}"),
+                    }
+                    self.dirty = true;
+                }
             }
             Input::Clipboard(text) => self.set_android_text(text),
             Input::ClipboardData(items) => self.set_android_data(items),

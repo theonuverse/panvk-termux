@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 static SENDER: Mutex<Option<crate::Sender<Input>>> = Mutex::new(None);
+static FAULT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static START: OnceLock<Instant> = OnceLock::new();
 
 fn now() -> u32 {
@@ -218,6 +219,15 @@ fn forward_stderr() {
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(reader).lines().map_while(Result::ok) {
             log::info!(target: "twl-stderr", "{line}");
+            // libmali prints this from its own thread; MediaTek's driver hides VK_ERROR_DEVICE_LOST, so it is the only sign
+            if line.contains("GROUP_ERROR_FATAL") && !FAULT_PENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                std::thread::spawn(|| {
+                    // one fault reports several lines; let the driver settle, then rebuild once
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    FAULT_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+                    send(Input::GpuFault);
+                });
+            }
         }
     });
 }

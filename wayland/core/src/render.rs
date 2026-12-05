@@ -178,6 +178,22 @@ impl Renderer {
         self.create_swapchain(window)
     }
 
+    /// After a GPU fault the driver can recover its queue while the old swapchain never shows another frame: build a new one
+    /// on the same window. Client textures stay. Does nothing without a window.
+    pub fn rebuild_target(&mut self) -> R<()> {
+        #[cfg(target_os = "android")]
+        if let Target::Swap(s) = &self.target {
+            let window = s.window;
+            unsafe {
+                // destroy_target releases one reference, the new swapchain takes it over
+                ndk_sys::ANativeWindow_acquire(window as *mut _);
+                self.destroy_target();
+                return self.create_swapchain(window);
+            }
+        }
+        Ok(())
+    }
+
     /// The window is going away: drop the swapchain (the compositor keeps all client textures).
     pub fn clear_window(&mut self) {
         unsafe { self.destroy_target() };
