@@ -69,9 +69,6 @@ if out="$("$ROOT/scripts/build-shim.sh" host 2>&1)"; then
     # shellcheck disable=SC2086
     env $e LD_PRELOAD="$d/libtwl-drm.so" "$d/shimhost" "$mode" >"$LOG.shim" 2>&1 || { echo "   FAILED ($e, $mode)"; cat "$LOG.shim"; shimfail=1; }
   done
-  # the stat/access answer cache of the proot guests answers repeated questions from memory and keeps errno and data right
-  c="$ROOT/wayland/out/shim/cache"; mkdir -p "$c"
-  if cc -o "$c/cachetest" "$ROOT/wayland/shim/test_cache.c" -ldl && [ "$(TWL_STAT_CACHE=1 LD_PRELOAD="$d/libtwl-drm.so" "$c/cachetest" 2>&1 | head -1 | cut -c1-8)" = "cache-ok" ]; then :; else echo "   FAILED (stat cache)"; TWL_STAT_CACHE=1 LD_PRELOAD="$d/libtwl-drm.so" "$c/cachetest" 2>&1 | head -3; shimfail=1; fi
   # a library initialised before the shim must be able to use the hooked functions (it crashed dbus-daemon once)
   e="$ROOT/wayland/out/shim/early"; mkdir -p "$e"
   if cc -shared -fPIC -DLATE -o "$e/liblate.so" "$ROOT/wayland/shim/test_early.c" && cc -o "$e/early" "$ROOT/wayland/shim/test_early.c" -L"$e" -llate -Wl,-rpath,"$e" \

@@ -7,7 +7,7 @@
 // Which processes see the node: LD_PRELOAD is inherited by everything a browser starts, so the shim only acts inside programs
 // that need it: an executable name that looks like a Chromium/Firefox/Electron based program (list below, extend it with
 // TWL_DRM_APPS=name1:name2), or any program when TWL_DRM_FORCE=1; TWL_DRM=0 turns it off everywhere.
-// Builds for bionic (Termux) and glibc (proot-distro guests); see scripts/build-shim.sh and wayland/shim/README.md.
+// Built for bionic (Termux) and, for the host tests, glibc; see scripts/build-shim.sh and wayland/shim/README.md.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
@@ -27,7 +27,6 @@
 #define NODE "/dev/dri/renderD128"
 #define SYS "/sys/dev/char/226:128/device"
 #define MAXFD 4096
-static void sc_init(void);
 static int active; // set once in init(): is this process a browser?
 
 static const char uevent[] =
@@ -89,7 +88,6 @@ __attribute__((constructor)) static void init(void) {
     real_opendir = dlsym(RTLD_NEXT, "opendir");
     real_readdir = dlsym(RTLD_NEXT, "readdir");
     real_closedir = dlsym(RTLD_NEXT, "closedir");
-    sc_init();
     if (getenv("TWL_DRM_DEBUG")) {
         char exe[256] = "?";
         ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
@@ -156,20 +154,8 @@ EXPORT const unsigned char *glGetString(unsigned int name) {
 }
 
 // ---- open: the node is /dev/null
-static int trace_paths(void) {
-    static int t = -1;
-    if (t < 0) t = getenv("TWL_TRACE_PATHS") != NULL;
-    return t;
-}
-#include <time.h>
-static void tp(const char *what, const char *p) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    dprintf(2, "twl-path %ld.%06ld %d %s %s\n", (long)ts.tv_sec % 100000, ts.tv_nsec / 1000, (int)getpid(), what, p ? p : "(null)");
-}
 static int trace_path(const char *p) { return p && (strncmp(p, "/dev/dri", 8) == 0 || strncmp(p, "/sys/dev/char", 13) == 0 || strncmp(p, "/sys/class/drm", 14) == 0 || strncmp(p, "/dev/dma_heap", 13) == 0); }
 static int do_openat(int dfd, const char *p, int flags, mode_t mode) {
-    if (trace_paths()) tp("open", p);
     if (debug() && trace_path(p)) dprintf(2, "twl-drm: open %s\n", p);
     if (is_cpuinfo(p)) {
         int f = cpuinfo_fd();
@@ -210,82 +196,7 @@ EXPORT int close(int fd) {
 }
 
 // ---- stat family
-// ---- an answer cache for stat / access of the read-only system trees, for proot guests
-// proot traps every path system call and translates the path (~40x slower than native, one single tracer thread for the whole guest). A desktop
-// asks the same questions all the time: KDE's icon loader probes hundreds of files per click, glibc stats /etc/localtime on every time
-// formatting. The answers (found / not found, and the stat data) about /usr, /etc and /lib* do not change while the session runs, so they are
-// remembered for 30 s per process. Only active under a tracer (proot) or with TWL_STAT_CACHE=1; TWL_STAT_CACHE=0 turns it off.
-#ifndef __BIONIC__
-#include <time.h>
-#define SC_N 4096
-#define SC_TTL 30
-struct sc_ent { uint32_t h; int kind; int rc; int err; time_t t; struct stat st; char path[192]; };
-static struct sc_ent sc_tab[SC_N];
-static pthread_mutex_t sc_lock[16] = { [0 ... 15] = PTHREAD_MUTEX_INITIALIZER };
-static int sc_on;
-static unsigned long sc_hits, sc_misses;
-EXPORT unsigned long twl_cache_hits(void) { return sc_hits; }
-EXPORT unsigned long twl_cache_misses(void) { return sc_misses; }
-static int sc_cacheable(const char *p) {
-    if (!sc_on || !p || p[0] != '/' || strlen(p) >= sizeof(((struct sc_ent *)0)->path)) return 0;
-    return strncmp(p, "/usr/", 5) == 0 || strncmp(p, "/etc/", 5) == 0 || strncmp(p, "/lib/", 5) == 0 || strncmp(p, "/lib64/", 7) == 0 || strncmp(p, "/opt/", 5) == 0;
-}
-static uint32_t sc_hash(const char *p, int kind) {
-    uint32_t h = 2166136261u ^ (uint32_t)kind;
-    for (; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
-    return h;
-}
-// returns 1 and fills rc / errno / st on a hit
-static int sc_get(const char *p, int kind, int *rc, struct stat *st) {
-    uint32_t h = sc_hash(p, kind);
-    struct sc_ent *e = &sc_tab[h % SC_N];
-    pthread_mutex_t *l = &sc_lock[h & 15];
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
-    int hit = 0;
-    pthread_mutex_lock(l);
-    if (e->h == h && e->kind == kind && now.tv_sec - e->t < SC_TTL && strcmp(e->path, p) == 0) {
-        *rc = e->rc;
-        if (e->rc == 0 && st) *st = e->st;
-        if (e->rc != 0) errno = e->err;
-        hit = 1;
-    }
-    pthread_mutex_unlock(l);
-    __atomic_fetch_add(hit ? &sc_hits : &sc_misses, 1, __ATOMIC_RELAXED);
-    return hit;
-}
-static void sc_put(const char *p, int kind, int rc, int err, const struct stat *st) {
-    if (rc != 0 && err != ENOENT && err != ENOTDIR) return; // only definite answers
-    uint32_t h = sc_hash(p, kind);
-    struct sc_ent *e = &sc_tab[h % SC_N];
-    pthread_mutex_t *l = &sc_lock[h & 15];
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
-    pthread_mutex_lock(l);
-    e->h = h; e->kind = kind; e->rc = rc; e->err = err; e->t = now.tv_sec;
-    if (rc == 0 && st) e->st = *st;
-    strcpy(e->path, p);
-    pthread_mutex_unlock(l);
-}
-static void sc_init(void) {
-    const char *v = getenv("TWL_STAT_CACHE");
-    if (v) { sc_on = v[0] == '1'; return; }
-    // under a tracer (proot) the cache pays; natively the system calls are cheap
-    FILE *f = fopen("/proc/self/status", "r");
-    if (!f) return;
-    char line[128];
-    while (fgets(line, sizeof line, f)) if (strncmp(line, "TracerPid:", 10) == 0) { const char *q = line + 10; while (*q == ' ' || *q == '\t') q++; sc_on = (*q >= '1' && *q <= '9'); break; }
-    fclose(f);
-}
-#else
-#define sc_cacheable(p) 0
-#define sc_get(p, k, r, s) 0
-#define sc_put(p, k, r, e, s) ((void)0)
-static void sc_init(void) {}
-#endif
-
 EXPORT int fstatat(int dfd, const char *p, struct stat *st, int flags) {
-    if (trace_paths() && p && *p) tp("stat", p);
     if (debug() && trace_path(p)) dprintf(2, "twl-drm: stat %s\n", p);
     if (is_node(p)) { fake_stat(st); return 0; }
     if (active && p && (strcmp(p, SYS "/drm") == 0 || strcmp(p, SYS) == 0)) { // libdrm's drmNodeIsDRM() looks for <device>/drm
@@ -296,16 +207,6 @@ EXPORT int fstatat(int dfd, const char *p, struct stat *st, int flags) {
     }
     if (p && !*p && (flags & AT_EMPTY_PATH)) {
         if (is_fake_fd(dfd)) { fake_stat(st); return 0; }
-        // stat of an open file: proot (proot-distro guests) traps every path syscall, newfstatat included, and graphics code asks for it all the
-        // time (glibc >= 2.33 even makes fstat() one); the plain fstat syscall has no path and is not trapped
-        if (dfd >= 0) return (int)syscall(SYS_fstat, dfd, st);
-    }
-    if ((flags & ~AT_SYMLINK_NOFOLLOW) == 0 && sc_cacheable(p)) {
-        int kind = (flags & AT_SYMLINK_NOFOLLOW) ? 1 : 0, rc;
-        if (sc_get(p, kind, &rc, st)) return rc;
-        rc = (int)syscall(SYS_newfstatat, dfd, p, st, flags);
-        sc_put(p, kind, rc, errno, st);
-        return rc;
     }
     return (int)syscall(SYS_newfstatat, dfd, p, st, flags);
 }
@@ -326,15 +227,7 @@ EXPORT int fstat64(int fd, struct stat64 *st) { return fstat(fd, (struct stat *)
 #endif
 EXPORT int faccessat(int dfd, const char *p, int mode, int flags) {
     (void)flags;
-    if (trace_paths()) tp("access", p);
     if (is_node(p)) return 0;
-    if (sc_cacheable(p)) {
-        int rc;
-        if (sc_get(p, 2 + mode, &rc, NULL)) return rc;
-        rc = (int)syscall(SYS_faccessat, dfd, p, mode);
-        sc_put(p, 2 + mode, rc, errno, NULL);
-        return rc;
-    }
     return (int)syscall(SYS_faccessat, dfd, p, mode);
 }
 EXPORT int access(const char *p, int mode) { return faccessat(AT_FDCWD, p, mode, 0); }
