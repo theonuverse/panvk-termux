@@ -60,7 +60,7 @@ else
   fail=1
 fi
 
-echo "== render-node shim (host build: fake /dev/dri/renderD128 as libdrm sees it, bionic and glibc builds compile)"
+echo "== render-node shim (host build: fake /dev/dri/renderD128 as libdrm sees it, the bionic build compiles)"
 shimfail=0
 if out="$("$ROOT/scripts/build-shim.sh" host 2>&1)"; then
   d="$ROOT/wayland/out/shim/host"
@@ -76,7 +76,6 @@ if out="$("$ROOT/scripts/build-shim.sh" host 2>&1)"; then
   e="$ROOT/wayland/out/shim/early"; mkdir -p "$e"
   if cc -shared -fPIC -DLATE -o "$e/liblate.so" "$ROOT/wayland/shim/test_early.c" && cc -o "$e/early" "$ROOT/wayland/shim/test_early.c" -L"$e" -llate -Wl,-rpath,"$e" \
      && [ "$(LD_PRELOAD="$d/libtwl-drm.so" "$e/early" 2>&1)" = "early-ok" ]; then :; else echo "   FAILED (a library initialised before the shim crashes)"; shimfail=1; fi
-  "$ROOT/scripts/build-shim.sh" glibc >"$LOG.shim" 2>&1 || { echo "   glibc build FAILED"; tail -5 "$LOG.shim"; shimfail=1; }
   "$ROOT/scripts/build-shim.sh" bionic >"$LOG.shim" 2>&1 || { echo "   bionic build FAILED"; tail -5 "$LOG.shim"; shimfail=1; }
   rm -f "$LOG.shim"
 else

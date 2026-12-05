@@ -16,7 +16,6 @@ Which programs see the node: LD_PRELOAD is inherited by everything a browser sta
 
 ```sh
 scripts/build-shim.sh bionic   # Termux  -> wayland/out/shim/bionic   (NDK)
-scripts/build-shim.sh glibc    # proot-distro guests (glibc >= 2.34: Debian 12, Ubuntu 22.04, Fedora 35) -> wayland/out/shim/glibc
 scripts/build-shim.sh host     # this PC, for the host test
 # use (Termux):
 LD_PRELOAD=$DIR/libtwl-drm.so LD_LIBRARY_PATH=$DIR chromium --ozone-platform=wayland ...
