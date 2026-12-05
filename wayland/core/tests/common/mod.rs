@@ -1290,10 +1290,15 @@ impl Client {
         self.bare_toplevel_with(true)
     }
 
-    fn bare_toplevel_with(&mut self, _unused: bool) -> Window {
+    fn bare_toplevel_with(&mut self, own_frame: bool) -> Window {
         let surface = self.compositor.create_surface(&self.qh, ());
         let xdg = self.wm.get_xdg_surface(&surface, &self.qh, ());
         let tl = xdg.get_toplevel(&self.qh, ());
+        if let Some(d) = self.deco.as_ref().filter(|_| own_frame) {
+            let d = d.get_toplevel_decoration(&tl, &self.qh, ());
+            d.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
+            self.keep.push(Box::new(d));
+        }
         let seen = self.count("xdg.configure");
         surface.commit();
         self.wait("first configure", |a| a.log.iter().filter(|l| *l == "xdg.configure").count() > seen);

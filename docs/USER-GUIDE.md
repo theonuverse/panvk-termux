@@ -38,7 +38,11 @@ echo "allow-external-apps=true" >> ~/.termux/termux.properties && termux-reload-
 
 
 ## Windows and keys
-Windows float like on any desktop: a title bar to move (also by finger), the border to resize, buttons to minimize / maximize / close, a click or tap to focus and raise.
+Windows float like on any desktop: a title bar to move (also by finger), the border to resize, buttons to minimize / maximize / close, a click or tap to focus and raise. A program that draws no frame of its own (vkmark, vkcube) gets the title bar from the compositor.
+
+In trackpad mode, drag a window by tapping its title bar and then, at once, putting the finger down again and moving it.
+
+Screen settings: *Fullscreen* hides Android's status and navigation bars (off shows them and the desktop makes room); *Avoid the camera cut-out* leaves a black strip at the camera instead of drawing around it.
 
 | Keys | Action |
 |---|---|

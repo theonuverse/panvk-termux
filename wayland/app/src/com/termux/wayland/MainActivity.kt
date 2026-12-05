@@ -76,8 +76,6 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
             "direct" -> false
             else -> getSharedPreferences("settings", MODE_PRIVATE).getString("touch_mode", "direct") == "trackpad"
         }
-        // draw into the camera cutout area too (otherwise a black strip stays at the top)
-        window.attributes = window.attributes.also { it.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS }
         view = ImeSurfaceView(this)
         view.onRawKey = { e -> !isSystemKey(e.keyCode) && dispatchKeyEvent(e) }
         view.holder.addCallback(this)
@@ -96,6 +94,9 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         keysPinned = getSharedPreferences("settings", MODE_PRIVATE).getBoolean("extra_keys", false)
         container.setOnApplyWindowInsetsListener { _, insets ->
             imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
+            // with the system bars shown the desktop keeps out from under them (the keyboard's inset already covers the bottom one)
+            val bars = insets.getInsets(WindowInsets.Type.systemBars())
+            if (fullscreen) container.setPadding(0, 0, 0, 0) else container.setPadding(bars.left, bars.top, bars.right, if (imeBottom > 0) 0 else bars.bottom)
             layoutKeys()
             insets
         }
@@ -115,6 +116,8 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         menu.setExtraKeysShown(keysPinned)
         container.addView(menu, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         setContentView(container)
+        // the saved display and pointer settings hold from the start, not only after a visit to the settings screen
+        applyDisplaySettings()
         view.requestFocus()
         if (intent?.action == ACTION_TOGGLE_KEYBOARD) view.post { view.toggleKeyboard() }
     }
@@ -162,10 +165,17 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     fun applyKeepScreenOn() = DisplayBridge.apply(this)
 
     private fun applySystemBars() {
-        window.decorView.systemUiVisibility = if (fullscreen) (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-            or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-            or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-            or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION) else View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        val bars = window.insetsController ?: return
+        if (fullscreen) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            bars.systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            bars.hide(WindowInsets.Type.systemBars())
+        } else {
+            // the theme starts without a status bar
+            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            bars.show(WindowInsets.Type.systemBars())
+        }
+        if (::container.isInitialized) container.requestApplyInsets()
     }
 
     /** Applies the display, pointer and keyboard switches of the settings screen (the same ones Termux:X11 offers) to the running app. */
@@ -190,7 +200,6 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         applySystemBars()
         ClipboardBridge.sync = p.getBoolean("clip_sync", true)
         if (::menu.isInitialized) {
-            applyDisplaySettings()
             menu.showMouseButtons(p.getBoolean("mouse_buttons", false))
             menu.showItems(p.getString("panel_items", null)?.split(',')?.toSet() ?: FloatingMenu.DEFAULT_ITEMS)
         }

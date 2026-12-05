@@ -56,6 +56,8 @@ pub struct WinState {
     pub saved: Option<Rect>,
     /// the server-side decoration mode was negotiated: the compositor draws the title bar
     pub deco_server: bool,
+    /// the client talked xdg-decoration, so `deco_server` is its own answer
+    pub deco_asked: bool,
     /// size and flags of the last configure, so an unchanged layout sends nothing
     pub last_conf: Option<(i32, i32, u32)>,
 }
@@ -140,6 +142,11 @@ pub fn init_window(state: &mut State, s: &mut Surf) {
     s.xdg.win.seq = state.wm.seq;
     s.xdg.win.workspace = state.wm.workspace;
     s.xdg.win.minimized = false;
+    // A client that neither negotiated decorations nor declared a window geometry (every toolkit drawing its own frame does)
+    // draws a bare surface, as vkmark does: without a title bar it could not be moved or closed.
+    if !s.xdg.win.deco_asked && s.xdg.geometry.is_none() {
+        s.xdg.win.deco_server = true;
+    }
     let (w, h) = s.xdg.geometry.map(|g| (g.2, g.3)).unwrap_or_else(|| s.logical_size());
     let (ux, uy, uw, uh) = state.usable_area();
     let bar = if s.xdg.win.deco_server { TITLE_H } else { 0 };

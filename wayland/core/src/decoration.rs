@@ -28,7 +28,11 @@ impl Dispatch<ZxdgDecorationManagerV1, ()> for State {
             let surface = toplevel.data::<ToplevelData>().unwrap().0.clone();
             let d = init.init(id, DecoData(surface.clone()));
             d.configure(Mode::ServerSide);
-            surface.data::<crate::compositor::SurfaceData>().unwrap().0.lock().unwrap().xdg.win.deco_server = true;
+            {
+                let mut s = surface.data::<crate::compositor::SurfaceData>().unwrap().0.lock().unwrap();
+                s.xdg.win.deco_server = true;
+                s.xdg.win.deco_asked = true;
+            }
             // the decoration configure is only applied together with an xdg_surface.configure
             if surface.data::<crate::compositor::SurfaceData>().unwrap().0.lock().unwrap().xdg.initial_sent {
                 send_configure(state, &surface);

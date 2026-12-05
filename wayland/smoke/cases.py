@@ -62,7 +62,8 @@ def check_frames(ctx, imgs, label):
         return
     bg = shots.dominant_color(mid, bbox)
     ctx.check(f"{label}: window is centred", shots.is_centered(bbox, mid.size, tol=8), f"bbox {bbox} in {mid.size}")
-    stray = shots.stray_pixels(mid, bbox, bg)
+    # vkmark and vkcube draw no frame of their own: the compositor's title bar and border are not part of the picture
+    stray = shots.stray_pixels(mid, shots.filled_box(mid, bbox, bg), bg)
     ctx.check(f"{label}: no stray pixels", stray <= 20, f"{stray} sampled pixels outside the animated area", )
     moved = ImageChops.difference(imgs[0], imgs[2]).getbbox()
     ctx.check(f"{label}: the picture is animated", moved is not None, "two frames 4 s apart are identical")

@@ -55,6 +55,19 @@ def count_not_color(img, box, color, tol=24, step=2):
     return n
 
 
+def filled_box(img, bbox, color, tol=3):
+    """The part of `bbox` whose rows and columns are mostly `color`: a window's content, without the title bar and borders around it."""
+    region = img.crop(bbox)
+    r, g, b = ImageChops.difference(region, Image.new("RGB", region.size, color)).split()
+    mask = ImageChops.lighter(ImageChops.lighter(r, g), b).point(lambda v: 255 if v <= tol else 0)
+    w, h = region.size
+    cols = [x for x, v in enumerate(mask.resize((w, 1), Image.BOX).getdata()) if v > 127]
+    rows = [y for y, v in enumerate(mask.resize((1, h), Image.BOX).getdata()) if v > 127]
+    if not cols or not rows:
+        return bbox
+    return (bbox[0] + cols[0], bbox[1] + rows[0], bbox[0] + cols[-1] + 1, bbox[1] + rows[-1] + 1)
+
+
 def stray_pixels(img, bbox, bg, center=None, radius=None, step=4):
     """Pixels inside `bbox` that are neither `bg` nor inside the circle the animated content stays in.
     Cache streaks and torn frames show up as pixels outside that circle."""

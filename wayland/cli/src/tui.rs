@@ -114,18 +114,20 @@ impl App {
         self.key(KeyCode::Char(key));
     }
 
-    /// A tap or click: on a menu row it selects and runs it.
-    pub fn click(&mut self, area: Rect, column: u16, row: u16) {
+    /// A tap or click: on a menu row it selects and runs it. False when it hit no row.
+    pub fn click(&mut self, area: Rect, column: u16, row: u16) -> bool {
         let menu = areas(area).menu;
         let inner = Block::default().borders(Borders::ALL).inner(menu);
         if !inner.contains(Position { x: column, y: row }) {
-            return;
+            return false;
         }
         let i = first_row(self.selected, inner.height) + (row - inner.y) as usize;
         if i < MENU.len() {
             self.selected = i;
             self.activate();
+            return true;
         }
+        false
     }
 
     pub fn key(&mut self, code: KeyCode) {
@@ -336,7 +338,15 @@ pub fn run(paths: Paths, cfg: Config) -> i32 {
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableMouseCapture); // taps in Termux arrive as mouse clicks
     let mut last = Instant::now();
+    // While the program takes the taps, Termux cannot open its keyboard for one. A tap beside the menu hands the screen
+    // back for a moment, so the next tap does.
+    let mut released: Option<Instant> = None;
     while !app.quit && !hung_up(0) {
+        if released.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+            let _ = execute!(std::io::stdout(), EnableMouseCapture);
+            released = None;
+            app.note.clear();
+        }
         if terminal.draw(|f| draw(f, &app)).is_err() {
             break;
         }
@@ -347,13 +357,19 @@ pub fn run(paths: Paths, cfg: Config) -> i32 {
                     if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
                         break;
                     }
+                    if released.take().is_some() {
+                        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+                    }
                     app.note.clear();
                     app.key(k.code);
                 }
                 Ok(Event::Mouse(m)) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
                     if let Ok(size) = terminal.size() {
                         app.note.clear();
-                        app.click(Rect::new(0, 0, size.width, size.height), m.column, m.row);
+                        if !app.click(Rect::new(0, 0, size.width, size.height), m.column, m.row) {
+                            let _ = execute!(std::io::stdout(), DisableMouseCapture);
+                            released = Some(Instant::now());
+                        }
                     }
                 }
                 Ok(_) => {}

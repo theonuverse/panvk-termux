@@ -520,3 +520,21 @@ fn dragging_the_title_of_a_maximized_window_restores_and_moves_it() {
     assert_eq!(rects(&server), [(120, 76, 120, 80)]);
     server.alive();
 }
+
+#[test]
+fn a_bare_client_gets_a_title_bar_to_move_it_by() {
+    // vkmark: no xdg-decoration, no window geometry
+    let server = common::spawn_server("twl-bare-bar", (400, 300), true);
+    let mut c = common::Client::connect(&server, false);
+    let win = c.bare_toplevel();
+    c.commit_buffer(&win.surface, 100, 50, RED);
+    c.wait("kb", |a| a.has("kb.enter"));
+    let (x, y, w, h) = rects(&server)[0];
+    assert!(server.inspect(|s| s.layout_rects()[0].2), "a title bar above it");
+    motion(&server, (x + 10) as f64, (y - 10) as f64);
+    button(&server, true);
+    motion(&server, (x + 40) as f64, (y + 10) as f64);
+    button(&server, false);
+    server.inspect(|_| ());
+    assert_eq!(rects(&server)[0], (x + 30, y + 20, w, h));
+}
