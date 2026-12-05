@@ -463,7 +463,19 @@ fn gpu_title_text_is_drawn_in_the_bar_and_follows_the_title() {
     wa.toplevel.as_ref().unwrap().set_title("x".repeat(500));
     a.pump();
     std::thread::sleep(std::time::Duration::from_millis(300));
-    assert_eq!(at(&server, 24 + 240 - 6 - 14 + 7, 46 - 26 + 6 + 7), [0x75, 0x6c, 0xe0, 0xff], "the close button is not covered by the title");
+    // the three buttons are icons on the bar (light lines, no coloured squares), and a long title does not run into them
+    let (close_x, y) = (24 + 240 - 6 - 14, 46 - 26 + 6);
+    for (name, x) in [("close", close_x), ("maximize", close_x - 20), ("minimize", close_x - 40)] {
+        let (mut light, mut bar) = (0, 0);
+        for (dx, dy) in (0..14).flat_map(|dx| (0..14).map(move |dy| (dx, dy))) {
+            let p = at(&server, x + dx, y + dy);
+            light += usize::from(p[0] > 150 && p[1] > 150 && p[2] > 150);
+            bar += usize::from(p == BAR_FOCUS);
+        }
+        assert!(light >= 5, "{name}: an icon is drawn ({light} light pixels)");
+        assert!(bar > 90, "{name}: the bar shows around the icon ({bar} bar pixels of 196)");
+    }
+    assert_eq!(text_pixels(&server, close_x - 46, 46, 5), 0, "the title is cut before the buttons");
     server.alive();
 }
 

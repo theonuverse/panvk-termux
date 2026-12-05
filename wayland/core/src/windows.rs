@@ -36,9 +36,8 @@ const ACCENT: [u8; 4] = [0xff, 0x9e, 0x4a, 0xff]; // BGRA: #4a9eff
 const BORDER_IDLE: [u8; 4] = [0x55, 0x55, 0x55, 0xff];
 const BAR_FOCUS: [u8; 4] = [0x3a, 0x2f, 0x2b, 0xff];
 const BAR_IDLE: [u8; 4] = [0x28, 0x21, 0x1e, 0xff];
-const BTN_CLOSE: [u8; 4] = [0x75, 0x6c, 0xe0, 0xff];
-const BTN_MAX: [u8; 4] = [0x79, 0xc3, 0x98, 0xff];
-const BTN_MIN: [u8; 4] = [0x7b, 0xc0, 0xe5, 0xff];
+/// the side of a window button's icon in logical pixels
+const ICON: f32 = 10.0;
 const DIM: [u8; 4] = [0x00, 0x00, 0x00, 0xa0];
 const PANEL: [u8; 4] = [0x2b, 0x2f, 0x3a, 0xff];
 
@@ -119,6 +118,20 @@ fn surf(s: &WlSurface) -> std::sync::MutexGuard<'_, Surf> {
 
 fn contains(r: Rect, x: f64, y: f64) -> bool {
     x >= r.0 as f64 && y >= r.1 as f64 && x < (r.0 + r.2) as f64 && y < (r.1 + r.3) as f64
+}
+
+/// One glyph of the embedded font, scaled so that its longer side is `ICON` and centred in `r`.
+fn icon_item(icon: char, r: Rect, alpha: f32) -> Item {
+    let glyphs = crate::font::font()
+        .layout(icon.encode_utf8(&mut [0; 4]), u32::MAX)
+        .into_iter()
+        .map(|g| {
+            let k = ICON / g.w.max(g.h);
+            let (w, h) = (g.w * k, g.h * k);
+            ([r.0 as f32 + (r.2 as f32 - w) / 2.0, r.1 as f32 + (r.3 as f32 - h) / 2.0, w, h], g.uv)
+        })
+        .collect();
+    Item::Text { glyphs, alpha }
 }
 
 /// A new toplevel maps: its window state (called from the commit, with the surface locked).
@@ -299,9 +312,12 @@ impl State {
                 let close = (b.0 + b.2 - 6 - 14, b.1 + 6, 14, 14);
                 let max = (close.0 - 20, close.1, 14, 14);
                 let min = (max.0 - 20, max.1, 14, 14);
-                out.push(Item::Solid { rect: close, rgba: BTN_CLOSE, hit: Some((surface.clone(), Part::Close)) });
-                out.push(Item::Solid { rect: max, rgba: BTN_MAX, hit: Some((surface.clone(), Part::Maximize)) });
-                out.push(Item::Solid { rect: min, rgba: BTN_MIN, hit: Some((surface.clone(), Part::Minimize)) });
+                // icons like xfwm4's: no coloured fill, the whole square takes the click
+                let restore = if maximized { '\u{2750}' } else { '\u{25a1}' };
+                for (r, icon, part) in [(close, '\u{2715}', Part::Close), (max, restore, Part::Maximize), (min, '\u{2212}', Part::Minimize)] {
+                    out.push(Item::Solid { rect: r, rgba: [0, 0, 0, 0], hit: Some((surface.clone(), part)) });
+                    out.push(icon_item(icon, r, if focused { 1.0 } else { 0.65 }));
+                }
                 // the title, left aligned, cut before the buttons
                 let title = surf(surface).xdg.title.clone();
                 if !title.is_empty() {
