@@ -28,6 +28,7 @@ rotation settings at the end.
 | `vkmark-fifo-x3` | FIFO three times in a row finishes (regression for driver patch 0186) |
 | `vkcube` | 600 frames finish, a textured frame is on screen |
 | `phone-client-{shm,dmabuf}` | the six colour bars are shown, frame callbacks keep coming, the picture moves |
+| `key-order` | a line typed into a fresh session (three times) arrives in the terminal unchanged |
 | `foot` | prompt, typed text, a **held key** repeats (real `/dev/uinput` key, 20..60 repeats in 2 s), landscape upright and back |
 | `xfce4-terminal`, `mousepad` | window fills the screen, typing changes it, landscape follows the new size |
 | `service-foreground` | the compositor service is a foreground service (specialUse) with a notification (Windows, Keyboard and Stop buttons), survives HOME, the swapchain is recreated on return, Stop ends it and removes the notification |
