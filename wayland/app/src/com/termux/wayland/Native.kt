@@ -13,6 +13,7 @@ object Native {
     external fun clientCount(): Int
     /** Input method text: committed, being composed (empty clears), deleted around the cursor, composition finished. */
     external fun imeCommit(text: String)
+    external fun typeText(text: String)
     external fun imeComposing(text: String, cursor: Int)
     external fun imeDelete(before: Int, after: Int)
     external fun imeFinish()

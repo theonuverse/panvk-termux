@@ -326,6 +326,14 @@ fn ime_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(crate::text_in
     }))
 }
 
+/// A character from a key event without a physical key: typed with the keys that make it in the compositor's layout.
+#[no_mangle]
+pub extern "system" fn Java_com_termux_wayland_Native_typeText(mut env: JNIEnv, _: JClass, text: JString) {
+    if let Ok(t) = env.get_string(&text).map(String::from) {
+        send(Input::TypeText(t));
+    }
+}
+
 /// Input method text committed by Android's keyboard.
 #[no_mangle]
 pub extern "system" fn Java_com_termux_wayland_Native_imeCommit(mut env: JNIEnv, _: JClass, text: JString) {

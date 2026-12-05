@@ -75,7 +75,8 @@ def generate(ctx, layout, variant):
             mask = min(masks[:n], key=lambda m: (bin(m).count("1"), m))
             if mask & ~(1 | 128):  # only Shift and AltGr are ever pressed for typing
                 continue
-            cand = (bin(mask).count("1"), key)
+            # the keypad only when nothing else has it: terminals in keypad application mode read its keys as escape codes
+            cand = (x.xkb_keymap_key_get_name(km, key).startswith(b"KP"), bin(mask).count("1"), key)
             if cp not in chars or cand < chars[cp][0]:
                 chars[cp] = (cand, key - 8, mask)
     syms = ctypes.POINTER(ctypes.c_uint32)()

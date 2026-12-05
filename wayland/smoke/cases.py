@@ -185,8 +185,8 @@ def row_right_edge(img, bg, y0=0, y1=40):
 @case("key-order", "toolkit", "injected keys reach a terminal complete and in order, from the very first one")
 def key_order(ctx):
     ctx.need_tool("foot")
-    # no y/z: the phone's keyboard layout may swap them
-    line = "echo hello from clear"
+    # y, z and / sit elsewhere on other layouts than on the one the injected events assume
+    line = "echo hello /lazy from-clear"
     for attempt in range(3):  # the keyboard app reordered the first keys of a fresh session, not every time
         ctx.start_compositor()
         ctx.termux_run("sh", f"{DEV}/run_keys.sh", f"keys{attempt}")

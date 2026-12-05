@@ -163,3 +163,12 @@ print("OK")
     }
     assert_eq!(text.trim(), "OK", "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn typed_characters_are_keys_even_with_a_text_input() {
+    let server = common::spawn_server("twl-ik-typed", (200, 100), false);
+    let mut c = focused(&server);
+    // y, z and / are where the layout has them
+    assert_eq!(type_and_wait(&server, &mut c, vec![Input::TypeText("y".into()), Input::TypeText("z".into()), Input::TypeText("/".into())], 3), [21, 44, 53]);
+    server.alive();
+}

@@ -290,6 +290,14 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
         if (isSystemKey(e.keyCode)) return super.dispatchKeyEvent(e)
+        // An event without a scan code comes from no physical key (injected, or sent by a keyboard app): it means a
+        // character, not a position, so it is typed as that character whatever layout the compositor uses.
+        val char = e.unicodeChar
+        if (e.scanCode == 0 && char >= 32 && char and android.view.KeyCharacterMap.COMBINING_ACCENT == 0 &&
+            !e.isCtrlPressed && !e.isAltPressed && !e.isMetaPressed && !ImeBridge.sticky.active) {
+            if (e.action == KeyEvent.ACTION_DOWN) Native.typeText(String(Character.toChars(char)))
+            return true
+        }
         if (e.action == KeyEvent.ACTION_DOWN || e.action == KeyEvent.ACTION_UP) {
             Native.key(e.keyCode, e.action == KeyEvent.ACTION_DOWN)
             // a key from a hardware keyboard uses up the modifiers armed in the extra-keys bar

@@ -68,6 +68,8 @@ pub enum Input {
     PointerRelative { time: u32, dx: f64, dy: f64 },
     /// Android's input method: committed text, composing text (cursor -1 = none), deleted text around the cursor, composition finished.
     ImeCommit(String),
+    /// Characters to press as keys, whatever the focused client's text input: for key events that mean a character.
+    TypeText(String),
     ImePreedit { text: String, cursor_begin: i32, cursor_end: i32 },
     ImeDelete { before: u32, after: u32 },
     ImeFinish,
@@ -355,6 +357,7 @@ impl State {
             Input::ClipboardData(items) => self.set_android_data(items),
             Input::PointerRelative { time, dx, dy } => self.pointer_relative(time, dx / self.scale_f(), dy / self.scale_f()),
             Input::ImeCommit(text) => self.ime_commit(text),
+            Input::TypeText(text) => self.ime_commit_as_keys(&text),
             Input::ImePreedit { text, cursor_begin, cursor_end } => self.ime_preedit(text, cursor_begin, cursor_end),
             Input::ImeDelete { before, after } => self.ime_delete(before, after),
             Input::ImeFinish => self.ime_finish(),
