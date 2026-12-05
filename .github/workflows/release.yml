@@ -21,10 +21,17 @@ jobs:
           scripts/build-package.sh
           mkdir -p release
           cp "$HOME"/termux-packages/output/zenithblue-vulkan-icd-panfrost_*_aarch64.deb release/panvk.deb
+      - name: Rebuild Termux's mesa with OpenGL ES 1 (for GTK 4)
+        run: |
+          scripts/build-mesa-gles1.sh
+          # no package when Termux enables ES 1 itself: the release then ships none
+          for f in "$HOME"/termux-packages/output/mesa_*_aarch64.deb; do
+            if [ -e "$f" ]; then cp "$f" release/mesa.deb; fi
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: driver
-          path: release/panvk.deb
+          path: release/*.deb
           if-no-files-found: error
   app:
     runs-on: ubuntu-24.04
@@ -85,6 +92,7 @@ jobs:
         working-directory: release
         run: |
           sha256sum panvk.deb termux-wayland termux-wayland.apk libtwl-drm.so libgbm.so.1 >SHA256SUMS
+          if [ -e mesa.deb ]; then sha256sum mesa.deb >>SHA256SUMS; fi
           cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:

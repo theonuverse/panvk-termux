@@ -8,7 +8,8 @@ set -eu
 TP="${1:-$HOME/termux-packages}"
 [ -d "$TP/.git" ] || git clone --depth 1 https://github.com/termux/termux-packages "$TP"
 f="$TP/packages/mesa/build.sh"
-grep -q -- '-Dgles1=disabled' "$f" || { echo "the recipe no longer disables gles1: this rebuild is not needed" >&2; exit 1; }
+grep -q -- '-Dgles1=disabled' "$f" || { echo "the recipe no longer disables gles1: this rebuild is not needed"; exit 0; }
+rm -f "$TP"/output/mesa_*.deb
 cp "$f" "$f.orig"
 trap 'mv "$f.orig" "$f"' EXIT
 sed -i 's/-Dgles1=disabled/-Dgles1=enabled/' "$f"

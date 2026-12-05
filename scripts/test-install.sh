@@ -7,7 +7,11 @@ trap 'rm -rf "$t"' EXIT
 mkdir -p "$t/prefix/bin" "$t/home" "$t/rel" "$t/path"
 printf '#!/bin/sh\necho "$@" >>%s/apt.log\n' "$t" >"$t/path/apt"
 printf '#!/bin/sh\necho aarch64\n' >"$t/path/uname"
-chmod +x "$t/path/apt" "$t/path/uname"
+# fake mesa package: "dpkg-deb -f" gives its version, "dpkg-query" what is installed; --compare-versions uses version sort
+printf '#!/bin/sh\ncat "$2"\n' >"$t/path/dpkg-deb"
+printf '#!/bin/sh\ncat %s/mesa-installed\n' "$t" >"$t/path/dpkg-query"
+printf '#!/bin/sh\n[ "$2" != "$4" ] && [ "$(printf "%%s\\n%%s\\n" "$2" "$4" | sort -V | tail -1)" = "$2" ]\n' >"$t/path/dpkg"
+chmod +x "$t/path/apt" "$t/path/uname" "$t/path/dpkg-deb" "$t/path/dpkg-query" "$t/path/dpkg"
 for f in panvk.deb termux-wayland.apk libtwl-drm.so libgbm.so.1; do echo "$f" >"$t/rel/$f"; done
 printf '#!/bin/sh\nexit 0\n' >"$t/rel/termux-wayland"
 (cd "$t/rel" && sha256sum panvk.deb termux-wayland termux-wayland.apk libtwl-drm.so libgbm.so.1 >SHA256SUMS)
@@ -18,6 +22,20 @@ fail() { echo "install test: $1"; cat "$t/out"; exit 1; }
 run "file://$t/rel" || fail "a good release does not install"
 [ -x "$t/prefix/bin/termux-wayland" ] && [ -f "$t/prefix/lib/twl/libtwl-drm.so" ] && [ -f "$t/home/termux-wayland.apk" ] || fail "files are missing"
 grep -q "install -y .*panvk.deb" "$t/apt.log" || fail "the driver was not installed"
+
+grep -q mesa "$t/apt.log" && fail "mesa was touched although the release has none"
+
+# a release with the rebuilt mesa: installed over an older one, never over a newer one
+echo 26.3.1-1 >"$t/rel/mesa.deb"
+(cd "$t/rel" && sha256sum mesa.deb >>SHA256SUMS)
+echo 26.3.1 >"$t/mesa-installed"
+rm "$t/apt.log"
+run "file://$t/rel" || fail "a release with mesa does not install"
+grep -q "install -y .*mesa.deb" "$t/apt.log" || fail "mesa was not installed over Termux's"
+echo 26.3.2 >"$t/mesa-installed"
+rm "$t/apt.log"
+run "file://$t/rel" || fail "a newer installed mesa breaks the install"
+grep -q mesa.deb "$t/apt.log" && fail "a newer mesa was downgraded"
 
 rm -rf "$t/prefix/lib" "$t/prefix/bin/termux-wayland" "$t/apt.log"
 echo tampered >>"$t/rel/panvk.deb"

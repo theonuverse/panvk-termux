@@ -22,7 +22,14 @@ main() {
       echo "downloading $f"
       curl -fsSL --retry 3 -o "$dir/$f" "$url/$f" || die "cannot download $url/$f"
     done
+    if grep -q '  mesa.deb$' "$dir/SHA256SUMS"; then
+      echo "downloading mesa.deb"
+      curl -fsSL --retry 3 -o "$dir/mesa.deb" "$url/mesa.deb" || die "cannot download $url/mesa.deb"
+    fi
   fi
+
+  # mesa.deb is only in a release while Termux's own mesa leaves GTK 4 without the GPU
+  if grep -q '  mesa.deb$' "$dir/SHA256SUMS" 2>/dev/null; then files="$files mesa.deb"; fi
 
   # every file must be listed and match: nothing is installed otherwise
   for f in $files; do
@@ -41,6 +48,8 @@ main() {
   put "$dir/libtwl-drm.so" "$PREFIX/lib/twl/libtwl-drm.so" 644
   put "$dir/libgbm.so.1" "$PREFIX/lib/twl/libgbm.so.1" 644
 
+  case " $files " in *" mesa.deb "*) install_mesa "$dir/mesa.deb" ;; esac
+
   # Android installs apps only with the user's confirmation
   apk=$HOME/termux-wayland.apk
   cp "$dir/termux-wayland.apk" "$apk"
@@ -53,6 +62,18 @@ main() {
     [ -e "$PREFIX/bin/$old" ] && echo "note: $PREFIX/bin/$old is from an older version and no longer used; you can delete it"
   done
   echo "Next: pkg install foot, then: termux-wayland run foot   (termux-wayland alone opens the menu)"
+}
+
+# Termux's mesa rebuilt with OpenGL ES 1, so that GTK 4 uses the GPU (scripts/build-mesa-gles1.sh). Never replaces a newer mesa.
+install_mesa() {
+  new=$(dpkg-deb -f "$1" Version) || die "mesa.deb is not a package"
+  have=$(dpkg-query -W -f='${Version}' mesa 2>/dev/null) || have=
+  if [ -n "$have" ] && ! dpkg --compare-versions "$new" gt "$have"; then
+    echo "mesa $have is installed: keeping it (this release carries $new)"
+    return 0
+  fi
+  echo "replacing Termux's mesa with $new (same sources, OpenGL ES 1 on, so GTK 4 uses the GPU; back: pkg reinstall mesa)"
+  apt install -y "$1" || echo "warning: mesa was not replaced; GTK 4 programs will draw in software (try: pkg upgrade, then run this again)"
 }
 
 die() {

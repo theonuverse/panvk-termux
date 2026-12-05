@@ -64,8 +64,9 @@ Run `termux-wayland doctor` first. `termux-wayland` alone opens the menu. Common
 - *Black window / nothing drawn*: the Termux:Wayland app only draws while it is in front. Bring it to the foreground.
 - *X11 program does not appear*: `termux-wayland x11 <program>` needs the app in front and `xwayland` installed.
 - *GTK 4 programs are slow* (`GSK_DEBUG=renderer` says `GskCairoRenderer`, "No EGL configuration available"): Termux builds Mesa 26.3
-  without OpenGL ES 1, which GTK 4 asks for. Build Mesa with it (`scripts/build-mesa-gles1.sh` on a PC with Docker) and `apt install` the
-  `.deb`. A later Mesa update from Termux replaces it; `pkg reinstall mesa` goes back.
+  without OpenGL ES 1, which GTK 4 asks for. The release carries Termux's Mesa rebuilt with it and the install script puts it in (it never
+  replaces a newer Mesa). A later Mesa update from Termux replaces it: run the install script again once a newer release is out.
+  `pkg reinstall mesa` goes back; to build it yourself: `scripts/build-mesa-gles1.sh` (PC with Docker).
 - *Browser is slow or stalls*: use the default software mode; `TWL_BROWSER_GPU=1` is experimental.
 
 ## Known limits
