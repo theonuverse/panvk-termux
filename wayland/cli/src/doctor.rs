@@ -26,7 +26,7 @@ pub fn run(paths: &Paths, cfg: &Config) -> Vec<Check> {
     v.push(c(paths.wayland_socket().exists(), false, "wayland socket", paths.wayland_socket().display().to_string()));
     let helper = helper_dirs();
     let shim = helper.iter().map(|d| d.join("libtwl-drm.so")).find(|p| p.exists());
-    v.push(c(shim.is_some() || !cfg.gpu, !cfg.gpu, "GPU render-node shim", shim.map(|p| p.display().to_string()).unwrap_or_else(|| "not installed: programs fall back to software OpenGL (see the installer)".into())));
+    v.push(c(shim.is_some() || !cfg.gpu, !cfg.gpu, "GPU render-node shim", shim.map(|p| p.display().to_string()).unwrap_or_else(|| "not installed: browsers and Electron apps get no zero-copy GPU path (see the installer)".into())));
     let icd = helper.iter().map(|d| d.join("icd.json")).find(|p| p.exists()).or_else(|| std::env::var("PREFIX").ok().and_then(|p| crate::env::termux_icd(std::path::Path::new(&p))));
     v.push(c(icd.is_some() || !cfg.gpu, !cfg.gpu, "Wayland GPU driver", icd.map(|p| p.display().to_string()).unwrap_or_else(|| "its Vulkan manifest is not installed (pkg install the zenithblue-vulkan-icd-panfrost .deb): programs cannot use the GPU on Wayland (see the installer)".into())));
     let vk = which("vulkaninfo").is_some();

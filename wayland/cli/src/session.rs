@@ -116,7 +116,7 @@ pub fn start(paths: &Paths, cfg: &Config, name: &str) -> Result<State, String> {
     let log = fs::File::create(paths.session_log()).map_err(|e| e.to_string())?;
     let mut c = Command::new("sh");
     c.arg("-c").arg(cmd).stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
-    client_env(paths, cfg, &helper_dirs()).apply(&mut c);
+    client_env(paths, cfg, &helper_dirs(), None).apply(&mut c);
     // its own session and process group: stopping it kills everything it started
     unsafe {
         c.pre_exec(|| {
@@ -155,7 +155,7 @@ pub fn stop(paths: &Paths) -> bool {
 pub fn run_program(paths: &Paths, cfg: &Config, argv: &[String]) -> std::io::Error {
     let mut c = Command::new(&argv[0]);
     c.args(browser_args(&argv[0], cfg)).args(&argv[1..]);
-    client_env(paths, cfg, &helper_dirs()).apply(&mut c);
+    client_env(paths, cfg, &helper_dirs(), Some(&argv[0])).apply(&mut c);
     c.exec()
 }
 

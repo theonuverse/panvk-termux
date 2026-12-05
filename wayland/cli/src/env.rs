@@ -65,7 +65,19 @@ pub fn rootless_display(paths: &Paths) -> Option<&'static str> {
     paths.runtime.join(".X11-unix/X8").exists().then_some(":8")
 }
 
-pub fn client_env(paths: &Paths, cfg: &Config, helper: &[PathBuf]) -> ClientEnv {
+/// Programs that refuse zero-copy dma-bufs without a DRM render node: the same names the shim acts in (wayland/shim/drm.c).
+fn needs_shim(program: &str) -> bool {
+    const NAME_PARTS: &[&str] = &["chrom", "firefox", "plugin-container", "electron", "brave", "vivaldi", "opera", "msedge", "vesktop"];
+    const NAMES: &[&str] = &["code", "code-oss", "codium", "discord", "slack", "obsidian", "element-desktop", "signal-desktop", "teams-for-linux", "spotify", "notion-app", "figma-linux", "postman", "insomnia"];
+    let base = Path::new(program).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    NAME_PARTS.iter().any(|p| base.contains(p))
+        || NAMES.contains(&base.as_str())
+        || std::env::var("TWL_DRM_APPS").is_ok_and(|v| v.split(':').any(|a| a == base))
+        || std::env::var_os("TWL_DRM_FORCE").is_some()
+}
+
+/// `program` is the one program being run, None for a session or a shell.
+pub fn client_env(paths: &Paths, cfg: &Config, helper: &[PathBuf], program: Option<&str>) -> ClientEnv {
     let mut e = ClientEnv::default();
     e.put("XDG_RUNTIME_DIR", paths.runtime.to_string_lossy());
     e.put("WAYLAND_DISPLAY", "wayland-0");
@@ -77,14 +89,6 @@ pub fn client_env(paths: &Paths, cfg: &Config, helper: &[PathBuf]) -> ClientEnv 
     e.put("MOZ_ENABLE_WAYLAND", "1");
     e.put("ELECTRON_OZONE_PLATFORM_HINT", "auto");
     e.put("XDG_SESSION_TYPE", "wayland");
-    // hardware names: the shim shows this SoC name in /proc/cpuinfo (about dialogs); Mesa's renderer string is set in ~/.config/drirc.d
-    if let Some(n) = crate::identity::cpu_name() {
-        e.put("TWL_CPU_NAME", n);
-    }
-    let st = crate::ctl::Status::fetch(&paths.ctl_socket());
-    if let Some(r) = crate::identity::gl_renderer(&st.gpu, &st.vulkan) {
-        e.put("TWL_GL_RENDERER", r);
-    }
     // the soft keyboard: GTK and Qt only talk to the compositor's text-input protocol when asked to; without this tapping a text field
     // would not bring the keyboard up
     e.put("GTK_IM_MODULE", "wayland");
@@ -95,22 +99,33 @@ pub fn client_env(paths: &Paths, cfg: &Config, helper: &[PathBuf]) -> ClientEnv 
     }
     e.unset.push("MESA_VK_WSI_PRESENT_MODE".into());
     if cfg.gpu {
-        // OpenGL through Zink on PanVK and dma-buf zero copy need the render-node shim (see wayland/shim)
-        if let Some(shim) = find_in(helper, "libtwl-drm.so") {
-            let dir = shim.parent().unwrap().to_string_lossy().into_owned();
-            let preload = std::env::var("LD_PRELOAD").ok().filter(|v| !v.is_empty());
-            e.put("TWL_DRM", "1");
-            e.put("LD_PRELOAD", match preload { Some(p) => format!("{}:{p}", shim.display()), None => shim.display().to_string() });
-            // only our directory: a shell profile's old library path (an X11 setup) would shadow the Wayland driver's libraries
-            e.put("LD_LIBRARY_PATH", dir);
-            e.put("LIBGL_ALWAYS_SOFTWARE", "1");
-            e.put("MESA_LOADER_DRIVER_OVERRIDE", "zink");
-            e.put("PANVK_KBASE_DRI3", "1");
-        }
         // point the Vulkan loader at the installed driver, not at the software one that is listed beside it
         if let Some(icd) = find_in(helper, "icd.json").or_else(|| std::env::var("PREFIX").ok().and_then(|p| termux_icd(Path::new(&p)))) {
             e.put("VK_DRIVER_FILES", icd.display().to_string());
             e.put("VK_ICD_FILENAMES", icd.display().to_string());
+            // OpenGL through Zink on PanVK; dma-buf zero copy (until the driver does that by default)
+            e.put("LIBGL_ALWAYS_SOFTWARE", "1");
+            e.put("MESA_LOADER_DRIVER_OVERRIDE", "zink");
+            e.put("PANVK_KBASE_DRI3", "1");
+            // a shell profile's old library path (an X11 setup) would shadow the Wayland driver's libraries
+            e.unset.push("LD_LIBRARY_PATH".into());
+        }
+        // the render-node shim only for the programs that need it (see wayland/shim)
+        if let Some(shim) = program.filter(|p| needs_shim(p)).and_then(|_| find_in(helper, "libtwl-drm.so")) {
+            let preload = std::env::var("LD_PRELOAD").ok().filter(|v| !v.is_empty());
+            e.put("TWL_DRM", "1");
+            e.put("LD_PRELOAD", match preload { Some(p) => format!("{}:{p}", shim.display()), None => shim.display().to_string() });
+            // only our directory, for the shim's libgbm
+            e.unset.retain(|k| k != "LD_LIBRARY_PATH");
+            e.put("LD_LIBRARY_PATH", shim.parent().unwrap().to_string_lossy().into_owned());
+            // hardware names the shim shows: the SoC in /proc/cpuinfo, the GPU as OpenGL's renderer
+            if let Some(n) = crate::identity::cpu_name() {
+                e.put("TWL_CPU_NAME", n);
+            }
+            let st = crate::ctl::Status::fetch(&paths.ctl_socket());
+            if let Some(r) = crate::identity::gl_renderer(&st.gpu, &st.vulkan) {
+                e.put("TWL_GL_RENDERER", r);
+            }
         }
     }
     e
@@ -164,7 +179,7 @@ mod tests {
 
     #[test]
     fn wayland_first_x11_fallback() {
-        let e = client_env(&paths(), &Config::default(), &[]);
+        let e = client_env(&paths(), &Config::default(), &[], None);
         assert_eq!(e.get("WAYLAND_DISPLAY"), Some("wayland-0"));
         assert_eq!(e.get("GDK_BACKEND"), Some("wayland,x11"));
         assert_eq!(e.get("QT_QPA_PLATFORM"), Some("wayland;xcb"));
@@ -172,32 +187,49 @@ mod tests {
         assert!(e.unset.contains(&"DISPLAY".to_string()), "no X server running: DISPLAY is removed");
     }
 
-    #[test]
-    fn gpu_env_appears_only_with_the_shim_and_the_gpu_option() {
-        let dir = std::env::temp_dir().join(format!("twl-env-test-{}", std::process::id()));
+    fn helpers(tag: &str, files: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("twl-env-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("libtwl-drm.so"), b"").unwrap();
-        std::fs::write(dir.join("icd.json"), b"{}").unwrap();
-        let helper = vec![dir.clone()];
-        let on = client_env(&paths(), &Config::default(), &helper);
+        for f in files {
+            std::fs::write(dir.join(f), b"{}").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn the_gpu_environment_needs_the_driver_not_the_shim() {
+        let dir = helpers("driver", &["icd.json"]);
+        let on = client_env(&paths(), &Config::default(), &[dir.clone()], None);
         assert_eq!(on.get("MESA_LOADER_DRIVER_OVERRIDE"), Some("zink"));
-        assert!(on.get("LD_PRELOAD").unwrap().ends_with("libtwl-drm.so") || on.get("LD_PRELOAD").unwrap().contains("libtwl-drm.so"));
+        assert_eq!(on.get("PANVK_KBASE_DRI3"), Some("1"));
         assert!(on.get("VK_DRIVER_FILES").unwrap().ends_with("icd.json"));
+        assert!(on.unset.contains(&"LD_LIBRARY_PATH".to_string()));
         let mut cfg = Config::default();
         cfg.gpu = false;
-        let off = client_env(&paths(), &cfg, &helper);
-        assert_eq!(off.get("MESA_LOADER_DRIVER_OVERRIDE"), None);
-        assert_eq!(client_env(&paths(), &Config::default(), &[]).get("LD_PRELOAD"), None, "no shim, no preload");
+        assert_eq!(client_env(&paths(), &cfg, &[dir.clone()], None).get("MESA_LOADER_DRIVER_OVERRIDE"), None);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn only_programs_that_need_the_render_node_get_the_shim() {
+        let dir = helpers("shim", &["icd.json", "libtwl-drm.so"]);
+        let env = |p| client_env(&paths(), &Config::default(), &[dir.clone()], p);
+        for p in [None, Some("foot"), Some("/usr/bin/vkmark"), Some("codeblocks")] {
+            assert_eq!(env(p).get("LD_PRELOAD"), None, "{p:?}");
+        }
+        for p in ["chromium-browser", "/usr/bin/firefox", "code-oss"] {
+            let e = env(Some(p));
+            assert!(e.get("LD_PRELOAD").unwrap().contains("libtwl-drm.so"), "{p}");
+            assert!(e.get("LD_LIBRARY_PATH").is_some() && !e.unset.contains(&"LD_LIBRARY_PATH".to_string()), "{p}");
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn the_shell_environment_never_preloads_a_library() {
-        let dir = std::env::temp_dir().join(format!("twl-env-safe-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("libtwl-drm.so"), b"").unwrap();
-        let full = client_env(&paths(), &Config::default(), &[dir.clone()]);
-        assert!(full.get("LD_PRELOAD").is_some(), "programs get the preload");
+        let dir = helpers("safe", &["icd.json", "libtwl-drm.so"]);
+        let full = client_env(&paths(), &Config::default(), &[dir.clone()], Some("firefox"));
+        assert!(full.get("LD_PRELOAD").is_some());
         let safe = full.without_gpu();
         assert!(safe.get("LD_PRELOAD").is_none() && safe.get("LD_LIBRARY_PATH").is_none() && safe.get("TWL_DRM").is_none(), "a login shell does not");
         assert_eq!(safe.get("WAYLAND_DISPLAY"), Some("wayland-0"), "the Wayland basics stay");

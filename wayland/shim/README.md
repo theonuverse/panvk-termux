@@ -10,6 +10,8 @@ directory provides what the clients then look for:
 | `gbm.c` -> `libgbm.so.1` | a GBM replacement: buffers come from `/dev/dma_heap/system` as LINEAR dma-bufs (what the compositor imports without a copy and PanVK imports as well), 64-byte aligned rows, map/unmap with `DMA_BUF_IOCTL_SYNC`, import by fd. No `gbm_surface` (callers fall back to plain buffer objects). |
 | `test.c`, `test_host.c` | `shimtest` runs on the phone (needs dma-heap), `shimhost` on any PC (the fake node only); `scripts/test.sh` runs the latter. |
 
+`termux-wayland run` preloads the shim only for the programs listed below; sessions and all other programs run without it.
+
 Which programs see the node: LD_PRELOAD is inherited by everything a browser starts, so `libtwl-drm.so` only acts inside programs whose executable name marks them
 (chrom*, firefox, plugin-container, electron, brave, vivaldi, opera, msedge, code, discord, slack, obsidian, ...). Extend the list with `TWL_DRM_APPS=name1:name2`, force it with
 `TWL_DRM_FORCE=1`, switch it off with `TWL_DRM=0`, trace it with `TWL_DRM_DEBUG=1`.

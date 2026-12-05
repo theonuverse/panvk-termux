@@ -173,7 +173,7 @@ fn main() {
             }
         }
         Some(Cmd::Env { gpu }) => {
-            let mut e = env::client_env(&paths, &cfg, &env::helper_dirs());
+            let mut e = env::client_env(&paths, &cfg, &env::helper_dirs(), None);
             if !gpu {
                 e = e.without_gpu();
             }
