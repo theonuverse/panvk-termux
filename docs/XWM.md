@@ -29,7 +29,7 @@ Not verified yet: keyboard and pointer input into X windows, menus (override-red
    `Role::X11(XWin { id, serial, override_redirect, parent })`, and the places that need a toplevel (`visible_windows`, `layout_rects`, focus, close, maximize, title bars,
    foreign-toplevel handles) get a small enum-free accessor (`Surf::is_window()`, `emit_configure(...)` that sends an X `ConfigureWindow` instead of an xdg configure).
    Override-redirect windows (menus, tooltips) are placed where X says, unmanaged, on top, no focus steal.
-4. **Launcher + device case**: `twl-x11 rootless` starts `Xwayland :N -rootless -noreset -listenfd ...` with `WAYLAND_DISPLAY` set; `xwayland-rootless` case: xeyes + xterm windows
+4. **Launcher + device case**: `termux-wayland x11` starts `Xwayland :N -rootless -noreset -listenfd ...` with `WAYLAND_DISPLAY` set; `xwayland-rootless` case: xeyes + xterm windows
    get title bars, move, close; clipboard between an X client and foot; a menu popup (xterm Ctrl+right-click). Scale: `Xft.dpi` from the output scale.
 5. Later: `zwp_xwayland_keyboard_grab_v1`, X11 clipboard bridge details (Xwayland already bridges the Wayland selection), `_NET_WM_STATE` details, accelerated path once the DRI3 stall is solved.
 

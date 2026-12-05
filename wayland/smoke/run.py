@@ -167,9 +167,11 @@ def preflight(adb):
     adb.sh(f"am broadcast -a {adblib.APP}.TOUCH_MODE -p {adblib.APP} --es mode direct")
     for script in sorted((HERE / "device").glob("*.sh")):  # every Termux-side script of the suite
         adb.push(str(script), f"{adblib.DEVICE_DIR}/{script.name}", "755")
-    xfce = REPO / "scripts" / "twl" / "twl-xfce"  # the XFCE session script is part of the repo, always the current one
-    if xfce.exists():
-        adb.push(str(xfce), f"{adblib.DEVICE_DIR}/twl-xfce", "755")
+    cli = REPO / "wayland" / "out" / "termux-wayland"  # the command built from this checkout (wayland/build.sh)
+    if cli.exists():
+        adb.push(str(cli), f"{adblib.DEVICE_DIR}/termux-wayland", "755")
+    else:
+        problems.append("wayland/out/termux-wayland is missing (run wayland/build.sh)")
     problems += ensure_artifacts(adb)
     adb.logcat_clear()
     adb.start(adblib.APP_ACTIVITY)

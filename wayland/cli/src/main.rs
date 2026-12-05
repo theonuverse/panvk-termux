@@ -7,6 +7,7 @@ mod identity;
 mod paths;
 mod session;
 mod tui;
+mod x11;
 
 use clap::{Parser, Subcommand};
 use config::Config;
@@ -45,6 +46,17 @@ enum Cmd {
     /// Run a program on the compositor with Wayland, the GPU and the X11 fallback set up
     Run {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+    /// X11 programs: start the X server (and run a program on it)
+    X11 {
+        /// one window holding a whole X screen instead of ordinary windows
+        #[arg(long)]
+        window: bool,
+        /// stop the X server
+        #[arg(long)]
+        stop: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
     /// (used by sessions) send a window-manager command to the compositor, for example `window:fullscreen`
@@ -183,6 +195,16 @@ fn main() {
             for (k, v) in &e.set {
                 println!("export {k}={}", shell_quote(v));
             }
+        }
+        Some(Cmd::X11 { window, stop, cmd }) => {
+            if stop {
+                println!("{}", if x11::stop() { "X server stopped" } else { "no X server was running" });
+                return;
+            }
+            exit(compositor::ensure(&paths, Duration::from_secs(25)).and_then(|_| x11::start(&paths, &cfg, window)).and_then(|d| {
+                println!("X server on DISPLAY={d}");
+                if cmd.is_empty() { Ok(()) } else { Err(format!("{}: {}", cmd[0], x11::run(&paths, &cfg, &d, &cmd))) }
+            }));
         }
         Some(Cmd::Autostart) => {
             if cfg.autostart && cfg.session != "none" && session::running(&paths).is_none() {

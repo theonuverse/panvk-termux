@@ -630,9 +630,9 @@ def xfce_panel_native(ctx):
     ctx.need_tool("xfce4-panel")
     ctx.need_tool("foot")
     ctx.start_compositor()
-    ctx.termux_run("sh", f"{DEV}/twl-xfce", "stop")
+    ctx.termux_run("sh", f"{DEV}/run_cli.sh", "stop", "--session-only")
     time.sleep(2)
-    ctx.termux_run("sh", f"{DEV}/twl-xfce", "start")
+    ctx.termux_run("sh", f"{DEV}/run_cli.sh", "start", "xfce")
     time.sleep(10)
     ctx.termux_run("sh", f"{DEV}/run_app.sh", "foot", "foot")
     ctx.wait_marker("foot", "started", 20)
@@ -674,7 +674,7 @@ def xfce_panel_native(ctx):
     menu = ctx.shot("menu")
     ctx.check("the Applications menu opens", ImageChops.difference(back, menu).getbbox() is not None and shots.count_not_color(menu, (0, panel_h, w // 2, h // 3), (0x24, 0x24, 0x24), 20, 4) > 1500, "nothing opened")
     ctx.adb.key(4)  # back closes the popup
-    ctx.termux_run("sh", f"{DEV}/twl-xfce", "stop")
+    ctx.termux_run("sh", f"{DEV}/run_cli.sh", "stop", "--session-only")
     ctx.kill_clients("foot")
 
 
