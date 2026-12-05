@@ -1159,7 +1159,8 @@ def touch_move(ctx):
     ctx.need_tool("foot")
     ctx.start_compositor()
     ctx.adb.broadcast("com.termux.wayland.TOUCH_MODE", mode="direct")
-    ctx.termux_run("sh", f"{DEV}/run_app.sh", "foot", "foot")
+    # a fixed small size: at the automatic scale the default window is as wide as the screen
+    ctx.termux_run("sh", f"{DEV}/run_app.sh", "foot", "foot", "--window-size-chars=40x20")
     ctx.wait_marker("foot", "started", 20)
     ctx.front()
     time.sleep(5)

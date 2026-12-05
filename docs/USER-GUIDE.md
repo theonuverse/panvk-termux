@@ -5,7 +5,7 @@ A Wayland desktop on your phone: Linux programs from Termux drawn by the GPU (Pa
 ## What you need
 - A phone with an ARM **Mali** GPU and the `mali_kbase` kernel driver (tested: Xiaomi 17T Pro, Mali-G1, Android 16). No root needed.
 - **Termux** installed from GitHub (the APK signed with Termux's public test key). The Termux:Wayland app shares Termux's user id (`sharedUserId com.termux`), so it only installs next to a Termux with the same signature. F-Droid and Play builds of Termux are not compatible.
-- A few Termux packages: `pkg install foot` (a terminal to start with); optional: `xfce4-panel xfce4-settings xfdesktop dbus` (desktop), `xwayland xterm` (X11 programs), `wlr-randr`.
+- A few Termux packages: first `pkg install x11-repo` (the desktop programs live there), then `pkg install foot` (a terminal to start with); optional: `xfce4-panel xfce4-settings xfdesktop dbus` (desktop), `xwayland xterm` (X11 programs), `wlr-randr`.
 
 ## Install
 In Termux:
@@ -17,6 +17,13 @@ curl -fsSL https://github.com/theonuverse/panvk-termux/releases/latest/download/
 It downloads the latest release, checks the SHA-256 sums and installs the PanVK driver package, the `termux-wayland` command and the
 render-node shim (used for browsers and Electron apps). Android does not let a script install an app: the script then opens
 `termux-wayland.apk` for you to confirm. Allow notifications when the app asks.
+
+Then let the app start your desktop: it runs `termux-wayland` through Termux, which Termux only allows after you add this line yourself
+(it lets apps that hold Termux's *run command* permission execute commands in Termux):
+
+```sh
+echo "allow-external-apps=true" >> ~/.termux/termux.properties && termux-reload-settings
+```
 
 ## First session
 1. `termux-wayland start` (or open the Termux:Wayland app). The compositor runs in a foreground service with a notification (Keyboard, Settings, Stop).
