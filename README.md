@@ -10,6 +10,16 @@ The driver is built from [panvk-kbase-android](https://github.com/zenithblue-oss
 
 **Status:** tested on one phone only: Xiaomi 17T Pro, Mali-G1-Ultra MC12 (arch v14, Dimensity 9500), native Termux (not PRoot) with Termux:X11, vkmark. Other Mali GPUs should work through the same driver but are not tested with this setup. Zink and PRoot are not covered here yet.
 
+## Install the desktop (Termux)
+
+Once a release is published, run this in Termux. It downloads the driver package, the app, the `termux-wayland` command and the shim, checks every file against the release's checksums and installs them:
+
+```sh
+curl -fLO https://github.com/theonuverse/panvk-termux/releases/latest/download/install.sh && sh install.sh
+```
+
+No release is published yet; until then build the files yourself (`wayland/README.md`, `scripts/build-package.sh`) and run `scripts/install.sh <folder>`.
+
 ## Install as a package (Wayland and X11)
 
 `scripts/build-package.sh` builds `zenithblue-vulkan-icd-panfrost_*.deb` with the official termux-packages Docker builder (recipe from [termux-packages PR 33780](https://github.com/termux/termux-packages/pull/33780), plus the patches here). Copy it to the phone and run `apt install ./zenithblue-vulkan-icd-panfrost_*.deb`; it installs `$PREFIX/lib/libvulkan_panfrost.so` and its ICD manifest. Wayland programs use dma-bufs without any variable; for Termux:X11 set `PANVK_KBASE_DRI3=raw`, without it X11 frames are copied by the CPU. With this package the manual steps below are not needed.

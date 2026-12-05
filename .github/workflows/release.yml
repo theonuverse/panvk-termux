@@ -1,15 +1,35 @@
-# Builds the release folder (APK + Termux scripts + docs) when a version tag is pushed (v1.0.0 ...).
-# Needs repository secrets: TWL_KEYSTORE_B64 (the keystore Termux itself is signed with, base64) and TWL_KS_PASS (its password).
-# NOTE: written without being run; the first tag push is the real test.
+# Builds everything scripts/install.sh downloads: the PanVK driver package, the app, the termux-wayland command and the shim.
+# A version tag (v1.0.0 ...) publishes a GitHub release. A push to release-test/** or a manual run only builds and keeps the files as
+# a workflow artifact, nothing is published.
+# Repository secrets: TWL_KEYSTORE_B64 (the keystore Termux itself is signed with, base64; key alias "alias") and TWL_KS_PASS.
+# Without them a test build signs with a throwaway key (that APK cannot be installed next to Termux); a tag build fails.
 name: release
 on:
   push:
     tags: ["v*"]
+    branches: ["release-test/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
-  build:
+  driver:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - name: Build the driver package in the termux-packages builder
+        run: |
+          scripts/build-package.sh
+          mkdir -p release
+          cp "$HOME"/termux-packages/output/zenithblue-vulkan-icd-panfrost_*_aarch64.deb release/panvk.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver
+          path: release/panvk.deb
+          if-no-files-found: error
+  app:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -20,32 +40,59 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "9.3.1"
-      - name: Android SDK platform 37 and NDK
+      - name: Android SDK platform 37 and NDK r30
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.2.12479018"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --channel=3 "platforms;android-37.0" "build-tools;36.0.0" "ndk;30.0.16248370"
       - name: Build
         env:
           TWL_KS_PASS: ${{ secrets.TWL_KS_PASS }}
           TWL_KEYSTORE_B64: ${{ secrets.TWL_KEYSTORE_B64 }}
         run: |
-          echo "$TWL_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/termux.jks"
-          export ANDROID_SDK="$ANDROID_HOME" ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
-          export GRADLE="$(command -v gradle)" KEY="$RUNNER_TEMP/termux.jks"
+          key="$RUNNER_TEMP/termux.jks"
+          if [ -n "$TWL_KEYSTORE_B64" ] && [ -n "$TWL_KS_PASS" ]; then
+            echo "$TWL_KEYSTORE_B64" | base64 -d >"$key"
+          elif [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "::error::a release needs the secrets TWL_KEYSTORE_B64 and TWL_KS_PASS"; exit 1
+          else
+            echo "::warning::no signing secrets: signing with a throwaway key, this APK is for build testing only"
+            export TWL_KS_PASS="$(openssl rand -hex 16)"
+            keytool -genkeypair -keystore "$key" -storepass "$TWL_KS_PASS" -keypass "$TWL_KS_PASS" -alias alias -keyalg RSA -keysize 2048 -validity 30 -dname CN=throwaway
+          fi
+          export ANDROID_SDK="$ANDROID_HOME" ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/30.0.16248370" GRADLE="$(command -v gradle)" KEY="$key"
           wayland/build.sh
-      - name: Package
-        run: |
-          v="${GITHUB_REF_NAME}"
-          d="termux-wayland-$v"
-          mkdir -p "$d/twl-scripts" "$d/clients"
-          cp wayland/out/termux-wayland.apk "$d/"
-          cp scripts/twl/twl scripts/twl/twl-run scripts/twl/twl-xfce scripts/twl/twl-x11 "$d/twl-scripts/"
-          cp scripts/install-termux.sh docs/USER-GUIDE.md LICENSE "$d/"
-          cp wayland/out/phone_client wayland/out/clip_client wayland/out/capture_client "$d/clients/"
-          zip -r "$d.zip" "$d"
-          sha256sum "$d.zip" "$d/termux-wayland.apk" > "$d.sha256"
-      - uses: softprops/action-gh-release@v2
+          scripts/build-shim.sh bionic
+          rm -f "$key"
+          mkdir -p release
+          cp wayland/out/termux-wayland.apk wayland/out/termux-wayland wayland/out/shim/bionic/libtwl-drm.so wayland/out/shim/bionic/libgbm.so.1 release/
+          cp scripts/install.sh LICENSE release/
+      - uses: actions/upload-artifact@v4
         with:
-          files: |
-            termux-wayland-*.zip
-            termux-wayland-*.sha256
+          name: app
+          path: release/
+          if-no-files-found: error
+  bundle:
+    needs: [driver, app]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Checksums
+        working-directory: release
+        run: |
+          sha256sum panvk.deb termux-wayland termux-wayland.apk libtwl-drm.so libgbm.so.1 >SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: release/
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          fail_on_unmatched_files: true

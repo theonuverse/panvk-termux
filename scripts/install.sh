@@ -1,0 +1,63 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Installs Termux:Wayland in Termux from a release:
+#   curl -fsSL https://github.com/theonuverse/panvk-termux/releases/latest/download/install.sh | sh
+#   sh install.sh <folder>      from a folder that already holds the release files
+# TWL_RELEASE_URL: another place to download from (a tag's download URL, a mirror).
+# Everything runs inside main so that a cut-off download of this script does nothing.
+set -eu
+
+main() {
+  url=${TWL_RELEASE_URL:-https://github.com/theonuverse/panvk-termux/releases/latest/download}
+  files="panvk.deb termux-wayland termux-wayland.apk libtwl-drm.so libgbm.so.1"
+  [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/bin" ] || die "this is not Termux (PREFIX is not set)"
+  [ "$(uname -m)" = aarch64 ] || die "only 64-bit ARM phones are supported"
+
+  if [ $# -ge 1 ]; then
+    dir=$(cd "$1" && pwd) || die "no such folder: $1"
+  else
+    command -v curl >/dev/null || die "curl is missing: pkg install curl"
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    for f in $files SHA256SUMS; do
+      echo "downloading $f"
+      curl -fsSL --retry 3 -o "$dir/$f" "$url/$f" || die "cannot download $url/$f"
+    done
+  fi
+
+  # every file must be listed and match: nothing is installed otherwise
+  for f in $files; do
+    [ -f "$dir/$f" ] || die "$f is missing"
+    grep -q "  $f\$" "$dir/SHA256SUMS" || die "$f has no checksum in SHA256SUMS"
+  done
+  (cd "$dir" && sha256sum -c SHA256SUMS >/dev/null) || die "a checksum does not match: download again"
+
+  echo "installing the PanVK driver package"
+  apt install -y "$dir/panvk.deb" || die "apt could not install the driver (try: pkg update, then run this again)"
+
+  # replace by rename: a file that is running or preloaded must not be truncated in place
+  put() { cp "$1" "$2.new" && chmod "$3" "$2.new" && mv -f "$2.new" "$2"; }
+  put "$dir/termux-wayland" "$PREFIX/bin/termux-wayland" 755
+  mkdir -p "$PREFIX/lib/twl"
+  put "$dir/libtwl-drm.so" "$PREFIX/lib/twl/libtwl-drm.so" 644
+  put "$dir/libgbm.so.1" "$PREFIX/lib/twl/libgbm.so.1" 644
+
+  # Android installs apps only with the user's confirmation
+  apk=$HOME/termux-wayland.apk
+  cp "$dir/termux-wayland.apk" "$apk"
+  echo
+  echo "Now install the app: confirm the dialog, or open $apk yourself."
+  command -v termux-open >/dev/null && termux-open "$apk" || true
+  echo
+  "$PREFIX/bin/termux-wayland" doctor || true
+  for old in twl twl-run twl-xfce twl-x11; do
+    [ -e "$PREFIX/bin/$old" ] && echo "note: $PREFIX/bin/$old is from an older version and no longer used; you can delete it"
+  done
+  echo "Next: pkg install foot, then: termux-wayland run foot   (termux-wayland alone opens the menu)"
+}
+
+die() {
+  echo "install: $*" >&2
+  exit 1
+}
+
+main "$@"

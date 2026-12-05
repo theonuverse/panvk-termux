@@ -52,6 +52,9 @@ else
   echo "$out" | tail -20; fail=1
 fi
 
+echo "== install script (fake Termux prefix and release folder)"
+if out="$("$ROOT/scripts/test-install.sh" 2>&1)"; then echo "   ok"; else echo "$out" | tail -15; fail=1; fi
+
 echo "== android cross-check (aarch64-linux-android, must be warning free)"
 if out="$(cargo check --target aarch64-linux-android --lib --examples 2>&1)" && ! grep -qE '^(warning|error)' <<<"$out"; then
   echo "   clean"
