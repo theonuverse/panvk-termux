@@ -1,5 +1,7 @@
 # The product: install once, `termux-wayland`, everything works (plan of 2026-12-01)
 
+> 2026-12-05: proot guest support is paused (see ROADMAP.md). The guest parts of this plan are not current.
+
 ## The vision (the owner's words, short)
 - Install **easily**, once: one command in Termux, then nothing to configure.
 - Termux gets a command (`termux-wayland`, aliases like `startxfce`) and a **text UI** (like nvidia-smi / htop: what runs, GPU, fps, clients) where the few options live (desktop, autostart, ...).

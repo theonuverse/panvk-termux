@@ -61,3 +61,10 @@ Out of scope: HDR/color-management, DRM lease, gamma control, wp_security_contex
 - Spike then decide `wp_linux_drm_syncobj_v1` mapping to kbase sync files (B5 in the archive checklist); `input-method-v2` (fcitx5/ibus) as optional; `wl_output` hotplug; idle/lock integration; power (idle = 0 wakeups verified in soak).
 - CI (GitHub Actions: `scripts/test.sh --quick`, Android cross-check, clippy gate), LICENSE/NOTICE, repo hygiene (no keystore passwords, `termux-ci.jks` handling, `.gitignore`), signed release APK, README feature matrix, docs for each tool tested.
 
+## proot guest support (paused)
+Removed on 2026-12-05; the owner paused it because it did not work the way wanted. The last state with it is the branch `legacy/proot-guest` and the tag `proot-guest-snapshot` (glibc shim, guest driver scripts, `guest:<distro>` sessions, the KDE Plasma session).
+Known open problems there:
+- A GPU fatal fault (`kbase: CSF group 0 fatal error`, then `DeviceLost`) froze the desktop, seen only with vkmark inside nested Plasma.
+- proot makes path system calls about 40x slower than native; its single tracer thread limits a whole desktop.
+- Fedora's `xfdesktop` is built without Wayland support.
+A clean return would need: a native path that is finished and tested first, the guest driver built and shipped as a package instead of on the phone, the compositor's device-loss recovery, and guest cases in the device test suite.
