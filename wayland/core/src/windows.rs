@@ -783,6 +783,8 @@ impl State {
         match (name, arg) {
             ("trace", "latency") => { self.lat_trace = true; self.lat_input = None; log::info!("lat: tracing on"); }
             ("trace", "off") => { self.lat_trace = false; }
+            // what a GPU fault does, without one (the device test of the recovery)
+            ("gpu", "fault") => self.recover_gpu(),
             ("window", "next") => self.cycle_focus(true),
             ("window", "prev") => self.cycle_focus(false),
             ("window", "close") => if let Some(w) = win { self.close_window(&w) },

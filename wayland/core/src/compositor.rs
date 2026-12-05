@@ -393,6 +393,13 @@ impl State {
         // nothing is imported while the GPU is still busy: a frame replaced before it can be drawn is never imported
         let t_ready = std::time::Instant::now();
         let ready = self.renderer.as_mut().map(|r| r.ready());
+        // reported by the driver: rebuild, at most once a second while that fails
+        if self.renderer.as_ref().is_some_and(|r| r.lost()) {
+            if self.last_recover.is_none_or(|t| t.elapsed().as_secs() >= 1) {
+                self.recover_gpu();
+            }
+            return;
+        }
         slow("renderer.ready (fence poll, swapchain acquire)", t_ready);
         if let Some(r) = self.renderer.as_mut() {
             if ready == Some(false) {

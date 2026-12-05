@@ -814,6 +814,41 @@ def background_foot(ctx):
     ctx.kill_clients("foot")
 
 
+@case("gpu-fault-recovery", "lifecycle", "an injected GPU fault: the Vulkan device is rebuilt, windows keep their content and keep working")
+def gpu_fault_recovery(ctx):
+    ctx.need_tool("foot")
+    ctx.start_compositor()
+    ctx.termux_run("sh", f"{DEV}/run_app.sh", "foot", "foot")
+    ctx.wait_marker("foot", "started", 20)
+    ctx.front()
+    time.sleep(5)
+    ctx.fullscreen()
+    ctx.adb.text("echo before the fault")
+    ctx.adb.key(66)
+    time.sleep(1.5)
+    before = ctx.shot("before")
+    bg = shots.dominant_color(before)
+    box = shots.text_bbox(before, (0, 0, before.size[0], 1100), bg)
+    ctx.check("text before", box is not None, "no text")
+    for i in range(3):
+        ctx.adb.logcat_clear()
+        wm(ctx, "gpu:fault")
+        log = ctx.adb.logcat("-s", "twl")
+        ctx.check(f"fault {i}: the device is rebuilt", "Vulkan device rebuilt" in log and "could not be restored" not in log, log.strip()[-300:])
+    after = ctx.shot("after")
+    diff = ImageChops.difference(before.crop((0, 100, *before.size)), after.crop((0, 100, *after.size))).convert("L")
+    changed = sum(1 for v in diff.getdata() if v > 40)
+    ctx.metric("pixels_changed", changed)
+    ctx.check("the window shows the same content", changed < 20000, f"{changed} pixels differ")
+    ctx.adb.text("echo after the fault")
+    ctx.adb.key(66)
+    time.sleep(1.5)
+    typed = ctx.shot("typed-after")
+    box2 = shots.text_bbox(typed, (0, 0, typed.size[0], 1100), bg)
+    ctx.check("typing still works and is drawn", box is not None and box2 is not None and box2[3] > box[3], f"before {box}, after {box2}")
+    ctx.kill_clients("foot")
+
+
 @case("clipboard-bridge", "lifecycle", "Wayland <-> Android clipboard: a client's copy reaches Android, an Android copy reaches a client")
 def clipboard_bridge(ctx):
     ctx.start_compositor()

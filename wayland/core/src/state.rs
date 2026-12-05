@@ -140,6 +140,7 @@ pub struct State {
     pub present_seq: u64,
     /// `None` = headless without GPU: frames complete at once
     pub renderer: Option<Renderer>,
+    pub(crate) last_recover: Option<std::time::Instant>,
     /// something changed since the last submitted frame
     pub dirty: bool,
     /// client dma-bufs waiting for the GPU frame (serial) that may still sample them
@@ -265,6 +266,7 @@ impl State {
             data_devices: Vec::new(),
             present_seq: 0,
             renderer: None,
+            last_recover: None,
             dirty: false,
             releases: Vec::new(),
             start: Instant::now(),

@@ -6,7 +6,7 @@
 
 use ash::{khr, vk, Device, Entry, Instance};
 use std::collections::HashMap;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, AsFd, OwnedFd};
 
 pub type R<T> = Result<T, String>;
 fn e<E: std::fmt::Debug>(ctx: &'static str) -> impl FnOnce(E) -> String {
@@ -53,6 +53,14 @@ struct Tex {
     /// imported dma-buf: owned by a foreign queue family between frames
     external: bool,
     ext_layout: vk::ImageLayout,
+    source: Source,
+}
+
+/// What it takes to make a texture again on a new device (after a GPU fault).
+enum Source {
+    /// the last pixels uploaded, tightly packed; empty before the first upload
+    Pixels { opaque: bool, data: Vec<u8> },
+    Dmabuf { fd: OwnedFd, fourcc: u32, offset: u32, stride: u32, modifier: u64 },
 }
 
 pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
@@ -108,6 +116,8 @@ struct Dest {
 }
 
 pub struct Renderer {
+    generation: u64,
+    lost: bool,
     /// the Vulkan device's name (shown by `termux-wayland status`)
     pub device_name: String,
     /// the Vulkan API version the driver reports, "1.4"
@@ -178,19 +188,51 @@ impl Renderer {
         self.create_swapchain(window)
     }
 
-    /// After a GPU fault the driver can recover its queue while the old swapchain never shows another frame: build a new one
-    /// on the same window. Client textures stay. Does nothing without a window.
-    pub fn rebuild_target(&mut self) -> R<()> {
-        #[cfg(target_os = "android")]
-        if let Target::Swap(s) = &self.target {
-            let window = s.window;
-            unsafe {
-                // destroy_target releases one reference, the new swapchain takes it over
+    /// How many times the Vulkan device has been built anew.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The driver reported the device as lost (not every driver does: see the stderr watch in android.rs).
+    pub fn lost(&self) -> bool {
+        self.lost
+    }
+
+    /// After a GPU fault: a new Vulkan device, the same target and every texture under its old id. If the driver cannot make a new
+    /// device the old one is kept and the error returned.
+    pub fn recover(&mut self) -> R<()> {
+        let mut new = unsafe { Self::new_inner()? };
+        new.generation = self.generation + 1;
+        match &self.target {
+            Target::None => {}
+            Target::Offscreen(o) => {
+                let (w, h) = (o.w, o.h);
+                unsafe { new.create_offscreen(w, h)? };
+            }
+            #[cfg(target_os = "android")]
+            Target::Swap(s) => unsafe {
+                // a window takes one swapchain: the old one goes first; its reference passes to the new one
+                let window = s.window;
                 ndk_sys::ANativeWindow_acquire(window as *mut _);
                 self.destroy_target();
-                return self.create_swapchain(window);
+                new.create_swapchain(window)?;
+            },
+        }
+        for (&id, tex) in &self.texs {
+            new.next_id = id.0;
+            let made = match &tex.source {
+                Source::Pixels { opaque, data } => new.create_tex(tex.w, tex.h, *opaque).and_then(|id| if data.is_empty() { Ok(()) } else { new.upload(id, tex.w as usize * 4, data) }),
+                Source::Dmabuf { fd, fourcc, offset, stride, modifier } => new.import_dmabuf(fd.as_fd(), tex.w, tex.h, *fourcc, *offset, *stride, *modifier).map(|_| ()),
+            };
+            if let Err(x) = made {
+                log::error!("after the GPU fault a texture of {}x{} could not be restored: {x}", tex.w, tex.h);
             }
         }
+        new.next_id = self.next_id;
+        // whatever the old device was working on is over
+        new.submitted = self.submitted;
+        new.completed = self.submitted;
+        *self = new;
         Ok(())
     }
 
@@ -368,6 +410,8 @@ impl Renderer {
             pipeline,
             target_fmt: FORMAT,
             texs: HashMap::new(),
+            generation: 0,
+            lost: false,
             next_id: 1,
             pending: vec![],
             inflight: vec![],
@@ -551,7 +595,8 @@ impl Renderer {
             );
             let id = TexId(self.next_id);
             self.next_id += 1;
-            self.texs.insert(id, Tex { image, view, mem, set, w, h, has_data: false, external: false, ext_layout: vk::ImageLayout::UNDEFINED });
+            let source = Source::Pixels { opaque, data: Vec::new() };
+            self.texs.insert(id, Tex { image, view, mem, set, w, h, has_data: false, external: false, ext_layout: vk::ImageLayout::UNDEFINED, source });
             Ok(id)
         }
     }
@@ -579,6 +624,7 @@ impl Renderer {
                 Ok(d) => d,
                 Err(e) => {
                     log::error!("acquire: {e}");
+                    self.lost |= e.contains("DEVICE_LOST");
                     None
                 }
             };
@@ -592,8 +638,13 @@ impl Renderer {
 
     /// Notices a finished frame without waiting.
     pub fn poll(&mut self) {
-        if self.in_flight && matches!(unsafe { self.dev.get_fence_status(self.fence) }, Ok(true)) {
-            unsafe { self.reap() };
+        if !self.in_flight {
+            return;
+        }
+        match unsafe { self.dev.get_fence_status(self.fence) } {
+            Ok(true) => unsafe { self.reap() },
+            Err(vk::Result::ERROR_DEVICE_LOST) => self.lost = true,
+            _ => {}
         }
     }
 
@@ -609,6 +660,7 @@ impl Renderer {
             _ => return Err(format!("unsupported fourcc {fourcc:#x}")),
         };
         let modifier = if modifier == DRM_FORMAT_MOD_INVALID { DRM_FORMAT_MOD_LINEAR } else { modifier };
+        let own = fd.try_clone_to_owned().map_err(e("keep dmabuf fd"))?;
         unsafe {
             let layouts = [vk::SubresourceLayout { offset: offset as u64, size: 0, row_pitch: stride as u64, array_pitch: 0, depth_pitch: 0 }];
             let mut mi = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default().drm_format_modifier(modifier).plane_layouts(&layouts);
@@ -674,7 +726,8 @@ impl Renderer {
             self.dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&info)], &[]);
             let id = TexId(self.next_id);
             self.next_id += 1;
-            self.texs.insert(id, Tex { image, view, mem, set, w, h, has_data: true, external: true, ext_layout: vk::ImageLayout::UNDEFINED });
+            let source = Source::Dmabuf { fd: own, fourcc, offset, stride, modifier };
+            self.texs.insert(id, Tex { image, view, mem, set, w, h, has_data: true, external: true, ext_layout: vk::ImageLayout::UNDEFINED, source });
             Ok(id)
         }
     }
@@ -703,6 +756,13 @@ impl Renderer {
             }
             self.dev.unmap_memory(mem);
             self.pending.push(Staging { buf, mem, tex: id });
+        }
+        if let Some(Tex { source: Source::Pixels { data: keep, .. }, .. }) = self.texs.get_mut(&id) {
+            keep.clear();
+            keep.reserve_exact(w * h * 4);
+            for row in data.chunks(stride).take(h) {
+                keep.extend_from_slice(&row[..w * 4]);
+            }
         }
         Ok(())
     }
@@ -750,7 +810,9 @@ impl Renderer {
 
     /// Records and submits one frame. Returns immediately.
     pub fn render(&mut self, draws: &[Draw]) -> R<Frame> {
-        unsafe { self.render_inner(draws) }
+        let r = unsafe { self.render_inner(draws) };
+        self.lost |= r.as_ref().is_err_and(|e| e.contains("DEVICE_LOST"));
+        r
     }
 
     /// Records the uploads of pending textures, the dma-buf ownership barriers and one render pass of `draws` into `dest`

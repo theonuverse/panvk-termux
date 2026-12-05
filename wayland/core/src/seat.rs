@@ -350,15 +350,7 @@ impl State {
                 }
                 let _ = ack.send(());
             }
-            Input::GpuFault => {
-                if let Some(r) = self.renderer.as_mut() {
-                    match r.rebuild_target() {
-                        Ok(()) => log::warn!("GPU fault: window rebuilt"),
-                        Err(e) => log::error!("GPU fault: rebuilding the window failed: {e}"),
-                    }
-                    self.dirty = true;
-                }
-            }
+            Input::GpuFault => self.recover_gpu(),
             Input::Clipboard(text) => self.set_android_text(text),
             Input::ClipboardData(items) => self.set_android_data(items),
             Input::PointerRelative { time, dx, dy } => self.pointer_relative(time, dx / self.scale_f(), dy / self.scale_f()),
@@ -373,6 +365,17 @@ impl State {
             }
             Input::Xwm(ev) => self.xwm_event(ev),
             Input::Quit => self.quit = true,
+        }
+    }
+
+    pub(crate) fn recover_gpu(&mut self) {
+        self.last_recover = Some(std::time::Instant::now());
+        if let Some(r) = self.renderer.as_mut() {
+            match r.recover() {
+                Ok(()) => log::warn!("GPU fault: Vulkan device rebuilt"),
+                Err(e) => log::error!("GPU fault: rebuilding the Vulkan device failed: {e}"),
+            }
+            self.dirty = true;
         }
     }
 
