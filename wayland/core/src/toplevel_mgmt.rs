@@ -174,7 +174,8 @@ impl State {
             app_id: s.xdg.app_id.clone(),
             maximized: s.xdg.win.maximized,
             minimized: s.xdg.win.minimized,
-            activated: self.seat.keyboard_focus() == Some(surface),
+            // as in wlroots compositors, a panel taking the keyboard does not deactivate the window
+            activated: !s.xdg.win.minimized && self.active_window.as_ref() == Some(surface),
             fullscreen: s.xdg.fullscreen,
         }
     }

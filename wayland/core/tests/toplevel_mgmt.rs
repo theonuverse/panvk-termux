@@ -72,3 +72,35 @@ fn a_taskbar_that_starts_late_gets_the_existing_windows() {
     panel.wait("existing window announced", |x| x.has("wlr.title Early") && x.has("wlr.done"));
     server.alive();
 }
+
+/// A click on a panel button gives the panel the keyboard (on demand). The window stays the active one for the taskbar, as in
+/// wlroots compositors: otherwise a click on its button "activates" it instead of minimizing it.
+#[test]
+fn a_window_stays_activated_while_a_panel_has_the_keyboard() {
+    use common::small::{Anchor, KeyboardInteractivity, Layer};
+    let server = common::spawn_server("twl-ftl-panel", (400, 300), false);
+    let mut panel = common::Client::connect(&server, false);
+    let _m = panel.wlr_tl.clone().unwrap();
+    let mut o = common::LayerOpts::new(Layer::Top, Anchor::Top | Anchor::Left | Anchor::Right, (0, 30), 0xFF2040C0);
+    o.exclusive = 30;
+    o.kb = KeyboardInteractivity::OnDemand;
+    let _bar = panel.layer_surface(o);
+    let mut a = common::Client::connect(&server, false);
+    let _wa = a.toplevel(100, 50, 0xFF101010);
+    a.wait("focus", |x| x.has("kb.enter"));
+    panel.wait("activated", |x| x.has("wlr.state [2]"));
+
+    server.tx.send(twl_core::Input::PointerMotion { time: 1, x: 200.0, y: 10.0 }).unwrap();
+    server.tx.send(twl_core::Input::PointerButton { time: 1, button: 0x110, pressed: true }).unwrap();
+    server.tx.send(twl_core::Input::PointerButton { time: 2, button: 0x110, pressed: false }).unwrap();
+    a.wait("the keyboard went to the panel", |x| x.has("kb.leave"));
+    panel.pump();
+    let states: Vec<_> = panel.app.log.iter().filter(|l| l.starts_with("wlr.state")).cloned().collect();
+    assert_eq!(states.last().map(String::as_str), Some("wlr.state [2]"), "{states:?}");
+
+    // minimized from the taskbar, it is no longer active
+    handle(&panel).set_minimized();
+    panel.pump();
+    panel.wait("minimized and not activated", |x| x.has("wlr.state [1]"));
+    server.alive();
+}

@@ -101,6 +101,8 @@ pub struct State {
     pub usable: Option<crate::xdg::Rect>,
     /// the layer surface that took the keyboard exclusively (the focus goes back to a window when it goes)
     pub exclusive_focus: Option<WlSurface>,
+    /// the window that had the keyboard last: still the active one for taskbars while a panel or launcher has the keyboard
+    pub active_window: Option<WlSurface>,
     /// something changed that needs the layers / windows laid out again (done in `tick`, never while a surface is locked)
     pub relayout: bool,
     pub activation_tokens: Vec<(String, Instant)>,
@@ -211,6 +213,7 @@ impl State {
             layers: Vec::new(),
             usable: None,
             exclusive_focus: None,
+            active_window: None,
             relayout: false,
             activation_tokens: Vec::new(),
             idle_inhibitors: Vec::new(),

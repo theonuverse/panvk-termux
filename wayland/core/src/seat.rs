@@ -273,6 +273,10 @@ pub fn set_keyboard_focus(state: &mut State, new: Option<WlSurface>) {
         state.broadcast_selection();
         state.broadcast_primary();
     }
+    let focus = state.seat.keyboard_focus().cloned();
+    if focus.as_ref().is_none_or(|f| state.toplevels.contains(f)) {
+        state.active_window = focus;
+    }
     state.text_input_focus_changed(old_focus.as_ref(), state.seat.keyboard_focus().cloned().as_ref());
     state.update_shortcut_inhibitors();
     state.windows_focus_changed(old_focus.as_ref(), state.seat.keyboard_focus().cloned().as_ref());
