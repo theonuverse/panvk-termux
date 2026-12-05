@@ -11,6 +11,7 @@ mkdir -p $PREFIX/tmp/.X11-unix
     d=$HOME/twl-shim; rm -rf $d; mkdir -p $d
     for f in libgbm.so.1 libtwl-drm.so; do cp /data/local/tmp/$f $d/$f; done; ln -sf libgbm.so.1 $d/libgbm.so
     . /data/local/tmp/driver_env.sh
+    export PANVK_KBASE_DRI3=1  # X11 needs the opt-in (driver patch 0189)
     env -u DISPLAY TWL_DRM_FORCE=1 LD_PRELOAD=$d/libtwl-drm.so LD_LIBRARY_PATH=$d:$PREFIX/lib/termux-wayland/xcb XWL_EGL_PLATFORM=surfaceless \
       MESA_LOADER_DRIVER_OVERRIDE=zink LIBGL_ALWAYS_SOFTWARE=1 \
       $PREFIX/lib/termux-wayland/xwayland/Xwayland :7 -geometry ${XW_GEOMETRY:-1000x1500} -extension GLX $XW_FLAGS > $HOME/xwayland.log 2>&1 &
@@ -22,6 +23,7 @@ mkdir -p $PREFIX/tmp/.X11-unix
   /system/bin/log -t smoke "$label: xserver socket after ${n}s"
   if [ "$GL" = 1 ]; then  # OpenGL in X: Zink on PanVK through its X11 WSI (driver patch 0187), as in run_gl.sh
     . /data/local/tmp/driver_env.sh
+    export PANVK_KBASE_DRI3=1  # X11 needs the opt-in (driver patch 0189)
     export LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=zink
   fi
   ( DISPLAY=:7 "$@" > $HOME/xclient.log 2>&1 & )

@@ -100,6 +100,19 @@ def wsi_case(name, mode, images, duration=20, floor=None, band=None):
     return fn
 
 
+@case("vkmark-no-variables", "wsi", "vkmark mailbox with no PANVK_* variable: the driver's defaults give dma-bufs and at least 3776 fps")
+def vkmark_no_variables(ctx):
+    r = run_vkmark(ctx, "novars", "mailbox", None, 10, take_shots=False)
+    if r["fps"] is None:
+        return
+    ctx.metric("fps", r["fps"])
+    ctx.check("vkmark exited cleanly", r["ok"], r.get("exit", ""))
+    imports = sum(x["imports"] for x in logs.parse_stats(ctx.adb.logcat("-s", "twl")))
+    ctx.metric("dmabuf_imports", imports)
+    ctx.check("the compositor receives dma-bufs", imports > 0, f"{imports} imports")
+    ctx.check("fps >= 3776", r["fps"] >= 3776, f"{r['fps']}")
+
+
 wsi_case("vkmark-mailbox-8", "mailbox", 8, floor=2000)
 wsi_case("vkmark-immediate-8", "immediate", 8, floor=2000)
 wsi_case("vkmark-mailbox-def", "mailbox", 0, floor=1000)

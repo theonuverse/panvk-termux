@@ -103,10 +103,9 @@ pub fn client_env(paths: &Paths, cfg: &Config, helper: &[PathBuf], program: Opti
         if let Some(icd) = find_in(helper, "icd.json").or_else(|| std::env::var("PREFIX").ok().and_then(|p| termux_icd(Path::new(&p)))) {
             e.put("VK_DRIVER_FILES", icd.display().to_string());
             e.put("VK_ICD_FILENAMES", icd.display().to_string());
-            // OpenGL through Zink on PanVK; dma-buf zero copy (until the driver does that by default)
+            // OpenGL through Zink on PanVK (the driver uses dma-bufs by itself)
             e.put("LIBGL_ALWAYS_SOFTWARE", "1");
             e.put("MESA_LOADER_DRIVER_OVERRIDE", "zink");
-            e.put("PANVK_KBASE_DRI3", "1");
             // a shell profile's old library path (an X11 setup) would shadow the Wayland driver's libraries
             e.unset.push("LD_LIBRARY_PATH".into());
         }
@@ -201,7 +200,7 @@ mod tests {
         let dir = helpers("driver", &["icd.json"]);
         let on = client_env(&paths(), &Config::default(), &[dir.clone()], None);
         assert_eq!(on.get("MESA_LOADER_DRIVER_OVERRIDE"), Some("zink"));
-        assert_eq!(on.get("PANVK_KBASE_DRI3"), Some("1"));
+        assert_eq!(on.get("PANVK_KBASE_DRI3"), None, "the driver's default (patch 0189)");
         assert!(on.get("VK_DRIVER_FILES").unwrap().ends_with("icd.json"));
         assert!(on.unset.contains(&"LD_LIBRARY_PATH".to_string()));
         let mut cfg = Config::default();
