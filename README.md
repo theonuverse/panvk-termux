@@ -10,7 +10,11 @@ The driver is built from [panvk-kbase-android](https://github.com/zenithblue-oss
 
 **Status:** tested on one phone only: Xiaomi 17T Pro, Mali-G1-Ultra MC12 (arch v14, Dimensity 9500), native Termux (not PRoot) with Termux:X11, vkmark. Other Mali GPUs should work through the same driver but are not tested with this setup. Zink and PRoot are not covered here yet.
 
-## Setup
+## Install as a package (Wayland and X11)
+
+`scripts/build-package.sh` builds `zenithblue-vulkan-icd-panfrost_*.deb` with the official termux-packages Docker builder (recipe from [termux-packages PR 33780](https://github.com/termux/termux-packages/pull/33780), plus the patches here). Copy it to the phone and run `apt install ./zenithblue-vulkan-icd-panfrost_*.deb`; it installs `$PREFIX/lib/libvulkan_panfrost.so` and its ICD manifest. Set `PANVK_KBASE_DRI3=1` (or `raw` for Termux:X11): without it every frame is copied by the CPU. With this package the manual steps below are not needed.
+
+## Setup (by hand)
 
 1. **Get the driver.** Build it in the main repo with `scripts/build-termux.sh` (a copy is in [`scripts/`](scripts); it needs the main repo's `build/android-bionic` tree and the Android NDK r30). The output is `libvulkan_panfrost-android-aarch64.so`.
 2. **Install it.** Copy it to `$PREFIX/lib/libvulkan_panfrost-android-aarch64.so`. Keep this exact name: the ICD manifest `$PREFIX/share/vulkan/icd.d/panfrost_icd.aarch64.json` points at it, and a file with another name is never loaded. Keep a backup of the previous driver.

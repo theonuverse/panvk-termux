@@ -120,14 +120,20 @@ pub fn client_env(paths: &Paths, cfg: &Config, helper: &[PathBuf]) -> ClientEnv 
             e.put("PANVK_KBASE_DRI3", "1");
         }
         // a guest has no system ICD manifest for our driver: point the Vulkan loader at the one we installed
-        // Wayland programs need the Wayland build of the driver (its WSI differs from the X11 build the system manifest points at)
-        let wl_icd = std::env::var("PREFIX").ok().map(|p| Path::new(&p).join("share/vulkan/wl_icd.json")).filter(|p| p.exists());
-        if let Some(icd) = find_in(helper, "icd.json").or(wl_icd) {
+        if let Some(icd) = find_in(helper, "icd.json").or_else(|| std::env::var("PREFIX").ok().and_then(|p| termux_icd(Path::new(&p)))) {
             e.put("VK_DRIVER_FILES", icd.display().to_string());
             e.put("VK_ICD_FILENAMES", icd.display().to_string());
         }
     }
     e
+}
+
+/// The Vulkan manifest of the Wayland-capable driver installed in the Termux prefix: the `zenithblue-vulkan-icd-panfrost` package
+/// (one build for Wayland and X11), else the hand-installed Wayland build's own `wl_icd.json`.
+pub fn termux_icd(prefix: &Path) -> Option<std::path::PathBuf> {
+    let packaged = prefix.join("share/vulkan/icd.d/panfrost_icd.aarch64.json");
+    let package_installed = prefix.join("share/doc/zenithblue-vulkan-icd-panfrost").is_dir();
+    Some(packaged).filter(|p| package_installed && p.exists()).or_else(|| Some(prefix.join("share/vulkan/wl_icd.json")).filter(|p| p.exists()))
 }
 
 /// Chromium-family programs: Wayland flags, software rendering unless GPU for browsers is opted in (the GPU path stalls in about 1 run of 5).
@@ -149,6 +155,20 @@ pub fn browser_args(program: &str, cfg: &Config) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_packaged_driver_wins_over_a_hand_installed_one() {
+        let p = std::env::temp_dir().join(format!("twl-icd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(p.join("share/vulkan/icd.d")).unwrap();
+        assert_eq!(termux_icd(&p), None);
+        std::fs::write(p.join("share/vulkan/icd.d/panfrost_icd.aarch64.json"), "{}").unwrap();
+        std::fs::write(p.join("share/vulkan/wl_icd.json"), "{}").unwrap();
+        assert!(termux_icd(&p).unwrap().ends_with("wl_icd.json"), "a manifest not owned by the package may point at an X11-only build");
+        std::fs::create_dir_all(p.join("share/doc/zenithblue-vulkan-icd-panfrost")).unwrap();
+        assert!(termux_icd(&p).unwrap().ends_with("panfrost_icd.aarch64.json"));
+        std::fs::remove_dir_all(&p).unwrap();
+    }
 
     fn paths() -> Paths {
         Paths { native: false, runtime: "/nonexistent-rt".into(), state: "/s".into() }
