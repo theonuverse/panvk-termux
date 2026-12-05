@@ -92,6 +92,11 @@ class Ctx:
     def front(self):
         self.adb.start(adblib.APP_ACTIVITY)
 
+    def fullscreen(self):
+        """Makes the focused window fill the screen: new windows float, and several cases measure a screen-filling one."""
+        self.adb.broadcast("com.termux.wayland.WM", cmd="window:fullscreen")
+        time.sleep(2.5)
+
     def termux_run(self, *tokens):
         self.termux.run(*tokens)
 

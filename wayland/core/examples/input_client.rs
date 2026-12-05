@@ -218,6 +218,7 @@ fn main() {
     let xs = wm.get_xdg_surface(&surface, &qh, ());
     let top = xs.get_toplevel(&qh, ());
     top.set_title(format!("input_client {mode}"));
+    top.set_fullscreen(None); // new windows float; the tests send input to screen positions
     surface.commit();
     while !app.configured {
         queue.blocking_dispatch(&mut app).unwrap();

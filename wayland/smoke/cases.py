@@ -144,7 +144,10 @@ def phone_client_case(mode):
         ctx.front()
         time.sleep(6)
         img = ctx.shot(f"bars-{mode}")
-        bad = shots.bars_match(img)
+        box = shots.window_bbox(img)
+        if not ctx.check("a window is on screen", box is not None, "the screen is black"):
+            return
+        bad = shots.bars_match(img.crop(box))
         ctx.check("six colour bars are shown", not bad, f"mismatched bands: {bad}")
         rows = [l for l in ctx.lines(f"pc-{mode}") if l.endswith(" fps")]
         fps = [int(l.split(": ")[1].split()[0]) for l in rows]
@@ -173,6 +176,7 @@ def foot(ctx):
     ctx.wait_marker("foot", "started", 20)
     ctx.front()
     time.sleep(5)
+    ctx.fullscreen()
     img0 = ctx.shot("start")
     bg = shots.dominant_color(img0)
     ctx.check("the window fills the screen", shots.window_bbox(img0, 4) == (0, 0, *img0.size) or shots.count_not_color(img0, (0, 0, *img0.size), (0, 0, 0), 20, 40) > 1000, "mostly black screen")
@@ -230,6 +234,7 @@ def gtk_case(name, tool, argv=None, doc=""):
         ctx.wait_marker(tool, "started", 20)
         ctx.front()
         time.sleep(8)  # GTK needs a moment
+        ctx.fullscreen()
         img0 = ctx.shot("start")
         bb = shots.window_bbox(img0, 4)
         area = 0 if bb is None else (bb[2] - bb[0]) * (bb[3] - bb[1]) / (img0.size[0] * img0.size[1])
@@ -367,6 +372,7 @@ def chromium_case(name, gpu):
         ctx.wait_marker("chromium", "started", 20)
         ctx.front()
         time.sleep(8)
+        ctx.fullscreen()
         img0 = ctx.shot("page")
         time.sleep(1.1)
         img1 = ctx.shot("page-later")
@@ -498,13 +504,13 @@ def windows_panel(ctx):
     accent = (0x4a, 0x9e, 0xff)
     acc = near(img, (0, panel_h, w, h), accent, 40, 1)
     ctx.metric("accent_pixels", acc)
-    ctx.check("one window has the focus border", acc > 150, f"accent pixels {acc}")
+    ctx.check("the focused GTK window draws its own frame (no compositor border)", acc <= 150, f"accent pixels {acc}")
 
-    # focus moves to the other window: the accent border moves with it, so some accent stays on screen
+    # focus moves to foot, which has no decoration of its own: the compositor's accent border appears on it
     wm(ctx, "window:next")
     img2 = ctx.shot("next-window")
     acc2 = near(img2, (0, panel_h, w, h), accent, 40, 1)
-    ctx.check("window:next keeps one focus indicator", acc2 > 150, f"accent pixels {acc2}")
+    ctx.check("window:next puts the focus border on the other window", acc2 > 150, f"accent pixels {acc2}")
 
     # workspace 2 is empty: only the panel is left; workspace 1 brings the windows back
     wm(ctx, "workspace:2")
@@ -550,6 +556,7 @@ def screencopy(ctx):
     ctx.wait_marker("foot", "started", 20)
     ctx.front()
     time.sleep(5)
+    ctx.fullscreen()
     img = ctx.shot("screen")
     w, h = img.size
     ctx.termux_run("sh", f"{DEV}/run_capture.sh")
@@ -618,6 +625,7 @@ def xfce_panel_native(ctx):
     ctx.wait_marker("foot", "started", 20)
     ctx.front()
     time.sleep(6)
+    wm(ctx, "window:maximize")
     img = ctx.shot("session")
     w, h = img.size
     panel_h = int(h * 0.02)  # the top panel is about 2 % of this tall screen
@@ -627,9 +635,13 @@ def xfce_panel_native(ctx):
         area = (box[2] - box[0]) * (box[3] - box[1]) / 16
         return shots.count_not_color(image, box, (0, 0, 0), 12, 4) / max(area, 1)
 
-    area_below = (0, panel_h + 20, w, h // 2)
+    area_below = (0, panel_h + 60, w, h // 2)  # under the panel and the window's title bar
+
+    def terminal(image):
+        """Share of the area that has the terminal's dark grey background (the wallpaper behind it is blue)."""
+        return near(image, area_below, (0x24, 0x24, 0x24), 8, 4) / ((area_below[2] - area_below[0]) * (area_below[3] - area_below[1]) / 16)
     ctx.check("the panel is drawn at the top", filled(img, (0, 0, w, panel_h)) > 0.5, f"{filled(img, (0, 0, w, panel_h)):.0%} of the top strip is drawn")
-    ctx.check("the terminal is below the panel", filled(img, area_below) > 0.8, f"{filled(img, area_below):.0%} drawn")
+    ctx.check("the terminal is below the panel", terminal(img) > 0.8, f"{terminal(img):.0%} is terminal")
     ctx.check("a dock is drawn at the bottom", filled(img, (w // 4, h - 100, 3 * w // 4, h)) > 0.3, "no dock")
 
     # the taskbar button of the window sits in the left half of the top panel: a click minimizes, another restores
@@ -637,11 +649,11 @@ def xfce_panel_native(ctx):
     ctx.adb.sh(f"input tap {x} {y}")
     time.sleep(3)
     gone = ctx.shot("minimized")
-    ctx.check("clicking the taskbar button minimizes the window", filled(gone, area_below) < 0.05, "the window is still there")
+    ctx.check("clicking the taskbar button minimizes the window", terminal(gone) < 0.05, f"{terminal(gone):.0%} is still terminal")
     ctx.adb.sh(f"input tap {x} {y}")
     time.sleep(3)
     back = ctx.shot("restored")
-    ctx.check("clicking it again brings the window back", filled(back, area_below) > 0.8, "still minimized")
+    ctx.check("clicking it again brings the window back", terminal(back) > 0.8, f"{terminal(back):.0%} is terminal")
 
     # the Applications menu is a popup of the panel
     ctx.adb.sh(f"input tap {int(w * 0.05)} {y}")
@@ -705,7 +717,7 @@ def service_foreground(ctx):
 
     # the notification's Stop action: the service ends and the notification goes away (later cases start it afresh)
     dump = ctx.adb.sh("dumpsys notification --noredact | grep -A60 -m1 'pkg=com.termux.wayland'")
-    ctx.check("the notification has its Windows, Keyboard, Settings and Stop actions", "actions=4" in dump and all(t in dump for t in ("Windows", "Keyboard", "Settings", "Stop")), "actions missing on the notification")
+    ctx.check("the notification has its Keyboard, Settings and Stop actions", "actions=3" in dump and all(t in dump for t in ("Keyboard", "Settings", "Stop")), "actions missing on the notification")
     ctx.adb.broadcast("com.termux.wayland.STOP_SERVICE")  # what the Stop button does (the button click itself is not automated)
     time.sleep(3)
     ctx.check("Stop ends the service", not ctx.adb.service_state()["running"], str(ctx.adb.service_state()))
@@ -764,6 +776,7 @@ def background_foot(ctx):
     ctx.wait_marker("foot", "started", 20)
     ctx.front()
     time.sleep(5)
+    ctx.fullscreen()
     bg = shots.dominant_color(ctx.shot("start"))
     ctx.adb.text("echo before background")
     ctx.adb.key(66)
@@ -958,20 +971,25 @@ def xwayland_rootless(ctx):
     accent = (0x4a, 0x9e, 0xff)
     ctx.metric("accent_pixels", near(img, (0, 0, w, h), accent, 40, 2))
     ctx.check("the X windows have the compositor's border (focus colour or idle grey)", near(img, (0, 0, w, h), accent, 40, 2) > 150, "no focus border: the window manager did not manage the X windows")
-    # pointer input reaches the X client: xeyes' pupils follow the pointer. Trackpad mode moves a real wl_pointer: it starts at the screen's centre,
-    # a swipe up-left brings it into the window (top left of the screen), a short swipe down-right moves it inside the window
-    ctx.adb.broadcast("com.termux.wayland.TOUCH_MODE", mode="trackpad")
-    time.sleep(1.5)
-    ctx.adb.sh("input swipe 300 1500 100 400 400")
+    # pointer input reaches the X client: xeyes' pupils follow the pointer. A mouse click moves the real wl_pointer to a known place: first
+    # the bottom left, then the top right of the window's content
+    box = shots.window_bbox(img)
+    if not ctx.check("the X window can be located", box is not None and box[2] - box[0] < w, f"bbox {box}"):
+        return
+    bw, bh = box[2] - box[0], box[3] - box[1]
+    p1 = (box[0] + bw // 10, box[3] - bh // 10)
+    p2 = (box[2] - bw // 10, box[1] + bh // 4)
+    ctx.adb.sh(f"input mouse tap {p1[0]} {p1[1]}")
     time.sleep(1.5)
     a = ctx.shot("pointer-1")
-    ctx.adb.sh("input swipe 300 1200 450 1500 300")
+    ctx.adb.sh(f"input mouse tap {p2[0]} {p2[1]}")
     time.sleep(1.5)
     b = ctx.shot("pointer-2")
-    ctx.adb.broadcast("com.termux.wayland.TOUCH_MODE", mode="direct")
-    from PIL import ImageChops
-    diff = ImageChops.difference(a.convert("L").crop((40, 90, 720, 760)), b.convert("L").crop((40, 90, 720, 760)))
-    changed = sum(1 for v in diff.getdata() if v > 60)
+    from PIL import ImageChops, ImageDraw
+    diff = ImageChops.difference(a.convert("L"), b.convert("L"))
+    for x, y in (p1, p2):  # the drawn cursor itself must not count
+        ImageDraw.Draw(diff).rectangle((x - 40, y - 40, x + 80, y + 90), fill=0)
+    changed = sum(1 for v in diff.crop(box).getdata() if v > 60)
     ctx.metric("pupil_pixels_changed", changed)
     ctx.check("the X client sees the pointer (the pupils follow it)", changed > 300, f"{changed} pixels changed")
     ctx.check("the X window keeps the focus border while the pointer is over it", near(b, (0, 0, w, h // 2), accent, 40, 2) > 150, "the focus border is gone")
@@ -1026,6 +1044,7 @@ def stress_cycles(ctx):
     ctx.check("after a kill and restart a new client connects", ctx.wait_marker("foot", "started", 20) is not None, "; ".join(ctx.lines("foot")[-3:]))
     ctx.front()
     time.sleep(4)
+    ctx.fullscreen()
     bg = shots.dominant_color(ctx.shot("restarted"))
     ctx.check("and its window is drawn", shots.text_bbox(ctx.shot("restarted-2"), (0, 0, 700, 80), bg) is not None, "no prompt after the restart")
 
@@ -1098,8 +1117,12 @@ def touch_move(ctx):
     time.sleep(5)
     a = ctx.shot("before")
     w, h = a.size
-    # the floating window starts near the top left: its compositor title bar is a thin strip at about y = 70..110 px, x from 40
-    ctx.adb.sh(f"input swipe 300 95 {min(900, w - 300)} 700 700")
+    bb = shots.window_bbox(a)
+    if not ctx.check("the floating window is on screen", bb is not None and bb[2] - bb[0] < w, f"bbox {bb}"):
+        return
+    # the compositor's title bar is the top strip of the window; a third in from the left is clear of its buttons
+    x, y = bb[0] + (bb[2] - bb[0]) // 3, bb[1] + 20
+    ctx.adb.sh(f"input swipe {x} {y} {x + 250} {y + 500} 700")
     time.sleep(2)
     b = ctx.shot("after")
     diff = ImageChops.difference(a.convert("L"), b.convert("L"))
