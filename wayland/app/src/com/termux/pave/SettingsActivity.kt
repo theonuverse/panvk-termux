@@ -54,7 +54,15 @@ class SettingsActivity : ComponentActivity() {
         TwlConfigAndroid.init(this)
         enableEdgeToEdge()
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        ThemeState.load(this)
         setContent {
+            // the system bar icons follow the chosen appearance, not only Android's
+            val dark = themeIsDark()
+            androidx.compose.runtime.SideEffect {
+                val c = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+                c.isAppearanceLightStatusBars = !dark
+                c.isAppearanceLightNavigationBars = !dark
+            }
             TwlTheme {
                 val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
                 Scaffold(
@@ -74,6 +82,11 @@ class SettingsActivity : ComponentActivity() {
     private fun Body(p: SharedPreferences) {
         val main = MainActivity.instance
         Column {
+            Section("Appearance") {
+                tile { ChoiceRow("Theme", listOf("System", "Light", "Dark"), listOf("system", "light", "dark").indexOf(ThemeState.mode).coerceAtLeast(0)) { i ->
+                    ThemeState.set(this@SettingsActivity, listOf("system", "light", "dark")[i])
+                } }
+            }
             Section("Display") {
                 tile { StepRow("Display scale", SettingsModel.scales.size, SettingsModel.nearest(SettingsModel.scales, p.getInt("scale120", 0)), { SettingsModel.scaleLabel(SettingsModel.scales[it]) }) { i ->
                     p.edit().putInt("scale120", SettingsModel.scales[i]).apply(); MainActivity.instance?.reapplyScale()

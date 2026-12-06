@@ -59,6 +59,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         TwlConfigAndroid.init(this)
+        ThemeState.load(this)
         instance = this
         // the compositor lives in a foreground service; this activity only shows it
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
