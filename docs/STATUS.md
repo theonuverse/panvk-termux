@@ -78,5 +78,5 @@ See the table in `docs/RELEASE-PLAN.md` (it replaces the older per-axis estimate
 ## Plasma session (2026-12-06)
 `termux-wayland start plasma` runs KWin nested in the display (sized to the output, scale from the display) and plasmashell on it, with the shim libs
 (libgbm.so.1, libtwl-drm.so, libtwl-udev.so, libEGL_twl.so, all installed to `$PREFIX/lib/twl`). Verified on the phone: fills the whole display, mobile
-layout with launcher. Open: horizontal black dash artifacts in the picture (likely missing GPU sync on the dma-buf before the compositor reads it),
+layout with launcher. Black dash artifacts were missing GPU sync on the dma-bufs (no implicit sync in the kernel driver): `ZINK_DEBUG=flushsync` for KWin fixes it (checked by screenshot). Open:
 input/keyboard untested, KWin/Plasma packages still come from outside (to be built in CI).
