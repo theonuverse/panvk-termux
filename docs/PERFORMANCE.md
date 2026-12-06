@@ -108,3 +108,15 @@ What follows from it:
   0.5 and 2 ms, power efficiency off; the session shows up in `dumpsys performance_hint`), and `cmd power set-fixed-performance-mode-enabled true`.
   `cmd game mode` is refused because the app is not categorised as a game. The code was reverted.
 - Pinning the clock needs the root-only knobs already listed above (`dvfs_period`, `power_policy`, ...) and is not possible on this locked phone.
+
+## Fifth round: direct scanout prototype (abandoned, crashed SurfaceFlinger)
+
+Idea: the client renders into gralloc buffers (`AHardwareBuffer`, GPU usage only gives a LINEAR layout, stride aligned to 128 pixels, dma-buf fd inside the
+native handle), the compositor shows them as an `ASurfaceControl` child layer of its window, so its GPU never touches the client's pixels.
+Built as a prototype: Mesa WSI backed its images with gralloc (wide image to match the stride, dma-buf imported as memory, the AHardwareBuffer sent over
+`<wayland socket>.ahb`), the compositor matched the buffer by dma-buf inode and called `ASurfaceTransaction_setBuffer`.
+
+Result: the first layer made **SurfaceFlinger abort** (`RenderEngine: Unable to generate SkImage … dataspace:142671872`, buffer 896x600), which restarts the
+Android UI. Not pursued further; the code was removed. If it is ever retried: allocate with `COMPOSER_OVERLAY`, set a dataspace, and first show a
+CPU-filled buffer without any client attached. Do not test it on a phone in daily use.
+The one number from that run (5813 vs 4636 FPS) is only the "compositor draws nothing" bound, because SurfaceFlinger was down.
