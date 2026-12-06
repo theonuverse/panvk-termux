@@ -12,13 +12,13 @@ The driver is built from [panvk-kbase-android](https://github.com/zenithblue-oss
 
 ## Install the desktop (Termux)
 
-Once a release is published, run this in Termux. It downloads the driver package, the app, the `termux-wayland` command and the shim, checks every file against the release's checksums and installs them:
+Run this in Termux (what the phone needs first, and the steps after, are in the [user guide](docs/USER-GUIDE.md)). It downloads the driver package, the app, the `termux-wayland` command and the shim, checks every file against the release's checksums and installs them:
 
 ```sh
 curl -fLO https://github.com/theonuverse/panvk-termux/releases/latest/download/install.sh && sh install.sh
 ```
 
-No release is published yet; until then build the files yourself (`wayland/README.md`, `scripts/build-package.sh`) and run `scripts/install.sh <folder>`.
+To build the files yourself instead: `wayland/README.md` and `scripts/build-package.sh`, then `scripts/install.sh <folder>`.
 
 ## Install as a package (Wayland and X11)
 
