@@ -33,6 +33,23 @@ jobs:
           name: driver
           path: release/*.deb
           if-no-files-found: error
+  plasma:
+    # KWin with its Wayland session and what it links (Termux has only kwin-x11); `pave install plasma` installs these. See docs/PLASMA-PLAN.md.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Free disk space (the builder image and the dependencies are large)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Build libudev-zero, libinput and kwin in the termux-packages builder
+        run: |
+          scripts/build-plasma.sh
+          mkdir -p release
+          for n in libudev-zero libinput kwin; do cp "$HOME"/termux-packages/output/${n}_*_aarch64.deb release/$n.deb; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plasma
+          path: release/*.deb
+          if-no-files-found: error
   app:
     runs-on: ubuntu-24.04
     steps:
@@ -79,7 +96,7 @@ jobs:
           path: release/
           if-no-files-found: error
   bundle:
-    needs: [driver, app]
+    needs: [driver, plasma, app]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -92,6 +109,7 @@ jobs:
         working-directory: release
         run: |
           sha256sum panvk.deb pave pave.apk libtwl-drm.so libgbm.so.1 libtwl-udev.so libEGL_twl.so >SHA256SUMS
+          sha256sum libudev-zero.deb libinput.deb kwin.deb >>SHA256SUMS
           if [ -e mesa.deb ]; then sha256sum mesa.deb >>SHA256SUMS; fi
           cat SHA256SUMS
       - uses: actions/upload-artifact@v4

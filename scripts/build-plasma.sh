@@ -6,7 +6,7 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TP="${1:-$HOME/termux-packages}"
-PKGS="libudev-zero libinput kwin"
+PKGS="${PKGS:-libudev-zero libinput kwin}"
 [ -d "$TP/.git" ] || git clone --depth 1 https://github.com/termux/termux-packages "$TP"
 for n in $PKGS; do
   rm -rf "$TP/x11-packages/$n"

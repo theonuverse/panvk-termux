@@ -83,4 +83,9 @@ Black dashes and flicker came from frames still running on the GPU when our comp
 `ZINK_DEBUG=flushsync` alone was not enough; `libEGL_twl.so` now turns KWin's glFlush into glFinish (`TWL_GL_FLUSH_SYNC=1`, set by the session).
 `--fullscreen` together with `--width/--height` killed the GPU context (CSF fatal error 0x88, DEVICE_LOST): do not combine them.
 Soft keyboard: KWin has no text-input relay to our compositor, so it starts `termux-wayland ime-bridge` as its input method (input-method-v1); activate / deactivate go to the compositor's ctl command `ime`, which asks Pave for the keyboard (verified: tap on the launcher's search field shows it, closing the menu hides it; typed keys arrive as key events). Open: Pave's default touch mode is trackpad
-(taps land where the cursor is; `TOUCH_MODE direct` for taps), performance unmeasured, KWin/Plasma packages still come from outside (build in CI).
+(taps land where the cursor is; `TOUCH_MODE direct` for taps), performance unmeasured, KWin/Plasma packages: see the next section.
+
+## Plasma packages from our own CI (2026-12-06, in progress)
+Plan and reasons: `docs/PLASMA-PLAN.md`. Termux already ships Plasma 6.7.5 (plasma-workspace, libplasma, ...) but only `kwin-x11`; this repo builds `kwin` 6.7.5
+(Wayland session, replaces/provides kwin-x11), `libinput` and `libudev-zero` (`packages/`, `scripts/build-plasma.sh`, job `plasma` of release.yml; assets kwin.deb,
+libinput.deb, libudev-zero.deb). `pave install plasma` installs them. Nothing from Project-Chameleon is used. Build status and phone result: see below.
