@@ -66,3 +66,22 @@ What is left, in the order of expected gain:
 2. Direct scanout of one fullscreen client (hand its buffer to Android's compositor as a surface layer instead of drawing it),
    which also removes the compositor GPU frame completely.
 3. The per-frame floor of the driver itself (about 150 us: two ring entries, a fragment job that waits for the vertex-tiler job).
+
+## Third round: why the import cache shows streaks, and what the phases cost
+
+Phases of one dma-buf import in the compositor (800x600 client, avg of 925): create image 15 us, memory properties 22, **memory import
+206 us**, bind 10, view 10, descriptor 7; the free of the previous import another **112 us** (kernel work, grows with the buffer size: a
+fullscreen buffer is about 7x as many pages). A cache of imports removes all of it (+50-70 % for a flooding client in a window).
+
+The stale rows (short horizontal dashes at the edge of the cube, one 64-byte cache line wide, old frame content) were examined:
+- they show at FIFO 120 Hz as well, so it is not a race with a fast client;
+- `QUEUE_FAMILY_EXTERNAL` instead of `FOREIGN_EXT`, a global memory barrier, and a barrier that claims a host write: no change;
+- with the client's driver cleaning the GPU L2 into memory before it publishes a frame (`PANVK_X_RING=32`, patch 0190; costs 5-8 % of the
+  headless score) the streaks get much rarer but do not vanish. So two things are stale: part of it is the client's dirty L2 (the
+  seqno is published without a clean), the rest is the compositor GPU's own copy of the lines from the last time it sampled this
+  address. The second one needs a cache invalidate on the compositor's side that its Vulkan driver (the phone's own) does not do for
+  a re-sampled foreign image. A fresh import gets a new GPU address, so it never sees old lines.
+
+So reuse stays off. What would make it safe: (a) a way to make the vendor driver invalidate (not found yet), or (b) not sampling at
+all: hand the client's buffer to Android's own compositor as a layer (`ASurfaceTransaction` with an `AHardwareBuffer` made from the
+dma-buf), which also removes the compositor's GPU frame. (b) is the real fix and a larger piece of work.
