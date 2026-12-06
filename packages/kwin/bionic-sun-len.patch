@@ -1,0 +1,15 @@
+--- a/src/helpers/wayland_wrapper/wl-socket.c
++++ b/src/helpers/wayland_wrapper/wl-socket.c
+@@ -20,6 +20,12 @@
+ #include <sys/stat.h>
+ #include <sys/un.h>
+ #include <unistd.h>
++#include <stddef.h>
++
++/* bionic has no SUN_LEN */
++#ifndef SUN_LEN
++#define SUN_LEN(p) (offsetof(struct sockaddr_un, sun_path) + strlen((p)->sun_path))
++#endif
+ 
+ /* This is the size of the char array in struct sock_addr_un.
+  * No Wayland socket can be created with a path longer than this,

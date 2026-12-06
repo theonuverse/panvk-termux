@@ -35,7 +35,7 @@ echo "allow-external-apps=true" >> ~/.termux/termux.properties && termux-reload-
 
 ## Desktop sessions
 - `pave start xfce` : XFCE: panel with taskbar and pager, the desktop with its wallpaper, icons and right-click menu (all XFCE's own; change the wallpaper in *Desktop Settings*). Needs the xfce packages above. There is no window manager to start: the compositor is the window manager.
-- `pave start plasma` : KDE Plasma 6 (experimental). KWin runs fullscreen as one window of the display, on the phone GPU, and Plasma on top of it; the soft keyboard comes up when you tap a text field. Needs `kwin` and `plasma-workspace` in Termux (this project does not build them yet; no packages are shipped). For taps to land where you press, set the touch mode to direct in the Pave settings.
+- `pave start plasma` : KDE Plasma 6 (experimental). KWin runs fullscreen as one window of the display, on the phone GPU, and Plasma on top of it; the soft keyboard comes up when you tap a text field. Install it once with `pave install plasma`: that downloads KWin with its Wayland session (Termux only has the X11 one; built from KDE's source by this project's CI, see docs/PLASMA-PLAN.md) from the same release as `pave`, checks the checksums and installs it with Plasma's other packages from Termux (a large download). For taps to land where you press, set the touch mode to direct in the Pave settings.
 - `pave run <program>` : any Wayland program. `TWL_BROWSER_GPU=1 pave run chromium-browser` uses the browser GPU path (experimental).
 - `pave x11 xterm` : X11 programs as ordinary windows (needs `xwayland`). `pave x11 --window xterm` runs an X server in one window instead; `pave x11 --stop` ends it.
 
