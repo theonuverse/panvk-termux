@@ -30,3 +30,14 @@ FIFO presents (what real applications use) already run at the full display rate 
 
 Open ideas: root-only tuning (GPU governor and idle hysteresis), a profiling build of the driver (symbols) to see whether the polling
 loop or the submit path can be shortened, and a compositor that waits for the display instead of polling while a client floods commits.
+
+## Driver experiments (same day)
+
+`vkmark --winsys headless -b cube`, one run each (about +-10 % noise): default 6900, `PANVK_KBASE_GROUP_PRIORITY=0` 6300,
+`=1` 6400, `PANVK_KBASE_WAIT_SPIN_US=0` **2400**, `=2000` 6400, `=5000` 5700, `PANVK_KBASE_RING_FLUSH=full` 7200.
+`PANVK_KBASE_FRAME_STATS=1`: 2 submits and 3 seqno waits per frame, submit 2.8 us, doorbell publish 1 us, waits 60 us each
+(2 of the 3 are not done at entry, they finish in the spin). The CPU side of a frame costs a few microseconds; the rest is the GPU
+and firmware executing the frame chain (docs/TUNING.md measured about 85 % GPU load at these rates). The spin before the wait
+(patch 0178, default 500 us) is already what keeps it from being 2400. No further driver change was found that moves the score
+beyond the noise, so no new driver build was made. A lower per-frame cost would need work inside the command streams (fewer
+cache operations or jobs per render pass), validated with PanProbe.
