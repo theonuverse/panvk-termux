@@ -1,4 +1,4 @@
-//! JNI entry points for com.termux.wayland.Native. All work happens on the compositor thread; these only queue `Input`s.
+//! JNI entry points for com.termux.pave.Native. All work happens on the compositor thread; these only queue `Input`s.
 
 use crate::{Input, State};
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
@@ -34,7 +34,7 @@ fn evdev_button(android: i32) -> u32 {
 
 /// Starts the compositor thread serving the socket at `path`. Returns false if it cannot start.
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: JClass, path: JString, width: jint, height: jint, scale: jint) -> jboolean {
+pub extern "system" fn Java_com_termux_pave_Native_start(mut env: JNIEnv, _: JClass, path: JString, width: jint, height: jint, scale: jint) -> jboolean {
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("twl"));
     forward_stderr();
     let Ok(path) = env.get_string(&path).map(String::from) else { return JNI_FALSE };
@@ -80,13 +80,13 @@ pub extern "system" fn Java_com_termux_wayland_Native_start(mut env: JNIEnv, _: 
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_stop(_: JNIEnv, _: JClass) {
+pub extern "system" fn Java_com_termux_pave_Native_stop(_: JNIEnv, _: JClass) {
     send(Input::Quit);
 }
 
 /// A window manager command ("window:next", "workspace:2" ...).
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_wm(mut env: JNIEnv, _: JClass, cmd: JString) {
+pub extern "system" fn Java_com_termux_pave_Native_wm(mut env: JNIEnv, _: JClass, cmd: JString) {
     if let Ok(c) = env.get_string(&cmd).map(String::from) {
         send(Input::Wm(c));
     }
@@ -94,7 +94,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_wm(mut env: JNIEnv, _: JCl
 
 /// The keyboard layout (an id like "de", see `keymap::LAYOUTS`).
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_setLayout(mut env: JNIEnv, _: JClass, id: JString) {
+pub extern "system" fn Java_com_termux_pave_Native_setLayout(mut env: JNIEnv, _: JClass, id: JString) {
     if let Ok(id) = env.get_string(&id).map(String::from) {
         send(Input::Layout(id));
     }
@@ -102,24 +102,24 @@ pub extern "system" fn Java_com_termux_wayland_Native_setLayout(mut env: JNIEnv,
 
 /// A mouse or trackpad is in use (the pointer image is drawn) or only touch (it is not).
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_showCursor(_: JNIEnv, _: JClass, on: jboolean) {
+pub extern "system" fn Java_com_termux_pave_Native_showCursor(_: JNIEnv, _: JClass, on: jboolean) {
     send(Input::ShowCursor(on != 0));
 }
 
 /// How many Wayland clients are connected.
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_clientCount(_: JNIEnv, _: JClass) -> jint {
+pub extern "system" fn Java_com_termux_pave_Native_clientCount(_: JNIEnv, _: JClass) -> jint {
     crate::state::CLIENTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The display's refresh rate in millihertz.
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_refreshRate(_: JNIEnv, _: JClass, mhz: jint) {
+pub extern "system" fn Java_com_termux_pave_Native_refreshRate(_: JNIEnv, _: JClass, mhz: jint) {
     send(Input::Refresh(mhz));
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_windowChanged(env: JNIEnv, _: JClass, surface: JObject, width: jint, height: jint, scale: jint) {
+pub extern "system" fn Java_com_termux_pave_Native_windowChanged(env: JNIEnv, _: JClass, surface: JObject, width: jint, height: jint, scale: jint) {
     let win = unsafe { ndk_sys::ANativeWindow_fromSurface(env.get_raw() as *mut _, surface.as_raw() as *mut _) };
     if !win.is_null() {
         send(Input::Window { ptr: win as usize, width, height, scale });
@@ -128,30 +128,30 @@ pub extern "system" fn Java_com_termux_wayland_Native_windowChanged(env: JNIEnv,
 
 /// Blocks until the swapchain is gone: Android requires that before the Surface is released.
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_windowLost(_: JNIEnv, _: JClass) {
+pub extern "system" fn Java_com_termux_pave_Native_windowLost(_: JNIEnv, _: JClass) {
     let (tx, rx) = std::sync::mpsc::channel();
     send(Input::WindowLost(tx));
     let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_pointerMotion(_: JNIEnv, _: JClass, x: jfloat, y: jfloat) {
+pub extern "system" fn Java_com_termux_pave_Native_pointerMotion(_: JNIEnv, _: JClass, x: jfloat, y: jfloat) {
     send(Input::PointerMotion { time: now(), x: x as f64, y: y as f64 });
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_pointerButton(_: JNIEnv, _: JClass, button: jint, pressed: jboolean) {
+pub extern "system" fn Java_com_termux_pave_Native_pointerButton(_: JNIEnv, _: JClass, button: jint, pressed: jboolean) {
     send(Input::PointerButton { time: now(), button: evdev_button(button), pressed: pressed != 0 });
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_pointerAxis(_: JNIEnv, _: JClass, dx: jfloat, dy: jfloat) {
+pub extern "system" fn Java_com_termux_pave_Native_pointerAxis(_: JNIEnv, _: JClass, dx: jfloat, dy: jfloat) {
     send(Input::PointerAxis { time: now(), dx: dx as f64, dy: dy as f64 });
 }
 
 /// `key` is an Android key code; unmapped keys are dropped.
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_key(_: JNIEnv, _: JClass, key: jint, pressed: jboolean) {
+pub extern "system" fn Java_com_termux_pave_Native_key(_: JNIEnv, _: JClass, key: jint, pressed: jboolean) {
     let code = crate::keymap::android_to_evdev(key);
     if code != 0 {
         send(Input::Key { time: now(), key: code, pressed: pressed != 0 });
@@ -161,7 +161,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_key(_: JNIEnv, _: JClass, 
 /// A trackpad gesture. kind: 0 swipe, 1 pinch, 2 hold; phase: 0 begin (`a` = fingers), 1 update (a, b = dx, dy in pixels; c = scale; d = rotation),
 /// 2 end, 3 cancelled.
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_gesture(_: JNIEnv, _: JClass, kind: jint, phase: jint, a: jfloat, b: jfloat, c: jfloat, d: jfloat) {
+pub extern "system" fn Java_com_termux_pave_Native_gesture(_: JNIEnv, _: JClass, kind: jint, phase: jint, a: jfloat, b: jfloat, c: jfloat, d: jfloat) {
     use crate::gestures::{GestureKind, GesturePhase};
     let kind = match kind {
         0 => GestureKind::Swipe,
@@ -180,7 +180,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_gesture(_: JNIEnv, _: JCla
 /// The stylus. phase: 0 hover, 1 down, 2 move, 3 up, 4 out (left the screen); pressure 0..1; tilt in degrees; buttons: bit 0 first barrel button, bit 1 second.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_com_termux_wayland_Native_stylus(_: JNIEnv, _: JClass, eraser: jboolean, phase: jint, x: jfloat, y: jfloat, pressure: jfloat, tilt_x: jfloat, tilt_y: jfloat, buttons: jint) {
+pub extern "system" fn Java_com_termux_pave_Native_stylus(_: JNIEnv, _: JClass, eraser: jboolean, phase: jint, x: jfloat, y: jfloat, pressure: jfloat, tilt_x: jfloat, tilt_y: jfloat, buttons: jint) {
     use crate::tablet::{Phase, Stylus};
     let phase = match phase {
         0 => Phase::Hover,
@@ -197,7 +197,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_stylus(_: JNIEnv, _: JClas
 
 /// action: 0 down, 1 move, 2 up
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_touch(_: JNIEnv, _: JClass, action: jint, id: jint, x: jfloat, y: jfloat) {
+pub extern "system" fn Java_com_termux_pave_Native_touch(_: JNIEnv, _: JClass, action: jint, id: jint, x: jfloat, y: jfloat) {
     let (time, x, y) = (now(), x as f64, y as f64);
     send(match action {
         0 => Input::TouchDown { time, id, x, y },
@@ -264,7 +264,7 @@ impl Bridge {
 
 /// A client changed the output scale (wlr-randr): `Compositor.saveScale(int)` remembers it (120ths).
 fn scale_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(i32) + Send + Sync>> {
-    let bridge = Bridge::new(env, "com/termux/wayland/Compositor")?;
+    let bridge = Bridge::new(env, "com/termux/pave/Compositor")?;
     Some(std::sync::Arc::new(move |s: i32| {
         bridge.with(|env, class| env.call_static_method(class, "saveScale", "(I)V", &[JValue::Int(s)]).map(|_| ()));
     }))
@@ -272,7 +272,7 @@ fn scale_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(i32) + Send 
 
 /// What a Wayland client copies (text, html, png) goes to `ClipboardBridge.fromWayland(String[] mimes, byte[][] data)`.
 fn clipboard_data_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(Vec<(String, Vec<u8>)>) + Send + Sync>> {
-    let bridge = Bridge::new(env, "com/termux/wayland/ClipboardBridge")?;
+    let bridge = Bridge::new(env, "com/termux/pave/ClipboardBridge")?;
     Some(std::sync::Arc::new(move |items: Vec<(String, Vec<u8>)>| {
         bridge.with(|env, class| {
             let string_class = env.find_class("java/lang/String")?;
@@ -294,7 +294,7 @@ fn clipboard_data_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(Vec
 
 /// The Android clipboard changed (or the app got focus): these items (mime types and their bytes) become the Wayland selection.
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_clipboardDataFromAndroid(mut env: JNIEnv, _: JClass, mimes: jni::objects::JObjectArray, data: jni::objects::JObjectArray) {
+pub extern "system" fn Java_com_termux_pave_Native_clipboardDataFromAndroid(mut env: JNIEnv, _: JClass, mimes: jni::objects::JObjectArray, data: jni::objects::JObjectArray) {
     let n = env.get_array_length(&mimes).unwrap_or(0);
     let mut items = Vec::new();
     for i in 0..n {
@@ -308,7 +308,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_clipboardDataFromAndroid(m
 
 /// The Android clipboard changed (or the app got focus): this text becomes the Wayland selection.
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_clipboardFromAndroid(mut env: JNIEnv, _: JClass, text: JString) {
+pub extern "system" fn Java_com_termux_pave_Native_clipboardFromAndroid(mut env: JNIEnv, _: JClass, text: JString) {
     if let Ok(t) = env.get_string(&text).map(String::from) {
         send(Input::Clipboard(t));
     }
@@ -316,7 +316,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_clipboardFromAndroid(mut e
 
 /// The active text input's state goes to `ImeBridge.onState(enabled, purpose, hint, text, cursor, anchor)`.
 fn ime_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(crate::text_input::ImeState) + Send + Sync>> {
-    let bridge = Bridge::new(env, "com/termux/wayland/ImeBridge")?;
+    let bridge = Bridge::new(env, "com/termux/pave/ImeBridge")?;
     Some(std::sync::Arc::new(move |st: crate::text_input::ImeState| {
         bridge.with(|env, class| {
             let text = env.new_string(&st.text)?;
@@ -328,7 +328,7 @@ fn ime_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(crate::text_in
 
 /// A character from a key event without a physical key: typed with the keys that make it in the compositor's layout.
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_typeText(mut env: JNIEnv, _: JClass, text: JString) {
+pub extern "system" fn Java_com_termux_pave_Native_typeText(mut env: JNIEnv, _: JClass, text: JString) {
     if let Ok(t) = env.get_string(&text).map(String::from) {
         send(Input::TypeText(t));
     }
@@ -336,7 +336,7 @@ pub extern "system" fn Java_com_termux_wayland_Native_typeText(mut env: JNIEnv, 
 
 /// Input method text committed by Android's keyboard.
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_imeCommit(mut env: JNIEnv, _: JClass, text: JString) {
+pub extern "system" fn Java_com_termux_pave_Native_imeCommit(mut env: JNIEnv, _: JClass, text: JString) {
     if let Ok(t) = env.get_string(&text).map(String::from) {
         send(Input::ImeCommit(t));
     }
@@ -344,31 +344,31 @@ pub extern "system" fn Java_com_termux_wayland_Native_imeCommit(mut env: JNIEnv,
 
 /// Text being composed (the keyboard's current word); an empty string clears the composition.
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_imeComposing(mut env: JNIEnv, _: JClass, text: JString, cursor: jint) {
+pub extern "system" fn Java_com_termux_pave_Native_imeComposing(mut env: JNIEnv, _: JClass, text: JString, cursor: jint) {
     if let Ok(t) = env.get_string(&text).map(String::from) {
         send(Input::ImePreedit { text: t, cursor_begin: cursor, cursor_end: cursor });
     }
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_imeDelete(_: JNIEnv, _: JClass, before: jint, after: jint) {
+pub extern "system" fn Java_com_termux_pave_Native_imeDelete(_: JNIEnv, _: JClass, before: jint, after: jint) {
     send(Input::ImeDelete { before: before.max(0) as u32, after: after.max(0) as u32 });
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_imeFinish(_: JNIEnv, _: JClass) {
+pub extern "system" fn Java_com_termux_pave_Native_imeFinish(_: JNIEnv, _: JClass) {
     send(Input::ImeFinish);
 }
 
 /// A lock/confine became active or ended: `ImeBridge.onCapture(on)` (the view requests/releases pointer capture).
 fn capture_callback(env: &mut JNIEnv) -> Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>> {
-    let bridge = Bridge::new(env, "com/termux/wayland/ImeBridge")?;
+    let bridge = Bridge::new(env, "com/termux/pave/ImeBridge")?;
     Some(std::sync::Arc::new(move |on| bridge.flag("onCapture", on)))
 }
 
 /// Display behaviour clients ask for: the screen stays on while an idle inhibitor shows content, the system bell vibrates.
 fn display_callbacks(env: &mut JNIEnv) -> (Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>, Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
-    let Some(bridge) = Bridge::new(env, "com/termux/wayland/DisplayBridge") else { return (None, None) };
+    let Some(bridge) = Bridge::new(env, "com/termux/pave/DisplayBridge") else { return (None, None) };
     let b = bridge.clone();
     let idle: std::sync::Arc<dyn Fn(bool) + Send + Sync> = std::sync::Arc::new(move |on| b.flag("onIdleInhibit", on));
     let bell: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || bridge.with(|env, class| env.call_static_method(class, "onBell", "()V", &[]).map(|_| ())));
@@ -377,6 +377,6 @@ fn display_callbacks(env: &mut JNIEnv) -> (Option<std::sync::Arc<dyn Fn(bool) + 
 
 /// Motion of the captured pointer in pixels (`MotionEvent.getX/getY` of a captured event are deltas).
 #[no_mangle]
-pub extern "system" fn Java_com_termux_wayland_Native_pointerRelative(_: JNIEnv, _: JClass, dx: jfloat, dy: jfloat) {
+pub extern "system" fn Java_com_termux_pave_Native_pointerRelative(_: JNIEnv, _: JClass, dx: jfloat, dy: jfloat) {
     send(Input::PointerRelative { time: now(), dx: dx as f64, dy: dy as f64 });
 }

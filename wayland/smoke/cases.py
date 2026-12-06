@@ -296,7 +296,7 @@ gtk_case("mousepad", "mousepad")
 
 def ime_state(ctx):
     ctx.adb.logcat_clear()
-    ctx.adb.broadcast("com.termux.wayland.IME_STATE")
+    ctx.adb.broadcast("com.termux.pave.IME_STATE")
     time.sleep(1.2)
     return ctx.adb.logcat("-s", "twl-ime").strip().splitlines()[-1:] or [""]
 
@@ -313,34 +313,34 @@ def ime_case(name, tool, argv=None, env=()):
         before = ctx.shot("before")
         bg = shots.dominant_color(before)
         # what the soft keyboard does: committed text, then a composition that is replaced, then a backspace
-        ctx.adb.broadcast("com.termux.wayland.IME_COMMIT", text="hello ime")
+        ctx.adb.broadcast("com.termux.pave.IME_COMMIT", text="hello ime")
         time.sleep(1.5)
         typed = ctx.shot("committed")
         ctx.check("committed IME text appears", ImageChops.difference(before, typed).getbbox() is not None, "nothing changed")
-        ctx.adb.broadcast("com.termux.wayland.IME_COMPOSE", text="wor")
+        ctx.adb.broadcast("com.termux.pave.IME_COMPOSE", text="wor")
         time.sleep(0.8)
-        ctx.adb.broadcast("com.termux.wayland.IME_COMPOSE", text="world")
+        ctx.adb.broadcast("com.termux.pave.IME_COMPOSE", text="world")
         time.sleep(0.8)
-        ctx.adb.broadcast("com.termux.wayland.IME_FINISH")
+        ctx.adb.broadcast("com.termux.pave.IME_FINISH")
         time.sleep(1)
         composed = ctx.shot("composed")
         ctx.check("a composition shows up and is kept when finished", ImageChops.difference(typed, composed).getbbox() is not None, "nothing changed")
-        ctx.adb.broadcast("com.termux.wayland.IME_DELETE", before=5, after=0)
+        ctx.adb.broadcast("com.termux.pave.IME_DELETE", before=5, after=0)
         time.sleep(1)
         deleted = ctx.shot("deleted")
         ctx.check("backspace through deleteSurroundingText removes text", ImageChops.difference(composed, deleted).getbbox() is not None, "nothing changed")
-        ctx.adb.broadcast("com.termux.wayland.IME_COMMIT", text="\u00e9\u20ac")
+        ctx.adb.broadcast("com.termux.pave.IME_COMMIT", text="\u00e9\u20ac")
         time.sleep(1.2)
         uni = ctx.shot("unicode")
         ctx.check("characters outside the keymap are typed too", ImageChops.difference(deleted, uni).getbbox() is not None, "nothing changed")
 
         # the soft keyboard: toggled like the notification button / three-finger tap do
         s0 = ime_state(ctx)[0]
-        ctx.adb.broadcast("com.termux.wayland.KEYBOARD_TOGGLE")
+        ctx.adb.broadcast("com.termux.pave.KEYBOARD_TOGGLE")
         time.sleep(2)
         s1 = ime_state(ctx)[0]
         ctx.check("the keyboard toggle shows the soft keyboard", "shown=true" in s1, f"{s0} -> {s1}")
-        ctx.adb.broadcast("com.termux.wayland.KEYBOARD_TOGGLE")
+        ctx.adb.broadcast("com.termux.pave.KEYBOARD_TOGGLE")
         time.sleep(2)
         s2 = ime_state(ctx)[0]
         ctx.check("and hides it again", "shown=false" in s2, s2)
@@ -496,7 +496,7 @@ xwayland_case("xwayland-vkmark", "vkmark", animated=True, gl=True, args=("--wins
 
 
 def wm(ctx, cmd):
-    ctx.adb.broadcast("com.termux.wayland.WM", cmd=cmd)
+    ctx.adb.broadcast("com.termux.pave.WM", cmd=cmd)
     time.sleep(2.5)
 
 
@@ -642,7 +642,7 @@ def screencopy(ctx):
             # back to what it was, and forget the saved choice (the app goes back to automatic)
             ctx.termux_run("sh", f"{DEV}/run_randr.sh", "--output", "Android-1", "--scale", str(orig))
             ctx.wait_marker("randr", "end", 20)
-            ctx.adb.sh("am broadcast -a com.termux.wayland.SCALE -p com.termux.wayland --ei scale120 0")
+            ctx.adb.sh("am broadcast -a com.termux.pave.SCALE -p com.termux.pave --ei scale120 0")
     ctx.kill_clients("foot")
 
 
@@ -738,7 +738,7 @@ def service_foreground(ctx):
     st = ctx.adb.service_state()
     ctx.check("the compositor service runs in the foreground", st["running"] and st["foreground"], str(st))
     ctx.check("specialUse foreground service type", st["types"] == "0x40000000", st["types"])
-    ctx.check("with an ongoing notification", ctx.adb.has_notification(), "no notification of com.termux.wayland")
+    ctx.check("with an ongoing notification", ctx.adb.has_notification(), "no notification of com.termux.pave")
     ctx.adb.home()
     time.sleep(4)
     st = ctx.adb.service_state()
@@ -750,9 +750,9 @@ def service_foreground(ctx):
     ctx.check("the swapchain was recreated on return", swaps >= 2, f"{swaps} swapchain creations in the log")
 
     # the notification's Stop action: the service ends and the notification goes away (later cases start it afresh)
-    dump = ctx.adb.sh("dumpsys notification --noredact | grep -A60 -m1 'pkg=com.termux.wayland'")
+    dump = ctx.adb.sh("dumpsys notification --noredact | grep -A60 -m1 'pkg=com.termux.pave'")
     ctx.check("the notification has its Keyboard, Settings and Stop actions", "actions=3" in dump and all(t in dump for t in ("Keyboard", "Settings", "Stop")), "actions missing on the notification")
-    ctx.adb.broadcast("com.termux.wayland.STOP_SERVICE")  # what the Stop button does (the button click itself is not automated)
+    ctx.adb.broadcast("com.termux.pave.STOP_SERVICE")  # what the Stop button does (the button click itself is not automated)
     time.sleep(3)
     ctx.check("Stop ends the service", not ctx.adb.service_state()["running"], str(ctx.adb.service_state()))
     ctx.check("and removes the notification", not ctx.adb.has_notification(), "notification still there")
@@ -882,7 +882,7 @@ def clipboard_bridge(ctx):
     ctx.wait_marker("clip-set", "set: selection owned", 20)
     time.sleep(2)
     ctx.adb.logcat_clear()
-    ctx.adb.broadcast("com.termux.wayland.CLIP_GET")
+    ctx.adb.broadcast("com.termux.pave.CLIP_GET")
     time.sleep(1.5)
     got = ctx.adb.logcat("-s", "twl-clip")
     ctx.check("a client's copy reaches the Android clipboard", "text=wayland-says-hi" in got, got.strip().splitlines()[-1] if got.strip() else "no CLIP_GET output (is the app focused?)")
@@ -894,24 +894,24 @@ def clipboard_bridge(ctx):
     ctx.front()
     ctx.wait_marker("clip-get", "get: ready", 20)
     time.sleep(2)
-    ctx.adb.broadcast("com.termux.wayland.CLIP_SET", text="android-says-hi")
+    ctx.adb.broadcast("com.termux.pave.CLIP_SET", text="android-says-hi")
     line = ctx.wait_marker("clip-get", "clip: android-says-hi", 10)
     ctx.check("an Android copy is offered to the focused client", line is not None, "; ".join(ctx.lines("clip-get")[-3:]))
 
     # rich content: an Android copy with html is offered as text/html too
-    ctx.adb.broadcast("com.termux.wayland.CLIP_SET_HTML", text="rich-says-hi", html="<b>rich-says-hi</b>")
+    ctx.adb.broadcast("com.termux.pave.CLIP_SET_HTML", text="rich-says-hi", html="<b>rich-says-hi</b>")
     line = ctx.wait_marker("clip-get", "clip: rich-says-hi", 10)
     types = [l for l in ctx.lines("clip-get") if l.startswith("clip-get: types:")]
     ctx.check("an Android copy with html is offered as text/html and text", line is not None and bool(types) and "text/html" in types[-1] and "text/plain" in types[-1], "; ".join(ctx.lines("clip-get")[-4:]))
 
     # no echo: the text that came from Wayland did not bounce back as a new Android -> Wayland copy
     ctx.adb.logcat_clear()
-    ctx.adb.broadcast("com.termux.wayland.CLIP_GET")
+    ctx.adb.broadcast("com.termux.pave.CLIP_GET")
     time.sleep(1.5)
     ctx.check("clipboard unchanged by the round trip", "text=rich-says-hi" in ctx.adb.logcat("-s", "twl-clip"))
 
     # an image: Android copies a PNG (a content URI), the client is offered image/png and the bytes are a valid PNG
-    ctx.adb.broadcast("com.termux.wayland.CLIP_SET_PNG")
+    ctx.adb.broadcast("com.termux.pave.CLIP_SET_PNG")
     line = ctx.wait_marker("clip-get", "png: ", 10)
     types = [l for l in ctx.lines("clip-get") if l.startswith("clip-get: types:")]
     ctx.check("an Android image copy is offered as image/png with a valid PNG", line is not None and "valid" in line and bool(types) and "image/png" in types[-1], "; ".join(ctx.lines("clip-get")[-4:]))
@@ -923,7 +923,7 @@ def clipboard_bridge(ctx):
     ctx.wait_marker("clip-set-png", "set: selection owned", 20)
     time.sleep(2)
     ctx.adb.logcat_clear()
-    ctx.adb.broadcast("com.termux.wayland.CLIP_GET_IMAGE")
+    ctx.adb.broadcast("com.termux.pave.CLIP_GET_IMAGE")
     time.sleep(1.5)
     got = ctx.adb.logcat("-s", "twl-clip")
     ctx.check("a client's image copy reaches the Android clipboard as a PNG", "image=png" in got and "valid" in got, got.strip().splitlines()[-1] if got.strip() else "no CLIP_GET_IMAGE output")
@@ -973,7 +973,7 @@ def dnd(ctx):
 @case("multitouch", "input", "real multi-touch (a uinput touch screen): two fingers are two wl_touch points in direct mode; pinch, two-finger scroll and three-finger swipe become pointer events and gestures in trackpad mode")
 def multitouch(ctx):
     ctx.start_compositor()
-    ctx.adb.broadcast("com.termux.wayland.TOUCH_MODE", mode="direct")
+    ctx.adb.broadcast("com.termux.pave.TOUCH_MODE", mode="direct")
     ctx.termux_run("sh", f"{DEV}/run_input.sh", "touch")
     ctx.front()
     ctx.check("the client mapped its window", ctx.wait_marker("input-touch", "touch: ready", 25) is not None, "; ".join(ctx.lines("input-touch")[-3:]))
@@ -987,7 +987,7 @@ def multitouch(ctx):
     ctx.check("two fingers are two touch points", len(downs) >= 2, text[-300:])
     ctx.check("both of them move and lift", len(motions) >= 2 and text.count("touch: up") >= 2, text[-300:])
 
-    ctx.adb.broadcast("com.termux.wayland.TOUCH_MODE", mode="trackpad")
+    ctx.adb.broadcast("com.termux.pave.TOUCH_MODE", mode="trackpad")
     time.sleep(2)
     ctx.adb.sh(f"{DEV}/uimt 1 640 1200 0 0 10 10 8", timeout=30)  # one finger moves the pointer onto the client first, like a user would
     time.sleep(1)
@@ -1019,7 +1019,7 @@ def multitouch(ctx):
     text = "\n".join(ctx.lines("input-touch"))
     ctx.check("three fingers swipe", "gesture: swipe begin 3" in text and "gesture: swipe end" in text, text[-300:])
     ctx.check("the swipe reports its motion (leftwards)", text.count("gesture: swipe update") >= 3 and "gesture: swipe update -" in text, text[-300:])
-    ctx.adb.broadcast("com.termux.wayland.TOUCH_MODE", mode="direct")
+    ctx.adb.broadcast("com.termux.pave.TOUCH_MODE", mode="direct")
     ctx.kill_clients("input_client")
 
 
@@ -1179,7 +1179,7 @@ def idle_power(ctx):
 def touch_move(ctx):
     ctx.need_tool("foot")
     ctx.start_compositor()
-    ctx.adb.broadcast("com.termux.wayland.TOUCH_MODE", mode="direct")
+    ctx.adb.broadcast("com.termux.pave.TOUCH_MODE", mode="direct")
     # a fixed small size: at the automatic scale the default window is as wide as the screen
     ctx.termux_run("sh", f"{DEV}/run_app.sh", "foot", "foot", "--window-size-chars=40x20")
     ctx.wait_marker("foot", "started", 20)

@@ -2,7 +2,7 @@
 <!-- sharedUserId com.termux: the app shares Termux's uid, so it can create the Wayland socket in $PREFIX/tmp.
      The APK must be signed with the same key as the installed Termux (the GitHub builds use the public AOSP test key). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.termux.wayland"
+    package="com.termux.pave"
     android:sharedUserId="com.termux"
     android:versionCode="1"
     android:versionName="0.1">
@@ -32,32 +32,32 @@
             android:exported="true"
             android:permission="android.permission.DUMP">
             <intent-filter>
-                <action android:name="com.termux.wayland.CLIP_SET" />
-                <action android:name="com.termux.wayland.CLIP_SET_HTML" />
-                <action android:name="com.termux.wayland.CLIP_GET" />
-                <action android:name="com.termux.wayland.CLIP_SET_PNG" />
-                <action android:name="com.termux.wayland.CONFIG_SET" />
-                <action android:name="com.termux.wayland.FILE_GET" />
-                <action android:name="com.termux.wayland.CONFIG_GET" />
-                <action android:name="com.termux.wayland.CLIP_GET_IMAGE" />
-                <action android:name="com.termux.wayland.TOUCH_MODE" />
-                <action android:name="com.termux.wayland.EXTRA_KEYS" />
-                <action android:name="com.termux.wayland.SCALE" />
-                <action android:name="com.termux.wayland.STOP_SERVICE" />
-                <action android:name="com.termux.wayland.WM" />
-                <action android:name="com.termux.wayland.LAYOUT" />
-                <action android:name="com.termux.wayland.KEYBOARD_TOGGLE" />
-                <action android:name="com.termux.wayland.IME_STATE" />
-                <action android:name="com.termux.wayland.IME_COMMIT" />
-                <action android:name="com.termux.wayland.IME_COMPOSE" />
-                <action android:name="com.termux.wayland.IME_DELETE" />
-                <action android:name="com.termux.wayland.IME_FINISH" />
+                <action android:name="com.termux.pave.CLIP_SET" />
+                <action android:name="com.termux.pave.CLIP_SET_HTML" />
+                <action android:name="com.termux.pave.CLIP_GET" />
+                <action android:name="com.termux.pave.CLIP_SET_PNG" />
+                <action android:name="com.termux.pave.CONFIG_SET" />
+                <action android:name="com.termux.pave.FILE_GET" />
+                <action android:name="com.termux.pave.CONFIG_GET" />
+                <action android:name="com.termux.pave.CLIP_GET_IMAGE" />
+                <action android:name="com.termux.pave.TOUCH_MODE" />
+                <action android:name="com.termux.pave.EXTRA_KEYS" />
+                <action android:name="com.termux.pave.SCALE" />
+                <action android:name="com.termux.pave.STOP_SERVICE" />
+                <action android:name="com.termux.pave.WM" />
+                <action android:name="com.termux.pave.LAYOUT" />
+                <action android:name="com.termux.pave.KEYBOARD_TOGGLE" />
+                <action android:name="com.termux.pave.IME_STATE" />
+                <action android:name="com.termux.pave.IME_COMMIT" />
+                <action android:name="com.termux.pave.IME_COMPOSE" />
+                <action android:name="com.termux.pave.IME_DELETE" />
+                <action android:name="com.termux.pave.IME_FINISH" />
             </intent-filter>
         </receiver>
         <!-- the image of a Wayland copy, handed to the apps that paste it -->
         <provider
             android:name=".ClipProvider"
-            android:authorities="com.termux.wayland.clip"
+            android:authorities="com.termux.pave.clip"
             android:exported="false"
             android:grantUriPermissions="true" />
         <service

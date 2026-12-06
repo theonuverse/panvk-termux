@@ -94,13 +94,13 @@ Panels: `zwlr_layer_shell_v1` surfaces (bars, wallpapers, launchers, lock screen
 ```sh
 ./setup.sh                          # once: Android SDK + Kotlin into $HOME (accepts the SDK licenses); the Kotlin compiler is for the host tests
 # the Gradle build also needs Gradle 9.3 (GRADLE=...), a JDK 17 with javac (JAVA_HOME) and Android platform 37 in ANDROID_SDK (default ~/android/android-sdk)
-KEY=testkey.jks TWL_KS_PASS=<password> ./build.sh   # -> out/termux-wayland.apk, out/phone_client
+KEY=testkey.jks TWL_KS_PASS=<password> ./build.sh   # -> out/pave.apk, out/phone_client
 ```
 
 The signing key is Termux's public test key: download `app/testkey_untrusted.jks` from github.com/termux/termux-app
 (its password is in that repo's `app/build.gradle`, `signingConfigs`) and save it as `wayland/testkey.jks` (git-ignored).
 The APK is signed with the same key as Termux and shares its uid (`sharedUserId com.termux`), so it can create the socket in
-`$PREFIX/tmp`. Install it (`adb install -r out/termux-wayland.apk`), copy `out/phone_client` into Termux, then:
+`$PREFIX/tmp`. Install it (`adb install -r out/pave.apk`), copy `out/phone_client` into Termux, then:
 
 ```sh
 # 1. open the Pave app (black screen = compositor running, socket $PREFIX/tmp/wayland-0)

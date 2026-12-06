@@ -33,7 +33,7 @@ def check(text):
         raw, tag, msg, prio = e["raw"], e["tag"], e["msg"], e["prio"]
         if any(a.search(raw) for a in ALLOW):
             continue
-        if "FATAL EXCEPTION" in msg or (tag == "AndroidRuntime" and prio == "E" and "com.termux.wayland" in raw):
+        if "FATAL EXCEPTION" in msg or (tag == "AndroidRuntime" and prio == "E" and "com.termux.pave" in raw):
             out.append(Finding("fail", f"java crash: {raw.strip()[:160]}"))
         elif tag == "DEBUG" and ("Fatal signal" in msg or "*** ***" in msg):
             out.append(Finding("fail", f"native crash: {raw.strip()[:160]}"))

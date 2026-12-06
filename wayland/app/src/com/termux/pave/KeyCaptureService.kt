@@ -1,4 +1,4 @@
-package com.termux.wayland
+package com.termux.pave
 
 import android.accessibilityservice.AccessibilityService
 import android.view.KeyEvent

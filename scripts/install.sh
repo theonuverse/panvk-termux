@@ -65,13 +65,13 @@ main() {
   allow_external_apps
 
   echo
-  echo "Done. One step is left, yours: install the app (Android asks for your confirmation): $url/termux-wayland.apk"
+  echo "Done. One step is left, yours: install the app (Android asks for your confirmation): $url/pave.apk"
   echo
   "$PREFIX/bin/termux-wayland" doctor || true
   for old in twl twl-run twl-xfce twl-x11; do
     [ -e "$PREFIX/bin/$old" ] && echo "note: $PREFIX/bin/$old is from an older version and no longer used; you can delete it"
   done
-  echo "Next: pkg install foot, then: termux-wayland run foot   (termux-wayland alone opens the menu)"
+  echo "Next: run termux-wayland (the menu): d picks a desktop, s starts it. Any Wayland program works too: termux-wayland run <program>"
 }
 
 # Lets the app start your desktop: Termux only accepts its commands when termux.properties says so.

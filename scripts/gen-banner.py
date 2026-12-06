@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """Writes docs/images/banner.svg: the README's header (logo, name, what it is). Usage: scripts/gen-banner.py"""
 import os
+import subprocess
+import sys
 
 FONT = "Inter, 'Segoe UI', Helvetica, Arial, sans-serif"
 CHIPS = ["Wayland", "Vulkan on Mali", "XFCE", "zero-copy"]
 
 
 def main():
+    # the logo's stones come from gen-logo.py
+    subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "gen-logo.py")], check=True)
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "images")
+    mark = open(os.path.join(root, "logo-mark.svgfrag")).read()
     chips = []
     x = 230
     for name in CHIPS:
@@ -19,11 +25,7 @@ def main():
 <rect width="880" height="200" rx="22" fill="url(#g)"/>
 <g transform="translate(36 36) scale(0.5)">
   <rect width="256" height="256" rx="58" fill="#ffffff" fill-opacity="0.16"/>
-  <rect x="38" y="46" width="148" height="112" rx="14" fill="#ffffff" fill-opacity="0.35"/>
-  <rect x="70" y="88" width="148" height="122" rx="14" fill="#ffffff"/>
-  <path d="M70 102a14 14 0 0 1 14-14h120a14 14 0 0 1 14 14v10H70z" fill="#e2e8f0"/>
-  <circle cx="87" cy="100" r="5" fill="#f43f5e"/><circle cx="104" cy="100" r="5" fill="#f59e0b"/><circle cx="121" cy="100" r="5" fill="#10b981"/>
-  <g transform="translate(144 163)"><path d="M0-34 29-17V17L0 34-29 17V-17z" fill="#4338ca"/><path d="M0-34 29-17 0 0-29-17z" fill="#99f6e4"/><path d="M0 0 29-17V17L0 34z" fill="#0d9488"/><path d="M0 0-29-17V17L0 34z" fill="#6366f1"/></g>
+  {mark}
 </g>
 <text x="230" y="84" font-size="44" font-weight="800" fill="#ffffff">panvk-termux</text>
 <text x="230" y="117" font-size="19" fill="#ffffff" fill-opacity="0.92">A Linux desktop on your phone's GPU. No root.</text>
@@ -33,6 +35,7 @@ def main():
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "images", "banner.svg")
     with open(out, "w") as f:
         f.write(svg)
+    os.remove(os.path.join(root, "logo-mark.svgfrag"))
     print("wrote banner.svg")
 
 

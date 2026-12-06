@@ -53,7 +53,7 @@ only loose floors fail; use `--baseline` for trends.
 
 ## Layout
 
-The app's `DebugReceiver` (protected by the DUMP permission) lets the runner set/read Android's clipboard and stop the service: `am broadcast -a com.termux.wayland.CLIP_SET|CLIP_GET|STOP_SERVICE -p com.termux.wayland`.
+The app's `DebugReceiver` (protected by the DUMP permission) lets the runner set/read Android's clipboard and stop the service: `am broadcast -a com.termux.pave.CLIP_SET|CLIP_GET|STOP_SERVICE -p com.termux.pave`.
 
 `run.py` runner and report, `adb.py` adb and Termux typing, `shots.py` screenshot analysis, `logs.py` logcat rules and compositor stats,
 `cases.py` the case table, `device/` the scripts that run inside Termux (results come back through logcat tag `smoke`),

@@ -1,4 +1,4 @@
-package com.termux.wayland
+package com.termux.pave
 
 import android.content.ClipData
 import android.content.ClipboardManager

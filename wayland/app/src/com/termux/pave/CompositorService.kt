@@ -1,4 +1,4 @@
-package com.termux.wayland
+package com.termux.pave
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -61,6 +61,6 @@ class CompositorService : Service() {
     companion object {
         const val CHANNEL = "compositor"
         const val ID = 1
-        const val ACTION_STOP = "com.termux.wayland.STOP"
+        const val ACTION_STOP = "com.termux.pave.STOP"
     }
 }

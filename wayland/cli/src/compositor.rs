@@ -5,8 +5,8 @@ use crate::paths::Paths;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const ACTIVITY: &str = "com.termux.wayland/.MainActivity";
-const SERVICE: &str = "com.termux.wayland/.CompositorService";
+const ACTIVITY: &str = "com.termux.pave/.MainActivity";
+const SERVICE: &str = "com.termux.pave/.CompositorService";
 
 pub fn alive(paths: &Paths) -> bool {
     Status::fetch(&paths.ctl_socket()).running
@@ -21,7 +21,7 @@ pub fn front(paths: &Paths) -> Result<(), String> {
     if !paths.native {
         return Err("only Termux itself can bring the app forward; open Pave by hand".into());
     }
-    if am(&["start", "-n", ACTIVITY]) { Ok(()) } else { Err("could not start com.termux.wayland (is the Pave app installed?)".into()) }
+    if am(&["start", "-n", ACTIVITY]) { Ok(()) } else { Err("could not start com.termux.pave (is the Pave app installed?)".into()) }
 }
 
 /// Makes sure the compositor runs: starts the app when needed (native) and waits for its control socket.
@@ -48,5 +48,5 @@ pub fn stop(paths: &Paths) -> Result<(), String> {
     if !paths.native {
         return Err("only Termux itself can stop the app".into());
     }
-    if am(&["startservice", "-n", SERVICE, "-a", "com.termux.wayland.STOP"]) { Ok(()) } else { Err("could not send Stop to the app".into()) }
+    if am(&["startservice", "-n", SERVICE, "-a", "com.termux.pave.STOP"]) { Ok(()) } else { Err("could not send Stop to the app".into()) }
 }

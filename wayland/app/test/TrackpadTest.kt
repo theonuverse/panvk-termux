@@ -1,4 +1,4 @@
-import com.termux.wayland.Trackpad
+import com.termux.pave.Trackpad
 
 class Rec : Trackpad.Sink {
     val log = ArrayList<String>()

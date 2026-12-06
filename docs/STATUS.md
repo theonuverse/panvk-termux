@@ -68,11 +68,11 @@ See the table in `docs/RELEASE-PLAN.md` (it replaces the older per-axis estimate
   `python3 wayland/smoke/run.py [--cases glob] [--experimental]` (full run ~25 min, 33+ cases green; see `smoke-out/` reports). Turn Do Not Disturb on for full runs
   (`adb shell cmd notification set_dnd priority`, off again afterwards): a notification banner fails pixel checks. Do not leave test clients running in Termux
   (kill `foot`) or the next case sees their exit. The runner resets persisted UI prefs (extra-keys bar, trackpad mode, layout) at its start.
-- Debug broadcasts (`am broadcast -a com.termux.wayland.<X> -p com.termux.wayland`): CLIP_SET/CLIP_SET_HTML/CLIP_GET, WM (`--es cmd mode:floating`), LAYOUT,
+- Debug broadcasts (`am broadcast -a com.termux.pave.<X> -p com.termux.pave`): CLIP_SET/CLIP_SET_HTML/CLIP_GET, WM (`--es cmd mode:floating`), LAYOUT,
   KEYBOARD_TOGGLE, IME_*, TOUCH_MODE (`--es mode trackpad|direct`), EXTRA_KEYS (`--ez on true`), SCALE (`--ei scale120 240`, 0 = automatic).
 - Conventions: one module per protocol group in `wayland/core/src`, a global in `EXPECTED_GLOBALS` (`tests/common/mod.rs`) + a behaviour test per protocol, README
   matrix row, ROADMAP note, one commit per sub-step (attribution line `Co-Authored-By: Claude Sonnet 5.5`). `Draw.uv` is `u0, v0, du, dv` (not corners).
-- The app is built with Gradle (`wayland/app/build.gradle.kts`, Compose Material 3 Expressive settings screen); `build.sh` runs the Rust build, then Gradle (needs Gradle 9.3, JDK 17 with javac, Android platform 37; see `build.sh` header). R8 keeps `com.termux.wayland.**` because the Rust core calls into it by name.
+- The app is built with Gradle (`wayland/app/build.gradle.kts`, Compose Material 3 Expressive settings screen); `build.sh` runs the Rust build, then Gradle (needs Gradle 9.3, JDK 17 with javac, Android platform 37; see `build.sh` header). R8 keeps `com.termux.pave.**` because the Rust core calls into it by name.
 - Repo scripts for users: `scripts/twl/twl` (entry point), `scripts/twl/twl-run` (run a program with the Wayland env, `TWL_GPU=1` for the shim + Zink), `twl-xfce`, `twl-x11`.
 
 ## Plasma session (2026-12-06)

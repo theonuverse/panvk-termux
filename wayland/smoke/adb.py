@@ -13,7 +13,7 @@ import subprocess
 import time
 
 TERMUX = "com.termux"
-APP = "com.termux.wayland"
+APP = "com.termux.pave"
 TERMUX_ACTIVITY = f"{TERMUX}/.app.TermuxActivity"
 APP_ACTIVITY = f"{APP}/.MainActivity"
 DEVICE_DIR = "/data/local/tmp"

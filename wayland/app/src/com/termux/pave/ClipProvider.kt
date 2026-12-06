@@ -1,4 +1,4 @@
-package com.termux.wayland
+package com.termux.pave
 
 import android.content.ContentProvider
 import android.content.ContentValues
@@ -44,7 +44,7 @@ class ClipProvider : ContentProvider() {
     override fun update(uri: Uri, values: ContentValues?, selection: String?, args: Array<out String>?) = 0
 
     companion object {
-        const val AUTHORITY = "com.termux.wayland.clip"
+        const val AUTHORITY = "com.termux.pave.clip"
 
         private fun dir(ctx: Context) = File(ctx.cacheDir, "clip").also { it.mkdirs() }
 

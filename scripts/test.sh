@@ -34,7 +34,7 @@ if [ -x "$KC" ] && command -v java >/dev/null; then
   A="$ROOT/wayland/app"
   for pair in "TouchInput.kt:TrackpadTest.kt" "StickyKeys.kt:StickyKeysTest.kt" "SettingsModel.kt:SettingsModelTest.kt" "TwlConfig.kt:TwlConfigTest.kt" "KeyboardPolicy.kt:KeyboardPolicyTest.kt"; do
     KT="$(mktemp -d)"
-    if "$KC" "$A/src/com/termux/wayland/${pair%%:*}" "$A/test/${pair##*:}" -include-runtime -d "$KT/t.jar" >"$KT/log" 2>&1 && java -jar "$KT/t.jar" >"$KT/out" 2>&1; then
+    if "$KC" "$A/src/com/termux/pave/${pair%%:*}" "$A/test/${pair##*:}" -include-runtime -d "$KT/t.jar" >"$KT/log" 2>&1 && java -jar "$KT/t.jar" >"$KT/out" 2>&1; then
       echo "   ${pair##*:}: $(tail -1 "$KT/out")"
     else
       grep -v -E 'WARNING|^$' "$KT/log" "$KT/out" | head -20; fail=1

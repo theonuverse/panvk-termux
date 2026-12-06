@@ -1,4 +1,4 @@
-package com.termux.wayland
+package com.termux.pave
 
 import android.Manifest
 import androidx.activity.ComponentActivity
@@ -155,7 +155,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         val socket = java.io.File(Compositor.SOCKET)
         val text = when {
             !socket.exists() -> "Cannot create the Wayland socket:\n${Compositor.SOCKET}\n\nTermux must be installed (the GitHub build, same signature) and opened once."
-            Native.clientCount() == 0 -> "Pave is running.\n\nOpen Termux and run:\n\n    termux-wayland run foot"
+            Native.clientCount() == 0 -> "Pave is running.\n\nOpen Termux and run:\n\n    termux-wayland"
             else -> null
         }
         hint.text = text ?: ""
@@ -535,7 +535,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     companion object {
         /** Sent by the notification's Keyboard button (the activity is a singleTask: onNewIntent). */
-        const val ACTION_TOGGLE_KEYBOARD = "com.termux.wayland.TOGGLE_KEYBOARD"
+        const val ACTION_TOGGLE_KEYBOARD = "com.termux.pave.TOGGLE_KEYBOARD"
         /** Sent by the notification's Windows button */
         /** the running activity, for KeyCaptureService and the debug receiver */
         @Volatile var instance: MainActivity? = null

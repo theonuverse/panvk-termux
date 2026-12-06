@@ -18,21 +18,13 @@ keyboard, touch and clipboard, plus a Vulkan driver (PanVK) for Mali GPUs. No ro
 In Termux:
 
 ```sh
-pkg install x11-repo
 curl -fsSL theonuverse.github.io/panvk-termux/setup | bash
 ```
 
-Then install the Pave app (the Wayland compositor), a file of the [latest release](https://github.com/theonuverse/panvk-termux/releases/latest) (`termux-wayland.apk`;
-Android asks you to confirm), and let it start your desktop:
-
-```sh
-echo "allow-external-apps=true" >> ~/.termux/termux.properties && termux-reload-settings
-pkg install foot
-termux-wayland run foot
-```
-
-Open the Pave app and the terminal is there. `termux-wayland` alone opens a small menu; `termux-wayland start xfce` starts
-a whole XFCE desktop. The [user guide](docs/USER-GUIDE.md) walks through everything, including what to do when something goes wrong.
+The script enables Termux's x11 repository, installs the driver and the `termux-wayland` command, and allows external apps. Then install the
+Pave app (the Wayland compositor), a file of the [latest release](https://github.com/theonuverse/panvk-termux/releases/latest) (`pave.apk`;
+Android asks you to confirm). Run `termux-wayland` for a small menu: `d` picks an installed desktop, `s` starts it. `termux-wayland start xfce`
+starts a whole XFCE desktop (`pkg install xfce4` first); `termux-wayland run <program>` runs any Wayland program. The [user guide](docs/USER-GUIDE.md) walks through everything, including what to do when something goes wrong.
 
 ## What you get
 

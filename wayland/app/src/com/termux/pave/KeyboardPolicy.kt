@@ -1,4 +1,4 @@
-package com.termux.wayland
+package com.termux.pave
 
 /**
  * When the soft keyboard opens by itself. Android's own rule: a tap on a text field opens it, nothing else does. The compositor tells the app

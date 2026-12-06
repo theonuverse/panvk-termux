@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds out/termux-wayland.apk (Rust core, then the Kotlin + Compose app with Gradle) and the test clients for Termux (out/phone_client ...).
+# Builds out/pave.apk (Rust core, then the Kotlin + Compose app with Gradle) and the test clients for Termux (out/phone_client ...).
 # Needs: Rust with the aarch64-linux-android target, NDK r30, the Android SDK (ANDROID_SDK, platform 37) and Gradle 9.3 (GRADLE, default ~/android/gradle-dist/gradle-9.3.1/bin/gradle).
 # Signing: KEY (a .jks) and TWL_KS_PASS (its password, never stored in the repo); KEY_ALIAS defaults to "alias".
 # The key must be the one Termux itself is signed with, or the shared uid (and so the socket) does not work.
@@ -42,6 +42,6 @@ echo "== app (Gradle: Kotlin + Compose Material 3 Expressive)"
 [ -z "${JAVA_HOME:-}" ] && [ -d "$HOME/android/jdk/jdk-17.0.21.1+2" ] && JAVA_HOME="$HOME/android/jdk/jdk-17.0.21.1+2"   # a JDK with javac (Gradle needs one)
 export ANDROID_HOME="$SDK" KEY TWL_KS_PASS JAVA_HOME
 quiet "$GRADLE" --no-daemon -q -p . :app:assembleRelease
-cp app/build/outputs/apk/release/app-release.apk $OUT/termux-wayland.apk
+cp app/build/outputs/apk/release/app-release.apk $OUT/pave.apk
 rm -f $OUT.log
-ls -la $OUT/termux-wayland.apk $OUT/phone_client $OUT/clip_client $OUT/lock_client $OUT/panel_client $OUT/vinput_client $OUT/capture_client $OUT/input_client $OUT/termux-wayland
+ls -la $OUT/pave.apk $OUT/phone_client $OUT/clip_client $OUT/lock_client $OUT/panel_client $OUT/vinput_client $OUT/capture_client $OUT/input_client $OUT/termux-wayland

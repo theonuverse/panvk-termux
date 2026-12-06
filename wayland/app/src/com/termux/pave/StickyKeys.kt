@@ -1,4 +1,4 @@
-package com.termux.wayland
+package com.termux.pave
 
 /**
  * Sticky modifiers of the extra-keys bar. Pure Kotlin (no Android types), tested by `app/test/StickyKeysTest.kt`.

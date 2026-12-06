@@ -1,6 +1,6 @@
-import com.termux.wayland.StickyKeys
-import com.termux.wayland.StickyKeys.Companion.ALT
-import com.termux.wayland.StickyKeys.Companion.CTRL
+import com.termux.pave.StickyKeys
+import com.termux.pave.StickyKeys.Companion.ALT
+import com.termux.pave.StickyKeys.Companion.CTRL
 
 var failed = 0
 fun check(name: String, ok: Boolean) { println((if (ok) "ok   " else "FAIL ") + name); if (!ok) failed++ }

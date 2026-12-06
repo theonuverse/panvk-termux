@@ -17,7 +17,7 @@ curl -fsSL theonuverse.github.io/panvk-termux/setup | bash
 
 It downloads the latest release, checks the SHA-256 sums and installs the PanVK driver package, the `termux-wayland` command and the
 render-node shim (used for browsers and Electron apps). It does not install the app: Android asks you to confirm that yourself, so
-download `termux-wayland.apk` from the [latest release](https://github.com/theonuverse/panvk-termux/releases/latest) and open it.
+download `pave.apk` from the [latest release](https://github.com/theonuverse/panvk-termux/releases/latest) and open it.
 Allow notifications when the app asks.
 
 Then let the app start your desktop: it runs `termux-wayland` through Termux, which Termux only allows after you add this line yourself
@@ -29,7 +29,7 @@ echo "allow-external-apps=true" >> ~/.termux/termux.properties && termux-reload-
 
 ## First session
 1. `termux-wayland start` (or open the Pave app). The compositor runs in a foreground service with a notification (Keyboard, Settings, Stop).
-2. In Termux: `termux-wayland run foot`. Switch to the Pave app: the terminal is there. Use the **Keyboard** button, or a three-finger tap, for the soft keyboard.
+2. In Termux: `termux-wayland run <program>` (any Wayland program, for example `foot` from `pkg install foot`), or pick a desktop in the `termux-wayland` menu. Switch to the Pave app: it is there. Use the **Keyboard** button, or a three-finger tap, for the soft keyboard.
 3. Settings (notification button or the app's second launcher icon): display (scale, fullscreen, orientation, cut-out, refresh rate, keep screen on, picture-in-picture), touch mode and trackpad speed, scrolling direction, optional on-screen mouse buttons, which entries the floating button shows, keyboard layout, extra-keys bar, clipboard sync.
 4. For hardware keyboards enable *Pave key capture* in Android's Accessibility settings, so Super and Alt+Tab reach the desktop (a key filter only; it never reads the screen). Reinstalling the app turns it off again.
 

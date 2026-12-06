@@ -1,4 +1,4 @@
-import com.termux.wayland.KeyboardPolicy as K
+import com.termux.pave.KeyboardPolicy as K
 
 var failed = 0
 fun check(name: String, ok: Boolean) { println((if (ok) "ok   " else "FAIL ") + name); if (!ok) failed++ }

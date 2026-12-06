@@ -1,10 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <!-- a W built like the Termux:X11 X: two solid outer strokes, two lighter inner strokes, a square cursor -->
-    <path android:fillColor="#FF000000" android:pathData="M36.23,72.28L44.26,72.28L56.77,31.5L48.65,31.5Z" />
-    <path android:fillColor="#FF000000" android:pathData="M48.65,31.5L56.77,31.5L66.03,72.28L58.01,72.28Z" />
-    <path android:fillColor="#FF000000" android:pathData="M20.0,31.5L28.02,31.5L44.26,72.28L36.23,72.28Z" />
-    <path android:fillColor="#FF000000" android:pathData="M71.38,31.5L79.4,31.5L66.03,72.28L58.01,72.28Z" />
-    <path android:fillColor="#FF000000" android:pathData="M69.56,67.69L88.0,67.69L88.0,72.28L69.56,72.28Z" />
+    <!-- a P laid out like paving stones (scripts/gen-logo.py) -->
+    <path android:fillColor="#FF000000" android:pathData="M39.00,24.20H44.20Q46.60,24.20 46.60,26.60V31.80Q46.60,34.20 44.20,34.20H39.00Q36.60,34.20 36.60,31.80V26.60Q36.60,24.20 39.00,24.20Z" />
+    <path android:fillColor="#FF000000" android:pathData="M51.40,24.20H56.60Q59.00,24.20 59.00,26.60V31.80Q59.00,34.20 56.60,34.20H51.40Q49.00,34.20 49.00,31.80V26.60Q49.00,24.20 51.40,24.20Z" />
+    <path android:fillColor="#FF000000" android:pathData="M63.80,24.20H69.00Q71.40,24.20 71.40,26.60V31.80Q71.40,34.20 69.00,34.20H63.80Q61.40,34.20 61.40,31.80V26.60Q61.40,24.20 63.80,24.20Z" />
+    <path android:fillColor="#FF000000" android:pathData="M39.00,36.60H44.20Q46.60,36.60 46.60,39.00V44.20Q46.60,46.60 44.20,46.60H39.00Q36.60,46.60 36.60,44.20V39.00Q36.60,36.60 39.00,36.60Z" />
+    <path android:fillColor="#FF000000" android:pathData="M63.80,36.60H69.00Q71.40,36.60 71.40,39.00V44.20Q71.40,46.60 69.00,46.60H63.80Q61.40,46.60 61.40,44.20V39.00Q61.40,36.60 63.80,36.60Z" />
+    <path android:fillColor="#FF000000" android:pathData="M39.00,49.00H44.20Q46.60,49.00 46.60,51.40V56.60Q46.60,59.00 44.20,59.00H39.00Q36.60,59.00 36.60,56.60V51.40Q36.60,49.00 39.00,49.00Z" />
+    <path android:fillColor="#FF000000" android:pathData="M51.40,49.00H56.60Q59.00,49.00 59.00,51.40V56.60Q59.00,59.00 56.60,59.00H51.40Q49.00,59.00 49.00,56.60V51.40Q49.00,49.00 51.40,49.00Z" />
+    <path android:fillColor="#FF000000" android:pathData="M63.80,49.00H69.00Q71.40,49.00 71.40,51.40V56.60Q71.40,59.00 69.00,59.00H63.80Q61.40,59.00 61.40,56.60V51.40Q61.40,49.00 63.80,49.00Z" />
+    <path android:fillColor="#FF000000" android:pathData="M39.00,61.40H44.20Q46.60,61.40 46.60,63.80V69.00Q46.60,71.40 44.20,71.40H39.00Q36.60,71.40 36.60,69.00V63.80Q36.60,61.40 39.00,61.40Z" />
+    <path android:fillColor="#FF000000" android:pathData="M39.00,73.80H44.20Q46.60,73.80 46.60,76.20V81.40Q46.60,83.80 44.20,83.80H39.00Q36.60,83.80 36.60,81.40V76.20Q36.60,73.80 39.00,73.80Z" />
 </vector>

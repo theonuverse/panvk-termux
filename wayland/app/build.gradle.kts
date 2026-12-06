@@ -5,9 +5,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 android {
-    namespace = "com.termux.wayland"
+    namespace = "com.termux.pave"
     compileSdk = 37
-    defaultConfig { applicationId = "com.termux.wayland"; minSdk = 29; targetSdk = 34; versionCode = 1; versionName = "0.1" }
+    defaultConfig { applicationId = "com.termux.pave"; minSdk = 29; targetSdk = 34; versionCode = 1; versionName = "0.1" }
     sourceSets["main"].apply {
         manifest.srcFile("AndroidManifest.xml")
         java.directories.add("src")

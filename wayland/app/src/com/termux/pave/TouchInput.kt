@@ -1,4 +1,4 @@
-package com.termux.wayland
+package com.termux.pave
 
 /**
  * Trackpad mode: finger gestures on the screen move a drawn pointer instead of touching directly (Termux:X11's "trackpad" behaviour).

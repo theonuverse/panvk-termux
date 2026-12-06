@@ -1,4 +1,4 @@
-package com.termux.wayland
+package com.termux.pave
 
 /** The choices the settings screen offers and how a saved value maps onto them (pure Kotlin, host-tested). */
 object SettingsModel {
