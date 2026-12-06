@@ -338,35 +338,110 @@ struct drm_get_cap_t { unsigned long long capability, value; };
 #define IOCTL_VERSION 0xC0406400u   // DRM_IOWR(0x00, struct drm_version)
 #define IOCTL_GET_CAP 0xC010640Cu   // DRM_IOWR(0x0c, struct drm_get_cap)
 
-static void put(char *dst, size_t *len, const char *src) {
-    size_t n = strlen(src);
-    if (dst && *len) memcpy(dst, src, n < *len ? n : *len);
-    *len = n;
-}
 #ifdef __BIONIC__
 typedef int ioctl_req_t;
 #else
 typedef unsigned long ioctl_req_t; // glibc
 #endif
+static int drm_ioctl(int fd, unsigned long req, void *arg);
 EXPORT int ioctl(int fd, ioctl_req_t req, ...) {
     va_list a;
     va_start(a, req);
     void *arg = va_arg(a, void *);
     va_end(a);
-    if (!is_fake_fd(fd)) return (int)syscall(SYS_ioctl, fd, req, arg);
-    if ((unsigned)req == IOCTL_VERSION) {
-        struct drm_version_t *v = arg;
-        v->major = 1; v->minor = 0; v->patchlevel = 0;
-        put(v->name, &v->name_len, "mali");
-        put(v->date, &v->date_len, "20260101");
-        put(v->desc, &v->desc_len, "Mali kbase (Pave render node)");
+    if (is_fake_fd(fd)) return drm_ioctl(fd, (unsigned long)(unsigned)req, arg);
+    return (int)syscall(SYS_ioctl, fd, req, arg);
+}
+
+// ---- ioctls on the fake node: what a compositor that renders through it (KWin) asks libdrm for.  The node is /dev/null, so these answer in
+// software: the driver name, a few capabilities, and PRIME handles (a "GEM handle" is an index into a table of dma-buf fds).
+// Everything else fails with ENOTTY as before. TWL_DRM_DEBUG=1 prints every request number.
+#include <linux/ioctl.h>
+#include <sys/syscall.h>
+#define DRM_NR_VERSION 0x00
+#define DRM_NR_GEM_CLOSE 0x09
+#define DRM_NR_GET_CAP 0x0c
+#define DRM_NR_SET_CLIENT_CAP 0x0d
+#define DRM_NR_PRIME_HANDLE_TO_FD 0x2d
+#define DRM_NR_PRIME_FD_TO_HANDLE 0x2e
+#define MAXHANDLE 4096
+static int handles[MAXHANDLE];   // fd + 1, 0 = free
+static pthread_mutex_t handles_lock = PTHREAD_MUTEX_INITIALIZER;
+
+struct drm_version_s { int major, minor, patch; size_t name_len; char *name; size_t date_len; char *date; size_t desc_len; char *desc; };
+struct drm_get_cap_s { uint64_t capability, value; };
+struct drm_gem_close_s { uint32_t handle, pad; };
+struct drm_prime_handle_s { uint32_t handle, flags; int32_t fd; };
+
+static void put_string(char *dst, size_t *len, const char *s) {
+    size_t n = strlen(s);
+    if (dst && *len) memcpy(dst, s, n < *len ? n : *len);
+    *len = n;
+}
+
+static int drm_ioctl(int fd, unsigned long req, void *arg) {
+    (void)fd;
+    if (_IOC_TYPE(req) != 'd') { errno = ENOTTY; return -1; }
+    unsigned nr = _IOC_NR(req);
+    if (debug()) dprintf(2, "twl-drm: ioctl nr 0x%x\n", nr);
+    switch (nr) {
+    case DRM_NR_VERSION: {
+        struct drm_version_s *v = arg;
+        v->major = 1; v->minor = 0; v->patch = 0;
+        put_string(v->name, &v->name_len, "mali");
+        put_string(v->date, &v->date_len, "20240101");
+        put_string(v->desc, &v->desc_len, "Mali kbase (Pave render node)");
         return 0;
     }
-    if ((unsigned)req == IOCTL_GET_CAP) {
-        struct drm_get_cap_t *c = arg;
-        c->value = (c->capability == 5) ? 1 : 0; // DRM_CAP_PRIME (import|export)
+    case DRM_NR_GET_CAP: {
+        struct drm_get_cap_s *c = arg;
+        switch (c->capability) {
+        case 0x5: c->value = getenv("TWL_DRM_PRIME_BOTH") ? 3 : 1; break;   // DRM_CAP_PRIME: import (1), export (2); a renderer such as KWin needs both
+        case 0x6: c->value = 1; break;      // DRM_CAP_TIMESTAMP_MONOTONIC
+        case 0x10: c->value = 1; break;     // DRM_CAP_ADDFB2_MODIFIERS
+        default: c->value = 0;              // no dumb buffers, no syncobj (so no timeline), nothing else
+        }
         return 0;
     }
-    errno = ENOTTY;
-    return -1;
+    case DRM_NR_SET_CLIENT_CAP:
+        return 0;
+    case DRM_NR_PRIME_FD_TO_HANDLE: {
+        struct drm_prime_handle_s *p = arg;
+        int dup_fd = (int)syscall(SYS_fcntl, p->fd, F_DUPFD_CLOEXEC, 3);
+        if (dup_fd < 0) return -1;
+        pthread_mutex_lock(&handles_lock);
+        for (int i = 0; i < MAXHANDLE; i++) {
+            if (!handles[i]) { handles[i] = dup_fd + 1; p->handle = (uint32_t)i + 1; pthread_mutex_unlock(&handles_lock); return 0; }
+        }
+        pthread_mutex_unlock(&handles_lock);
+        syscall(SYS_close, dup_fd);
+        errno = ENOMEM;
+        return -1;
+    }
+    case DRM_NR_PRIME_HANDLE_TO_FD: {
+        struct drm_prime_handle_s *p = arg;
+        int src = -1;
+        pthread_mutex_lock(&handles_lock);
+        if (p->handle >= 1 && p->handle <= MAXHANDLE) src = handles[p->handle - 1] - 1;
+        pthread_mutex_unlock(&handles_lock);
+        if (src < 0) { errno = ENOENT; return -1; }
+        int f = (int)syscall(SYS_fcntl, src, F_DUPFD_CLOEXEC, 3);
+        if (f < 0) return -1;
+        p->fd = f;
+        return 0;
+    }
+    case DRM_NR_GEM_CLOSE: {
+        struct drm_gem_close_s *g = arg;
+        pthread_mutex_lock(&handles_lock);
+        if (g->handle >= 1 && g->handle <= MAXHANDLE && handles[g->handle - 1]) {
+            syscall(SYS_close, handles[g->handle - 1] - 1);
+            handles[g->handle - 1] = 0;
+        }
+        pthread_mutex_unlock(&handles_lock);
+        return 0;
+    }
+    default:
+        errno = ENOTTY;
+        return -1;
+    }
 }

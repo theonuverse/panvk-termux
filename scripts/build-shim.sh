@@ -24,6 +24,7 @@ esac
 $CC $cflags -Wl,-soname,libgbm.so.1 -o "$out/libgbm.so.1" "$src/gbm.c"
 ln -sf libgbm.so.1 "$out/libgbm.so"
 $CC $cflags -Wl,-soname,libtwl-drm.so -o "$out/libtwl-drm.so" "$src/drm.c" $libs
+$CC $cflags -Wl,-soname,libtwl-udev.so -o "$out/libtwl-udev.so" "$src/udev.c" $libs
 $CC -O2 -Wall -o "$out/shimtest" "$src/test.c" -L"$out" -l:libgbm.so.1 -Wl,-rpath,'$ORIGIN'
 $CC -O2 -Wall -o "$out/shimhost" "$src/test_host.c" -Wl,-rpath,'$ORIGIN'
 ls -la "$out"
