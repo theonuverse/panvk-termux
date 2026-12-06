@@ -156,7 +156,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         val socket = java.io.File(Compositor.SOCKET)
         val text = when {
             !socket.exists() -> "Cannot create the Wayland socket:\n${Compositor.SOCKET}\n\nTermux must be installed (the GitHub build, same signature) and opened once."
-            Native.clientCount() == 0 -> "Pave is running.\n\nOpen Termux and run:\n\n    pave"
+            Native.clientCount() == 0 -> "Pave is running.\n\nOpen Termux and run:\n\npave"
             else -> null
         }
         hint.text = text ?: ""

@@ -12,13 +12,15 @@ pub struct ClientEnv {
     pub unset: Vec<String>,
 }
 
-/// Variables that change how every program starts (a library preloaded into it) or what GL/Vulkan it uses: never put into a login shell.
-const GPU_VARS: &[&str] = &["LD_PRELOAD", "LD_LIBRARY_PATH", "TWL_DRM", "TWL_CPU_NAME", "TWL_GL_RENDERER", "LIBGL_ALWAYS_SOFTWARE", "MESA_LOADER_DRIVER_OVERRIDE", "PANVK_KBASE_DRI3", "VK_DRIVER_FILES", "VK_ICD_FILENAMES"];
+/// Variables that change how every program starts (a library preloaded into it) or what OpenGL it uses: never put into a login shell.
+/// (The Vulkan driver manifest is fine there: it is what makes vkmark and other Vulkan programs find the GPU out of the box.)
+const GPU_VARS: &[&str] = &["LD_PRELOAD", "LD_LIBRARY_PATH", "TWL_DRM", "TWL_CPU_NAME", "TWL_GL_RENDERER", "LIBGL_ALWAYS_SOFTWARE", "MESA_LOADER_DRIVER_OVERRIDE", "PANVK_KBASE_DRI3"];
 
 impl ClientEnv {
     /// The same environment without the GPU variables (for `pave env`, which shell profiles evaluate).
     pub fn without_gpu(mut self) -> ClientEnv {
         self.set.retain(|(k, _)| !GPU_VARS.contains(&k.as_str()));
+        self.unset.retain(|k| !GPU_VARS.contains(&k.as_str()));
         self
     }
 
@@ -232,6 +234,7 @@ mod tests {
         let safe = full.without_gpu();
         assert!(safe.get("LD_PRELOAD").is_none() && safe.get("LD_LIBRARY_PATH").is_none() && safe.get("TWL_DRM").is_none(), "a login shell does not");
         assert_eq!(safe.get("WAYLAND_DISPLAY"), Some("wayland-0"), "the Wayland basics stay");
+        assert!(safe.get("VK_DRIVER_FILES").is_some(), "Vulkan programs find the driver from any shell");
         std::fs::remove_dir_all(dir).ok();
     }
 

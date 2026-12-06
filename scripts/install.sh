@@ -47,6 +47,9 @@ main() {
   echo "enabling Termux's x11 repository"
   apt install -y x11-repo || echo "warning: the x11 repository was not enabled; desktop packages will not be found (try: pkg update, then run this again)"
   apt update >/dev/null 2>&1 || true
+  # a fresh Termux image is older than its repository: programs built against the newer libc++ (vkmark ...) would not even start
+  echo "upgrading the installed packages"
+  DEBIAN_FRONTEND=noninteractive apt upgrade -y -o Dpkg::Options::=--force-confold >/dev/null 2>&1 || echo "warning: apt upgrade failed; run: pkg upgrade"
 
   echo "installing the PanVK driver package"
   apt install -y "$dir/panvk.deb" || die "apt could not install the driver (try: pkg update, then run this again)"
@@ -65,6 +68,10 @@ main() {
   case " $files " in *" mesa.deb "*) install_mesa "$dir/mesa.deb" ;; esac
 
   allow_external_apps
+
+  # every Termux shell points graphical programs at Pave (Wayland socket, Vulkan driver): vkmark and friends work without `pave run`
+  mkdir -p "$PREFIX/etc/profile.d"
+  printf '%s\n' 'command -v pave >/dev/null 2>&1 && eval "$(pave env 2>/dev/null)"' > "$PREFIX/etc/profile.d/pave.sh"
 
   echo
   echo "Done. One step is left, yours: install the app (Android asks for your confirmation): $url/pave.apk"
