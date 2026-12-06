@@ -69,7 +69,12 @@ impl App {
             return;
         }
         if self.cfg.session == "none" {
-            self.note = "session is set to none (press d to choose one)".into();
+            let have: Vec<&str> = installed().iter().map(|d| d.name).collect();
+            self.note = if have.is_empty() {
+                "only the display runs; install a desktop (see the user guide) to start one".into()
+            } else {
+                format!("no desktop chosen: press d to pick one ({}), then s", have.join(", "))
+            };
             return;
         }
         let (paths, cfg) = (self.paths.clone(), self.cfg.clone());
@@ -500,7 +505,7 @@ mod tests {
         a.key(KeyCode::Char('t'));
         assert_eq!(a.cfg.touch, "direct");
         a.key(KeyCode::Char('s'));
-        assert!(a.note.contains("none"), "{}", a.note);
+        assert!(a.note.contains("desktop"), "{}", a.note);
         a.key(KeyCode::Char('q'));
         assert!(a.quit);
         assert!(Config::load().autostart == false, "the change was written to the config file");

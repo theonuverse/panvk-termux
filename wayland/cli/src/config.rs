@@ -21,7 +21,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { session: "xfce".into(), autostart: true, gpu: true, touch: "trackpad".into(), scale: "auto".into(), menu: true }
+        Config { session: "none".into(), autostart: true, gpu: true, touch: "trackpad".into(), scale: "auto".into(), menu: true }
     }
 }
 
@@ -125,7 +125,7 @@ mod tests {
         let c = Config::parse("");
         assert_eq!(c, Config::default());
         assert!(c.autostart && c.gpu);
-        assert_eq!(c.session, "xfce");
+        assert_eq!(c.session, "none");
     }
 
     #[test]

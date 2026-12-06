@@ -8,7 +8,7 @@ import java.io.File
  */
 object TwlConfig {
     val file = File("/data/data/com.termux/files/home/.config/termux-wayland/config")
-    val defaults = linkedMapOf("session" to "xfce", "autostart" to "on", "gpu" to "on", "touch" to "trackpad", "scale" to "auto", "menu" to "on")
+    val defaults = linkedMapOf("session" to "none", "autostart" to "on", "gpu" to "on", "touch" to "trackpad", "scale" to "auto", "menu" to "on")
 
     fun parse(text: String): Map<String, String> {
         val m = LinkedHashMap(defaults)
