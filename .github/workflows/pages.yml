@@ -1,0 +1,23 @@
+# Publishes the landing page and the one-line setup script (theonuverse.github.io/panvk-termux/setup).
+# Needs Settings -> Pages -> Source: GitHub Actions.
+name: pages
+on:
+  push:
+    branches: [main]
+    paths: [scripts/install.sh, site/**, docs/images/banner.svg, .github/workflows/pages.yml]
+  workflow_dispatch:
+permissions: {contents: read, pages: write, id-token: write}
+concurrency: {group: pages, cancel-in-progress: true}
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: {name: github-pages, url: "${{ steps.d.outputs.page_url }}"}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir out && cp site/index.html docs/images/banner.svg out/
+          cp scripts/install.sh out/setup
+      - uses: actions/upload-pages-artifact@v3
+        with: {path: out}
+      - id: d
+        uses: actions/deploy-pages@v4
