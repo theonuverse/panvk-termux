@@ -41,6 +41,9 @@ main() {
   (cd "$dir" && for f in $files; do grep "  $f\$" SHA256SUMS; done | sha256sum -c >/dev/null) || die "a checksum does not match: download again"
 
   # the repository of the graphical packages (xfce, xwayland, kwin ...): Termux keeps them out of the main one
+  # a fresh Termux has no package lists yet
+  echo "updating the package lists"
+  apt update >/dev/null 2>&1 || echo "warning: apt update failed (no network?); packages may not be found"
   echo "enabling Termux's x11 repository"
   apt install -y x11-repo || echo "warning: the x11 repository was not enabled; desktop packages will not be found (try: pkg update, then run this again)"
   apt update >/dev/null 2>&1 || true
