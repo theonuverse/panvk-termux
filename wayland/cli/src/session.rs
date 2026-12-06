@@ -37,11 +37,12 @@ pub const DESKTOPS: &[Desktop] = &[
         name: "plasma",
         title: "KDE Plasma (KWin runs nested in the display)",
         needs: &["kwin_wayland", "plasmashell", "dbus-run-session"],
-        // KWin is a Wayland client of our compositor and the window manager of Plasma; plasma_env (below) sets the GPU shim it needs
-        command: "exec dbus-run-session -- sh -c 'kwin_wayland --socket wayland-k $TWL_KWIN_ARGS & \\
+        // KWin is a Wayland client of our compositor and the window manager of Plasma; plasma_env (below) sets the GPU shim it needs.
+        // plasmashell is started again when it exits while KWin runs (real Plasma does the same: systemd Restart=on-failure)
+        command: "exec dbus-run-session -- sh -c 'kwin_wayland --socket wayland-k $TWL_KWIN_ARGS & K=$!; \\
                   i=0; while [ ! -S \"$XDG_RUNTIME_DIR/wayland-k\" ] && [ $i -lt 100 ]; do sleep 0.2; i=$((i+1)); done; sleep 2; \\
                   export WAYLAND_DISPLAY=wayland-k QT_QPA_PLATFORM=wayland XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true KDE_SESSION_VERSION=6; \\
-                  plasmashell & wait'",
+                  while kill -0 $K 2>/dev/null; do plasmashell; sleep 1; done'",
         install_hint: "pave install plasma",
     },
     Desktop {
