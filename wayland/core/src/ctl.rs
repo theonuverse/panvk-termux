@@ -84,6 +84,11 @@ fn handle(line: &str, tx: &Sender<Input>) -> Value {
             Some(a) if tx.send(Input::Wm(a.to_string())).is_ok() => json!({"ok": true}),
             _ => json!({"ok": false, "error": "wm needs an arg"}),
         },
+        // a nested compositor (KWin) reports that a text field in one of its windows has the focus; see `termux-wayland ime-bridge`
+        "ime" => {
+            let on = req["on"].as_bool().unwrap_or(false);
+            if tx.send(Input::Inspect(Inspector::new(move |s| { s.ime_hint = on; s.emit_ime_state(); }))).is_ok() { json!({"ok": true}) } else { json!({"ok": false, "error": "compositor is gone"}) }
+        }
         other => json!({"ok": false, "error": format!("unknown command {other:?}")}),
     }
 }

@@ -4,6 +4,7 @@ mod ctl;
 mod doctor;
 mod env;
 mod identity;
+mod ime_bridge;
 mod paths;
 mod session;
 mod tui;
@@ -59,6 +60,9 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
+    /// (used by a Plasma session) tell the compositor when a text field in the nested KWin has the focus
+    #[command(hide = true)]
+    ImeBridge,
     /// (used by sessions) send a window-manager command to the compositor, for example `window:fullscreen`
     #[command(hide = true)]
     Wm {
@@ -148,6 +152,7 @@ fn main() {
             eprintln!("termux-wayland: cannot run {}: {e}", cmd[0]);
             std::process::exit(127);
         }
+        Some(Cmd::ImeBridge) => std::process::exit(ime_bridge::run(paths)),
         Some(Cmd::Wm { cmd }) => match ctl::wm(&paths.ctl_socket(), &cmd) {
             Ok(()) => {}
             Err(e) => {

@@ -171,7 +171,17 @@ pub fn plasma_env(helper: &[std::path::PathBuf], state: &Path, st: &crate::ctl::
     v.push(("ZINK_DEBUG".into(), "flushsync".into()));
     v.push(("TWL_GL_FLUSH_SYNC".into(), "1".into()));
     if st.running && st.width > 0 && st.height > 0 {
-        v.push(("TWL_KWIN_ARGS".into(), format!("--fullscreen --scale {}", st.scale.max(1.0))));
+        let mut args = format!("--fullscreen --scale {}", st.scale.max(1.0));
+        // the soft keyboard: KWin starts this program as its input method and it reports focused text fields (see ime_bridge.rs)
+        if let Ok(me) = std::env::current_exe() {
+            let sh = state.join("ime-bridge.sh");
+            if fs::write(&sh, format!("#!/bin/sh\nexec '{}' ime-bridge\n", me.display())).is_ok() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&sh, fs::Permissions::from_mode(0o755));
+                args.push_str(&format!(" --inputmethod {}", sh.display()));
+            }
+        }
+        v.push(("TWL_KWIN_ARGS".into(), args));
     }
     v
 }
@@ -228,7 +238,7 @@ mod tests {
         assert!(e["LD_PRELOAD"].contains("libgbm.so.1") && e["LD_PRELOAD"].contains("libtwl-udev.so"));
         assert_eq!(e["ZINK_DEBUG"], "flushsync");
         assert_eq!(e["TWL_GL_FLUSH_SYNC"], "1");
-        assert_eq!(e["TWL_KWIN_ARGS"], "--fullscreen --scale 2");
+        assert!(e["TWL_KWIN_ARGS"].starts_with("--fullscreen --scale 2 --inputmethod "), "{}", e["TWL_KWIN_ARGS"]);
         assert!(std::fs::read_to_string(&e["__EGL_VENDOR_LIBRARY_FILENAMES"]).unwrap().contains("libEGL_twl.so"));
         std::fs::remove_dir_all(d).ok();
     }

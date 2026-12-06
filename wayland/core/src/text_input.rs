@@ -150,6 +150,7 @@ impl State {
                 let t = data(&ti);
                 ImeState { enabled: true, hint: t.current.hint, purpose: t.current.purpose, text: t.current.surrounding.0.clone(), cursor: t.current.surrounding.1, anchor: t.current.surrounding.2 }
             }
+            None if self.ime_hint => ImeState { enabled: true, ..ImeState::default() },
             None => ImeState::default(),
         };
         if self.last_ime.as_ref() != Some(&st) {

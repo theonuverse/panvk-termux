@@ -118,6 +118,8 @@ pub struct State {
     /// state of the active text input for Android (soft keyboard, getTextBeforeCursor)
     pub ime_out: Option<std::sync::Arc<dyn Fn(crate::text_input::ImeState) + Send + Sync>>,
     pub last_ime: Option<crate::text_input::ImeState>,
+    /// a nested compositor says one of its own clients has a focused text field (`ctl` command "ime"): the soft keyboard is wanted
+    pub ime_hint: bool,
     /// Android should capture the pointer while a lock/confine is active (relative deltas without screen edges)
     pub capture_out: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
     pub last_capture: bool,
@@ -252,6 +254,7 @@ impl State {
             text_inputs: Vec::new(),
             ime_out: None,
             last_ime: None,
+            ime_hint: false,
             capture_out: None,
             last_capture: false,
             ime_composed: 0,
