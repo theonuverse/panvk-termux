@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 470" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Programs talk Wayland to the termux-wayland compositor and Vulkan or OpenGL to the PanVK driver; buffers pass between them as dma-bufs; the compositor shows its frames in the Android app, which sends touch, keys and clipboard back.">
-<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#0d9488"/></marker></defs>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#424242"/></marker></defs>
 <rect x="40" y="24" width="800" height="96" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
 <text x="58" y="52" font-size="17" font-weight="700" fill="#1f2328">Programs from Termux</text>
 <rect x="58" y="68" width="114" height="32" rx="16" fill="#ffffff" stroke="#d0d7de"/>
@@ -18,7 +18,7 @@
 <text x="58" y="220" font-size="17" font-weight="700" fill="#1f2328">PanVK + Zink</text>
 <text x="58" y="244" font-size="13.5" fill="#59636e">Vulkan driver for the phone's Mali GPU;</text>
 <text x="58" y="264" font-size="13.5" fill="#59636e">OpenGL programs run on it through Zink</text>
-<rect x="460" y="190" width="380" height="96" rx="12" fill="#f6f8fa" stroke="#0d9488" stroke-width="2"/>
+<rect x="460" y="190" width="380" height="96" rx="12" fill="#f6f8fa" stroke="#424242" stroke-width="2"/>
 <text x="478" y="220" font-size="17" font-weight="700" fill="#1f2328">termux-wayland compositor</text>
 <text x="478" y="244" font-size="13.5" fill="#59636e">Rust: Wayland server, windows, Vulkan renderer</text>
 <text x="478" y="264" font-size="13.5" fill="#59636e">input, clipboard, screenshots, Xwayland</text>
@@ -30,19 +30,19 @@
 <text x="478" y="390" font-size="17" font-weight="700" fill="#1f2328">Android app</text>
 <text x="478" y="414" font-size="13.5" fill="#59636e">Kotlin: one window, keyboard, touch,</text>
 <text x="478" y="434" font-size="13.5" fill="#59636e">mouse, clipboard, settings</text>
-<path d="M210 120V188" fill="none" stroke="#0d9488" stroke-width="2" marker-end="url(#a)"/>
-<text x="222" y="158" font-size="12.5" fill="#4338ca" text-anchor="start">Vulkan, OpenGL</text>
-<path d="M650 120V188" fill="none" stroke="#0d9488" stroke-width="2" marker-end="url(#a)"/>
-<text x="662" y="158" font-size="12.5" fill="#4338ca" text-anchor="start">Wayland</text>
-<path d="M380 238H458" fill="none" stroke="#0d9488" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
-<text x="419" y="228" font-size="12.5" fill="#4338ca" text-anchor="middle">dma-buf</text>
-<path d="M210 286V358" fill="none" stroke="#0d9488" stroke-width="2" marker-end="url(#a)"/>
-<text x="198" y="326" font-size="12.5" fill="#4338ca" text-anchor="end">kbase ioctls</text>
-<path d="M520 286V324H300V358" fill="none" stroke="#0d9488" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#a)"/>
-<text x="410" y="316" font-size="12.5" fill="#4338ca" text-anchor="middle">draws on the GPU</text>
-<path d="M600 286V358" fill="none" stroke="#0d9488" stroke-width="2" marker-end="url(#a)"/>
-<text x="612" y="326" font-size="12.5" fill="#4338ca" text-anchor="start">frames</text>
-<path d="M740 358V286" fill="none" stroke="#0d9488" stroke-width="2" marker-end="url(#a)"/>
-<text x="752" y="318" font-size="12.5" fill="#4338ca" text-anchor="start">touch, keys,</text>
-<text x="752" y="334" font-size="12.5" fill="#4338ca">clipboard</text>
+<path d="M210 120V188" fill="none" stroke="#424242" stroke-width="2" marker-end="url(#a)"/>
+<text x="222" y="158" font-size="12.5" fill="#757575" text-anchor="start">Vulkan, OpenGL</text>
+<path d="M650 120V188" fill="none" stroke="#424242" stroke-width="2" marker-end="url(#a)"/>
+<text x="662" y="158" font-size="12.5" fill="#757575" text-anchor="start">Wayland</text>
+<path d="M380 238H458" fill="none" stroke="#424242" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+<text x="419" y="228" font-size="12.5" fill="#757575" text-anchor="middle">dma-buf</text>
+<path d="M210 286V358" fill="none" stroke="#424242" stroke-width="2" marker-end="url(#a)"/>
+<text x="198" y="326" font-size="12.5" fill="#757575" text-anchor="end">kbase ioctls</text>
+<path d="M520 286V324H300V358" fill="none" stroke="#424242" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#a)"/>
+<text x="410" y="316" font-size="12.5" fill="#757575" text-anchor="middle">draws on the GPU</text>
+<path d="M600 286V358" fill="none" stroke="#424242" stroke-width="2" marker-end="url(#a)"/>
+<text x="612" y="326" font-size="12.5" fill="#757575" text-anchor="start">frames</text>
+<path d="M740 358V286" fill="none" stroke="#424242" stroke-width="2" marker-end="url(#a)"/>
+<text x="752" y="318" font-size="12.5" fill="#757575" text-anchor="start">touch, keys,</text>
+<text x="752" y="334" font-size="12.5" fill="#757575">clipboard</text>
 </svg>

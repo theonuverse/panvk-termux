@@ -104,7 +104,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         hint = android.widget.TextView(this).apply {
             setTextColor(0xFFFFFFFF.toInt()); textSize = 16f; gravity = android.view.Gravity.CENTER
             setPadding(48, 32, 48, 32); isClickable = false; isFocusable = false; visibility = View.GONE
-            background = android.graphics.drawable.GradientDrawable().apply { setColor(0xCC202030.toInt()); cornerRadius = 36f }
+            background = android.graphics.drawable.GradientDrawable().apply { setColor(0xCC1C1C1C.toInt()); cornerRadius = 36f }
         }
         container.addView(hint, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, android.view.Gravity.CENTER).apply { setMargins(48, 48, 48, 48) })
         menu = FloatingMenu(this, onMode = { toggleTouchMode() }, onKeyboard = { view.toggleKeyboard() }, onExtraKeys = { setExtraKeysPinned(!keysPinned) },

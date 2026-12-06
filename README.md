@@ -3,11 +3,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/theonuverse/panvk-termux/releases/latest"><img src="https://img.shields.io/github/v/release/theonuverse/panvk-termux?color=0d9488&label=release" alt="Latest release"></a>
+  <a href="https://github.com/theonuverse/panvk-termux/releases/latest"><img src="https://img.shields.io/github/v/release/theonuverse/panvk-termux?color=212121&label=release" alt="Latest release"></a>
   <a href="https://github.com/theonuverse/panvk-termux/actions/workflows/ci.yml"><img src="https://github.com/theonuverse/panvk-termux/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/Android-10%2B-4338ca" alt="Android 10 or newer">
-  <img src="https://img.shields.io/badge/GPU-Mali%20(kbase)-0d9488" alt="Mali GPUs">
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/theonuverse/panvk-termux?color=4338ca" alt="License"></a>
+  <img src="https://img.shields.io/badge/Android-10%2B-212121" alt="Android 10 or newer">
+  <img src="https://img.shields.io/badge/GPU-Mali%20(kbase)-424242" alt="Mali GPUs">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/theonuverse/panvk-termux?color=424242" alt="License"></a>
 </p>
 
 Run Linux desktop programs on a phone, inside Termux, drawn by the phone's own GPU. A Wayland compositor with windows, a panel, a

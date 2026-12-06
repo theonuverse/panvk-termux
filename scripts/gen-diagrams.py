@@ -5,7 +5,7 @@ import os
 
 W, H = 880, 470
 PALETTE = {
-    "light": dict(panel="#f6f8fa", line="#d0d7de", text="#1f2328", dim="#59636e", chip="#ffffff", accent="#0d9488", accent2="#4338ca"),
+    "light": dict(panel="#f6f8fa", line="#d0d7de", text="#1f2328", dim="#59636e", chip="#ffffff", accent="#424242", accent2="#757575"),
     "dark": dict(panel="#161b22", line="#30363d", text="#e6edf3", dim="#8b949e", chip="#0d1117", accent="#2dd4bf", accent2="#a5b4fc"),
 }
 FONT = "Inter, 'Segoe UI', Helvetica, Arial, sans-serif"

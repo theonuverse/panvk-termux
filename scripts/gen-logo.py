@@ -7,7 +7,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 # the P on a grid of 3 x 5 stones (1 = a stone); light = a stone in the second colour
 P = ["111", "101", "111", "100", "100"]
 LIGHT = {(3, 0), (4, 0), (2, 2)}
-WHITE, TINT = "#ffffff", "#99f6e4"
+WHITE, TINT = "#ffffff", "#a8a8a8"   # white and the grey of the Termux:X11 icon
 
 
 def stones(tile, gap, x0, y0, r):
@@ -36,8 +36,7 @@ def main():
     items = stones(tile, gap, (256 - w) / 2, (256 - h) / 2, 7)
     body = svg_rects(items)
     logo = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Pave logo: a P made of paving stones">'
-            '<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0d9488"/><stop offset="1" stop-color="#4338ca"/></linearGradient></defs>'
-            f'<rect width="256" height="256" rx="58" fill="url(#bg)"/>{body}</svg>\n')
+            f'<rect width="256" height="256" rx="58" fill="#1c1c1c"/>{body}</svg>\n')
     for rel in ("docs/images/logo.svg", "site/favicon.svg"):
         with open(os.path.join(ROOT, rel), "w") as f:
             f.write(logo)
@@ -58,11 +57,7 @@ def main():
         mono += f'    <path android:fillColor="#FF000000" android:pathData="{d}" />\n'
     fg += "</vector>\n"
     mono += "</vector>\n"
-    bg = head.replace('xmlns:android="http://schemas.android.com/apk/res/android"', 'xmlns:android="http://schemas.android.com/apk/res/android"\n    xmlns:aapt="http://schemas.android.com/aapt"') + (
-        '    <path android:pathData="M0,0h108v108h-108z">\n        <aapt:attr name="android:fillColor">\n'
-        '            <gradient android:startX="0" android:startY="0" android:endX="108" android:endY="108" android:type="linear">\n'
-        '                <item android:offset="0" android:color="#FF0D9488" />\n                <item android:offset="1" android:color="#FF4338CA" />\n'
-        "            </gradient>\n        </aapt:attr>\n    </path>\n</vector>\n")
+    bg = head + '    <path android:fillColor="#FF1C1C1C" android:pathData="M0,0h108v108h-108z" />\n</vector>\n'
     res = os.path.join(ROOT, "wayland/app/res/drawable")
     for name, text in (("ic_launcher_foreground.xml", fg), ("ic_launcher_monochrome.xml", mono), ("ic_launcher_background.xml", bg)):
         with open(os.path.join(res, name), "w") as f:

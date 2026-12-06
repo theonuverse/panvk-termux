@@ -21,7 +21,7 @@ def main():
                      f'<text x="{x + w / 2:.0f}" y="158" font-size="14" fill="#ffffff" text-anchor="middle">{name}</text>')
         x += w + 10
     svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 200" font-family="{FONT}" role="img" aria-label="panvk-termux: a Linux desktop on the phone's GPU">
-<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0d9488"/><stop offset="1" stop-color="#4338ca"/></linearGradient></defs>
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2b2b2b"/><stop offset="1" stop-color="#0d0d0d"/></linearGradient></defs>
 <rect width="880" height="200" rx="22" fill="url(#g)"/>
 <g transform="translate(36 36) scale(0.5)">
   <rect width="256" height="256" rx="58" fill="#ffffff" fill-opacity="0.16"/>
