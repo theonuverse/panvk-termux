@@ -16,12 +16,13 @@ for f in panvk.deb termux-wayland.apk libtwl-drm.so libgbm.so.1; do echo "$f" >"
 printf '#!/bin/sh\nexit 0\n' >"$t/rel/termux-wayland"
 (cd "$t/rel" && sha256sum panvk.deb termux-wayland termux-wayland.apk libtwl-drm.so libgbm.so.1 >SHA256SUMS)
 
-run() { PATH="$t/path:$PATH" PREFIX="$t/prefix" HOME="$t/home" TWL_RELEASE_URL="$1" sh "$root/scripts/install.sh" >"$t/out" 2>&1; }
+run() { PATH="$t/path:$PATH" PREFIX="$t/prefix" HOME="$t/home" TWL_RELEASE_URL="$1" ${TEST_SHELL:-sh} "$root/scripts/install.sh" >"$t/out" 2>&1; }
 fail() { echo "install test: $1"; cat "$t/out"; exit 1; }
 
 run "file://$t/rel" || fail "a good release does not install"
-[ -x "$t/prefix/bin/termux-wayland" ] && [ -f "$t/prefix/lib/twl/libtwl-drm.so" ] && [ -f "$t/home/termux-wayland.apk" ] || fail "files are missing"
+[ -x "$t/prefix/bin/termux-wayland" ] && [ -f "$t/prefix/lib/twl/libtwl-drm.so" ] && [ ! -e "$t/home/termux-wayland.apk" ] || fail "files are missing"
 grep -q "install -y .*panvk.deb" "$t/apt.log" || fail "the driver was not installed"
+grep -q "termux-wayland.apk" "$t/out" || fail "the output does not say where the app is"
 
 grep -q mesa "$t/apt.log" && fail "mesa was touched although the release has none"
 

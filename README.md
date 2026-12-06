@@ -1,68 +1,97 @@
-# panvk-termux
+<p align="center">
+  <img src="docs/images/banner.svg" width="100%" alt="Termux:Wayland: a Linux desktop on your phone's GPU. Native Termux, no root.">
+</p>
 
-PanVK (Mesa Vulkan) on Android Termux without root, via the phone's own `mali_kbase` kernel driver, with Wayland and X11 WSI support.
+<p align="center">
+  <a href="https://github.com/theonuverse/panvk-termux/releases/latest"><img src="https://img.shields.io/github/v/release/theonuverse/panvk-termux?color=0d9488&label=release" alt="Latest release"></a>
+  <a href="https://github.com/theonuverse/panvk-termux/actions/workflows/ci.yml"><img src="https://github.com/theonuverse/panvk-termux/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/Android-10%2B-4338ca" alt="Android 10 or newer">
+  <img src="https://img.shields.io/badge/GPU-Mali%20(kbase)-0d9488" alt="Mali GPUs">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/theonuverse/panvk-termux?color=4338ca" alt="License"></a>
+</p>
 
-Goal: run a Termux desktop on the phone's GPU, Wayland first, X11 second. X11 (Termux:X11, raw DRI3) works today; the Wayland compositor is a Rust + Kotlin app in `wayland/` (user guide: docs/USER-GUIDE.md) (see [docs/LESSONS.md](docs/LESSONS.md) for what the first attempt taught).
+Run Linux desktop programs on a phone, inside Termux, drawn by the phone's own GPU. A Wayland compositor with windows, a panel, a
+keyboard, touch and clipboard, plus a Vulkan driver (PanVK) for Mali GPUs. No root, no virtual machine, no proot.
 
-The driver is built from [panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android), which carries the full patch series. This repo has the Termux setup, the Termux-specific tuning patches and the measurements.
+## Quick start
 
-**Using it:** the Wayland desktop app and its tools are described in the [user guide](docs/USER-GUIDE.md); this README covers the driver.
-
-**Status:** tested on one phone only: Xiaomi 17T Pro, Mali-G1-Ultra MC12 (arch v14, Dimensity 9500), native Termux (not PRoot) with Termux:X11, vkmark. Other Mali GPUs should work through the same driver but are not tested with this setup. Zink and PRoot are not covered here yet.
-
-## Install the desktop (Termux)
-
-Run this in Termux (what the phone needs first, and the steps after, are in the [user guide](docs/USER-GUIDE.md)). It downloads the driver package, the app, the `termux-wayland` command and the shim, checks every file against the release's checksums and installs them:
+In Termux:
 
 ```sh
-curl -fLO https://github.com/theonuverse/panvk-termux/releases/latest/download/install.sh && sh install.sh
+pkg install x11-repo
+curl -fsSL theonuverse.github.io/panvk-termux/setup | bash
 ```
 
-To build the files yourself instead: `wayland/README.md` and `scripts/build-package.sh`, then `scripts/install.sh <folder>`.
+Then install the app, a file of the [latest release](https://github.com/theonuverse/panvk-termux/releases/latest) (`termux-wayland.apk`;
+Android asks you to confirm), and let it start your desktop:
 
-## Install as a package (Wayland and X11)
+```sh
+echo "allow-external-apps=true" >> ~/.termux/termux.properties && termux-reload-settings
+pkg install foot
+termux-wayland run foot
+```
 
-`scripts/build-package.sh` builds `zenithblue-vulkan-icd-panfrost_*.deb` with the official termux-packages Docker builder (recipe from [termux-packages PR 33780](https://github.com/termux/termux-packages/pull/33780), plus the patches here). Copy it to the phone and run `apt install ./zenithblue-vulkan-icd-panfrost_*.deb`; it installs `$PREFIX/lib/libvulkan_panfrost.so` and its ICD manifest. Wayland programs use dma-bufs without any variable; for Termux:X11 set `PANVK_KBASE_DRI3=raw`, without it X11 frames are copied by the CPU. With this package the manual steps below are not needed.
+Open the Termux:Wayland app and the terminal is there. `termux-wayland` alone opens a small menu; `termux-wayland start xfce` starts
+a whole XFCE desktop. The [user guide](docs/USER-GUIDE.md) walks through everything, including what to do when something goes wrong.
 
-## Setup (by hand)
+## What you get
 
-1. **Get the driver.** Build it in the main repo with `scripts/build-termux.sh` (a copy is in [`scripts/`](scripts); it needs the main repo's `build/android-bionic` tree and the Android NDK r30). The output is `libvulkan_panfrost-android-aarch64.so`.
-2. **Install it.** Copy it to `$PREFIX/lib/libvulkan_panfrost-android-aarch64.so`. Keep this exact name: the ICD manifest `$PREFIX/share/vulkan/icd.d/panfrost_icd.aarch64.json` points at it, and a file with another name is never loaded. Keep a backup of the previous driver.
-3. **Check which driver loads:**
-   ```sh
-   cat $PREFIX/share/vulkan/icd.d/*.json
-   VK_LOADER_DEBUG=driver vkmark -b cube 2>&1 | grep -i panfrost
-   sha256sum $PREFIX/lib/libvulkan_panfrost-android-aarch64.so
-   ```
-4. **Environment** (`~/.bashrc`):
-   ```sh
-   export DISPLAY=:0
-   export PANVK_KBASE_DRI3=raw                  # raw dma-buf DRI3 to Termux:X11 (default is MIT-SHM)
-   export MESA_VK_WSI_PRESENT_MODE=immediate    # optional
-   ```
-5. Start Termux:X11, then run `vkmark`.
+| | |
+|---|---|
+| **Windows** | Floating windows like on any desktop: title bars, resize, minimize, maximize, four workspaces, Alt+Tab. |
+| **XFCE** | The real XFCE panel, taskbar, desktop and settings; nothing of its own on top. |
+| **GPU** | Programs draw with PanVK (Vulkan) or Zink (OpenGL) on the Mali GPU and hand their frames over as dma-bufs, without a copy. |
+| **Input** | Touch as a finger or as a trackpad, mouse, stylus with pressure, hardware keyboards, the Android keyboard with an F-key menu. |
+| **Clipboard** | Text, HTML and images, both ways between Android and Linux programs. |
+| **X11 programs** | Through Xwayland, as ordinary windows. |
+| **Tools** | `termux-wayland` for sessions, a text menu, `doctor` for checking the setup, screenshots and recording with the usual Wayland tools. |
 
-## Defaults and knobs
+## How it works
 
-The defaults keep the phone responsive. Faster settings are opt-in.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
+    <img src="docs/images/architecture-light.svg" width="100%" alt="Programs talk Wayland to the termux-wayland compositor and Vulkan or OpenGL to the PanVK driver. Buffers pass between them as dma-bufs. The compositor shows its frames in the Android app, which sends touch, keys and clipboard back.">
+  </picture>
+</p>
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `PANVK_KBASE_GROUP_PRIORITY` | 1 (MEDIUM) on v12+ | 0 = HIGH is about 25 % faster in vkmark but makes the phone UI lag |
-| `PANVK_KBASE_WAIT_SPIN_US` | 500 | spin before sleeping in the GPU wait; 0 = off, max 5000 |
-| `PANVK_KBASE_X11_NONFIFO_IMAGES` | 8 | swapchain images for IMMEDIATE/MAILBOX; 0 = off |
-| `PANVK_KBASE_X11_MAILBOX_INFLIGHT` | 1 | presents in flight in MAILBOX; 0 = off |
-| `MESA_VK_X11_MAX_PRESENT_HZ` | unset | cap the present rate (1-100000) |
-| `PANVK_KBASE_RING_FLUSH` | LSC flush | `full` restores the full L2 flush |
-| `PANVK_KBASE_WSI_ACQUIRE_WAIT` | 0 | 1 restores the CPU wait on the dma-buf sync_file |
-| `PANVK_KBASE_FRAME_STATS` | off | 1 = per-second submit and wait stats on stderr |
-| `PANVK_GPU_STATS` | off | file path; GPU load and VRAM |
+- The **compositor** (`wayland/core`, Rust) is the Wayland server and the window manager. It renders with Vulkan and shows its picture in
+  one Android window.
+- The **Android app** (`wayland/app`, Kotlin) owns that window and forwards touch, keys, the on-screen keyboard and the clipboard.
+- The **driver** (`patches/`, `scripts/build-package.sh`) is PanVK talking to `mali_kbase` directly, packaged for Termux. Its Wayland
+  support passes buffers to the compositor as dma-bufs.
+- The **`termux-wayland` command** (`wayland/cli`) starts and stops sessions and sets the environment for graphical programs.
 
-## More
+## What a phone needs
 
-- [`docs/TUNING.md`](docs/TUNING.md): what was slow, the fixes with measured fps, the priority trade-off, how to measure.
-- [`patches/mesa/`](patches/mesa): the Termux-related patches (0176-0184, 234, android 017), with their original numbers from the main repo. Apply them in order to the Mesa commit named in each header.
+- A 64-bit ARM phone with a **Mali** GPU and the `mali_kbase` kernel driver, Android 10 or newer. Tested on one phone only: Xiaomi 17T Pro
+  (Mali-G1-Ultra, Android 16).
+- **Termux from GitHub** (or F-Droid builds with the same signature). The app shares Termux's user id, so it installs only next to a
+  Termux signed with the same key. The Google Play build does not work.
+- A few Termux packages; the guide lists them.
+
+## Status
+
+The desktop is usable and covered by a suite of 40 tests that run on a real phone: Vulkan and OpenGL programs, GTK 4, Chromium,
+XFCE, X11 programs, input, clipboard, rotation, background and foreground cycles. It is a first release: expect rough edges, and
+please report them. What is known to be missing is in the [user guide](docs/USER-GUIDE.md#known-limits).
+
+## Documentation
+
+| | |
+|---|---|
+| [User guide](docs/USER-GUIDE.md) | Install, sessions, keys, touch, troubleshooting |
+| [Driver](docs/DRIVER.md) | The PanVK package, its settings, tuning |
+| [Compositor](wayland/README.md) | Supported protocols, window management, how the parts talk |
+| [Status](docs/STATUS.md), [roadmap](docs/ROADMAP.md) | Where the project stands |
+| [Lessons](docs/LESSONS.md) | What went wrong on the way and why |
+
+## Building
+
+Releases are built by GitHub Actions ([`release.yml`](.github/workflows/release.yml)); a push builds and tests nothing you have to run
+yourself. To build locally, see [`wayland/README.md`](wayland/README.md) (app, compositor, command) and [`docs/DRIVER.md`](docs/DRIVER.md)
+(driver package, needs Docker). `scripts/test.sh` runs every test that needs no phone.
 
 ## License
 
-See [LICENSE](LICENSE). The patches apply to Mesa and carry Mesa's licenses.
+[MIT](LICENSE). The Mesa patches in `patches/` carry Mesa's licenses.

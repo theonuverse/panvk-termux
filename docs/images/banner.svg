@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 200" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Termux:Wayland: a Linux desktop on the phone's GPU">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0d9488"/><stop offset="1" stop-color="#4338ca"/></linearGradient></defs>
+<rect width="880" height="200" rx="22" fill="url(#g)"/>
+<g transform="translate(36 36) scale(0.5)">
+  <rect width="256" height="256" rx="58" fill="#ffffff" fill-opacity="0.16"/>
+  <rect x="38" y="46" width="148" height="112" rx="14" fill="#ffffff" fill-opacity="0.35"/>
+  <rect x="70" y="88" width="148" height="122" rx="14" fill="#ffffff"/>
+  <path d="M70 102a14 14 0 0 1 14-14h120a14 14 0 0 1 14 14v10H70z" fill="#e2e8f0"/>
+  <circle cx="87" cy="100" r="5" fill="#f43f5e"/><circle cx="104" cy="100" r="5" fill="#f59e0b"/><circle cx="121" cy="100" r="5" fill="#10b981"/>
+  <g transform="translate(144 163)"><path d="M0-34 29-17V17L0 34-29 17V-17z" fill="#4338ca"/><path d="M0-34 29-17 0 0-29-17z" fill="#99f6e4"/><path d="M0 0 29-17V17L0 34z" fill="#0d9488"/><path d="M0 0-29-17V17L0 34z" fill="#6366f1"/></g>
+</g>
+<text x="230" y="84" font-size="44" font-weight="800" fill="#ffffff">Termux:Wayland</text>
+<text x="230" y="117" font-size="19" fill="#ffffff" fill-opacity="0.92">A Linux desktop on your phone's GPU. Native Termux, no root.</text>
+<rect x="230" y="138" width="81" height="30" rx="15" fill="#ffffff" fill-opacity="0.18"/><text x="271" y="158" font-size="14" fill="#ffffff" text-anchor="middle">Wayland</text>
+<rect x="321" y="138" width="139" height="30" rx="15" fill="#ffffff" fill-opacity="0.18"/><text x="391" y="158" font-size="14" fill="#ffffff" text-anchor="middle">Vulkan on Mali</text>
+<rect x="470" y="138" width="57" height="30" rx="15" fill="#ffffff" fill-opacity="0.18"/><text x="499" y="158" font-size="14" fill="#ffffff" text-anchor="middle">XFCE</text>
+<rect x="537" y="138" width="98" height="30" rx="15" fill="#ffffff" fill-opacity="0.18"/><text x="586" y="158" font-size="14" fill="#ffffff" text-anchor="middle">zero-copy</text>
+</svg>

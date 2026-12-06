@@ -1,14 +1,15 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# Installs Termux:Wayland in Termux from a release:
-#   curl -fsSL https://github.com/theonuverse/panvk-termux/releases/latest/download/install.sh | sh
-#   sh install.sh <folder>      from a folder that already holds the release files
+# Installs the Termux side of Termux:Wayland from the latest release: the PanVK driver package, the termux-wayland command and the
+# render-node shim. The Android app is not installed by this script: it is a file of the same release that you install yourself.
+#   curl -fsSL theonuverse.github.io/panvk-termux/setup | bash
+#   bash install.sh <folder>    from a folder that already holds the release files
 # TWL_RELEASE_URL: another place to download from (a tag's download URL, a mirror).
 # Everything runs inside main so that a cut-off download of this script does nothing.
 set -eu
 
 main() {
   url=${TWL_RELEASE_URL:-https://github.com/theonuverse/panvk-termux/releases/latest/download}
-  files="panvk.deb termux-wayland termux-wayland.apk libtwl-drm.so libgbm.so.1"
+  files="panvk.deb termux-wayland libtwl-drm.so libgbm.so.1"
   [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/bin" ] || die "this is not Termux (PREFIX is not set)"
   [ "$(uname -m)" = aarch64 ] || die "only 64-bit ARM phones are supported"
 
@@ -36,7 +37,8 @@ main() {
     [ -f "$dir/$f" ] || die "$f is missing"
     grep -q "  $f\$" "$dir/SHA256SUMS" || die "$f has no checksum in SHA256SUMS"
   done
-  (cd "$dir" && sha256sum -c SHA256SUMS >/dev/null) || die "a checksum does not match: download again"
+  # only the files used here are checked (SHA256SUMS also lists the app, which this script does not download)
+  (cd "$dir" && for f in $files; do grep "  $f\$" SHA256SUMS; done | sha256sum -c >/dev/null) || die "a checksum does not match: download again"
 
   echo "installing the PanVK driver package"
   apt install -y "$dir/panvk.deb" || die "apt could not install the driver (try: pkg update, then run this again)"
@@ -50,12 +52,11 @@ main() {
 
   case " $files " in *" mesa.deb "*) install_mesa "$dir/mesa.deb" ;; esac
 
-  # Android installs apps only with the user's confirmation
-  apk=$HOME/termux-wayland.apk
-  cp "$dir/termux-wayland.apk" "$apk"
   echo
-  echo "Now install the app: confirm the dialog, or open $apk yourself."
-  command -v termux-open >/dev/null && termux-open "$apk" || true
+  echo "Done. Two steps are left, both yours:"
+  echo "  1. Install the app (Android asks for your confirmation): $url/termux-wayland.apk"
+  echo "  2. Let the app start your desktop (Termux allows this only after you add the line):"
+  echo "       echo \"allow-external-apps=true\" >> ~/.termux/termux.properties && termux-reload-settings"
   echo
   "$PREFIX/bin/termux-wayland" doctor || true
   for old in twl twl-run twl-xfce twl-x11; do

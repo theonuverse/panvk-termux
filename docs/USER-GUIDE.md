@@ -11,12 +11,14 @@ A Wayland desktop on your phone: Linux programs from Termux drawn by the GPU (Pa
 In Termux:
 
 ```sh
-curl -fsSL https://github.com/theonuverse/panvk-termux/releases/latest/download/install.sh | sh
+pkg install x11-repo
+curl -fsSL theonuverse.github.io/panvk-termux/setup | bash
 ```
 
 It downloads the latest release, checks the SHA-256 sums and installs the PanVK driver package, the `termux-wayland` command and the
-render-node shim (used for browsers and Electron apps). Android does not let a script install an app: the script then opens
-`termux-wayland.apk` for you to confirm. Allow notifications when the app asks.
+render-node shim (used for browsers and Electron apps). It does not install the app: Android asks you to confirm that yourself, so
+download `termux-wayland.apk` from the [latest release](https://github.com/theonuverse/panvk-termux/releases/latest) and open it.
+Allow notifications when the app asks.
 
 Then let the app start your desktop: it runs `termux-wayland` through Termux, which Termux only allows after you add this line yourself
 (it lets apps that hold Termux's *run command* permission execute commands in Termux):
