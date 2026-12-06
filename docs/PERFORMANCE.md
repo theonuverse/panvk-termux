@@ -41,3 +41,28 @@ and firmware executing the frame chain (docs/TUNING.md measured about 85 % GPU l
 (patch 0178, default 500 us) is already what keeps it from being 2400. No further driver change was found that moves the score
 beyond the noise, so no new driver build was made. A lower per-frame cost would need work inside the command streams (fewer
 cache operations or jobs per render pass), validated with PanProbe.
+
+## Second round (same day): where the rest goes, and what did not work
+
+Headless is not what you see in a window. `vkmark -b cube` in a Pave window with Pave in front: about 3000 (headless 6700,
+Pave in the background 6500). So the window path of the driver is not the cost (Pave in the background answers frame callbacks
+from a timer and draws nothing); the cost is the compositor drawing at 120 Hz while the client floods it. The client's seqno
+waits grow from 60 us to 105 us on average (`PANVK_KBASE_FRAME_STATS=1`), the GPU is shared.
+
+Tests, all one-offs on the phone (cube, headless unless said otherwise):
+
+| Change | Result |
+|---|---|
+| `PANVK_X_RING` (patch 0190, diagnostic switches): skip the LSC flush / the CPU-stream flush / the wait for it / the wait-all before the sync add, each alone and together | all within noise (6200-7200 against 6700): the cache flushes of a ring entry are not the cost. Skipping `heap_set` hangs the GPU (13 fps), as expected |
+| 15 existing knobs (`COHERENT_POOLS`, `UNCACHED_HEAP`, `EVICTABLE`, `POOL_FLUSH_FULL`, `CS_FLUSH_USED`, `CMD_SLAB_CACHE`, `USER_CACHE_SYNC`, `KCPU_SYNC`, `EVENT_BATCH`, `ZERO_ALL`, `HEAP_CHUNKS`, `NO_SMC`, `FORCE_EARLYZS`, `DVFS=max`) | all within noise |
+| CPU affinity of the benchmark | no gain (window: cpu7 only 2300 against 2950) |
+| `PANVK_KBASE_GROUP_PRIORITY=0` (HIGH) in a Pave window | cube 3300 to 4100, but the compositor drops to 1-6 frames per second while it runs: the benchmark starves the display. Not a real gain; MEDIUM stays the default |
+| Compositor: keep the dma-buf import of a client buffer instead of importing every displayed frame (`imports 120/s, avg 300 us` to `3 us`) | cube in the window 3000 to 4500-5100 (+50-70 %), **but** the picture shows rows of stale pixels (horizontal streaks), also with a global memory barrier added. The compositor's Vulkan driver does not invalidate its texture caches for a re-sampled foreign image, which is exactly why `render.rs` imports fresh on purpose. Reverted |
+
+What is left, in the order of expected gain:
+1. The compositor's per-frame dma-buf import and free is the biggest single cost for a client that floods it (+50-70 % when it is gone).
+   Needs a safe way to make the GPU re-read a reused import (a different VA per use, or an explicit cache invalidate that the
+   compositor's driver honours), then the reuse can come back.
+2. Direct scanout of one fullscreen client (hand its buffer to Android's compositor as a surface layer instead of drawing it),
+   which also removes the compositor GPU frame completely.
+3. The per-frame floor of the driver itself (about 150 us: two ring entries, a fragment job that waits for the vertex-tiler job).

@@ -1,0 +1,70 @@
+From: panvk-termux <panvk-termux@localhost>
+Subject: [PATCH] panvk/csf: PANVK_X_RING experiment switches for the kbase ring entry sequence
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index 9526d3d6..fc2f11fd 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -533,6 +533,12 @@ kbase_heap_desc_addr(const struct panvk_gpu_queue *queue)
+ 
+ DEBUG_GET_ONCE_OPTION(kbase_ring_flush, "PANVK_KBASE_RING_FLUSH", NULL)
+ 
++/* Experiment switches (bit mask) for the per-entry ring sequence, to find what the fixed per-frame GPU cost is made of:
++ * 1 skip the LSC flush that precedes a GPU dependency, 2 skip the CPU-stream flush, 4 do not wait for the stream flush,
++ * 8 no heap_set in the entry, 16 no wait-all before the final sync add. */
++DEBUG_GET_ONCE_NUM_OPTION(kbase_x_ring, "PANVK_X_RING", 0)
++#define KX(bit) ((debug_get_option_kbase_x_ring() & (bit)) != 0)
++
+ static bool
+ kbase_ring_flush_full(void)
+ {
+@@ -672,7 +678,7 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
+     * release chunks that proprietary kbase accounts per CSG.  Refresh the
+     * firmware heap state at every graphics CALL so it observes the current
+     * context address. */
+-   if (subqueue != PANVK_SUBQUEUE_COMPUTE) {
++   if (subqueue != PANVK_SUBQUEUE_COMPUTE && !KX(8)) {
+       cs_move64_to(&b, addr64, queue->tiler_heap.context.dev_addr);
+       cs_heap_set(&b, addr64);
+ 
+@@ -716,7 +722,7 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
+       cs_wait_slot(&b, SB_ID(LS));
+    }
+ 
+-   if (stream_size && gpu_dep && !kbase_ring_flush_full()) {
++   if (stream_size && gpu_dep && !kbase_ring_flush_full() && !KX(1)) {
+       cs_move32_to(&b, val32, 0);
+       cs_flush_caches(&b, MALI_CS_FLUSH_MODE_NONE,
+                       MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+@@ -729,12 +735,15 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
+       /* Make CPU-written command-stream/descriptor memory visible to the
+        * GPU before calling into it (0x233 flush, same as the panthor
+        * kernel: clean+invalidate L2/LSC, invalidate other caches). */
+-      cs_move32_to(&b, val32, flush_id);
+-      cs_flush_caches(&b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+-                      MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+-                      MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, val32,
+-                      cs_defer(0, SB_ID(IMM_FLUSH)));
+-      cs_wait_slot(&b, SB_ID(IMM_FLUSH));
++      if (!KX(2)) {
++         cs_move32_to(&b, val32, flush_id);
++         cs_flush_caches(&b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
++                         MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
++                         MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, val32,
++                         cs_defer(0, SB_ID(IMM_FLUSH)));
++         if (!KX(4))
++            cs_wait_slot(&b, SB_ID(IMM_FLUSH));
++      }
+ 
+       cs_move64_to(&b, addr64, stream_addr);
+       cs_move32_to(&b, val32, stream_size);
+@@ -776,7 +785,8 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
+    }
+ 
+    cs_move64_to(&b, addr64, seqno_addr);
+-   cs_wait_slots(&b, dev->csf.sb.all_mask);
++   if (!KX(16))
++      cs_wait_slots(&b, dev->csf.sb.all_mask);
+    if (PANVK_DEBUG(KBASE_DIAG)) {
+       cs_move64_to(&b, val64, KBASE_SEQNO_MARK_POST_WAIT | target_seqno);
+       cs_store64(&b, val64, addr64, KBASE_SEQNO_MARK_POST_WAIT_OFFSET);
