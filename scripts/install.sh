@@ -9,7 +9,7 @@ set -eu
 
 main() {
   url=${TWL_RELEASE_URL:-https://github.com/theonuverse/panvk-termux/releases/latest/download}
-  files="panvk.deb termux-wayland libtwl-drm.so libgbm.so.1"
+  files="panvk.deb termux-wayland libtwl-drm.so libgbm.so.1 libtwl-udev.so libEGL_twl.so"
   [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/bin" ] || die "this is not Termux (PREFIX is not set)"
   [ "$(uname -m)" = aarch64 ] || die "only 64-bit ARM phones are supported"
 
@@ -49,6 +49,8 @@ main() {
   mkdir -p "$PREFIX/lib/twl"
   put "$dir/libtwl-drm.so" "$PREFIX/lib/twl/libtwl-drm.so" 644
   put "$dir/libgbm.so.1" "$PREFIX/lib/twl/libgbm.so.1" 644
+  put "$dir/libtwl-udev.so" "$PREFIX/lib/twl/libtwl-udev.so" 644
+  put "$dir/libEGL_twl.so" "$PREFIX/lib/twl/libEGL_twl.so" 644
 
   case " $files " in *" mesa.deb "*) install_mesa "$dir/mesa.deb" ;; esac
 

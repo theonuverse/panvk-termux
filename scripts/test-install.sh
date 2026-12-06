@@ -12,9 +12,9 @@ printf '#!/bin/sh\ncat "$2"\n' >"$t/path/dpkg-deb"
 printf '#!/bin/sh\ncat %s/mesa-installed\n' "$t" >"$t/path/dpkg-query"
 printf '#!/bin/sh\n[ "$2" != "$4" ] && [ "$(printf "%%s\\n%%s\\n" "$2" "$4" | sort -V | tail -1)" = "$2" ]\n' >"$t/path/dpkg"
 chmod +x "$t/path/apt" "$t/path/uname" "$t/path/dpkg-deb" "$t/path/dpkg-query" "$t/path/dpkg"
-for f in panvk.deb termux-wayland.apk libtwl-drm.so libgbm.so.1; do echo "$f" >"$t/rel/$f"; done
+for f in panvk.deb termux-wayland.apk libtwl-drm.so libgbm.so.1 libtwl-udev.so libEGL_twl.so; do echo "$f" >"$t/rel/$f"; done
 printf '#!/bin/sh\nexit 0\n' >"$t/rel/termux-wayland"
-(cd "$t/rel" && sha256sum panvk.deb termux-wayland termux-wayland.apk libtwl-drm.so libgbm.so.1 >SHA256SUMS)
+(cd "$t/rel" && sha256sum panvk.deb termux-wayland termux-wayland.apk libtwl-drm.so libgbm.so.1 libtwl-udev.so libEGL_twl.so >SHA256SUMS)
 
 run() { PATH="$t/path:$PATH" PREFIX="$t/prefix" HOME="$t/home" TWL_RELEASE_URL="$1" ${TEST_SHELL:-sh} "$root/scripts/install.sh" >"$t/out" 2>&1; }
 fail() { echo "install test: $1"; cat "$t/out"; exit 1; }

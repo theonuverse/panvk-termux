@@ -34,6 +34,17 @@ pub const DESKTOPS: &[Desktop] = &[
         install_hint: "xfce4-panel xfce4-settings xfdesktop dbus",
     },
     Desktop {
+        name: "plasma",
+        title: "KDE Plasma (KWin runs nested in the display)",
+        needs: &["kwin_wayland", "plasmashell", "dbus-run-session"],
+        // KWin is a Wayland client of our compositor and the window manager of Plasma; plasma_env (below) sets the GPU shim it needs
+        command: "exec dbus-run-session -- sh -c 'kwin_wayland --socket wayland-k --no-lockscreen $TWL_KWIN_ARGS & \\
+                  i=0; while [ ! -S \"$XDG_RUNTIME_DIR/wayland-k\" ] && [ $i -lt 100 ]; do sleep 0.2; i=$((i+1)); done; sleep 2; \\
+                  export WAYLAND_DISPLAY=wayland-k QT_QPA_PLATFORM=wayland XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true KDE_SESSION_VERSION=6; \\
+                  plasmashell & wait'",
+        install_hint: "kwin plasma-workspace dbus (see docs/USER-GUIDE.md)",
+    },
+    Desktop {
         name: "sway",
         title: "sway (nested)",
         needs: &["sway"],
@@ -117,6 +128,12 @@ pub fn start(paths: &Paths, cfg: &Config, name: &str) -> Result<State, String> {
     let mut c = Command::new("sh");
     c.arg("-c").arg(cmd).stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
     client_env(paths, cfg, &helper_dirs(), None).apply(&mut c);
+    if name == "plasma" {
+        let st = crate::ctl::Status::fetch(&paths.ctl_socket());
+        for (k, v) in plasma_env(&helper_dirs(), &paths.state, &st) {
+            c.env(k, v);
+        }
+    }
     // its own session and process group: stopping it kills everything it started
     unsafe {
         c.pre_exec(|| {
@@ -129,6 +146,31 @@ pub fn start(paths: &Paths, cfg: &Config, name: &str) -> Result<State, String> {
     fs::write(paths.session_state(), format!("{} {}\n", st.pid, st.name)).map_err(|e| e.to_string())?;
     std::mem::forget(child);
     Ok(st)
+}
+
+/// What KWin needs on top of the client environment: our libgbm, the render-node and udev stubs and the EGL vendor wrapper (wayland/shim),
+/// and an output of the display's size. Empty when the shim is not installed.
+pub fn plasma_env(helper: &[std::path::PathBuf], state: &Path, st: &crate::ctl::Status) -> Vec<(String, String)> {
+    let mut v = vec![];
+    let find = |f: &str| helper.iter().map(|d| d.join(f)).find(|p| p.exists());
+    let (Some(gbm), Some(drm), Some(udev), Some(egl)) = (find("libgbm.so.1"), find("libtwl-drm.so"), find("libtwl-udev.so"), find("libEGL_twl.so")) else {
+        return v;
+    };
+    // the vendor file names the wrapper by absolute path, so it is written here
+    let json = state.join("egl_twl.json");
+    let _ = fs::write(&json, format!("{{\"file_format_version\":\"1.0.0\",\"ICD\":{{\"library_path\":\"{}\"}}}}\n", egl.display()));
+    let pre = [gbm, drm, udev].iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(":");
+    let preload = match std::env::var("LD_PRELOAD").ok().filter(|p| !p.is_empty()) { Some(p) => format!("{pre}:{p}"), None => pre };
+    v.push(("LD_PRELOAD".into(), preload));
+    v.push(("LD_LIBRARY_PATH".into(), egl.parent().unwrap().display().to_string()));
+    v.push(("__EGL_VENDOR_LIBRARY_FILENAMES".into(), json.display().to_string()));
+    v.push(("KWIN_RENDER_NODES".into(), "/dev/dri/renderD128".into()));
+    v.push(("TWL_DRM_APPS".into(), "kwin_wayland".into()));
+    v.push(("TWL_DRM_PRIME_BOTH".into(), "1".into()));
+    if st.running && st.width > 0 && st.height > 0 {
+        v.push(("TWL_KWIN_ARGS".into(), format!("--width {} --height {} --scale {}", st.width, st.height, st.scale.max(1.0))));
+    }
+    v
 }
 
 /// Stops the session: SIGTERM to its process group, SIGKILL after three seconds. Returns whether one was running.
@@ -168,6 +210,22 @@ mod tests {
         assert!(command_for_in("/x", "nope").unwrap_err().contains("known:"));
         let e = command_for_in("/nonexistent", "sway").unwrap_err();
         assert!(e.contains("not installed") && e.contains("install:"), "{e}");
+    }
+
+    #[test]
+    fn plasma_needs_the_shim_and_sizes_the_output() {
+        assert!(plasma_env(&[], Path::new("/x"), &crate::ctl::Status::default()).is_empty());
+        let d = std::env::temp_dir().join(format!("twl-plasma-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["libgbm.so.1", "libtwl-drm.so", "libtwl-udev.so", "libEGL_twl.so"] {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        let st = crate::ctl::Status { running: true, width: 1280, height: 2772, scale: 2.0, ..Default::default() };
+        let e: std::collections::HashMap<_, _> = plasma_env(&[d.clone()], &d, &st).into_iter().collect();
+        assert!(e["LD_PRELOAD"].contains("libgbm.so.1") && e["LD_PRELOAD"].contains("libtwl-udev.so"));
+        assert_eq!(e["TWL_KWIN_ARGS"], "--width 1280 --height 2772 --scale 2");
+        assert!(std::fs::read_to_string(&e["__EGL_VENDOR_LIBRARY_FILENAMES"]).unwrap().contains("libEGL_twl.so"));
+        std::fs::remove_dir_all(d).ok();
     }
 
     #[test]

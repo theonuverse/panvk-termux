@@ -74,3 +74,9 @@ See the table in `docs/RELEASE-PLAN.md` (it replaces the older per-axis estimate
   matrix row, ROADMAP note, one commit per sub-step (attribution line `Co-Authored-By: Claude Sonnet 5.5`). `Draw.uv` is `u0, v0, du, dv` (not corners).
 - The app is built with Gradle (`wayland/app/build.gradle.kts`, Compose Material 3 Expressive settings screen); `build.sh` runs the Rust build, then Gradle (needs Gradle 9.3, JDK 17 with javac, Android platform 37; see `build.sh` header). R8 keeps `com.termux.wayland.**` because the Rust core calls into it by name.
 - Repo scripts for users: `scripts/twl/twl` (entry point), `scripts/twl/twl-run` (run a program with the Wayland env, `TWL_GPU=1` for the shim + Zink), `twl-xfce`, `twl-x11`.
+
+## Plasma session (2026-12-06)
+`termux-wayland start plasma` runs KWin nested in the display (sized to the output, scale from the display) and plasmashell on it, with the shim libs
+(libgbm.so.1, libtwl-drm.so, libtwl-udev.so, libEGL_twl.so, all installed to `$PREFIX/lib/twl`). Verified on the phone: fills the whole display, mobile
+layout with launcher. Open: horizontal black dash artifacts in the picture (likely missing GPU sync on the dma-buf before the compositor reads it),
+input/keyboard untested, KWin/Plasma packages still come from outside (to be built in CI).
