@@ -85,3 +85,26 @@ The stale rows (short horizontal dashes at the edge of the cube, one 64-byte cac
 So reuse stays off. What would make it safe: (a) a way to make the vendor driver invalidate (not found yet), or (b) not sampling at
 all: hand the client's buffer to Android's own compositor as a layer (`ASurfaceTransaction` with an `AHardwareBuffer` made from the
 dma-buf), which also removes the compositor's GPU frame. (b) is the real fix and a larger piece of work.
+
+## Fourth round: GPU utilisation and clock while the benchmark runs
+
+Question: is the GPU really busy, and at what clock? `/sys` has no readable load node for the shell user (GED, `mali0/device/*`, devfreq are all root-only), but
+Perfetto works from `adb shell` and the kernel traces `power/gpu_frequency` and `power/gpu_work_period` (per-app GPU active time).
+`tools/gpu-util.perfetto.cfg` is the config (copy it to `/data/misc/perfetto-configs/`, run `perfetto -c ... --txt -o ...`), `tools/gpu-util.py` reads the trace.
+
+| run (cube, 12 s) | FPS | GPU clock average | time at max (676 MHz) | gpu_work_period |
+|---|---|---|---|---|
+| headless, no compositor | 6300 | 675 MHz | 99 % | many short slices, about 60 % active |
+| vkmark in the Pave window | 4100–4400 | 500–550 MHz | 31–48 % | 99.6 % active in steady state |
+
+What follows from it:
+
+- In the window the system counts the GPU as fully busy (`dumpsys performance_hint`: GPU headroom 0.0), yet the clock wanders between 260 and 676 MHz.
+  "Active" only means a job is queued; most of it is the fixed per-frame latency, not shader work, so 100 % does not mean the cores are saturated.
+- Headless holds the maximum clock; in the window the frame-based governor of the SoC (MTK GED, see the `GPU_DVFS__EBRB_*` trace events) sees only the
+  compositor's cheap 120 Hz frames and lets the clock sag. That is about 20 % of the 6300 → 4300 gap; the rest is the compositor sharing the GPU and the import churn.
+- Not temperature: GPU 56 °C, thermal status 0.
+- Tried and no effect on clock or FPS: an ADPF hint session for the render thread (`APerformanceHint_*` incl. `reportActualWorkDuration2` with GPU duration, targets
+  0.5 and 2 ms, power efficiency off; the session shows up in `dumpsys performance_hint`), and `cmd power set-fixed-performance-mode-enabled true`.
+  `cmd game mode` is refused because the app is not categorised as a game. The code was reverted.
+- Pinning the clock needs the root-only knobs already listed above (`dvfs_period`, `power_policy`, ...) and is not possible on this locked phone.
