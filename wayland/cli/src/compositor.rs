@@ -1,4 +1,4 @@
-//! The compositor is the Termux:Wayland Android app. From Termux it can be started and stopped with `am`.
+//! The compositor is the Pave Android app. From Termux it can be started and stopped with `am`.
 
 use crate::ctl::Status;
 use crate::paths::Paths;
@@ -19,9 +19,9 @@ fn am(args: &[&str]) -> bool {
 /// Brings the app to the front (native only).
 pub fn front(paths: &Paths) -> Result<(), String> {
     if !paths.native {
-        return Err("only Termux itself can bring the app forward; open Termux:Wayland by hand".into());
+        return Err("only Termux itself can bring the app forward; open Pave by hand".into());
     }
-    if am(&["start", "-n", ACTIVITY]) { Ok(()) } else { Err("could not start com.termux.wayland (is the Termux:Wayland app installed?)".into()) }
+    if am(&["start", "-n", ACTIVITY]) { Ok(()) } else { Err("could not start com.termux.wayland (is the Pave app installed?)".into()) }
 }
 
 /// Makes sure the compositor runs: starts the app when needed (native) and waits for its control socket.
@@ -30,7 +30,7 @@ pub fn ensure(paths: &Paths, timeout: Duration) -> Result<(), String> {
         return Ok(());
     }
     if !paths.native {
-        return Err(format!("no compositor at {}: open the Termux:Wayland app", paths.runtime.display()));
+        return Err(format!("no compositor at {}: open the Pave app", paths.runtime.display()));
     }
     front(paths)?;
     let t0 = Instant::now();
@@ -40,7 +40,7 @@ pub fn ensure(paths: &Paths, timeout: Duration) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    Err("the Termux:Wayland app started but its control socket did not appear".into())
+    Err("the Pave app started but its control socket did not appear".into())
 }
 
 /// Stops the compositor (the notification's Stop button does the same).

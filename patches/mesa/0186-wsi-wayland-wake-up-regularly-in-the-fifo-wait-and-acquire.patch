@@ -6,7 +6,7 @@ Purpose: With the kbase present thread (0185) the frame callback of legacy FIFO 
  the waiter slept for an event that never came (vkmark -p fifo and vkcube hang after a few frames; PANVK_KBASE_WL_NOTHREAD=1
  does not hang). Both waits now wake up every 4 ms and re-check their condition; legacy_fifo_ready is accessed atomically.
 Source/Reference: local change
-Tested GPU: Mali-G1-Ultra MC12 (v14, Dimensity 9500, Xiaomi 17T Pro), Termux:Wayland compositor
+Tested GPU: Mali-G1-Ultra MC12 (v14, Dimensity 9500, Xiaomi 17T Pro), Pave compositor
 Tested Kbase UAPI: CSF
 Mesa base range: 5a07217f034b3e50d8c7c7794f97a2df1742613b
 Dependencies: 0185

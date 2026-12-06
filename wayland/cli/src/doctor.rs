@@ -22,7 +22,7 @@ pub fn run(paths: &Paths, cfg: &Config) -> Vec<Check> {
     let mut v = vec![];
     v.push(c(true, true, "environment", if paths.native { "Termux (native)".to_string() } else { format!("not Termux, runtime dir {}", paths.runtime.display()) }));
     let up = compositor::alive(paths);
-    v.push(c(up, false, "compositor", if up { "running".to_string() } else if paths.native { "not running: `termux-wayland start` (or open the Termux:Wayland app)".to_string() } else { format!("not found at {}: open the Termux:Wayland app and make sure its runtime directory is visible here", paths.runtime.display()) }));
+    v.push(c(up, false, "compositor", if up { "running".to_string() } else if paths.native { "not running: `termux-wayland start` (or open the Pave app)".to_string() } else { format!("not found at {}: open the Pave app and make sure its runtime directory is visible here", paths.runtime.display()) }));
     v.push(c(paths.wayland_socket().exists(), false, "wayland socket", paths.wayland_socket().display().to_string()));
     let helper = helper_dirs();
     let shim = helper.iter().map(|d| d.join("libtwl-drm.so")).find(|p| p.exists());

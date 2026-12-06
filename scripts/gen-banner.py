@@ -14,7 +14,7 @@ def main():
         chips.append(f'<rect x="{x:.0f}" y="138" width="{w:.0f}" height="30" rx="15" fill="#ffffff" fill-opacity="0.18"/>'
                      f'<text x="{x + w / 2:.0f}" y="158" font-size="14" fill="#ffffff" text-anchor="middle">{name}</text>')
         x += w + 10
-    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 200" font-family="{FONT}" role="img" aria-label="Termux:Wayland: a Linux desktop on the phone's GPU">
+    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 200" font-family="{FONT}" role="img" aria-label="panvk-termux: a Linux desktop on the phone's GPU">
 <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0d9488"/><stop offset="1" stop-color="#4338ca"/></linearGradient></defs>
 <rect width="880" height="200" rx="22" fill="url(#g)"/>
 <g transform="translate(36 36) scale(0.5)">
@@ -25,8 +25,8 @@ def main():
   <circle cx="87" cy="100" r="5" fill="#f43f5e"/><circle cx="104" cy="100" r="5" fill="#f59e0b"/><circle cx="121" cy="100" r="5" fill="#10b981"/>
   <g transform="translate(144 163)"><path d="M0-34 29-17V17L0 34-29 17V-17z" fill="#4338ca"/><path d="M0-34 29-17 0 0-29-17z" fill="#99f6e4"/><path d="M0 0 29-17V17L0 34z" fill="#0d9488"/><path d="M0 0-29-17V17L0 34z" fill="#6366f1"/></g>
 </g>
-<text x="230" y="84" font-size="44" font-weight="800" fill="#ffffff">Termux:Wayland</text>
-<text x="230" y="117" font-size="19" fill="#ffffff" fill-opacity="0.92">A Linux desktop on your phone's GPU. Native Termux, no root.</text>
+<text x="230" y="84" font-size="44" font-weight="800" fill="#ffffff">panvk-termux</text>
+<text x="230" y="117" font-size="19" fill="#ffffff" fill-opacity="0.92">A Linux desktop on your phone's GPU. No root.</text>
 {chr(10).join(chips)}
 </svg>
 '''

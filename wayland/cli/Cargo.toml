@@ -2,7 +2,7 @@
 name = "termux-wayland"
 version = "0.1.0"
 edition = "2021"
-description = "Start, stop and watch the Termux:Wayland desktop: command line and text UI"
+description = "Start, stop and watch the Pave desktop: command line and text UI"
 
 [[bin]]
 name = "termux-wayland"

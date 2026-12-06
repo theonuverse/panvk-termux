@@ -13,7 +13,7 @@
     <!-- start the desktop session in Termux (Termux:RunCommand; allowed by the shared user id, see TermuxBridge) -->
     <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
     <application
-        android:label="Termux:Wayland"
+        android:label="Pave"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
@@ -63,7 +63,7 @@
         <service
             android:name=".KeyCaptureService"
             android:exported="true"
-            android:label="Termux:Wayland key capture"
+            android:label="Pave key capture"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />

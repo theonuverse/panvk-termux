@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# Installs the Termux side of Termux:Wayland from the latest release: the PanVK driver package, the termux-wayland command and the
+# Installs the Termux side of Pave from the latest release: the PanVK driver package, the termux-wayland command and the
 # render-node shim. The Android app is not installed by this script: it is a file of the same release that you install yourself.
 #   curl -fsSL theonuverse.github.io/panvk-termux/setup | bash
 #   bash install.sh <folder>    from a folder that already holds the release files

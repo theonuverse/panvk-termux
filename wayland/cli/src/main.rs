@@ -14,7 +14,7 @@ use config::Config;
 use paths::Paths;
 use std::time::Duration;
 
-/// Start, stop and watch the Termux:Wayland desktop. Without a command: the live text UI.
+/// Start, stop and watch the Pave desktop. Without a command: the live text UI.
 #[derive(Parser)]
 #[command(name = "termux-wayland", version, about)]
 struct Cli {

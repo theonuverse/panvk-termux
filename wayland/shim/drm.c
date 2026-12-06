@@ -359,7 +359,7 @@ EXPORT int ioctl(int fd, ioctl_req_t req, ...) {
         v->major = 1; v->minor = 0; v->patchlevel = 0;
         put(v->name, &v->name_len, "mali");
         put(v->date, &v->date_len, "20260101");
-        put(v->desc, &v->desc_len, "Mali kbase (Termux:Wayland render node)");
+        put(v->desc, &v->desc_len, "Mali kbase (Pave render node)");
         return 0;
     }
     if ((unsigned)req == IOCTL_GET_CAP) {

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""On-device smoke runner for the Termux:Wayland compositor and the PanVK driver.
+"""On-device smoke runner for the Pave compositor and the PanVK driver.
 
   python3 wayland/smoke/run.py --list
   python3 wayland/smoke/run.py [--cases vkmark-*,foot] [--out DIR] [--baseline report.json] [--soak] [--experimental]
 
-Needs the phone connected over adb, unlocked, with the Termux:Wayland app installed. Environment: see adb.py.
+Needs the phone connected over adb, unlocked, with the Pave app installed. Environment: see adb.py.
 Exit code 1 when any hard check fails. Report: <out>/report.json and summary.txt."""
 import argparse
 import datetime
@@ -155,9 +155,9 @@ def preflight(adb):
             name, uid = l[len("package:"):].split(" uid:")
             uids[name.strip()] = uid.strip()
     if adblib.APP not in uids:
-        problems.append("Termux:Wayland is not installed (run wayland/build.sh, adb install)")
+        problems.append("Pave is not installed (run wayland/build.sh, adb install)")
     elif uids.get(adblib.TERMUX) != uids[adblib.APP]:
-        problems.append("Termux:Wayland does not share Termux's uid: it is not signed with Termux's key")
+        problems.append("Pave does not share Termux's uid: it is not signed with Termux's key")
     adb.sh(f"pm grant {adblib.APP} android.permission.POST_NOTIFICATIONS")  # the foreground service notification must be visible
     # persisted UI settings of earlier manual use change the screen geometry (extra-keys bar) or draw a pointer (trackpad mode): start from the defaults
     # the app's config (shared with the termux-wayland command) is the owner's: tests run in the app's test mode (clean values, nothing written);

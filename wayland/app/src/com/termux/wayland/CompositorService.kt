@@ -48,7 +48,7 @@ class CompositorService : Service() {
         val settings = PendingIntent.getActivity(this, 4, Intent(this, SettingsActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(resources.getIdentifier("ic_stat", "drawable", packageName).takeIf { it != 0 } ?: android.R.drawable.ic_menu_view)
-            .setContentTitle("Termux:Wayland")
+            .setContentTitle("Pave")
             .setContentText("Compositor running: socket in Termux's tmp directory")
             .setContentIntent(open)
             .setOngoing(true)

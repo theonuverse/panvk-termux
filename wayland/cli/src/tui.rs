@@ -296,7 +296,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     let a = areas(f.area());
     let st = &app.status;
     let state = if st.running { Span::styled(format!("● running, up {}", uptime(st.uptime_s)), Style::default().fg(Color::Green)) } else { Span::styled("○ not running", Style::default().fg(Color::Red)) };
-    let head = Line::from(vec![Span::styled(" Termux:Wayland ", Style::default().add_modifier(Modifier::BOLD).bg(ACCENT).fg(ON_ACCENT)), Span::raw("  "), state]);
+    let head = Line::from(vec![Span::styled(" Pave ", Style::default().add_modifier(Modifier::BOLD).bg(ACCENT).fg(ON_ACCENT)), Span::raw("  "), state]);
     f.render_widget(Paragraph::new(head), a.head);
 
     if a.status.height > 0 {

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/banner.svg" width="100%" alt="Termux:Wayland: a Linux desktop on your phone's GPU. Native Termux, no root.">
+  <img src="docs/images/banner.svg" width="100%" alt="panvk-termux: a Linux desktop on your phone's GPU. No root.">
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@ pkg install x11-repo
 curl -fsSL theonuverse.github.io/panvk-termux/setup | bash
 ```
 
-Then install the app, a file of the [latest release](https://github.com/theonuverse/panvk-termux/releases/latest) (`termux-wayland.apk`;
+Then install the Pave app (the Wayland compositor), a file of the [latest release](https://github.com/theonuverse/panvk-termux/releases/latest) (`termux-wayland.apk`;
 Android asks you to confirm), and let it start your desktop:
 
 ```sh
@@ -31,7 +31,7 @@ pkg install foot
 termux-wayland run foot
 ```
 
-Open the Termux:Wayland app and the terminal is there. `termux-wayland` alone opens a small menu; `termux-wayland start xfce` starts
+Open the Pave app and the terminal is there. `termux-wayland` alone opens a small menu; `termux-wayland start xfce` starts
 a whole XFCE desktop. The [user guide](docs/USER-GUIDE.md) walks through everything, including what to do when something goes wrong.
 
 ## What you get

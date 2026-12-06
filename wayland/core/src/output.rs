@@ -17,7 +17,7 @@ impl GlobalDispatch<WlOutput, ()> for State {
         let (w, h) = state.output_size;
         // the model is the connector name too: xfdesktop keys its wallpaper settings by the connector (wl_output.name), the Xfce settings dialog
         // by the model (GDK), and the two must name the same monitor or a changed wallpaper is never seen
-        o.geometry(0, 0, 0, 0, Subpixel::Unknown, "Termux:Wayland".into(), OUTPUT_NAME.into(), Transform::Normal);
+        o.geometry(0, 0, 0, 0, Subpixel::Unknown, "Pave".into(), OUTPUT_NAME.into(), Transform::Normal);
         o.mode(Mode::Current | Mode::Preferred, w, h, state.output_refresh_mhz);
         // only events the bound version has: a client with an older listener table aborts on unknown opcodes
         let v = o.version();
@@ -26,7 +26,7 @@ impl GlobalDispatch<WlOutput, ()> for State {
         }
         if v >= 4 {
             o.name(OUTPUT_NAME.into());
-            o.description("Termux Wayland output".into());
+            o.description("Pave output".into());
         }
         if v >= 2 {
             o.done();

@@ -5,7 +5,7 @@
 ## The vision (the owner's words, short)
 - Install **easily**, once: one command in Termux, then nothing to configure.
 - Termux gets a command (`termux-wayland`, aliases like `startxfce`) and a **text UI** (like nvidia-smi / htop: what runs, GPU, fps, clients) where the few options live (desktop, autostart, ...).
-- Open the Termux:Wayland app: the desktop is **already there**, GPU accelerated and smooth, touchpad or mouse, programs behave like on real Linux.
+- Open the Pave app: the desktop is **already there**, GPU accelerated and smooth, touchpad or mouse, programs behave like on real Linux.
 - Works with **Termux native (bionic)** and **proot-distro guests (glibc)**.
 
 ## What exists (this repo) and what is missing

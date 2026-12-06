@@ -7,7 +7,7 @@ use std::path::PathBuf;
 pub struct Config {
     /// the desktop session `termux-wayland start` and the autostart bring up ("none" = only the compositor)
     pub session: String,
-    /// opening the Termux:Wayland app starts the session by itself
+    /// opening the Pave app starts the session by itself
     pub autostart: bool,
     /// GPU acceleration for programs (Vulkan driver, Zink OpenGL, zero-copy)
     pub gpu: bool,

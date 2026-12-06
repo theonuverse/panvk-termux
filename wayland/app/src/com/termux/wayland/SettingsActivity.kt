@@ -60,7 +60,7 @@ class SettingsActivity : ComponentActivity() {
                 Scaffold(
                     modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
                     containerColor = MaterialTheme.colorScheme.surface,
-                    topBar = { LargeFlexibleTopAppBar(title = { Text("Settings") }, subtitle = { Text("Termux:Wayland") }, scrollBehavior = scroll) },
+                    topBar = { LargeFlexibleTopAppBar(title = { Text("Settings") }, subtitle = { Text("Pave") }, scrollBehavior = scroll) },
                 ) { pad ->
                     LazyColumn(contentPadding = PaddingValues(16.dp, pad.calculateTopPadding(), 16.dp, pad.calculateBottomPadding() + 32.dp)) {
                         item { Body(prefs) }
@@ -127,7 +127,7 @@ class SettingsActivity : ComponentActivity() {
                 tile { SwitchRow("Extra keys bar", "Always show Esc, Tab, Ctrl, Alt and arrows above the soft keyboard", p.getBoolean("extra_keys", false)) { on ->
                     p.edit().putBoolean("extra_keys", on).apply(); MainActivity.instance?.setExtraKeysPinned(on)
                 } }
-                tile { InfoRow("Shortcut capture", "Super, Alt+Tab and friends go to Wayland. Enable “Termux:Wayland key capture” in Accessibility.") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } }
+                tile { InfoRow("Shortcut capture", "Super, Alt+Tab and friends go to Wayland. Enable “Pave key capture” in Accessibility.") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } }
             }
             Section("Clipboard") {
                 tile { SwitchRow("Sync clipboard", "Copy and paste between Android and Wayland programs", p.getBoolean("clip_sync", true)) { on ->

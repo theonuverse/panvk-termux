@@ -1,10 +1,10 @@
-# Termux:Wayland: user guide
+# panvk-termux: user guide
 
 A Wayland desktop on your phone: Linux programs from Termux drawn by the GPU (PanVK, zero-copy), with windows, a panel, clipboard, keyboard, mouse and touch.
 
 ## What you need
 - A phone with an ARM **Mali** GPU and the `mali_kbase` kernel driver (tested: Xiaomi 17T Pro, Mali-G1, Android 16). No root needed.
-- **Termux** installed from GitHub (the APK signed with Termux's public test key). The Termux:Wayland app shares Termux's user id (`sharedUserId com.termux`), so it only installs next to a Termux with the same signature. F-Droid and Play builds of Termux are not compatible.
+- **Termux** installed from GitHub (the APK signed with Termux's public test key). The Pave app shares Termux's user id (`sharedUserId com.termux`), so it only installs next to a Termux with the same signature. F-Droid and Play builds of Termux are not compatible.
 - A few Termux packages: first `pkg install x11-repo` (the desktop programs live there), then `pkg install foot` (a terminal to start with); optional: `xfce4-panel xfce4-settings xfdesktop dbus` (desktop), `xwayland xterm` (X11 programs), `wlr-randr`.
 
 ## Install
@@ -28,10 +28,10 @@ echo "allow-external-apps=true" >> ~/.termux/termux.properties && termux-reload-
 ```
 
 ## First session
-1. `termux-wayland start` (or open the Termux:Wayland app). The compositor runs in a foreground service with a notification (Keyboard, Settings, Stop).
-2. In Termux: `termux-wayland run foot`. Switch to the Termux:Wayland app: the terminal is there. Use the **Keyboard** button, or a three-finger tap, for the soft keyboard.
+1. `termux-wayland start` (or open the Pave app). The compositor runs in a foreground service with a notification (Keyboard, Settings, Stop).
+2. In Termux: `termux-wayland run foot`. Switch to the Pave app: the terminal is there. Use the **Keyboard** button, or a three-finger tap, for the soft keyboard.
 3. Settings (notification button or the app's second launcher icon): display (scale, fullscreen, orientation, cut-out, refresh rate, keep screen on, picture-in-picture), touch mode and trackpad speed, scrolling direction, optional on-screen mouse buttons, which entries the floating button shows, keyboard layout, extra-keys bar, clipboard sync.
-4. For hardware keyboards enable *Termux:Wayland key capture* in Android's Accessibility settings, so Super and Alt+Tab reach the desktop (a key filter only; it never reads the screen). Reinstalling the app turns it off again.
+4. For hardware keyboards enable *Pave key capture* in Android's Accessibility settings, so Super and Alt+Tab reach the desktop (a key filter only; it never reads the screen). Reinstalling the app turns it off again.
 
 ## Desktop sessions
 - `termux-wayland start xfce` : XFCE: panel with taskbar and pager, the desktop with its wallpaper, icons and right-click menu (all XFCE's own; change the wallpaper in *Desktop Settings*). Needs the xfce packages above. There is no window manager to start: the compositor is the window manager.
@@ -67,7 +67,7 @@ Copy and paste (text, HTML, images) work both ways between Android and Wayland p
 Run `termux-wayland doctor` first. `termux-wayland` alone opens the menu. Common problems:
 - *"no compositor at .../wayland-0"*: start the app (`termux-wayland start`); on some phones aggressive battery management stops the service: allow the app to run in the background.
 - *The app does not install*: Termux must be the GitHub build (same signature) and installed first.
-- *Black window / nothing drawn*: the Termux:Wayland app only draws while it is in front. Bring it to the foreground.
+- *Black window / nothing drawn*: the Pave app only draws while it is in front. Bring it to the foreground.
 - *X11 program does not appear*: `termux-wayland x11 <program>` needs the app in front and `xwayland` installed.
 - *GTK 4 programs are slow* (`GSK_DEBUG=renderer` says `GskCairoRenderer`, "No EGL configuration available"): Termux builds Mesa 26.3
   without OpenGL ES 1, which GTK 4 asks for. The release carries Termux's Mesa rebuilt with it and the install script puts it in (it never
