@@ -50,7 +50,7 @@ pub extern "system" fn Java_com_termux_pave_Native_start(mut env: JNIEnv, _: JCl
     let scale_out = scale_callback(&mut env);
     let (idle_inhibit_out, bell_out) = display_callbacks(&mut env);
     let (tx, rx) = crate::channel();
-    // the X11 window manager of the rootless Xwayland (started by the user from Termux: termux-wayland x11) attaches when its socket appears
+    // the X11 window manager of the rootless Xwayland (started by the user from Termux: pave x11) attaches when its socket appears
     crate::xconn::supervise(path.parent().unwrap_or(std::path::Path::new(".")).join(".X11-unix/X8"), tx.clone());
     crate::ctl::serve(path.with_file_name("termux-wayland.ctl"), tx.clone());
     *slot = Some(tx);

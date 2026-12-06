@@ -33,9 +33,9 @@ cp core/target/aarch64-linux-android/release/examples/vinput_client $OUT/vinput_
 cp core/target/aarch64-linux-android/release/examples/capture_client $OUT/capture_client
 cp core/target/aarch64-linux-android/release/examples/input_client $OUT/input_client
 
-echo "== termux-wayland command"
+echo "== pave command"
 (cd cli && cargo build --release --target aarch64-linux-android)
-cp cli/target/aarch64-linux-android/release/termux-wayland $OUT/termux-wayland
+cp cli/target/aarch64-linux-android/release/pave $OUT/pave
 
 
 echo "== app (Gradle: Kotlin + Compose Material 3 Expressive)"
@@ -44,4 +44,4 @@ export ANDROID_HOME="$SDK" KEY TWL_KS_PASS JAVA_HOME
 quiet "$GRADLE" --no-daemon -q -p . :app:assembleRelease
 cp app/build/outputs/apk/release/app-release.apk $OUT/pave.apk
 rm -f $OUT.log
-ls -la $OUT/pave.apk $OUT/phone_client $OUT/clip_client $OUT/lock_client $OUT/panel_client $OUT/vinput_client $OUT/capture_client $OUT/input_client $OUT/termux-wayland
+ls -la $OUT/pave.apk $OUT/phone_client $OUT/clip_client $OUT/lock_client $OUT/panel_client $OUT/vinput_client $OUT/capture_client $OUT/input_client $OUT/pave

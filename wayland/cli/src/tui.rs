@@ -1,4 +1,4 @@
-//! The text UI (`termux-wayland` with no arguments): what is running, the GPU, the windows, and the few options.
+//! The text UI (`pave` with no arguments): what is running, the GPU, the windows, and the few options.
 
 use crate::compositor;
 use crate::config::Config;
@@ -69,12 +69,20 @@ impl App {
             return;
         }
         if self.cfg.session == "none" {
-            let have: Vec<&str> = installed().iter().map(|d| d.name).collect();
-            self.note = if have.is_empty() {
-                "only the display runs; install a desktop (see the user guide) to start one".into()
-            } else {
-                format!("no desktop chosen: press d to pick one ({}), then s", have.join(", "))
-            };
+            // no desktop: this starts the display alone, which is a complete setup (programs are run with `pave run`)
+            let have: Vec<String> = installed().iter().map(|d| d.name.to_string()).collect();
+            let hint = if have.is_empty() { "run programs with `pave run <program>`".to_string() } else { format!("press d to pick a desktop ({}), then s", have.join(", ")) };
+            if self.status.running {
+                self.note = format!("the display is running; {hint}");
+                return;
+            }
+            let paths = self.paths.clone();
+            let (tx, rx) = channel();
+            self.pending = Some(rx);
+            self.note = "starting the display ...".into();
+            std::thread::spawn(move || {
+                let _ = tx.send(compositor::ensure(&paths, Duration::from_secs(20)));
+            });
             return;
         }
         let (paths, cfg) = (self.paths.clone(), self.cfg.clone());
@@ -192,7 +200,7 @@ const MENU: &[Item] = &[
 fn row(app: &App, key: char) -> (&'static str, String) {
     let on_off = |b: bool| if b { "on".to_string() } else { "off".to_string() };
     match key {
-        's' => (if app.session.is_some() { "Stop desktop" } else { "Start desktop" }, String::new()),
+        's' => (if app.session.is_some() { "Stop desktop" } else if app.cfg.session == "none" { "Start display" } else { "Start desktop" }, String::new()),
         'r' => ("Restart desktop", String::new()),
         'd' => ("Desktop", app.cfg.session.clone()),
         'c' => (if app.status.running { "Stop display app" } else { "Open display app" }, String::new()),
@@ -432,7 +440,7 @@ mod tests {
         };
         a.fps_history = vec![100, 118, 120];
         let s = render(&a, 110, 28);
-        for want in ["running", "1280x2772", "2.00x", "workspace", "Mali-G1 Ultra", "118", "foot", "xterm", "X11", "Start desktop", "Autostart", "q quit"] {
+        for want in ["running", "1280x2772", "2.00x", "workspace", "Mali-G1 Ultra", "118", "foot", "xterm", "X11", "Start display", "Autostart", "q quit"] {
             assert!(s.contains(want), "missing {want:?} in\n{s}");
         }
     }
@@ -443,7 +451,7 @@ mod tests {
         a.status = Status { running: true, width: 1280, height: 2772, scale: 2.0, refresh_hz: 120.0, gpu: "Mali-G1".into(), fps: 60, workspace: 1, clients: 1,
             windows: vec![Window { title: "Terminal".into(), focused: true, workspace: 1, ..Default::default() }], ..Default::default() };
         let s = render(&a, 46, 36);
-        for want in ["running", "1280x2772", "Mali-G1", "Terminal", "Start desktop", "Quit", "Autostart", "q quit"] {
+        for want in ["running", "1280x2772", "Mali-G1", "Terminal", "Start display", "Quit", "Autostart", "q quit"] {
             assert!(s.contains(want), "missing {want:?} in\n{s}");
         }
     }
@@ -504,8 +512,13 @@ mod tests {
         assert!(!a.cfg.gpu);
         a.key(KeyCode::Char('t'));
         assert_eq!(a.cfg.touch, "direct");
+        // no desktop chosen: s starts the display alone (here there is no app to start, so it is only under way)
         a.key(KeyCode::Char('s'));
-        assert!(a.note.contains("desktop"), "{}", a.note);
+        assert!(a.note.contains("starting the display"), "{}", a.note);
+        a.pending = None;
+        a.status.running = true;
+        a.key(KeyCode::Char('s'));
+        assert!(a.note.contains("display is running"), "{}", a.note);
         a.key(KeyCode::Char('q'));
         assert!(a.quit);
         assert!(Config::load().autostart == false, "the change was written to the config file");

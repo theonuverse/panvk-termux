@@ -71,7 +71,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         applyKeepScreenOn()
         trackpad.density = resources.displayMetrics.density
         trackpad.speed = getSharedPreferences("settings", MODE_PRIVATE).getFloat("trackpad_speed", 1f)
-        // the config (shared with the termux-wayland command) decides; "auto" keeps what the last use left in the preferences
+        // the config (shared with the pave command) decides; "auto" keeps what the last use left in the preferences
         trackpadMode = when (TwlConfig.load()["touch"]) {
             "trackpad" -> true
             "direct" -> false
@@ -156,7 +156,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         val socket = java.io.File(Compositor.SOCKET)
         val text = when {
             !socket.exists() -> "Cannot create the Wayland socket:\n${Compositor.SOCKET}\n\nTermux must be installed (the GitHub build, same signature) and opened once."
-            Native.clientCount() == 0 -> "Pave is running.\n\nOpen Termux and run:\n\n    termux-wayland"
+            Native.clientCount() == 0 -> "Pave is running.\n\nOpen Termux and run:\n\n    pave"
             else -> null
         }
         hint.text = text ?: ""

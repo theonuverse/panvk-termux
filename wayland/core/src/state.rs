@@ -41,7 +41,7 @@ pub struct State {
     /// `wm trace:latency` (a diagnostic): the time of the last input event and how many client commits were logged since
     pub lat_trace: bool,
     pub lat_input: Option<(std::time::Instant, u32)>,
-    /// frames submitted in the last full second (status socket, `termux-wayland`)
+    /// frames submitted in the last full second (status socket, `pave`)
     pub fps: u32,
     pub started: Instant,
     pub quit: bool,

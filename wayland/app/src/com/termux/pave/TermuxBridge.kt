@@ -11,12 +11,14 @@ import android.util.Log
  */
 object TermuxBridge {
     private const val HOME = "/data/data/com.termux/files/home"
-    private const val BIN = "/data/data/com.termux/files/usr/bin/termux-wayland"
+    private const val DIR = "/data/data/com.termux/files/usr/bin/"
+    /** `pave`, or `termux-wayland` from before the rename */
+    private val BIN get() = DIR + (if (java.io.File(DIR + "pave").exists()) "pave" else "termux-wayland")
 
-    /** Runs `termux-wayland <args>` in the background in Termux. Returns false when Termux refuses or the command is not installed. */
+    /** Runs `pave <args>` in the background in Termux. Returns false when Termux refuses or the command is not installed. */
     fun run(context: Context, vararg args: String): Boolean {
         if (!java.io.File(BIN).exists()) {
-            Log.i("twl", "termux-wayland is not installed in Termux: no autostart")
+            Log.i("twl", "pave is not installed in Termux: no autostart")
             return false
         }
         val i = Intent("com.termux.RUN_COMMAND")

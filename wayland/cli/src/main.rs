@@ -17,7 +17,7 @@ use std::time::Duration;
 
 /// Start, stop and watch the Pave desktop. Without a command: the live text UI.
 #[derive(Parser)]
-#[command(name = "termux-wayland", version, about)]
+#[command(name = "pave", version, about)]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -77,7 +77,7 @@ enum Cmd {
     },
     /// List the desktop sessions that can be started here
     Sessions,
-    /// Print the environment for graphical programs (use: eval "$(termux-wayland env)"). Safe for every shell: the GPU variables (library preload,
+    /// Print the environment for graphical programs (use: eval "$(pave env)"). Safe for every shell: the GPU variables (library preload,
     /// Zink, driver) are only printed with --gpu, which `run` and the sessions use
     Env {
         #[arg(long)]
@@ -148,8 +148,15 @@ fn main() {
             }
         }
         Some(Cmd::Run { cmd }) => {
+            // the display is all a program needs: it is started when it is not running (no desktop required)
+            if let Err(e) = compositor::ensure(&paths, Duration::from_secs(25)) {
+                if paths.native {
+                    eprintln!("pave: {e}");
+                    std::process::exit(1);
+                }
+            }
             let e = session::run_program(&paths, &cfg, &cmd);
-            eprintln!("termux-wayland: cannot run {}: {e}", cmd[0]);
+            eprintln!("pave: cannot run {}: {e}", cmd[0]);
             std::process::exit(127);
         }
         Some(Cmd::ImeBridge) => std::process::exit(ime_bridge::run(paths)),
@@ -180,7 +187,7 @@ fn main() {
                 println!("{k}={v}");
             }
             _ => {
-                eprintln!("usage: termux-wayland config [get <key> | set <key> <value> | path]");
+                eprintln!("usage: pave config [get <key> | set <key> <value> | path]");
                 std::process::exit(2);
             }
         },
@@ -223,7 +230,7 @@ fn exit(r: Result<(), String>) -> ! {
     match r {
         Ok(()) => std::process::exit(0),
         Err(e) => {
-            eprintln!("termux-wayland: {e}");
+            eprintln!("pave: {e}");
             std::process::exit(1);
         }
     }

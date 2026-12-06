@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// the desktop session `termux-wayland start` and the autostart bring up ("none" = only the compositor)
+    /// the desktop session `pave start` and the autostart bring up ("none" = only the compositor)
     pub session: String,
     /// opening the Pave app starts the session by itself
     pub autostart: bool,
@@ -100,7 +100,7 @@ impl Config {
     }
 
     pub fn to_text(&self) -> String {
-        let mut s = String::from("# termux-wayland: change with `termux-wayland config set <key> <value>` or in the text UI\n");
+        let mut s = String::from("# pave: change with `pave config set <key> <value>` or in the text UI\n");
         for k in KEYS {
             s.push_str(&format!("{k}={}\n", self.get(k).unwrap()));
         }

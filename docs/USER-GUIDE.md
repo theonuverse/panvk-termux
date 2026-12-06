@@ -15,12 +15,12 @@ pkg install x11-repo
 curl -fsSL theonuverse.github.io/panvk-termux/setup | bash
 ```
 
-It downloads the latest release, checks the SHA-256 sums and installs the PanVK driver package, the `termux-wayland` command and the
+It downloads the latest release, checks the SHA-256 sums and installs the PanVK driver package, the `pave` command and the
 render-node shim (used for browsers and Electron apps). It does not install the app: Android asks you to confirm that yourself, so
 download `pave.apk` from the [latest release](https://github.com/theonuverse/panvk-termux/releases/latest) and open it.
 Allow notifications when the app asks.
 
-Then let the app start your desktop: it runs `termux-wayland` through Termux, which Termux only allows after you add this line yourself
+Then let the app start your desktop: it runs `pave` through Termux, which Termux only allows after you add this line yourself
 (it lets apps that hold Termux's *run command* permission execute commands in Termux):
 
 ```sh
@@ -28,16 +28,16 @@ echo "allow-external-apps=true" >> ~/.termux/termux.properties && termux-reload-
 ```
 
 ## First session
-1. `termux-wayland start` (or open the Pave app). The compositor runs in a foreground service with a notification (Keyboard, Settings, Stop).
-2. In Termux: `termux-wayland run <program>` (any Wayland program, for example `foot` from `pkg install foot`), or pick a desktop in the `termux-wayland` menu. Switch to the Pave app: it is there. Use the **Keyboard** button, or a three-finger tap, for the soft keyboard.
+1. `pave start` (or open the Pave app). The compositor runs in a foreground service with a notification (Keyboard, Settings, Stop).
+2. In Termux: `pave run <program>` (any Wayland program, for example `foot` from `pkg install foot`), or pick a desktop in the `pave` menu. Switch to the Pave app: it is there. Use the **Keyboard** button, or a three-finger tap, for the soft keyboard.
 3. Settings (notification button or the app's second launcher icon): display (scale, fullscreen, orientation, cut-out, refresh rate, keep screen on, picture-in-picture), touch mode and trackpad speed, scrolling direction, optional on-screen mouse buttons, which entries the floating button shows, keyboard layout, extra-keys bar, clipboard sync.
 4. For hardware keyboards enable *Pave key capture* in Android's Accessibility settings, so Super and Alt+Tab reach the desktop (a key filter only; it never reads the screen). Reinstalling the app turns it off again.
 
 ## Desktop sessions
-- `termux-wayland start xfce` : XFCE: panel with taskbar and pager, the desktop with its wallpaper, icons and right-click menu (all XFCE's own; change the wallpaper in *Desktop Settings*). Needs the xfce packages above. There is no window manager to start: the compositor is the window manager.
-- `termux-wayland start plasma` : KDE Plasma 6 (experimental). KWin runs fullscreen as one window of the display, on the phone GPU, and Plasma on top of it; the soft keyboard comes up when you tap a text field. Needs `kwin` and `plasma-workspace` in Termux (this project does not build them yet; no packages are shipped). For taps to land where you press, set the touch mode to direct in the Pave settings.
-- `termux-wayland run <program>` : any Wayland program. `TWL_BROWSER_GPU=1 termux-wayland run chromium-browser` uses the browser GPU path (experimental).
-- `termux-wayland x11 xterm` : X11 programs as ordinary windows (needs `xwayland`). `termux-wayland x11 --window xterm` runs an X server in one window instead; `termux-wayland x11 --stop` ends it.
+- `pave start xfce` : XFCE: panel with taskbar and pager, the desktop with its wallpaper, icons and right-click menu (all XFCE's own; change the wallpaper in *Desktop Settings*). Needs the xfce packages above. There is no window manager to start: the compositor is the window manager.
+- `pave start plasma` : KDE Plasma 6 (experimental). KWin runs fullscreen as one window of the display, on the phone GPU, and Plasma on top of it; the soft keyboard comes up when you tap a text field. Needs `kwin` and `plasma-workspace` in Termux (this project does not build them yet; no packages are shipped). For taps to land where you press, set the touch mode to direct in the Pave settings.
+- `pave run <program>` : any Wayland program. `TWL_BROWSER_GPU=1 pave run chromium-browser` uses the browser GPU path (experimental).
+- `pave x11 xterm` : X11 programs as ordinary windows (needs `xwayland`). `pave x11 --window xterm` runs an X server in one window instead; `pave x11 --stop` ends it.
 
 
 ## Windows and keys
@@ -65,11 +65,11 @@ Screen settings: *Fullscreen* hides Android's status and navigation bars (off sh
 Copy and paste (text, HTML, images) work both ways between Android and Wayland programs. Screenshots/recording: any `wlr-screencopy` or `ext-image-copy-capture` tool.
 
 ## Troubleshooting
-Run `termux-wayland doctor` first. `termux-wayland` alone opens the menu. Common problems:
-- *"no compositor at .../wayland-0"*: start the app (`termux-wayland start`); on some phones aggressive battery management stops the service: allow the app to run in the background.
+Run `pave doctor` first. `pave` alone opens the menu. Common problems:
+- *"no compositor at .../wayland-0"*: start the app (`pave start`); on some phones aggressive battery management stops the service: allow the app to run in the background.
 - *The app does not install*: Termux must be the GitHub build (same signature) and installed first.
 - *Black window / nothing drawn*: the Pave app only draws while it is in front. Bring it to the foreground.
-- *X11 program does not appear*: `termux-wayland x11 <program>` needs the app in front and `xwayland` installed.
+- *X11 program does not appear*: `pave x11 <program>` needs the app in front and `xwayland` installed.
 - *GTK 4 programs are slow* (`GSK_DEBUG=renderer` says `GskCairoRenderer`, "No EGL configuration available"): Termux builds Mesa 26.3
   without OpenGL ES 1, which GTK 4 asks for. The release carries Termux's Mesa rebuilt with it and the install script puts it in (it never
   replaces a newer Mesa). A later Mesa update from Termux replaces it: run the install script again once a newer release is out.

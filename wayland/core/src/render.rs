@@ -118,7 +118,7 @@ struct Dest {
 pub struct Renderer {
     generation: u64,
     lost: bool,
-    /// the Vulkan device's name (shown by `termux-wayland status`)
+    /// the Vulkan device's name (shown by `pave status`)
     pub device_name: String,
     /// the Vulkan API version the driver reports, "1.4"
     pub vulkan: String,

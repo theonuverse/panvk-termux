@@ -13,7 +13,7 @@ FONT = "Inter, 'Segoe UI', Helvetica, Arial, sans-serif"
 
 def svg(c):
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" font-family="{FONT}" role="img" '
-         f'aria-label="Programs talk Wayland to the termux-wayland compositor and Vulkan or OpenGL to the PanVK driver; buffers pass between them as dma-bufs; the compositor shows its frames in the Android app, which sends touch, keys and clipboard back.">']
+         f'aria-label="Programs talk Wayland to the Pave compositor and Vulkan or OpenGL to the PanVK driver; buffers pass between them as dma-bufs; the compositor shows its frames in the Android app, which sends touch, keys and clipboard back.">']
     o.append(f'<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
              f'<path d="M0 0 10 5 0 10z" fill="{c["accent"]}"/></marker></defs>')
 
@@ -39,7 +39,7 @@ def svg(c):
         o.append(f'<text x="{x + w / 2}" y="89" font-size="13.5" fill="{c["text"]}" text-anchor="middle">{name}</text>')
 
     box(40, 190, 340, 96, "PanVK + Zink", ["Vulkan driver for the phone's Mali GPU;", "OpenGL programs run on it through Zink"])
-    box(460, 190, 380, 96, "termux-wayland compositor", ["Rust: Wayland server, windows, Vulkan renderer", "input, clipboard, screenshots, Xwayland"], accent=True)
+    box(460, 190, 380, 96, "Pave compositor", ["Rust: Wayland server, windows, Vulkan renderer", "input, clipboard, screenshots, Xwayland"], accent=True)
     box(40, 360, 340, 84, "Mali GPU", ["the phone's own, through mali_kbase", "no root"])
     box(460, 360, 380, 84, "Android app", ["Kotlin: one window, keyboard, touch,", "mouse, clipboard, settings"])
 

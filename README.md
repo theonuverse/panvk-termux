@@ -21,10 +21,10 @@ In Termux:
 curl -fsSL theonuverse.github.io/panvk-termux/setup | bash
 ```
 
-The script enables Termux's x11 repository, installs the driver and the `termux-wayland` command, and allows external apps. Then install the
+The script enables Termux's x11 repository, installs the driver and the `pave` command, and allows external apps. Then install the
 Pave app (the Wayland compositor), a file of the [latest release](https://github.com/theonuverse/panvk-termux/releases/latest) (`pave.apk`;
-Android asks you to confirm). Run `termux-wayland` for a small menu: `d` picks an installed desktop, `s` starts it. `termux-wayland start xfce`
-starts a whole XFCE desktop (`pkg install xfce4` first); `termux-wayland run <program>` runs any Wayland program. The [user guide](docs/USER-GUIDE.md) walks through everything, including what to do when something goes wrong.
+Android asks you to confirm). Run `pave` for a small menu: `d` picks an installed desktop, `s` starts it. `pave start xfce`
+starts a whole XFCE desktop (`pkg install xfce4` first); `pave run <program>` runs any Wayland program. The [user guide](docs/USER-GUIDE.md) walks through everything, including what to do when something goes wrong.
 
 ## What you get
 
@@ -36,14 +36,14 @@ starts a whole XFCE desktop (`pkg install xfce4` first); `termux-wayland run <pr
 | **Input** | Touch as a finger or as a trackpad, mouse, stylus with pressure, hardware keyboards, the Android keyboard with an F-key menu. |
 | **Clipboard** | Text, HTML and images, both ways between Android and Linux programs. |
 | **X11 programs** | Through Xwayland, as ordinary windows. |
-| **Tools** | `termux-wayland` for sessions, a text menu, `doctor` for checking the setup, screenshots and recording with the usual Wayland tools. |
+| **Tools** | `pave` for sessions, a text menu, `doctor` for checking the setup, screenshots and recording with the usual Wayland tools. |
 
 ## How it works
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
-    <img src="docs/images/architecture-light.svg" width="100%" alt="Programs talk Wayland to the termux-wayland compositor and Vulkan or OpenGL to the PanVK driver. Buffers pass between them as dma-bufs. The compositor shows its frames in the Android app, which sends touch, keys and clipboard back.">
+    <img src="docs/images/architecture-light.svg" width="100%" alt="Programs talk Wayland to the Pave compositor and Vulkan or OpenGL to the PanVK driver. Buffers pass between them as dma-bufs. The compositor shows its frames in the Android app, which sends touch, keys and clipboard back.">
   </picture>
 </p>
 
@@ -52,7 +52,7 @@ starts a whole XFCE desktop (`pkg install xfce4` first); `termux-wayland run <pr
 - The **Android app** (`wayland/app`, Kotlin) owns that window and forwards touch, keys, the on-screen keyboard and the clipboard.
 - The **driver** (`patches/`, `scripts/build-package.sh`) is PanVK talking to `mali_kbase` directly, packaged for Termux. Its Wayland
   support passes buffers to the compositor as dma-bufs.
-- The **`termux-wayland` command** (`wayland/cli`) starts and stops sessions and sets the environment for graphical programs.
+- The **`pave` command** (`wayland/cli`) starts and stops sessions and sets the environment for graphical programs.
 
 ## What a phone needs
 

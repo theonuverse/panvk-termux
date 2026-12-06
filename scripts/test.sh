@@ -45,7 +45,7 @@ else
   echo "   skipped (no kotlinc)"
 fi
 
-echo "== termux-wayland command (config, session handling, text UI rendering)"
+echo "== pave command (config, session handling, text UI rendering)"
 if out="$(cd "$ROOT/wayland/cli" && cargo test 2>&1)"; then
   echo "   $(grep -E '^test result' <<<"$out" | tail -1)"
 else

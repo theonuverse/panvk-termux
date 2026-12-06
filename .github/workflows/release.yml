@@ -1,4 +1,4 @@
-# Builds everything scripts/install.sh downloads: the PanVK driver package, the app, the termux-wayland command and the shim.
+# Builds everything scripts/install.sh downloads: the PanVK driver package, the app, the pave command and the shim.
 # A version tag (v1.0.0 ...) publishes a GitHub release. A push to release-test/** or a manual run only builds and keeps the files as
 # a workflow artifact, nothing is published.
 # Repository secrets: TWL_KEYSTORE_B64 (the keystore Termux itself is signed with, base64; key alias "alias") and TWL_KS_PASS.
@@ -71,7 +71,7 @@ jobs:
           scripts/build-shim.sh bionic
           rm -f "$key"
           mkdir -p release
-          cp wayland/out/pave.apk wayland/out/termux-wayland wayland/out/shim/bionic/libtwl-drm.so wayland/out/shim/bionic/libgbm.so.1 wayland/out/shim/bionic/libtwl-udev.so wayland/out/shim/bionic/libEGL_twl.so release/
+          cp wayland/out/pave.apk wayland/out/pave wayland/out/shim/bionic/libtwl-drm.so wayland/out/shim/bionic/libgbm.so.1 wayland/out/shim/bionic/libtwl-udev.so wayland/out/shim/bionic/libEGL_twl.so release/
           cp scripts/install.sh LICENSE release/
       - uses: actions/upload-artifact@v4
         with:
@@ -91,7 +91,7 @@ jobs:
       - name: Checksums
         working-directory: release
         run: |
-          sha256sum panvk.deb termux-wayland pave.apk libtwl-drm.so libgbm.so.1 libtwl-udev.so libEGL_twl.so >SHA256SUMS
+          sha256sum panvk.deb pave pave.apk libtwl-drm.so libgbm.so.1 libtwl-udev.so libEGL_twl.so >SHA256SUMS
           if [ -e mesa.deb ]; then sha256sum mesa.deb >>SHA256SUMS; fi
           cat SHA256SUMS
       - uses: actions/upload-artifact@v4

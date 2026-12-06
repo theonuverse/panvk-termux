@@ -1,4 +1,4 @@
-//! `termux-wayland ime-bridge`: the input method of a nested KWin. KWin tells an input method client when one of its own windows has a focused
+//! `pave ime-bridge`: the input method of a nested KWin. KWin tells an input method client when one of its own windows has a focused
 //! text field (input-method-v1 activate / deactivate); this tells the real compositor, which asks Pave for the soft keyboard. The keys the
 //! keyboard types reach KWin as ordinary key events, so nothing has to be committed from here.
 

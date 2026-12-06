@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# Installs the Termux side of Pave from the latest release: the PanVK driver package, the termux-wayland command and the
+# Installs the Termux side of Pave from the latest release: the PanVK driver package, the pave command and the
 # render-node shim. The Android app is not installed by this script: it is a file of the same release that you install yourself.
 #   curl -fsSL theonuverse.github.io/panvk-termux/setup | bash
 #   bash install.sh <folder>    from a folder that already holds the release files
@@ -9,7 +9,7 @@ set -eu
 
 main() {
   url=${TWL_RELEASE_URL:-https://github.com/theonuverse/panvk-termux/releases/latest/download}
-  files="panvk.deb termux-wayland libtwl-drm.so libgbm.so.1 libtwl-udev.so libEGL_twl.so"
+  files="panvk.deb pave libtwl-drm.so libgbm.so.1 libtwl-udev.so libEGL_twl.so"
   [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/bin" ] || die "this is not Termux (PREFIX is not set)"
   [ "$(uname -m)" = aarch64 ] || die "only 64-bit ARM phones are supported"
 
@@ -53,7 +53,9 @@ main() {
 
   # replace by rename: a file that is running or preloaded must not be truncated in place
   put() { cp "$1" "$2.new" && chmod "$3" "$2.new" && mv -f "$2.new" "$2"; }
-  put "$dir/termux-wayland" "$PREFIX/bin/termux-wayland" 755
+  put "$dir/pave" "$PREFIX/bin/pave" 755
+  # the command used to be called termux-wayland: keep that name working
+  ln -sf pave "$PREFIX/bin/termux-wayland"
   mkdir -p "$PREFIX/lib/twl"
   put "$dir/libtwl-drm.so" "$PREFIX/lib/twl/libtwl-drm.so" 644
   put "$dir/libgbm.so.1" "$PREFIX/lib/twl/libgbm.so.1" 644
@@ -67,11 +69,11 @@ main() {
   echo
   echo "Done. One step is left, yours: install the app (Android asks for your confirmation): $url/pave.apk"
   echo
-  "$PREFIX/bin/termux-wayland" doctor || true
+  "$PREFIX/bin/pave" doctor || true
   for old in twl twl-run twl-xfce twl-x11; do
     [ -e "$PREFIX/bin/$old" ] && echo "note: $PREFIX/bin/$old is from an older version and no longer used; you can delete it"
   done
-  echo "Next: run termux-wayland (the menu): d picks a desktop, s starts it. Any Wayland program works too: termux-wayland run <program>"
+  echo "Next: run pave (the menu): d picks a desktop, s starts it. Any Wayland program works too: pave run <program>"
 }
 
 # Lets the app start your desktop: Termux only accepts its commands when termux.properties says so.

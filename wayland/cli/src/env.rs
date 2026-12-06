@@ -16,7 +16,7 @@ pub struct ClientEnv {
 const GPU_VARS: &[&str] = &["LD_PRELOAD", "LD_LIBRARY_PATH", "TWL_DRM", "TWL_CPU_NAME", "TWL_GL_RENDERER", "LIBGL_ALWAYS_SOFTWARE", "MESA_LOADER_DRIVER_OVERRIDE", "PANVK_KBASE_DRI3", "VK_DRIVER_FILES", "VK_ICD_FILENAMES"];
 
 impl ClientEnv {
-    /// The same environment without the GPU variables (for `termux-wayland env`, which shell profiles evaluate).
+    /// The same environment without the GPU variables (for `pave env`, which shell profiles evaluate).
     pub fn without_gpu(mut self) -> ClientEnv {
         self.set.retain(|(k, _)| !GPU_VARS.contains(&k.as_str()));
         self

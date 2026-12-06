@@ -13,14 +13,14 @@ printf '#!/bin/sh\ncat %s/mesa-installed\n' "$t" >"$t/path/dpkg-query"
 printf '#!/bin/sh\n[ "$2" != "$4" ] && [ "$(printf "%%s\\n%%s\\n" "$2" "$4" | sort -V | tail -1)" = "$2" ]\n' >"$t/path/dpkg"
 chmod +x "$t/path/apt" "$t/path/uname" "$t/path/dpkg-deb" "$t/path/dpkg-query" "$t/path/dpkg"
 for f in panvk.deb pave.apk libtwl-drm.so libgbm.so.1 libtwl-udev.so libEGL_twl.so; do echo "$f" >"$t/rel/$f"; done
-printf '#!/bin/sh\nexit 0\n' >"$t/rel/termux-wayland"
-(cd "$t/rel" && sha256sum panvk.deb termux-wayland pave.apk libtwl-drm.so libgbm.so.1 libtwl-udev.so libEGL_twl.so >SHA256SUMS)
+printf '#!/bin/sh\nexit 0\n' >"$t/rel/pave"
+(cd "$t/rel" && sha256sum panvk.deb pave pave.apk libtwl-drm.so libgbm.so.1 libtwl-udev.so libEGL_twl.so >SHA256SUMS)
 
 run() { PATH="$t/path:$PATH" PREFIX="$t/prefix" HOME="$t/home" TWL_RELEASE_URL="$1" ${TEST_SHELL:-sh} "$root/scripts/install.sh" >"$t/out" 2>&1; }
 fail() { echo "install test: $1"; cat "$t/out"; exit 1; }
 
 run "file://$t/rel" || fail "a good release does not install"
-[ -x "$t/prefix/bin/termux-wayland" ] && [ -f "$t/prefix/lib/twl/libtwl-drm.so" ] && [ ! -e "$t/home/pave.apk" ] || fail "files are missing"
+[ -x "$t/prefix/bin/pave" ] && [ -f "$t/prefix/lib/twl/libtwl-drm.so" ] && [ ! -e "$t/home/pave.apk" ] || fail "files are missing"
 grep -q "install -y .*panvk.deb" "$t/apt.log" || fail "the driver was not installed"
 grep -q "install -y x11-repo" "$t/apt.log" || fail "the x11 repository was not enabled"
 grep -q "^allow-external-apps = true" "$t/home/.termux/termux.properties" || fail "external apps were not allowed"
@@ -40,8 +40,8 @@ rm "$t/apt.log"
 run "file://$t/rel" || fail "a newer installed mesa breaks the install"
 grep -q mesa.deb "$t/apt.log" && fail "a newer mesa was downgraded"
 
-rm -rf "$t/prefix/lib" "$t/prefix/bin/termux-wayland" "$t/apt.log"
+rm -rf "$t/prefix/lib" "$t/prefix/bin/pave" "$t/apt.log"
 echo tampered >>"$t/rel/panvk.deb"
 if run "file://$t/rel"; then fail "a wrong checksum is accepted"; fi
-[ ! -e "$t/apt.log" ] && [ ! -e "$t/prefix/bin/termux-wayland" ] || fail "something was installed despite a wrong checksum"
+[ ! -e "$t/apt.log" ] && [ ! -e "$t/prefix/bin/pave" ] || fail "something was installed despite a wrong checksum"
 echo "install test: ok"

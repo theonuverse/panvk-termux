@@ -1,5 +1,5 @@
 //! The control socket (`termux-wayland.ctl` next to the Wayland socket): one JSON object per line in, one JSON object per line out.
-//! The `termux-wayland` command and its text UI use it. Requests: {"cmd":"ping"}, {"cmd":"status"}, {"cmd":"wm","arg":"workspace:2"}.
+//! The `pave` command and its text UI use it. Requests: {"cmd":"ping"}, {"cmd":"status"}, {"cmd":"wm","arg":"workspace:2"}.
 //! Everything runs on the compositor's thread through `Input::Inspect`; this thread only does the socket I/O.
 
 use crate::seat::Inspector;
@@ -84,7 +84,7 @@ fn handle(line: &str, tx: &Sender<Input>) -> Value {
             Some(a) if tx.send(Input::Wm(a.to_string())).is_ok() => json!({"ok": true}),
             _ => json!({"ok": false, "error": "wm needs an arg"}),
         },
-        // a nested compositor (KWin) reports that a text field in one of its windows has the focus; see `termux-wayland ime-bridge`
+        // a nested compositor (KWin) reports that a text field in one of its windows has the focus; see `pave ime-bridge`
         "ime" => {
             let on = req["on"].as_bool().unwrap_or(false);
             if tx.send(Input::Inspect(Inspector::new(move |s| { s.ime_hint = on; s.emit_ime_state(); }))).is_ok() { json!({"ok": true}) } else { json!({"ok": false, "error": "compositor is gone"}) }
@@ -112,7 +112,7 @@ impl State {
         })
     }
 
-    /// What `termux-wayland status` shows.
+    /// What `pave status` shows.
     pub fn ctl_status(&self) -> Value {
         let windows: Vec<Value> = self.toplevels.iter().map(|s| self.window_json(s)).collect();
         json!({

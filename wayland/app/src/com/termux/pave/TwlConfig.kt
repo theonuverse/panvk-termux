@@ -3,7 +3,7 @@ package com.termux.pave
 import java.io.File
 
 /**
- * `~/.config/termux-wayland/config` in Termux's home: the one config file shared with the `termux-wayland` command and its text UI
+ * `~/.config/termux-wayland/config` in Termux's home: the one config file shared with the `pave` command and its text UI
  * (`key=value` lines). The app shares Termux's user id, so it reads and writes it directly. Every key has a default.
  */
 object TwlConfig {
@@ -25,7 +25,7 @@ object TwlConfig {
     }
 
     fun format(m: Map<String, String>): String =
-        "# termux-wayland: change with `termux-wayland config set <key> <value>` or in the text UI\n" + defaults.keys.joinToString("") { "$it=${m[it] ?: defaults[it]}\n" }
+        "# pave: change with `pave config set <key> <value>` or in the text UI\n" + defaults.keys.joinToString("") { "$it=${m[it] ?: defaults[it]}\n" }
 
     /**
      * The device test runner (wayland/smoke) turns test mode on (see [TwlConfigAndroid]): until it ends the config reads as a clean test
