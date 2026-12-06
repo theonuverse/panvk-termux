@@ -14,6 +14,6 @@ TERMUX_PKG_EXTRA_CONFIGURE_ARGS="
 "
 
 termux_step_pre_configure() {
-	# bionic declares index/rindex in <strings.h> only
-	CFLAGS+=" -include strings.h"
+	# bionic has no index/rindex
+	CFLAGS+=" -Dindex=strchr -Drindex=strrchr"
 }

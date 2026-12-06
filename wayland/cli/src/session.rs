@@ -42,7 +42,7 @@ pub const DESKTOPS: &[Desktop] = &[
                   i=0; while [ ! -S \"$XDG_RUNTIME_DIR/wayland-k\" ] && [ $i -lt 100 ]; do sleep 0.2; i=$((i+1)); done; sleep 2; \\
                   export WAYLAND_DISPLAY=wayland-k QT_QPA_PLATFORM=wayland XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true KDE_SESSION_VERSION=6; \\
                   plasmashell & wait'",
-        install_hint: "kwin plasma-workspace dbus (see docs/USER-GUIDE.md)",
+        install_hint: "pave install plasma",
     },
     Desktop {
         name: "sway",

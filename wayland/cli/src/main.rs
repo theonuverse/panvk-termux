@@ -4,6 +4,7 @@ mod ctl;
 mod doctor;
 mod env;
 mod identity;
+mod install;
 mod ime_bridge;
 mod paths;
 mod session;
@@ -82,6 +83,17 @@ enum Cmd {
     Env {
         #[arg(long)]
         gpu: bool,
+    },
+    /// Install what a desktop needs that Termux does not carry: `pave install plasma` (KWin with Wayland, from this project's release)
+    Install {
+        /// plasma
+        what: String,
+        /// a folder that already holds the release's files instead of downloading them
+        #[arg(long)]
+        from: Option<std::path::PathBuf>,
+        /// print the commands instead of running them
+        #[arg(long)]
+        dry_run: bool,
     },
     /// (used by the app) start the session if autostart is on and none runs
     #[command(hide = true)]
@@ -218,6 +230,7 @@ fn main() {
                 if cmd.is_empty() { Ok(()) } else { Err(format!("{}: {}", cmd[0], x11::run(&paths, &cfg, &d, &cmd))) }
             }));
         }
+        Some(Cmd::Install { what, from, dry_run }) => std::process::exit(install::run(&what, from.as_deref(), dry_run)),
         Some(Cmd::Autostart) => {
             if cfg.autostart && cfg.session != "none" && session::running(&paths).is_none() {
                 exit(start(&paths, &cfg, None, false, false));
