@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          mkdir out && cp site/index.html docs/images/banner.svg out/
+          mkdir out && cp site/index.html site/favicon.svg docs/images/banner.svg out/
           cp scripts/install.sh out/setup
       - uses: actions/upload-pages-artifact@v3
         with: {path: out}
