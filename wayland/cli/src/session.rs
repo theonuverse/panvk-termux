@@ -149,7 +149,7 @@ pub fn start(paths: &Paths, cfg: &Config, name: &str) -> Result<State, String> {
 }
 
 /// What KWin needs on top of the client environment: our libgbm, the render-node and udev stubs and the EGL vendor wrapper (wayland/shim),
-/// and an output of the display's size. Empty when the shim is not installed.
+/// and a fullscreen window at the display scale. Empty when the shim is not installed.
 pub fn plasma_env(helper: &[std::path::PathBuf], state: &Path, st: &crate::ctl::Status) -> Vec<(String, String)> {
     let mut v = vec![];
     let find = |f: &str| helper.iter().map(|d| d.join(f)).find(|p| p.exists());
@@ -169,8 +169,9 @@ pub fn plasma_env(helper: &[std::path::PathBuf], state: &Path, st: &crate::ctl::
     v.push(("TWL_DRM_PRIME_BOTH".into(), "1".into()));
     // the kernel driver has no implicit dma-buf sync, so a frame must be finished on the GPU before KWin commits it (else black dashes)
     v.push(("ZINK_DEBUG".into(), "flushsync".into()));
+    v.push(("TWL_GL_FLUSH_SYNC".into(), "1".into()));
     if st.running && st.width > 0 && st.height > 0 {
-        v.push(("TWL_KWIN_ARGS".into(), format!("--width {} --height {} --scale {}", st.width, st.height, st.scale.max(1.0))));
+        v.push(("TWL_KWIN_ARGS".into(), format!("--fullscreen --scale {}", st.scale.max(1.0))));
     }
     v
 }
@@ -226,7 +227,8 @@ mod tests {
         let e: std::collections::HashMap<_, _> = plasma_env(&[d.clone()], &d, &st).into_iter().collect();
         assert!(e["LD_PRELOAD"].contains("libgbm.so.1") && e["LD_PRELOAD"].contains("libtwl-udev.so"));
         assert_eq!(e["ZINK_DEBUG"], "flushsync");
-        assert_eq!(e["TWL_KWIN_ARGS"], "--width 1280 --height 2772 --scale 2");
+        assert_eq!(e["TWL_GL_FLUSH_SYNC"], "1");
+        assert_eq!(e["TWL_KWIN_ARGS"], "--fullscreen --scale 2");
         assert!(std::fs::read_to_string(&e["__EGL_VENDOR_LIBRARY_FILENAMES"]).unwrap().contains("libEGL_twl.so"));
         std::fs::remove_dir_all(d).ok();
     }

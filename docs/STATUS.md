@@ -76,7 +76,11 @@ See the table in `docs/RELEASE-PLAN.md` (it replaces the older per-axis estimate
 - Repo scripts for users: `scripts/twl/twl` (entry point), `scripts/twl/twl-run` (run a program with the Wayland env, `TWL_GPU=1` for the shim + Zink), `twl-xfce`, `twl-x11`.
 
 ## Plasma session (2026-12-06)
-`termux-wayland start plasma` runs KWin nested in the display (sized to the output, scale from the display) and plasmashell on it, with the shim libs
-(libgbm.so.1, libtwl-drm.so, libtwl-udev.so, libEGL_twl.so, all installed to `$PREFIX/lib/twl`). Verified on the phone: fills the whole display, mobile
-layout with launcher. Black dash artifacts were missing GPU sync on the dma-bufs (no implicit sync in the kernel driver): `ZINK_DEBUG=flushsync` for KWin fixes it (checked by screenshot). Open:
-input/keyboard untested, KWin/Plasma packages still come from outside (to be built in CI).
+`termux-wayland start plasma` runs KWin nested (`--fullscreen --scale <display scale>`: our compositor draws no title bar for a fullscreen window) and
+plasmashell on it, with the shim libs (libgbm.so.1, libtwl-drm.so, libtwl-udev.so, libEGL_twl.so, in `$PREFIX/lib/twl`). Verified on the phone:
+fills the display, 40 screenshots over a minute without a black or noisy frame, touch (direct mode) opens the launcher, typed text reaches the search field.
+Black dashes and flicker came from frames still running on the GPU when our compositor read them (the kernel driver has no implicit dma-buf sync):
+`ZINK_DEBUG=flushsync` alone was not enough; `libEGL_twl.so` now turns KWin's glFlush into glFinish (`TWL_GL_FLUSH_SYNC=1`, set by the session).
+`--fullscreen` together with `--width/--height` killed the GPU context (CSF fatal error 0x88, DEVICE_LOST): do not combine them.
+Open: the soft keyboard does not pop up by itself when a Plasma field is tapped (text-input through nested KWin), Pave's default touch mode is trackpad
+(taps land where the cursor is; `TOUCH_MODE direct` for taps), performance unmeasured, KWin/Plasma packages still come from outside (build in CI).
