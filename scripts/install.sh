@@ -40,6 +40,11 @@ main() {
   # only the files used here are checked (SHA256SUMS also lists the app, which this script does not download)
   (cd "$dir" && for f in $files; do grep "  $f\$" SHA256SUMS; done | sha256sum -c >/dev/null) || die "a checksum does not match: download again"
 
+  # the repository of the graphical packages (xfce, xwayland, kwin ...): Termux keeps them out of the main one
+  echo "enabling Termux's x11 repository"
+  apt install -y x11-repo || echo "warning: the x11 repository was not enabled; desktop packages will not be found (try: pkg update, then run this again)"
+  apt update >/dev/null 2>&1 || true
+
   echo "installing the PanVK driver package"
   apt install -y "$dir/panvk.deb" || die "apt could not install the driver (try: pkg update, then run this again)"
 
@@ -54,17 +59,33 @@ main() {
 
   case " $files " in *" mesa.deb "*) install_mesa "$dir/mesa.deb" ;; esac
 
+  allow_external_apps
+
   echo
-  echo "Done. Two steps are left, both yours:"
-  echo "  1. Install the app (Android asks for your confirmation): $url/termux-wayland.apk"
-  echo "  2. Let the app start your desktop (Termux allows this only after you add the line):"
-  echo "       echo \"allow-external-apps=true\" >> ~/.termux/termux.properties && termux-reload-settings"
+  echo "Done. One step is left, yours: install the app (Android asks for your confirmation): $url/termux-wayland.apk"
   echo
   "$PREFIX/bin/termux-wayland" doctor || true
   for old in twl twl-run twl-xfce twl-x11; do
     [ -e "$PREFIX/bin/$old" ] && echo "note: $PREFIX/bin/$old is from an older version and no longer used; you can delete it"
   done
   echo "Next: pkg install foot, then: termux-wayland run foot   (termux-wayland alone opens the menu)"
+}
+
+# Lets the app start your desktop: Termux only accepts its commands when termux.properties says so.
+allow_external_apps() {
+  props="${HOME:-.}/.termux/termux.properties"
+  mkdir -p "$(dirname "$props")"
+  if grep -q '^allow-external-apps *= *true' "$props" 2>/dev/null; then
+    return 0
+  fi
+  # a commented or false line is replaced, else the line is added
+  if grep -q '^#* *allow-external-apps' "$props" 2>/dev/null; then
+    sed 's/^#* *allow-external-apps.*/allow-external-apps = true/' "$props" >"$props.new" && mv -f "$props.new" "$props"
+  else
+    echo "allow-external-apps = true" >>"$props"
+  fi
+  echo "allowed external apps in $props"
+  command -v termux-reload-settings >/dev/null && termux-reload-settings || true
 }
 
 # Termux's mesa rebuilt with OpenGL ES 1, so that GTK 4 uses the GPU (scripts/build-mesa-gles1.sh). Never replaces a newer mesa.

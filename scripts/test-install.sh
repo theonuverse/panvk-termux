@@ -22,6 +22,8 @@ fail() { echo "install test: $1"; cat "$t/out"; exit 1; }
 run "file://$t/rel" || fail "a good release does not install"
 [ -x "$t/prefix/bin/termux-wayland" ] && [ -f "$t/prefix/lib/twl/libtwl-drm.so" ] && [ ! -e "$t/home/termux-wayland.apk" ] || fail "files are missing"
 grep -q "install -y .*panvk.deb" "$t/apt.log" || fail "the driver was not installed"
+grep -q "install -y x11-repo" "$t/apt.log" || fail "the x11 repository was not enabled"
+grep -q "^allow-external-apps = true" "$t/home/.termux/termux.properties" || fail "external apps were not allowed"
 grep -q "termux-wayland.apk" "$t/out" || fail "the output does not say where the app is"
 
 grep -q mesa "$t/apt.log" && fail "mesa was touched although the release has none"
