@@ -3,6 +3,7 @@
 # A crash / device loss ends only the current deqp-vk process: the case that was running is recorded
 # as CRASH in out/<group>/crashes.txt and the run continues with the remaining cases of that group.
 # Progress: logcat tag cts, and ~/cts/out/progress.txt. Finished groups get out/<group>/DONE.
+# CTS_FRACTION=I,N runs 1/N of the cases (deqp --deqp-fraction, mandatory list always included): a quick triage run.
 # Usage: sh run_all.sh [group ...]   (default: all groups of vk-default.txt)
 cd "$HOME/cts"
 unset LD_PRELOAD
@@ -22,6 +23,7 @@ for g in $groups; do
     n=$((n+1))
     ./deqp-vk --deqp-archive-dir=. --deqp-vk-library-path="$PREFIX/lib/libvulkan.so.1" \
       --deqp-caselist-file=$d/remaining.txt --deqp-log-filename=$d/part$n.qpa \
+      ${CTS_FRACTION:+--deqp-fraction=$CTS_FRACTION --deqp-fraction-mandatory-caselist-file=vk-fraction-mandatory-tests.txt} \
       --deqp-log-images=disable --deqp-log-shader-sources=disable --deqp-shadercache=disable \
       > $d/part$n.log 2>&1
     started=$(grep -a '^#beginTestCaseResult ' $d/part$n.qpa | sed 's/^#beginTestCaseResult //')
@@ -32,7 +34,10 @@ for g in $groups; do
       say "group $g: case died in part $n: $last"
       echo "$last" >> $d/crashes.txt
     fi
-    if [ -z "$started" ]; then echo "no progress, giving up on $g" >> $d/crashes.txt; break; fi
+    if [ -z "$started" ]; then [ -z "$CTS_FRACTION" ] && echo "no progress, giving up on $g" >> $d/crashes.txt; break; fi
+    # Sampled run: one pass covers the whole fraction, so only go on after a death or a device loss
+    # (a new pass would otherwise draw a fresh fraction of the leftovers and walk through every case).
+    if [ -n "$CTS_FRACTION" ] && [ "$nb" -eq "$ne" ] && ! grep -aq 'DEVICE_LOST' $d/part$n.qpa; then : > $d/remaining.txt; fi
     echo "$started" > $d/started.txt
     grep -vxFf $d/started.txt $d/remaining.txt > $d/remaining.new; mv $d/remaining.new $d/remaining.txt
   done
