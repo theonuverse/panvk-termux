@@ -1,0 +1,55 @@
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 305a11b9..d2496a53 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -507,9 +507,12 @@ panvk_bc_shadow_info(const struct panvk_image *image, VkImageCreateInfo *info,
+    };
+ 
+    /* Fixed-rate AFRC on RGBA8 shadows (BC1/2/3/7) where the GPU has it.
+-    * PANVK_BC_AFRC is the coding-unit size in bytes: 32 (4 bits per
++    * Lossy, so OFF by default: a conformant BC format must copy and blit
++    * exactly (the Vulkan CTS compares texels). Opt in with PANVK_BC_AFRC,
++    * the coding-unit size in bytes: 32 (4 bits per
+     * component, max 4-5 LSB error on real pictures), 24 or 16 (3 or 2 bits,
+-    * lossier), 0 = off. Unset, BC1/BC2 take 24 (12 bpp): their colour is a
++    * lossier), 0 = off (default), 1 = the per-format sizes below.
++    * With 1, BC1/BC2 take 24 (12 bpp): their colour is a
+     * 4-entry 565 palette and BC2 alpha is 4-bit, so 3 bits per component
+     * leave the error against the source picture unchanged (35.03 vs 35.05
+     * dB colour, BC2 alpha 31.35 vs 31.33 dB). BC1 punch-through blocks
+@@ -551,8 +554,9 @@ panvk_bc_shadow_info(const struct panvk_image *image, VkImageCreateInfo *info,
+                     image->vk.format == VK_FORMAT_BC1_RGB_SRGB_BLOCK ||
+                     image->vk.format == VK_FORMAT_BC7_UNORM_BLOCK ||
+                     image->vk.format == VK_FORMAT_BC7_SRGB_BLOCK;
+-   const unsigned cu =
+-      debug_get_num_option("PANVK_BC_AFRC", bc8 ? 16 : bc12 ? 24 : 32);
++   unsigned cu = debug_get_num_option("PANVK_BC_AFRC", 0);
++   if (cu == 1)
++      cu = bc8 ? 16 : bc12 ? 24 : 32;
+ 
+    if ((cu == 16 || cu == 24 || cu == 32) &&
+        image->bc_format == VK_FORMAT_R8G8B8A8_UNORM &&
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index e7e81f80..6361117e 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -2019,7 +2019,9 @@ panvk_bc_emul_enabled(const struct panvk_physical_device *physical_device)
+ 
+ /* BC lowmem: on v10+ (CSF) with BC emulation and the fragment decode path
+  * (no PANVK_DEBUG=bc_compute/no_gs), when every ETC2/EAC format is native.
+- * On by default; PANVK_BC_MODE=exact keeps the exact decoded shadows. */
++ * Off by default (the transcode is lossy, which a conformant BC format
++ * may not be): PANVK_BC_MODE=lowmem turns it on, exact (default) keeps the
++ * exact decoded shadows. */
+ static int panvk_bc_mode_lowmem = -1;
+ 
+ bool
+@@ -2038,7 +2040,7 @@ panvk_bc_lowmem_enabled(const struct panvk_physical_device *device)
+ 
+       if (mode && strcmp(mode, "lowmem") && strcmp(mode, "exact"))
+          mesa_logw("panvk: unknown PANVK_BC_MODE=%s, using exact", mode);
+-      panvk_bc_mode_lowmem = !mode || !strcmp(mode, "lowmem");
++      panvk_bc_mode_lowmem = mode && !strcmp(mode, "lowmem");
+    }
+ 
+    if (!panvk_bc_mode_lowmem ||
