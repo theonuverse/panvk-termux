@@ -16,4 +16,4 @@ Valhall FAU pairing (these two live in `~/panvk-termux-archive/panvk-kbase-andro
 | 0189 | Dma-bufs are the default (`PANVK_KBASE_DRI3=0` turns them off); X11 without the variable keeps the CPU path. Logs once when there is no dma-buf allocator. A Wayland compositor must offer linux-dmabuf. |
 | 0191 | BC emulation is exact by default, so BC1-BC7 pass the Vulkan CTS copy/blit tests (4168 failures with the lossy defaults). The AFRC-compressed shadows (`PANVK_BC_AFRC=1`, or 16/24/32 bytes per coding unit) and the ETC2 transcode (`PANVK_BC_MODE=lowmem`) are opt-in now: lossy, smaller memory. |
 | 0192 | VK_EXT_memory_budget: `heapUsage` is one counter for the whole process, not per VkPhysicalDevice, so a second VkInstance sees allocations made through the first (`dEQP-VK.info.device_memory_budget_multi_instance`). |
-
+| 0193 | `bufferDeviceAddressCaptureReplay` is not advertised on kbase (the kernel chooses GPU addresses, so replay could not restore the captured address; CTS `buffer_device_address.*.replay` failed with "address mismatch"). Only capture tools use it. |

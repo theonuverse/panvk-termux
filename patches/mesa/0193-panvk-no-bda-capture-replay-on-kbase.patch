@@ -1,0 +1,20 @@
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 74c0d835..e6665bea 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -464,9 +464,13 @@ panvk_per_arch(get_physical_device_features)(
+       .hostQueryReset = true,
+       .timelineSemaphore = true,
+       .bufferDeviceAddress = true,
+-      /* only expose for CSF/panthor, and if we have extended VA ranges */
++      /* only expose for CSF/panthor, and if we have extended VA ranges.
++       * Not on kbase: the kernel picks the GPU address, so a replayed
++       * allocation cannot be put back at the captured one (the CTS
++       * buffer_device_address *.replay cases fail with "address mismatch"). */
+       .bufferDeviceAddressCaptureReplay =
+-         (PAN_ARCH >= 10) && (device->memory.max_supported_va > (1ull << 32)),
++         (PAN_ARCH >= 10) && (device->memory.max_supported_va > (1ull << 32)) &&
++         !device->kbase_node_path[0],
+       .bufferDeviceAddressMultiDevice = false,
+       .vulkanMemoryModel = true,
+       .vulkanMemoryModelDeviceScope = true,
