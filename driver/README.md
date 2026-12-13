@@ -35,4 +35,5 @@ PW_SSH=... scripts/driver/phone-sync.sh   # copy the tree's state to the phone
 | [0013](patches/0013-panvk-csf-share-submission-planning-between-the-subm.patch) | panvk/csf: share submission planning between the submit models |
 | [0014](patches/0014-panvk-csf-system-scope-for-shared-syncs-on-user-ring.patch) | panvk/csf: system scope for shared syncs on user-ring back-ends |
 | [0015](patches/0015-panvk-csf-add-the-user-ring-submission-back-end.patch) | panvk/csf: add the user-ring submission back-end |
+| [0016](patches/0016-panvk-enumerate-kbase-devices-physical-devices-witho.patch) | panvk: enumerate kbase devices, physical devices without DRM |
 <!-- /patches -->

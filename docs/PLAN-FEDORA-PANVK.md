@@ -1010,6 +1010,14 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
 - **Reference:** Turnip `tu_knl.cc:365–395`, `tu_device.cc:2039–2042`; `vk_instance.c:440–475`.
 - **Done when:** `vulkaninfo --summary` in Fedora shows `PanVK (Mali-G1-Ultra …)`, apiVersion 1.4.x, the conformance warning (expected on v14 until the CTS work), and no DRM properties.
 
+- **Written 2026-12-13 (patch 0016); the Done-when is open until D-0011.** Differences from the above:
+  - The front ends are `panvk_physical_device_init_drm()` and `panvk_physical_device_init_kbase()`; `init_common()` takes only the physical device, which already holds the kmod device.
+  - `kmod.path` in the physical device is what each `VkDevice` reopens. With DRM it is NULL and the fd is duplicated, as upstream does (upstream does not reopen the node by path).
+  - A kbase physical device holds two fds of one context: the kmod fd and the sync provider's dup.
+  - `panvk_can_present_on_device()` returns false whenever there is no render node.
+  - **For D-0011:** the only explicit mapping that device creation reaches is the double mapping of the render descriptor ring (`init_render_desc_ringbuf()`). The ring relies on the second mapping for wraparound, so `AUTO_VA` alone is not enough. `KBASE_IOCTL_MEM_ALIAS` can map one region twice back to back (not tried).
+  - The v14 gate (`PAN_I_WANT_A_BROKEN_VULKAN_DRIVER`) still applies; removing it is not part of any step yet.
+
 #### D-0011: kernel-assigned VAs on v10+
 - **Why:** upstream turns on `PAN_KMOD_VM_FLAG_AUTO_VA` for arch < 10 only (`panvk_vX_device.c:536`) and assumes explicit VAs on CSF.
 - **`pan_kmod_dev_props`:** add `bool has_explicit_va`. It is true for panthor and false for panfrost and kbase.
