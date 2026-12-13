@@ -1,6 +1,6 @@
 # Fedora in proot, PanVK on kbase, KDE Plasma in Pave: the implementation plan
 
-Written 2026-12-13 for the implementing model and the owner. It replaces the guest parts of `docs/PRODUCT-PLAN.md`, which were paused on 2026-12-05. This plan brings the proot guest back, built a different way: no shims, no fake device nodes, nothing preloaded.
+Written 2026-12-13 for the implementing model and the owner. It replaces the guest parts of the earlier product plan, which were paused on 2026-12-05. This plan brings the proot guest back, built a different way: no shims, no fake device nodes, nothing preloaded.
 
 ---
 

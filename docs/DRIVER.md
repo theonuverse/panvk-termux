@@ -46,7 +46,6 @@ The defaults keep the phone responsive. Faster settings are opt-in.
 
 ## More
 
-- [`docs/TUNING.md`](TUNING.md): what was slow, the fixes with measured fps, the priority trade-off, how to measure.
 - [`patches/mesa/`](../patches/mesa): the Termux-related patches (0176-0184, 234, android 017), with their original numbers from the main repo. Apply them in order to the Mesa commit named in each header.
 
 ## License
