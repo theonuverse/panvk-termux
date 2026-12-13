@@ -1,0 +1,1314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:27:26 +0100
+Subject: [PATCH 10/10] panfrost/kmod: add the kbase CSF primitives
+
+What: kbase gets its pan_kmod_csf_ops: firmware interface info,
+LATEST_FLUSH_ID, queue groups with their rings, tiler heaps, group state
+from CSF notifications, and two new user-ring operations,
+queue_ring_info (where a queue's ring, CS_INSERT, CS_EXTRACT and
+CS_ACTIVE are) and queue_kick (doorbell, else the kick ioctl). kbase's
+submit model is PAN_KMOD_CSF_SUBMIT_USER_RING.
+Why: on kbase userspace writes the rings, so PanVK needs the rings
+themselves and a way to tell the firmware about new work; and kbase
+reports faults only as notifications read from the device fd, so
+something has to read them into a state PanVK can ask for.
+How:
+- pan_kmod.h: pan_kmod_csf_ring_input/output (the firmware's ring
+  interface layout), pan_kmod_user_ring, and the queue_ring_info and
+  queue_kick ops with their wrappers.
+- One kernel group per queue: a pan_kmod group of N queues is N kbase
+  groups with cs_min 1, each queue bound at stream 0. On the MT6993
+  kernel (uAPI 1.38) the CPU mappings of the IO pages of all queues of
+  one kernel group show the pages of the queue mapped last, so only one
+  queue per kernel group can be driven. Synchronisation between the
+  queues of a group therefore needs system scope.
+- A queue: a GPU-uncached, write-combined ring of the requested size,
+  CS_QUEUE_REGISTER, CS_QUEUE_GROUP_CREATE in the layout the uAPI minor
+  asks for (1.6, 1.18 or current; CS fault reports on 1.25+),
+  CS_QUEUE_BIND and the mmap of its doorbell, input and output pages.
+  Destruction terminates the kernel group first (that cancels its work;
+  terminating a bound queue first would wait for it), then the queue,
+  then unmaps and frees.
+- queue_kick: dsb sy; if CS_ACTIVE, ring the doorbell, dsb sy, and done
+  if CS_ACTIVE still holds; otherwise CS_QUEUE_KICK.
+- Notifications: poll(0) plus read() until nothing is pending (CSF
+  read() never blocks). Group errors set FATAL_FAULT and the queue's bit,
+  or TIMEDOUT; they are logged with exception type and sideband (the
+  fault address); recoverable faults are logged and re-armed with
+  QUEUE_GROUP_CLEAR_FAULTS. group_get_state, group_create and
+  group_destroy drain first.
+- The sync provider takes an event handler: a blocking wait also polls
+  the kbase fd and an eventfd that is readable while a group is dead,
+  drains notifications when they arrive, and fails with EIO once a group
+  is dead, since work on a dead group never signals.
+- Tiler heaps: CS_TILER_HEAP_INIT (1.13 or current layout), handles map
+  to heap context VAs.
+- Group priorities HIGH and REALTIME are offered when
+  CONTEXT_PRIORITY_CHECK leaves them unchanged.
+Reference: Arm kbase r52p0 (Pixel 9 kernel) mali_kbase_csf.c,
+mali_kbase_mem_linux.c and mali_kbase_core_linux.c for the ioctls,
+kbase_read() and the IO page layout; panthor_fw.h for the ring
+interface; zenithblue's kbase_kmod.c for what runs on this phone.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45 guest,
+throwaway csf_probe: 3-queue group created, kicked and destroyed 1000
+times (1.5 ms each), /proc/self/maps 30 -> 30 lines, fds 12 -> 12; tiler
+heap created (context 0x6000000000, first chunk 0x6000200000), 200 heap
+cycles; a hand-written ring entry (MOVE48, MOVE48, SYNC_ADD64) runs on
+each of the 3 queues (0.6-2.9 ms, 0.35-1 ms through the doorbell); a
+SYNC_ADD64 to an unmapped address gives exception 0xc1 at 0x10000,
+FATAL_FAULT with fatal_queues 0x4 within 20 ms, and a blocked wait ends
+with EIO. kbase_probe and sync_probe pass. Builds without warnings with
+-Dpanfrost-kmds=panthor,kbase, panthor alone and kbase alone.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 940 ++++++++++++++++++++++++++++-
+ src/panfrost/lib/kmod/kbase_sync.c |  64 +-
+ src/panfrost/lib/kmod/kbase_sync.h |  14 +
+ src/panfrost/lib/kmod/pan_kmod.h   |  67 ++
+ 4 files changed, 1078 insertions(+), 7 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 65c828b988e..6a308a4528b 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -10,15 +10,18 @@
+ #include <assert.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <poll.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/eventfd.h>
+ #include <linux/dma-heap.h>
+ 
+ #include "drm-uapi/dma-buf.h"
+ 
+ #include "util/detect_arch.h"
+ #include "util/timespec.h"
++#include "util/u_dynarray.h"
+ #include "util/u_idalloc.h"
+ #include "util/u_math.h"
+ 
+@@ -37,6 +40,11 @@
+ /* GPU VAs below this are never handed to users. */
+ #define KBASE_VA_RESERVE 0x2000000ull
+ 
++/* kbase's queue group handles are 8-bit. */
++#define KBASE_MAX_GROUPS 256
++
++struct kbase_group;
++
+ const struct pan_kmod_ops kbase_kmod_ops;
+ 
+ struct kbase_kmod_dev {
+@@ -62,8 +70,36 @@ struct kbase_kmod_dev {
+    int import_layout;
+ 
+    struct pan_kmod_csif_info csif;
++
++   /* Protects the groups, the tiler heaps and the reading of CSF
++    * notifications.
++    */
++   simple_mtx_t csf_lock;
++
++   /* pan_kmod groups, indexed by their handle. */
++   struct kbase_group *groups[KBASE_MAX_GROUPS];
++
++   /* The pan_kmod group and queue each kernel group serves, indexed by
++    * kbase's group handle.
++    */
++   struct kbase_group *kgroup_owner[KBASE_MAX_GROUPS];
++   uint8_t kgroup_queue[KBASE_MAX_GROUPS];
++
++   /* Groups whose state is no longer zero. While there are any, dead_fd (an
++    * eventfd) is readable, so that every blocked wait sees it.
++    */
++   uint32_t dead_groups;
++   int dead_fd;
++
++   /* uint64_t heap context VAs; the handle of a heap is its index + 1, and
++    * 0 marks a free slot.
++    */
++   struct util_dynarray heaps;
+ };
+ 
++static void kbase_csf_init(struct kbase_kmod_dev *kbase_dev);
++static void kbase_csf_fini(struct kbase_kmod_dev *kbase_dev);
++
+ struct kbase_kmod_bo {
+    struct pan_kmod_bo base;
+ 
+@@ -195,7 +231,7 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
+       .gpu_can_query_timestamp = true,
+       .timestamp_device_coherent = true,
+ 
+-      /* HIGH needs a privilege that only group creation can probe. */
++      /* Probed by kbase_csf_init(). */
+       .allowed_group_priorities_mask = PAN_KMOD_GROUP_ALLOW_PRIORITY_LOW |
+                                        PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM,
+    };
+@@ -404,6 +440,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+    util_idalloc_alloc(&kbase_dev->handles);
+ 
+    kbase_dev_query_props(kbase_dev, gpuprops);
++   kbase_csf_init(kbase_dev);
+ 
+    struct pan_kmod_dev_props *props = &kbase_dev->base.props;
+    props->timestamp_frequency = kbase_timestamp_frequency();
+@@ -435,6 +472,8 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
+    struct kbase_kmod_dev *kbase_dev =
+       container_of(dev, struct kbase_kmod_dev, base);
+ 
++   kbase_csf_fini(kbase_dev);
++
+    if (kbase_dev->dma_heap_fd >= 0)
+       close(kbase_dev->dma_heap_fd);
+ 
+@@ -1114,6 +1153,904 @@ kbase_kmod_query_timestamp(const struct pan_kmod_dev *dev)
+    return info.out.timestamp;
+ }
+ 
++/* CSF: queue groups, their queues, tiler heaps and notifications.
++ *
++ * kbase leaves the rings to userspace. A queue is a ring buffer that we
++ * allocate, register with the kernel and bind to a kernel group; binding gives
++ * three pages to map: the doorbell, the input page (CS_INSERT, written by us)
++ * and the output page (CS_EXTRACT and CS_ACTIVE, written by the firmware).
++ *
++ * Each queue of a pan_kmod group gets a kernel group of its own. On the MT6993
++ * kernel (uAPI 1.38), the CPU mappings of the input and output pages of all
++ * the queues of one kernel group show the pages of whichever queue was mapped
++ * last, so only one queue per kernel group can be driven (docs/LESSONS.md).
++ * The firmware schedules the kernel groups separately, which only matters to
++ * synchronisation between them: it needs system scope.
++ *
++ * Errors do not come with the work: kbase posts them as notifications that
++ * read() returns from the device fd, and poll() reports them as POLLIN. The
++ * drain below reads them into the state of each group.
++ */
++
++/* The pages the mmap cookie of QUEUE_BIND maps, in order. */
++enum kbase_queue_io_page {
++   KBASE_QUEUE_IO_DOORBELL,
++   KBASE_QUEUE_IO_INPUT,
++   KBASE_QUEUE_IO_OUTPUT,
++};
++static_assert(BASEP_QUEUE_NR_MMAP_USER_PAGES == 3, "doorbell, input, output");
++
++/* At most this many notifications are read at once: the GPU may keep posting
++ * events, and the caller must get out.
++ */
++#define KBASE_DRAIN_MAX 64
++
++/* No kernel group. */
++#define KBASE_NO_GROUP -1
++
++struct kbase_group_queue {
++   struct pan_kmod_bo *ring;
++
++   /* The kernel group this queue alone is bound to, or KBASE_NO_GROUP. */
++   int kgroup;
++
++   /* The three pages of kbase_queue_io_page, or NULL until bound. */
++   uint8_t *io;
++
++   bool registered;
++};
++
++/* A pan_kmod group. */
++struct kbase_group {
++   uint32_t handle;
++
++   /* pan_kmod_group_state_flags and the faulted queues, from notifications. */
++   uint32_t state_flags;
++   uint32_t fatal_queues;
++
++   uint32_t queue_count;
++   struct kbase_group_queue queues[];
++};
++
++
++/* A store the GPU sees: the GPU sits outside the inner shareable domain, so
++ * dmb or __sync_synchronize() is not enough.
++ */
++static inline void
++kbase_gpu_wmb(void)
++{
++#if DETECT_ARCH_AARCH64
++   __asm__ volatile("dsb sy" ::: "memory");
++#else
++   __sync_synchronize();
++#endif
++}
++
++static size_t
++kbase_queue_io_size(void)
++{
++   return BASEP_QUEUE_NR_MMAP_USER_PAGES * getpagesize();
++}
++
++static uint8_t *
++kbase_queue_io_page(const struct kbase_group_queue *queue,
++                    enum kbase_queue_io_page page)
++{
++   return queue->io + page * getpagesize();
++}
++
++static uint64_t
++kbase_ring_va(const struct kbase_group_queue *queue)
++{
++   return container_of(queue->ring, struct kbase_kmod_bo, base)->gpu_va;
++}
++
++static const struct pan_kmod_csif_info *
++kbase_kmod_get_csif_info(const struct pan_kmod_dev *dev)
++{
++   const struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, const struct kbase_kmod_dev, base);
++
++   return &kbase_dev->csif;
++}
++
++/* LATEST_FLUSH is the first register of the USER page. */
++static uint32_t
++kbase_kmod_get_flush_id(const struct pan_kmod_dev *dev)
++{
++   const struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, const struct kbase_kmod_dev, base);
++
++   return *(const volatile uint32_t *)kbase_dev->user_reg_page;
++}
++
++static uint8_t
++kbase_group_priority(enum pan_kmod_group_priority priority)
++{
++   switch (priority) {
++   case PAN_KMOD_GROUP_PRIORITY_LOW:
++      return BASE_QUEUE_GROUP_PRIORITY_LOW;
++   case PAN_KMOD_GROUP_PRIORITY_MEDIUM:
++      return BASE_QUEUE_GROUP_PRIORITY_MEDIUM;
++   case PAN_KMOD_GROUP_PRIORITY_HIGH:
++      return BASE_QUEUE_GROUP_PRIORITY_HIGH;
++   case PAN_KMOD_GROUP_PRIORITY_REALTIME:
++      return BASE_QUEUE_GROUP_PRIORITY_REALTIME;
++   }
++   UNREACHABLE("invalid group priority");
++}
++
++/* The kernel lowers a group priority the process may not have to one it may,
++ * silently. Ask it which ones survive.
++ */
++static uint32_t
++kbase_allowed_group_priorities(int fd)
++{
++   static const struct {
++      enum pan_kmod_group_priority priority;
++      uint32_t flag;
++   } optional[] = {
++      {PAN_KMOD_GROUP_PRIORITY_HIGH, PAN_KMOD_GROUP_ALLOW_PRIORITY_HIGH},
++      {PAN_KMOD_GROUP_PRIORITY_REALTIME, PAN_KMOD_GROUP_ALLOW_PRIORITY_REALTIME},
++   };
++   uint32_t mask = PAN_KMOD_GROUP_ALLOW_PRIORITY_LOW |
++                   PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM;
++
++   for (unsigned i = 0; i < ARRAY_SIZE(optional); i++) {
++      uint8_t want = kbase_group_priority(optional[i].priority);
++      struct kbase_ioctl_context_priority_check check = {.priority = want};
++
++      if (!pan_kmod_ioctl(fd, KBASE_IOCTL_CONTEXT_PRIORITY_CHECK, &check) &&
++          check.priority == want)
++         mask |= optional[i].flag;
++   }
++
++   return mask;
++}
++
++/* Makes the kernel report the next recoverable fault of the queue too: it
++ * reports one, then waits for this.
++ */
++static void
++kbase_rearm_fault_reports(struct kbase_kmod_dev *kbase_dev,
++                          const struct kbase_group_queue *queue)
++{
++   uint64_t va = kbase_ring_va(queue);
++   struct kbase_ioctl_queue_group_clear_faults clear = {
++      .addr = (uintptr_t)&va,
++      .nr_queues = 1,
++   };
++
++   if (pan_kmod_ioctl(kbase_dev->base.fd, KBASE_IOCTL_QUEUE_GROUP_CLEAR_FAULTS,
++                      &clear))
++      mesa_logw("kbase: QUEUE_GROUP_CLEAR_FAULTS failed (err=%d)", errno);
++}
++
++static void
++kbase_log_queue_error(const char *who, const char *what,
++                      const struct base_gpu_queue_error_fatal_payload *e)
++{
++   mesa_loge("kbase: %s %s: exception 0x%02x (status 0x%08x), sideband "
++             "0x%016" PRIx64,
++             who, what, e->status & 0xff, e->status, (uint64_t)e->sideband);
++   if (e->has_extra) {
++      mesa_loge("kbase: %s trace: id0 0x%08x id1 0x%08x task 0x%08x", who,
++                e->trace_id0, e->trace_id1, e->trace_task);
++   }
++}
++
++/* Keeps dead_fd readable exactly while there are dead groups. Called with
++ * csf_lock held.
++ */
++static void
++kbase_dead_groups_add(struct kbase_kmod_dev *kbase_dev, int delta)
++{
++   bool was_dead = kbase_dev->dead_groups > 0;
++   kbase_dev->dead_groups += delta;
++   bool dead = kbase_dev->dead_groups > 0;
++   uint64_t value = 1;
++
++   if (kbase_dev->dead_fd < 0 || dead == was_dead)
++      return;
++
++   /* Reading an eventfd resets it to zero. */
++   ssize_t ret = dead ? write(kbase_dev->dead_fd, &value, sizeof(value))
++                      : read(kbase_dev->dead_fd, &value, sizeof(value));
++   if (ret != sizeof(value))
++      mesa_loge("kbase: updating the dead-group eventfd failed (err=%d)", errno);
++}
++
++/* Called with csf_lock held. Every kernel group runs exactly one queue, at
++ * stream 0, so the error is about that queue whatever its type.
++ */
++static void
++kbase_record_group_error(struct kbase_kmod_dev *kbase_dev,
++                         const struct base_csf_notification *n)
++{
++   const uint8_t kgroup = n->payload.csg_error.handle;
++   const struct base_gpu_queue_group_error *error =
++      &n->payload.csg_error.error;
++   struct kbase_group *group = kbase_dev->kgroup_owner[kgroup];
++   const uint32_t queue = kbase_dev->kgroup_queue[kgroup];
++   uint32_t flags = 0;
++   char who[64];
++
++   if (group) {
++      snprintf(who, sizeof(who), "group %u queue %u (kernel group %u)",
++               group->handle, queue, kgroup);
++   } else {
++      snprintf(who, sizeof(who), "kernel group %u, not ours,", kgroup);
++   }
++
++   static_assert(offsetof(struct base_gpu_queue_error_fatal_payload,
++                          csi_index) ==
++                 offsetof(struct base_gpu_queue_error_fault_payload,
++                          csi_index),
++                 "fatal and recoverable queue errors share a layout");
++   static_assert(sizeof(struct base_gpu_queue_error_fatal_payload) ==
++                 sizeof(struct base_gpu_queue_error_fault_payload),
++                 "fatal and recoverable queue errors share a layout");
++
++   switch (error->error_type) {
++   case BASE_GPU_QUEUE_GROUP_ERROR_FATAL: {
++      const struct base_gpu_queue_group_error_fatal_payload *e =
++         &error->payload.fatal_group;
++      mesa_loge("kbase: %s fatal error: exception 0x%02x (status 0x%08x), "
++                "sideband 0x%016" PRIx64,
++                who, e->status & 0xff, e->status, (uint64_t)e->sideband);
++      flags = PAN_KMOD_GROUP_STATE_FATAL_FAULT;
++      break;
++   }
++
++   case BASE_GPU_QUEUE_GROUP_QUEUE_ERROR_FATAL:
++      kbase_log_queue_error(who, "fatal error", &error->payload.fatal_queue);
++      flags = PAN_KMOD_GROUP_STATE_FATAL_FAULT;
++      break;
++
++   case BASE_GPU_QUEUE_GROUP_ERROR_TIMEOUT:
++      mesa_loge("kbase: %s made no progress before its timeout", who);
++      flags = PAN_KMOD_GROUP_STATE_TIMEDOUT;
++      break;
++
++   case BASE_GPU_QUEUE_GROUP_ERROR_TILER_HEAP_OOM:
++      /* The kernel could not grow the heap, and terminated the group. */
++      mesa_loge("kbase: %s ran out of tiler heap memory", who);
++      flags = PAN_KMOD_GROUP_STATE_FATAL_FAULT;
++      break;
++
++   case BASE_GPU_QUEUE_GROUP_QUEUE_ERROR_FAULT:
++      /* The kernel acknowledged it and the queue goes on. */
++      kbase_log_queue_error(who, "recoverable fault",
++                            (const void *)&error->payload.fault_queue);
++      if (group)
++         kbase_rearm_fault_reports(kbase_dev, &group->queues[queue]);
++      break;
++
++   default:
++      mesa_loge("kbase: %s: error of unknown type %u", who, error->error_type);
++      break;
++   }
++
++   if (!group || !flags)
++      return;
++
++   if (!group->state_flags)
++      kbase_dead_groups_add(kbase_dev, 1);
++   group->state_flags |= flags;
++   /* A timeout is the group's, not a queue's. */
++   if (flags & PAN_KMOD_GROUP_STATE_FATAL_FAULT)
++      group->fatal_queues |= BITFIELD_BIT(queue);
++}
++
++/* Reads the pending CSF notifications. Called with csf_lock held. read() never
++ * blocks on a CSF kbase: with nothing pending it returns an empty EVENT, so
++ * poll() decides whether to read.
++ */
++static void
++kbase_drain_events_locked(struct kbase_kmod_dev *kbase_dev)
++{
++   static_assert(sizeof(struct base_csf_notification) == 64,
++                 "one notification per read()");
++
++   for (unsigned i = 0; i < KBASE_DRAIN_MAX; i++) {
++      struct pollfd pfd = {.fd = kbase_dev->base.fd, .events = POLLIN};
++
++      if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN))
++         return;
++
++      struct base_csf_notification n;
++      ssize_t size = read(kbase_dev->base.fd, &n, sizeof(n));
++      if (size < 0 && errno == EINTR)
++         continue;
++      if (size != sizeof(n)) {
++         mesa_loge("kbase: reading a CSF notification failed (ret=%zd, "
++                   "err=%d)", size, errno);
++         return;
++      }
++
++      switch (n.type) {
++      case BASE_CSF_NOTIFICATION_EVENT:
++         /* Something progressed. The waits look at their objects. */
++         break;
++      case BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR:
++         kbase_record_group_error(kbase_dev, &n);
++         break;
++      case BASE_CSF_NOTIFICATION_CPU_QUEUE_DUMP:
++         /* A debugfs request to dump KCPU queues; we have nothing to add. */
++         break;
++      default:
++         mesa_logw("kbase: CSF notification of unknown type %u", n.type);
++         break;
++      }
++   }
++}
++
++/* The sync provider's handler: see kbase_sync_set_event_handler(). */
++static bool
++kbase_csf_events(void *data)
++{
++   struct kbase_kmod_dev *kbase_dev = data;
++
++   simple_mtx_lock(&kbase_dev->csf_lock);
++   kbase_drain_events_locked(kbase_dev);
++   bool dead = kbase_dev->dead_groups > 0;
++   simple_mtx_unlock(&kbase_dev->csf_lock);
++
++   return dead;
++}
++
++/* Undoes group creation, as far as it went. For each queue the kernel group
++ * goes first: terminating it cancels its work at once, where terminating a
++ * bound queue would wait for the queue to drain.
++ */
++static void
++kbase_group_release(struct kbase_kmod_dev *kbase_dev, struct kbase_group *group)
++{
++   int fd = kbase_dev->base.fd;
++
++   for (uint32_t i = 0; i < group->queue_count; i++) {
++      struct kbase_group_queue *queue = &group->queues[i];
++
++      if (queue->kgroup != KBASE_NO_GROUP) {
++         struct kbase_ioctl_cs_queue_group_term term = {
++            .group_handle = queue->kgroup,
++         };
++         if (pan_kmod_ioctl(fd, KBASE_IOCTL_CS_QUEUE_GROUP_TERMINATE, &term))
++            mesa_loge("kbase: CS_QUEUE_GROUP_TERMINATE failed (err=%d)", errno);
++      }
++
++      /* While registered the kernel keeps the ring from being freed. */
++      if (queue->registered) {
++         struct kbase_ioctl_cs_queue_terminate term = {
++            .buffer_gpu_addr = kbase_ring_va(queue),
++         };
++         if (pan_kmod_ioctl(fd, KBASE_IOCTL_CS_QUEUE_TERMINATE, &term))
++            mesa_loge("kbase: CS_QUEUE_TERMINATE failed (err=%d)", errno);
++      }
++
++      if (queue->io)
++         os_munmap(queue->io, kbase_queue_io_size());
++
++      if (queue->ring)
++         pan_kmod_bo_put(queue->ring);
++   }
++
++   free(group);
++}
++
++/* Creates a kernel group for one queue. Returns its handle, or -1. */
++static int
++kbase_kgroup_create(struct kbase_kmod_dev *kbase_dev,
++                    const struct pan_kmod_group_info *info)
++{
++   const struct pan_kmod_driver *drv = &kbase_dev->base.driver;
++   int fd = kbase_dev->base.fd;
++
++   /* Tiler OOM stays with the kernel, which grows the heap: no CSI exception
++    * handlers. The extra fields of the newer layouts stay zero.
++    */
++#define KBASE_GROUP_CREATE_IN(in)                                              \
++   do {                                                                        \
++      (in).tiler_mask = info->tiler_core_mask;                                 \
++      (in).fragment_mask = info->fragment_core_mask;                           \
++      (in).compute_mask = info->compute_core_mask;                             \
++      (in).cs_min = 1;                                                         \
++      (in).priority = kbase_group_priority(info->priority);                    \
++      (in).tiler_max = info->max_tiler_cores;                                  \
++      (in).fragment_max = info->max_fragment_cores;                            \
++      (in).compute_max = info->max_compute_cores;                              \
++   } while (0)
++
++   if (pan_kmod_driver_version_at_least(drv, 1, 19)) {
++      union kbase_ioctl_cs_queue_group_create req = {0};
++      KBASE_GROUP_CREATE_IN(req.in);
++      /* Recoverable faults come as notifications, for the log. */
++      req.in.cs_fault_report_enable =
++         pan_kmod_driver_version_at_least(drv, 1, 25);
++      if (pan_kmod_ioctl(fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &req))
++         return -1;
++      return req.out.group_handle;
++   }
++
++   if (pan_kmod_driver_version_at_least(drv, 1, 7)) {
++      union kbase_ioctl_cs_queue_group_create_1_18 req = {0};
++      KBASE_GROUP_CREATE_IN(req.in);
++      if (pan_kmod_ioctl(fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req))
++         return -1;
++      return req.out.group_handle;
++   }
++
++   union kbase_ioctl_cs_queue_group_create_1_6 req = {0};
++   KBASE_GROUP_CREATE_IN(req.in);
++   if (pan_kmod_ioctl(fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req))
++      return -1;
++   return req.out.group_handle;
++
++#undef KBASE_GROUP_CREATE_IN
++}
++
++/* The ring, its registration, its kernel group, and the binding to it. */
++static int
++kbase_queue_create(struct kbase_kmod_dev *kbase_dev, struct pan_kmod_vm *vm,
++                   const struct pan_kmod_group_info *info,
++                   const struct pan_kmod_group_queue_info *qi,
++                   struct kbase_group_queue *queue)
++{
++   struct pan_kmod_dev *dev = &kbase_dev->base;
++
++   if (!util_is_power_of_two_nonzero(qi->ring_size) ||
++       qi->ring_size < getpagesize() || qi->priority > BASE_QUEUE_MAX_PRIORITY) {
++      mesa_loge("kbase: invalid ring size %u or queue priority %u",
++                qi->ring_size, qi->priority);
++      errno = EINVAL;
++      return -1;
++   }
++
++   /* The firmware reads the ring straight from memory: uncached on the GPU,
++    * write-combined on the CPU (no WB_MMAP).
++    */
++   queue->ring = kbase_bo_alloc_native(dev, vm, qi->ring_size,
++                                       PAN_KMOD_BO_FLAG_GPU_UNCACHED);
++   if (!queue->ring)
++      return -1;
++
++   struct kbase_ioctl_cs_queue_register reg = {
++      .buffer_gpu_addr = kbase_ring_va(queue),
++      .buffer_size = qi->ring_size,
++      .priority = qi->priority,
++   };
++   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_REGISTER, &reg)) {
++      mesa_loge("kbase: CS_QUEUE_REGISTER failed (err=%d)", errno);
++      return -1;
++   }
++   queue->registered = true;
++
++   queue->kgroup = kbase_kgroup_create(kbase_dev, info);
++   if (queue->kgroup < 0) {
++      mesa_loge("kbase: CS_QUEUE_GROUP_CREATE failed (err=%d)", errno);
++      queue->kgroup = KBASE_NO_GROUP;
++      return -1;
++   }
++
++   union kbase_ioctl_cs_queue_bind bind = {
++      .in = {
++         .buffer_gpu_addr = kbase_ring_va(queue),
++         .group_handle = queue->kgroup,
++         .csi_index = 0,
++      },
++   };
++   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_BIND, &bind)) {
++      mesa_loge("kbase: CS_QUEUE_BIND failed (err=%d)", errno);
++      return -1;
++   }
++
++   void *io = os_mmap(NULL, kbase_queue_io_size(), PROT_READ | PROT_WRITE,
++                      MAP_SHARED, dev->fd, bind.out.mmap_handle);
++   if (io == MAP_FAILED) {
++      mesa_loge("kbase: mapping the pages of a queue failed (err=%d)", errno);
++      return -1;
++   }
++   queue->io = io;
++
++   return 0;
++}
++
++static int
++kbase_kmod_group_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
++                        const struct pan_kmod_group_info *info,
++                        uint32_t *group_handle)
++{
++   struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, struct kbase_kmod_dev, base);
++
++   /* fatal_queues is a 32-bit mask. */
++   if (!info->queue_count || info->queue_count > 32) {
++      mesa_loge("kbase: a group of %u queues is not possible",
++                info->queue_count);
++      errno = EINVAL;
++      return -1;
++   }
++
++   struct kbase_group *group =
++      calloc(1, sizeof(*group) + info->queue_count * sizeof(group->queues[0]));
++   if (!group) {
++      errno = ENOMEM;
++      return -1;
++   }
++   group->queue_count = info->queue_count;
++   for (uint32_t i = 0; i < info->queue_count; i++)
++      group->queues[i].kgroup = KBASE_NO_GROUP;
++
++   for (uint32_t i = 0; i < info->queue_count; i++) {
++      if (kbase_queue_create(kbase_dev, vm, info, &info->queues[i],
++                             &group->queues[i]))
++         goto err_release;
++   }
++
++   simple_mtx_lock(&kbase_dev->csf_lock);
++   /* Errors still queued for earlier kernel groups with these handles are
++    * not ours.
++    */
++   kbase_drain_events_locked(kbase_dev);
++
++   uint32_t handle = 0;
++   while (handle < KBASE_MAX_GROUPS && kbase_dev->groups[handle])
++      handle++;
++   if (handle < KBASE_MAX_GROUPS) {
++      group->handle = handle;
++      kbase_dev->groups[handle] = group;
++      for (uint32_t i = 0; i < group->queue_count; i++) {
++         int kgroup = group->queues[i].kgroup;
++         assert(!kbase_dev->kgroup_owner[kgroup]);
++         kbase_dev->kgroup_owner[kgroup] = group;
++         kbase_dev->kgroup_queue[kgroup] = i;
++      }
++   }
++   simple_mtx_unlock(&kbase_dev->csf_lock);
++
++   if (handle == KBASE_MAX_GROUPS) {
++      errno = ENOSPC;
++      goto err_release;
++   }
++
++   *group_handle = handle;
++   return 0;
++
++err_release: {
++      int err = errno;
++      kbase_group_release(kbase_dev, group);
++      errno = err;
++      return -1;
++   }
++}
++
++static int
++kbase_kmod_group_destroy(struct pan_kmod_dev *dev, uint32_t group_handle)
++{
++   struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, struct kbase_kmod_dev, base);
++   struct kbase_group *group = NULL;
++
++   simple_mtx_lock(&kbase_dev->csf_lock);
++   if (group_handle < KBASE_MAX_GROUPS) {
++      /* Its last errors go to the log now, not to a later group. */
++      kbase_drain_events_locked(kbase_dev);
++      group = kbase_dev->groups[group_handle];
++      kbase_dev->groups[group_handle] = NULL;
++   }
++   if (group) {
++      for (uint32_t i = 0; i < group->queue_count; i++)
++         kbase_dev->kgroup_owner[group->queues[i].kgroup] = NULL;
++      if (group->state_flags)
++         kbase_dead_groups_add(kbase_dev, -1);
++   }
++   simple_mtx_unlock(&kbase_dev->csf_lock);
++
++   if (!group) {
++      errno = EINVAL;
++      return -1;
++   }
++
++   kbase_group_release(kbase_dev, group);
++   return 0;
++}
++
++static int
++kbase_kmod_group_get_state(struct pan_kmod_dev *dev, uint32_t group_handle,
++                           struct pan_kmod_group_state *state)
++{
++   struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, struct kbase_kmod_dev, base);
++   int ret = 0;
++
++   *state = (struct pan_kmod_group_state){0};
++
++   simple_mtx_lock(&kbase_dev->csf_lock);
++   kbase_drain_events_locked(kbase_dev);
++   const struct kbase_group *group =
++      group_handle < KBASE_MAX_GROUPS ? kbase_dev->groups[group_handle] : NULL;
++   if (group) {
++      state->flags = group->state_flags;
++      state->fatal_queues = group->fatal_queues;
++   } else {
++      errno = EINVAL;
++      ret = -1;
++   }
++   simple_mtx_unlock(&kbase_dev->csf_lock);
++
++   return ret;
++}
++
++/* Returns the queue, or NULL with errno set. Called with csf_lock held. */
++static struct kbase_group_queue *
++kbase_find_queue(struct kbase_kmod_dev *kbase_dev, uint32_t group_handle,
++                 uint32_t queue_index)
++{
++   struct kbase_group *group =
++      group_handle < KBASE_MAX_GROUPS ? kbase_dev->groups[group_handle] : NULL;
++
++   if (!group || queue_index >= group->queue_count) {
++      errno = EINVAL;
++      return NULL;
++   }
++
++   return &group->queues[queue_index];
++}
++
++static int
++kbase_kmod_queue_ring_info(struct pan_kmod_dev *dev, uint32_t group_handle,
++                           uint32_t queue_index,
++                           struct pan_kmod_user_ring *ring)
++{
++   struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, struct kbase_kmod_dev, base);
++
++   simple_mtx_lock(&kbase_dev->csf_lock);
++   struct kbase_group_queue *queue =
++      kbase_find_queue(kbase_dev, group_handle, queue_index);
++   if (queue) {
++      struct kbase_kmod_bo *bo =
++         container_of(queue->ring, struct kbase_kmod_bo, base);
++
++      *ring = (struct pan_kmod_user_ring){
++         .bo = queue->ring,
++         .cpu = bo->region_map,
++         .gpu_va = bo->gpu_va,
++         .size = queue->ring->size,
++         .input = (volatile struct pan_kmod_csf_ring_input *)
++            kbase_queue_io_page(queue, KBASE_QUEUE_IO_INPUT),
++         .output = (const volatile struct pan_kmod_csf_ring_output *)
++            kbase_queue_io_page(queue, KBASE_QUEUE_IO_OUTPUT),
++      };
++   }
++   simple_mtx_unlock(&kbase_dev->csf_lock);
++
++   return queue ? 0 : -1;
++}
++
++/* The doorbell reaches the firmware only while the queue is on a slot; kbase
++ * points the page at a dummy otherwise. So: ring it if CS_ACTIVE is set, and
++ * if CS_ACTIVE is still set afterwards the firmware has seen it. Otherwise
++ * the kick ioctl makes the scheduler resume the group.
++ */
++static int
++kbase_kmod_queue_kick(struct pan_kmod_dev *dev, uint32_t group_handle,
++                      uint32_t queue_index)
++{
++   struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, struct kbase_kmod_dev, base);
++
++   simple_mtx_lock(&kbase_dev->csf_lock);
++   struct kbase_group_queue *queue =
++      kbase_find_queue(kbase_dev, group_handle, queue_index);
++   uint8_t *doorbell =
++      queue ? kbase_queue_io_page(queue, KBASE_QUEUE_IO_DOORBELL) : NULL;
++   const volatile struct pan_kmod_csf_ring_output *output =
++      queue ? (const void *)kbase_queue_io_page(queue, KBASE_QUEUE_IO_OUTPUT)
++            : NULL;
++   uint64_t ring_va = queue ? kbase_ring_va(queue) : 0;
++   simple_mtx_unlock(&kbase_dev->csf_lock);
++
++   if (!queue)
++      return -1;
++
++   /* The ring and CS_INSERT must land before the firmware looks. */
++   kbase_gpu_wmb();
++
++   if (output->active) {
++      *(volatile uint32_t *)doorbell = 1;
++      kbase_gpu_wmb();
++      if (output->active)
++         return 0;
++   }
++
++   struct kbase_ioctl_cs_queue_kick kick = {.buffer_gpu_addr = ring_va};
++   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_KICK, &kick)) {
++      mesa_loge("kbase: CS_QUEUE_KICK failed (err=%d)", errno);
++      return -1;
++   }
++
++   return 0;
++}
++
++/* The heap's chunks come from the CUSTOM_VA zone, which MEM_JIT_INIT made at
++ * device creation. The VM is the context's, the only one.
++ */
++static int
++kbase_kmod_tiler_heap_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
++                             const struct pan_kmod_tiler_heap_info *info,
++                             struct pan_kmod_tiler_heap *heap)
++{
++   struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, struct kbase_kmod_dev, base);
++   uint64_t heap_va, first_chunk_va;
++
++   /* group_id is the physical memory group, not a queue group. */
++   if (pan_kmod_driver_version_at_least(&dev->driver, 1, 14)) {
++      union kbase_ioctl_cs_tiler_heap_init req = {
++         .in = {
++            .chunk_size = info->chunk_size,
++            .initial_chunks = info->initial_chunk_count,
++            .max_chunks = info->max_chunks,
++            .target_in_flight = info->target_in_flight,
++         },
++      };
++      if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_INIT, &req))
++         goto err;
++      heap_va = req.out.gpu_heap_va;
++      first_chunk_va = req.out.first_chunk_va;
++   } else {
++      union kbase_ioctl_cs_tiler_heap_init_1_13 req = {
++         .in = {
++            .chunk_size = info->chunk_size,
++            .initial_chunks = info->initial_chunk_count,
++            .max_chunks = info->max_chunks,
++            .target_in_flight = info->target_in_flight,
++         },
++      };
++      if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_INIT_1_13, &req))
++         goto err;
++      heap_va = req.out.gpu_heap_va;
++      first_chunk_va = req.out.first_chunk_va;
++   }
++
++   simple_mtx_lock(&kbase_dev->csf_lock);
++   uint32_t handle = 0, slot = 0;
++   util_dynarray_foreach(&kbase_dev->heaps, uint64_t, va) {
++      slot++;
++      if (!*va) {
++         *va = heap_va;
++         handle = slot;
++         break;
++      }
++   }
++   if (!handle) {
++      uint64_t *va = util_dynarray_grow(&kbase_dev->heaps, uint64_t, 1);
++      if (va) {
++         *va = heap_va;
++         handle = util_dynarray_num_elements(&kbase_dev->heaps, uint64_t);
++      }
++   }
++   simple_mtx_unlock(&kbase_dev->csf_lock);
++
++   if (!handle) {
++      struct kbase_ioctl_cs_tiler_heap_term term = {.gpu_heap_va = heap_va};
++      pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_TERM, &term);
++      errno = ENOMEM;
++      return -1;
++   }
++
++   mesa_logd("kbase: tiler heap %u at 0x%" PRIx64 ": %u chunks of %u bytes, "
++             "at most %u, first at 0x%" PRIx64,
++             handle, heap_va, info->initial_chunk_count, info->chunk_size,
++             info->max_chunks, first_chunk_va);
++
++   *heap = (struct pan_kmod_tiler_heap){
++      .handle = handle,
++      .context_va = heap_va,
++      .first_chunk_va = first_chunk_va,
++   };
++   return 0;
++
++err:
++   mesa_loge("kbase: CS_TILER_HEAP_INIT failed (err=%d)", errno);
++   return -1;
++}
++
++static int
++kbase_kmod_tiler_heap_destroy(struct pan_kmod_dev *dev, uint32_t heap_handle)
++{
++   struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, struct kbase_kmod_dev, base);
++   uint64_t heap_va = 0;
++
++   simple_mtx_lock(&kbase_dev->csf_lock);
++   if (heap_handle &&
++       heap_handle <= util_dynarray_num_elements(&kbase_dev->heaps, uint64_t)) {
++      uint64_t *va =
++         util_dynarray_element(&kbase_dev->heaps, uint64_t, heap_handle - 1);
++      heap_va = *va;
++      *va = 0;
++   }
++   simple_mtx_unlock(&kbase_dev->csf_lock);
++
++   if (!heap_va) {
++      errno = EINVAL;
++      return -1;
++   }
++
++   struct kbase_ioctl_cs_tiler_heap_term term = {.gpu_heap_va = heap_va};
++   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_TERM, &term)) {
++      mesa_loge("kbase: CS_TILER_HEAP_TERM failed (err=%d)", errno);
++      return -1;
++   }
++
++   return 0;
++}
++
++static void
++kbase_csf_init(struct kbase_kmod_dev *kbase_dev)
++{
++   simple_mtx_init(&kbase_dev->csf_lock, mtx_plain);
++   util_dynarray_init(&kbase_dev->heaps, NULL);
++
++   kbase_dev->base.props.allowed_group_priorities_mask =
++      kbase_allowed_group_priorities(kbase_dev->base.fd);
++
++   /* Without it, waits only learn about a dead group from notifications they
++    * read themselves.
++    */
++   kbase_dev->dead_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++   if (kbase_dev->dead_fd < 0) {
++      mesa_logw("kbase: no eventfd (err=%d), waits do not notice dead groups",
++                errno);
++      return;
++   }
++
++   kbase_sync_set_event_handler(kbase_dev->base.sync_ops, kbase_csf_events,
++                                kbase_dev, kbase_dev->dead_fd);
++}
++
++/* Whatever the user left behind goes before the BOs and the fd do. */
++static void
++kbase_csf_fini(struct kbase_kmod_dev *kbase_dev)
++{
++   kbase_sync_set_event_handler(kbase_dev->base.sync_ops, NULL, NULL, -1);
++
++   for (unsigned i = 0; i < KBASE_MAX_GROUPS; i++) {
++      if (kbase_dev->groups[i]) {
++         mesa_logw("kbase: group %u was not destroyed", i);
++         kbase_kmod_group_destroy(&kbase_dev->base, i);
++      }
++   }
++
++   for (unsigned i = 1;
++        i <= util_dynarray_num_elements(&kbase_dev->heaps, uint64_t); i++) {
++      if (*util_dynarray_element(&kbase_dev->heaps, uint64_t, i - 1)) {
++         mesa_logw("kbase: tiler heap %u was not destroyed", i);
++         kbase_kmod_tiler_heap_destroy(&kbase_dev->base, i);
++      }
++   }
++
++   if (kbase_dev->dead_fd >= 0)
++      close(kbase_dev->dead_fd);
++   util_dynarray_fini(&kbase_dev->heaps);
++   simple_mtx_destroy(&kbase_dev->csf_lock);
++}
++
++static const struct pan_kmod_csf_ops kbase_kmod_csf_ops = {
++   .submit_model = PAN_KMOD_CSF_SUBMIT_USER_RING,
++   .get_csif_info = kbase_kmod_get_csif_info,
++   .get_flush_id = kbase_kmod_get_flush_id,
++   .group_create = kbase_kmod_group_create,
++   .group_destroy = kbase_kmod_group_destroy,
++   .group_get_state = kbase_kmod_group_get_state,
++   .tiler_heap_create = kbase_kmod_tiler_heap_create,
++   .tiler_heap_destroy = kbase_kmod_tiler_heap_destroy,
++   .queue_ring_info = kbase_kmod_queue_ring_info,
++   .queue_kick = kbase_kmod_queue_kick,
++};
++
+ const struct pan_kmod_ops kbase_kmod_ops = {
+    .dev_create = kbase_kmod_dev_create,
+    .dev_destroy = kbase_kmod_dev_destroy,
+@@ -1133,4 +2070,5 @@ const struct pan_kmod_ops kbase_kmod_ops = {
+    .vm_bind = kbase_kmod_vm_bind,
+    .vm_query_state = kbase_kmod_vm_query_state,
+    .query_timestamp = kbase_kmod_query_timestamp,
++   .csf = &kbase_kmod_csf_ops,
+ };
+diff --git a/src/panfrost/lib/kmod/kbase_sync.c b/src/panfrost/lib/kmod/kbase_sync.c
+index 60c5d301cb6..cc416ce47b7 100644
+--- a/src/panfrost/lib/kmod/kbase_sync.c
++++ b/src/panfrost/lib/kmod/kbase_sync.c
+@@ -126,6 +126,11 @@ struct kbase_sync {
+    struct kbase_kcpu_queue queues[KBASE_SYNC_MAX_QUEUES];
+    unsigned next_queue;
+    bool warned_busy;
++
++   /* Reads CSF notifications while a wait blocks; see kbase_sync.h. */
++   kbase_sync_event_handler on_events;
++   void *on_events_data;
++   int dead_fd;
+ };
+ 
+ /* An object, and the value it has to reach. */
+@@ -981,15 +986,23 @@ out:
+ }
+ 
+ /* Polls the sync_files until one signals or `deadline` (absolute, ns) passes.
+- * Returns the number signalled.
++ * Returns the number signalled. With an event handler, the kbase fd and the
++ * dead fd are polled too, and the handler is called when either is readable;
++ * that ends the wait only if it reports a dead group (then -1, EIO).
+  */
+ static int
+-poll_until(const int *fds, unsigned count, int64_t deadline)
++poll_until(const int *fds, unsigned count, int64_t deadline, int kbase_fd,
++           int dead_fd, kbase_sync_event_handler on_events, void *data)
+ {
+-   struct pollfd pfds[KBASE_SYNC_MAX_ANY_QUEUES];
++   struct pollfd pfds[KBASE_SYNC_MAX_ANY_QUEUES + 2];
++   unsigned n = count;
+ 
+    for (unsigned i = 0; i < count; i++)
+       pfds[i] = (struct pollfd){.fd = fds[i], .events = POLLIN};
++   if (on_events) {
++      pfds[n++] = (struct pollfd){.fd = kbase_fd, .events = POLLIN};
++      pfds[n++] = (struct pollfd){.fd = dead_fd, .events = POLLIN};
++   }
+ 
+    while (true) {
+       struct timespec ts, *tsp = NULL;
+@@ -1005,9 +1018,26 @@ poll_until(const int *fds, unsigned count, int64_t deadline)
+          tsp = &ts;
+       }
+ 
+-      int ret = ppoll(pfds, count, tsp, NULL);
+-      if (ret >= 0 || errno != EINTR)
++      int ret = ppoll(pfds, n, tsp, NULL);
++      if (ret < 0 && errno == EINTR)
++         continue;
++      if (ret <= 0 || n == count)
++         return ret;
++
++      int events = !!pfds[count].revents + !!pfds[count + 1].revents;
++      if (!events)
+          return ret;
++
++      if ((pfds[count].revents | pfds[count + 1].revents) & ~POLLIN) {
++         /* The context is going away: stop looking at it. */
++         n = count;
++      } else if (on_events(data)) {
++         errno = EIO;
++         return -1;
++      }
++
++      if (ret > events)
++         return ret - events;
+    }
+ }
+ 
+@@ -1068,8 +1098,14 @@ kcpu_block(struct kbase_sync *s, const struct kbase_sync_wait_obj *objs,
+       return 0;
+    }
+ 
++   kbase_sync_event_handler on_events = s->on_events;
++   void *on_events_data = s->on_events_data;
++   int dead_fd = s->dead_fd;
++
+    mtx_unlock(&s->lock);
+-   int ready = poll_until(fds, n, deadline);
++   int ready = poll_until(fds, n, deadline, s->fd, dead_fd, on_events,
++                          on_events_data);
++   int poll_err = errno;
+    mtx_lock(&s->lock);
+ 
+    ret = ready < 0 ? -1 : 0;
+@@ -1090,6 +1126,8 @@ kcpu_block(struct kbase_sync *s, const struct kbase_sync_wait_obj *objs,
+       }
+    }
+ 
++   if (ready < 0)
++      errno = poll_err;
+    return ret;
+ }
+ 
+@@ -1277,6 +1315,20 @@ kbase_sync_gpu_signal_ref(struct util_sync_provider *p, uint32_t handle,
+    return ret;
+ }
+ 
++void
++kbase_sync_set_event_handler(struct util_sync_provider *p,
++                             kbase_sync_event_handler handler, void *data,
++                             int dead_fd)
++{
++   struct kbase_sync *s = to_sync(p);
++
++   mtx_lock(&s->lock);
++   s->on_events = handler;
++   s->on_events_data = data;
++   s->dead_fd = dead_fd;
++   mtx_unlock(&s->lock);
++}
++
+ static void kbase_sync_finalize(struct util_sync_provider *p);
+ static struct util_sync_provider *kbase_sync_clone(struct util_sync_provider *p);
+ 
+diff --git a/src/panfrost/lib/kmod/kbase_sync.h b/src/panfrost/lib/kmod/kbase_sync.h
+index 3efab3da011..b4b83bb7269 100644
+--- a/src/panfrost/lib/kmod/kbase_sync.h
++++ b/src/panfrost/lib/kmod/kbase_sync.h
+@@ -39,4 +39,18 @@ int kbase_sync_gpu_wait_ref(struct util_sync_provider *p, uint32_t handle,
+ int kbase_sync_gpu_signal_ref(struct util_sync_provider *p, uint32_t handle,
+                               uint64_t point, struct kbase_sync_ref *ref);
+ 
++/* Called, without any lock of the provider held, whenever a blocking wait sees
++ * CSF notifications pending on the kbase fd, or `dead_fd` readable. It reads
++ * the notifications; it returns true if a queue group of the device is dead,
++ * and the wait then fails with EIO, because work on a dead group never
++ * signals. `dead_fd` is readable while a group is dead, whoever read the
++ * notification that said so.
++ */
++typedef bool (*kbase_sync_event_handler)(void *data);
++
++/* A NULL handler removes it. */
++void kbase_sync_set_event_handler(struct util_sync_provider *p,
++                                  kbase_sync_event_handler handler,
++                                  void *data, int dead_fd);
++
+ #endif
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 54f90982469..5be7704b40e 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -623,6 +623,42 @@ struct pan_kmod_queue_submit {
+    const struct pan_kmod_csf_sync_op *syncs;
+ };
+ 
++/* The part of a queue's firmware interface that userspace writes. */
++struct pan_kmod_csf_ring_input {
++   /* Byte offset, never wrapped, one past the last instruction written. */
++   uint64_t insert;
++
++   /* Where the firmware starts reading after the queue is bound. */
++   uint64_t extract_init;
++};
++
++/* The part of a queue's firmware interface that the firmware writes. */
++struct pan_kmod_csf_ring_output {
++   /* Byte offset, never wrapped, of the next instruction to read. */
++   uint64_t extract;
++
++   /* Non-zero while the queue sits on a firmware slot, where its doorbell
++    * reaches the firmware.
++    */
++   uint32_t active;
++};
++
++/* What userspace needs to write a queue's ring itself. Only for
++ * PAN_KMOD_CSF_SUBMIT_USER_RING. Valid until the group is destroyed.
++ */
++struct pan_kmod_user_ring {
++   /* The ring buffer, mapped write-combined on the CPU and uncached on the
++    * GPU. Instructions go at insert % size.
++    */
++   struct pan_kmod_bo *bo;
++   void *cpu;
++   uint64_t gpu_va;
++   uint32_t size;
++
++   volatile struct pan_kmod_csf_ring_input *input;
++   const volatile struct pan_kmod_csf_ring_output *output;
++};
++
+ /* CSF part of the KMD backend vtable. Back-ends for job-manager GPUs leave
+  * pan_kmod_ops::csf NULL.
+  *
+@@ -665,6 +701,20 @@ struct pan_kmod_csf_ops {
+    int (*kernel_ring_submit)(struct pan_kmod_dev *dev, uint32_t group_handle,
+                              const struct pan_kmod_queue_submit *submits,
+                              uint32_t submit_count);
++
++   /* Describe the ring of one queue of a group. Only for
++    * PAN_KMOD_CSF_SUBMIT_USER_RING.
++    */
++   int (*queue_ring_info)(struct pan_kmod_dev *dev, uint32_t group_handle,
++                          uint32_t queue_index,
++                          struct pan_kmod_user_ring *ring);
++
++   /* Tell the firmware that the queue's input->insert moved. Every store
++    * made before the call, to the ring or elsewhere, is visible to the GPU
++    * first. Only for PAN_KMOD_CSF_SUBMIT_USER_RING.
++    */
++   int (*queue_kick)(struct pan_kmod_dev *dev, uint32_t group_handle,
++                     uint32_t queue_index);
+ };
+ 
+ /* KMD backend vtable.
+@@ -1338,6 +1388,23 @@ pan_kmod_csf_kernel_ring_submit(struct pan_kmod_dev *dev, uint32_t group_handle,
+                                             submit_count);
+ }
+ 
++static inline int
++pan_kmod_csf_queue_ring_info(struct pan_kmod_dev *dev, uint32_t group_handle,
++                             uint32_t queue_index,
++                             struct pan_kmod_user_ring *ring)
++{
++   assert(dev->ops->csf->submit_model == PAN_KMOD_CSF_SUBMIT_USER_RING);
++   return dev->ops->csf->queue_ring_info(dev, group_handle, queue_index, ring);
++}
++
++static inline int
++pan_kmod_csf_queue_kick(struct pan_kmod_dev *dev, uint32_t group_handle,
++                        uint32_t queue_index)
++{
++   assert(dev->ops->csf->submit_model == PAN_KMOD_CSF_SUBMIT_USER_RING);
++   return dev->ops->csf->queue_kick(dev, group_handle, queue_index);
++}
++
+ static inline int
+ pan_kmod_sync_reset(const struct pan_kmod_dev *dev, const uint32_t *handles,
+                     uint32_t handle_count)
