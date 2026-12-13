@@ -125,7 +125,11 @@ Checked on the phone and in the sources on 2026-12-12 and 2026-12-13. If somethi
   - `-L`.
   - `--kernel-release=…`.
 - The guest PATH ends with `$PREFIX/bin:/system/bin`.
-- Termux's `am` is `termux-am` 0.8.1, a bash script that sends the command to the Termux app over a socket (`termux-am-socket` 1.5.0).
+- Termux's `am` is `termux-am` 0.8.1, a shell script that runs `am.apk` through `/system/bin/app_process` (checked 2026-12-13; an earlier version of this plan said it used a socket).
+- **From the guest, `am` only works like this** (C5, 2026-12-13):
+  - `am start --user 0 …`: proot reports uid 0, so without it Android gets "current user" and throws `SecurityException`.
+  - The environment must have `ANDROID_ART_ROOT`, `ANDROID_I18N_ROOT`, `ANDROID_TZDATA_ROOT`, `BOOTCLASSPATH` and `DEX2OATBOOTCLASSPATH` (proot-distro sets them in the guest). Without them `am` prints nothing and exits 0, or aborts.
+  - Android starts the activity only when Termux or Pave is in front (background activity start rules).
 - **Consequences:**
   - Pave's sockets in `$PREFIX/tmp` (`wayland-0`, `termux-wayland.ctl`) are visible inside the guest at the same paths.
   - `/dev/mali0` and `/dev/dma_heap/*` are visible.
@@ -385,7 +389,7 @@ Run from the PC over SSH, then inside the guest. Record every result in `docs/ST
 | C2 | dma-heap allocation works from the guest | A throwaway C program: open `/dev/dma_heap/system` `O_RDONLY`, `DMA_HEAP_IOCTL_ALLOC` 1 MiB, mmap, write, read back. Repeat with `system-uncached`. | both work. Record whether `system-uncached` exists. |
 | C3 | Implicit fences on a system-heap dma-buf | Same program: `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`, then `IMPORT_SYNC_FILE` with a sync_file. | both ioctls succeed (GKI 6.12 has them) |
 | C4 | Pave sockets are visible in the guest | `ls -l /data/data/com.termux/files/usr/tmp/` while Pave runs | `wayland-0`, `termux-wayland.ctl` |
-| C5 | Termux `am` works from the guest | `env -i PATH=/data/data/com.termux/files/usr/bin:/system/bin PREFIX=/data/data/com.termux/files/usr HOME=/data/data/com.termux/files/home /data/data/com.termux/files/usr/bin/am start -n com.termux.pave/.MainActivity` | Pave comes to the front |
+| C5 | Termux `am` works from the guest | `am start --user 0 -n com.termux.pave/.MainActivity` with the environment of §3.2, Termux in front | Pave comes to the front |
 | C6 | A Wayland client in the guest reaches Pave | `WAYLAND_DISPLAY=/data/data/com.termux/files/usr/tmp/wayland-0 wayland-info` | the global list is printed, with `zwp_linux_dmabuf_v1` version 4 |
 | C7 | Unix socket path limits | Create a socket under `$XDG_RUNTIME_DIR` as chosen in P0.3. | it binds, and the host path is shorter than 108 bytes |
 | C8 | CPU placement of guest processes while Pave is in front | `cat /proc/<kwin pid>/cgroup` and `/proc/<pid>/cpuset`, and `taskset -p <pid>` | record it. It matters for Phase 7. |
@@ -411,10 +415,8 @@ exec proot-distro login fedora --user "$user" --shared-tmp --no-kill-on-exit -- 
 
 **Notes:**
 - Root tasks (dnf) do not go through this script. They use `proot-distro login fedora --shared-tmp -- <command>` directly; root is proot-distro's default user.
-- **`--shared-tmp`:** the guest's `/tmp` becomes Termux's `$PREFIX/tmp`. Pave's `wayland-0` is then also `/tmp/wayland-0`, and the guest runtime directory sits on a short host path, which keeps Unix socket paths under 108 bytes.
-  - First confirm with `proot-distro login --help` and C4/C7 that 5.11's `--shared-tmp` does exactly this.
-  - If it does not, bind it yourself: `-b $PREFIX/tmp:/tmp`.
-- **`--no-kill-on-exit`:** a desktop started with `pave start` must survive the shell that started it. `pave stop` ends it.
+- **`--shared-tmp` is required** (checked 2026-12-13: without it the guest has its own `/tmp`, whatever `--help` says): the guest's `/tmp` becomes Termux's `$PREFIX/tmp`. Pave's `wayland-0` is then also `/tmp/wayland-0`, and the guest runtime directory sits on a short host path, which keeps Unix socket paths under 108 bytes.
+- **`--no-kill-on-exit`:** keeps a desktop started with `pave start` alive, but the login **does not return** until every process in it has exited (checked 2026-12-13). §7.8 must decide how `pave-fedora start` gives the shell back (`--detach` sends the output to `/dev/null`).
 - Do **not** use `--isolated`: it drops the `$PREFIX`, `/system` and `/apex` binds that C4 and C5 need.
 - Do **not** use `--minimal` either, for the same reason.
 
@@ -423,6 +425,8 @@ exec proot-distro login fedora --user "$user" --shared-tmp --no-kill-on-exit -- 
 ### P0.3 The guest user and the runtime directory
 
 - **User:** `useradd -m -G wheel pave` (or a name the owner picks). Allow sudo without a password for that user. proot already fakes root, so this is only convenience.
+  - The sudo rule names the user (`pave ALL=(ALL) NOPASSWD: ALL`): `proot-distro login --user` adds no supplementary groups, so a `%wheel` rule never matches.
+  - `chmod u+r /usr/bin/sudo`: proot cannot execute Fedora's execute-only binary. A `sudo` update undoes it.
 - **Runtime directory:** `XDG_RUNTIME_DIR=/tmp/pave-runtime-$(id -u)`, mode 0700, created by the `pave` CLI.
   - It holds KWin's socket (`wayland-k`), D-Bus, PipeWire and the portals.
   - **The guest never reuses Pave's own runtime directory for its own sockets.** It talks to Pave only through `WAYLAND_DISPLAY=/tmp/wayland-0`, an absolute path that libwayland accepts.
@@ -443,7 +447,7 @@ dnf install -y sudo passwd procps-ng psmisc which file findutils diffutils patch
 ```
 dnf install -y gcc gcc-c++ clang lld meson ninja-build pkgconf-pkg-config cmake bison flex \
   python3-mako python3-pyyaml python3-ply python3-packaging \
-  llvm-devel clang-devel libclc-devel spirv-llvm-translator-devel spirv-tools spirv-tools-devel \
+  llvm-devel clang-devel libclc spirv-llvm-translator-devel spirv-tools spirv-tools-devel \
   spirv-headers-devel glslang \
   rust cargo bindgen-cli rust-bitflags-devel rust-paste-devel rust-rustc-hash-devel rust-xml-devel rust-xml-rs-devel \
   libdrm-devel wayland-devel wayland-protocols-devel libxcb-devel libX11-devel libxshmfence-devel \
@@ -453,17 +457,18 @@ dnf install -y gcc gcc-c++ clang lld meson ninja-build pkgconf-pkg-config cmake 
 - Check that the `xml` crate version meets Mesa's `subprojects/xml*.wrap`. Fedora ships both `rust-xml-devel` 1.4.0 and `rust-xml-rs-devel` 0.8.29.
 - If neither matches, let meson download the wrap. The build then needs network once; record the wrap hash.
 
-**3. Desktop**
+**3. Desktop** (explicit packages, not a group: `@kde-desktop-environment` requires `networkmanager-submodules` and pulls in LibreOffice, printing and x86 emulation)
 ```
-dnf install -y @kde-desktop-environment --exclude='plasma-discover*,PackageKit*,NetworkManager*,plasma-nm*' \
+dnf install -y plasma-workspace plasma-desktop kwin kscreen powerdevil plasma-breeze breeze-gtk \
   xorg-x11-server-Xwayland konsole dolphin kate firefox pipewire wireplumber pipewire-pulseaudio \
-  xdg-desktop-portal-kde breeze-gtk
+  xdg-desktop-portal-kde --exclude='plasma-discover*,PackageKit,NetworkManager,plasma-nm*,sddm*'
 ```
-- Use `dnf group info kde-desktop-environment` first and show the owner the size. Leave out what can never work in proot:
-  - NetworkManager and `plasma-nm` (which depends on it): Android owns the network.
-  - sddm: Pave is the display.
-  - PackageKit: Discover's backend, slow in proot. Discover with flatpak can come later.
+- Leave out what can never work in proot:
+  - NetworkManager and `plasma-nm`: Android owns the network.
+  - sddm and plasma-login-manager: Pave is the display.
+  - The PackageKit daemon and Discover. The `PackageKit-Qt6` library has to stay: `plasma-workspace`, `plasma-desktop` and `dolphin` require it.
 - Keep `kscreen` and `powerdevil`. They start, find little to manage and stay quiet, as on real hardware without those devices. Check the logs for crash loops.
+- Sizes on 2026-12-13 (nothing installed yet): group 1 is 363 packages, 234 MiB download, 1 GiB installed. Groups 1+2: 531, 590 MiB, 3 GiB. All three: 1111, about 1 GiB, 5 GiB.
 
 **4. Games** (Phase 8, later): box64, and Wine ARM64EC from the `lacamar/wine-arm64ec` COPR or a rebuild of it for Fedora 45. Phase 8 has the details.
 
@@ -537,7 +542,7 @@ rm -f "$d"
 
 **6. Rules for every test run on the phone:**
 - **Timeouts:** wrap every GPU test in `timeout -s KILL <s>` (60 s for one test). A hung queue blocks the process; kbase cleans up the context when the process dies.
-- **Long jobs** (builds, CTS): `nohup <cmd> > ~/logs/<name>.log 2>&1 &`, then poll with `tail -n 20` every few minutes. Never keep one ssh call open for an hour.
+- **Long jobs** (builds, CTS): `guest.sh -d '<cmd> > ~/logs/<name>.log 2>&1'` (a detached proot-distro session; `nohup … &` keeps the ssh call open until the job ends), then poll with `tail -n 20` every few minutes. Never keep one ssh call open for an hour.
 - **Wake lock:** run `termux-wake-lock` in Termux before long jobs, so Android does not freeze Termux when the screen goes off. Release it with `termux-wake-unlock` afterwards.
 - **Window-system tests** (vkcube on Pave, Plasma): Pave only draws while it is in front, with the screen on.
   - `adb shell input keyevent KEYCODE_WAKEUP`, then bring Pave to the front (`pave front`, or C5's `am start`).
@@ -1287,7 +1292,8 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
     - `TMPDIR=$PREFIX/tmp`
     - `LD_LIBRARY_PATH` and `LD_PRELOAD` unset
     - `ANDROID_DATA=/data`, `ANDROID_ROOT=/system`
-  - The command is `am start -n com.termux.pave/.MainActivity` (and `am startservice … STOP` for `stop()`).
+  - The command is `am start --user 0 -n com.termux.pave/.MainActivity` (and `am startservice --user 0 … STOP` for `stop()`).
+  - Pass through the five Android variables of §3.2. `am`'s exit code says nothing: wait for the control socket, and report a failure if it does not appear.
   - **Why a clean environment:** glibc variables must not leak into bionic programs. This is exactly what check C5 tests.
 - **The runtime directory:**
   - `find_runtime` already finds `$PREFIX/tmp/wayland-0`.
@@ -1653,7 +1659,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 ### 16.3 The checklist, step by step (tick here and in `docs/STATUS.md`)
 
 **Phase 0**
-- [ ] P0.1 checks C1–C8
+- [x] P0.1 checks C1–C8
 - [ ] P0.2 `pave-fedora`
 - [ ] P0.3 guest user, runtime directory, time zone, locale
 - [ ] P0.4 packages (owner's yes)
