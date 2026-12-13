@@ -58,7 +58,7 @@ Written 2026-12-13 for the implementing model and the owner. It replaces the gue
 
 | ID | Check |
 |---|---|
-| E1 | `pave-fedora` in Termux (one command) opens a Fedora 45 shell. Inside it, `pave` is our glibc CLI. |
+| E1 | `pave` in Termux (one command) opens a Fedora 45 shell, and `pave <args>` runs our glibc CLI inside it. Inside Fedora the command is also `pave`. (Owner, 2026-12-13: the command is `pave` on both sides, not `pave-fedora`.) |
 | E2 | Inside Fedora, `pave start plasma` brings up the Pave app if it is not running, then starts a full KDE Plasma session that fills Pave's display. Touch, trackpad, keyboard, IME and clipboard all work through Pave. `pave stop` ends it cleanly. |
 | E3 | The driver is our own patch series on pinned upstream Mesa, built with meson, packaged as an RPM (`pave-mesa-vulkan-panvk`). `dnf install` and `dnf remove` work cleanly. It does not touch Fedora's own Mesa packages. |
 | E4 | `vulkaninfo --summary` shows the Mali GPU on PanVK with `apiVersion` 1.4.x, plus `textureCompressionBC`, `geometryShader`, `tessellationShader`, `fillModeNonSolid`, `multiViewport` and `shaderCullDistance` all true. |
@@ -365,7 +365,7 @@ kwin/                        NEW: the KWin patch for Fedora's kwin
   0001-core-add-a-dma-heap-allocator-for-the-software-render-device.patch
   README.md                  how to rebuild Fedora's kwin SRPM with it, upstream MR link
 scripts/driver/              NEW: fetch.sh apply.sh export.sh build.sh rpm.sh test.sh
-scripts/guest/               NEW: fedora-setup.sh (prints the dnf lists), pave-fedora (Termux launcher)
+scripts/guest/               NEW: fedora-setup.sh (prints the dnf lists), pave (Termux launcher)
 wayland/core                 Pave compositor (changes: §7.1–7.4)
 wayland/app                  Pave app (changes: §7.5–7.7)
 wayland/cli                  pave CLI (changes: §7.8–7.10), now also built for glibc aarch64
@@ -394,11 +394,11 @@ Run from the PC over SSH, then inside the guest. Record every result in `docs/ST
 | C7 | Unix socket path limits | Create a socket under `$XDG_RUNTIME_DIR` as chosen in P0.3. | it binds, and the host path is shorter than 108 bytes |
 | C8 | CPU placement of guest processes while Pave is in front | `cat /proc/<kwin pid>/cgroup` and `/proc/<pid>/cpuset`, and `taskset -p <pid>` | record it. It matters for Phase 7. |
 
-### P0.2 The Termux-side launcher, `pave-fedora`
+### P0.2 The Termux-side launcher, `pave`
 
 **What:** one command in Termux that enters Fedora the same way every time.
 
-**Where:** `scripts/guest/pave-fedora`. The installer copies it to `$PREFIX/bin/pave-fedora`.
+**Where:** `scripts/guest/pave`. The installer copies it to `$PREFIX/bin/pave`.
 
 **How:**
 ```sh
@@ -416,11 +416,11 @@ exec proot-distro login fedora --user "$user" --shared-tmp --no-kill-on-exit -- 
 **Notes:**
 - Root tasks (dnf) do not go through this script. They use `proot-distro login fedora --shared-tmp -- <command>` directly; root is proot-distro's default user.
 - **`--shared-tmp` is required** (checked 2026-12-13: without it the guest has its own `/tmp`, whatever `--help` says): the guest's `/tmp` becomes Termux's `$PREFIX/tmp`. Pave's `wayland-0` is then also `/tmp/wayland-0`, and the guest runtime directory sits on a short host path, which keeps Unix socket paths under 108 bytes.
-- **`--no-kill-on-exit`:** keeps a desktop started with `pave start` alive, but the login **does not return** until every process in it has exited (checked 2026-12-13). §7.8 must decide how `pave-fedora start` gives the shell back (`--detach` sends the output to `/dev/null`).
+- **`--no-kill-on-exit`:** keeps a desktop started with `pave start` alive, but the login **does not return** until every process in it has exited (checked 2026-12-13). §7.8 must decide how `pave start` gives the shell back (`--detach` sends the output to `/dev/null`).
 - Do **not** use `--isolated`: it drops the `$PREFIX`, `/system` and `/apex` binds that C4 and C5 need.
 - Do **not** use `--minimal` either, for the same reason.
 
-**Done when:** `pave-fedora` opens a shell, and `pave-fedora status` prints Pave's status from inside Fedora.
+**Done when:** `pave` opens a shell, and `pave status` prints Pave's status from inside Fedora.
 
 ### P0.3 The guest user and the runtime directory
 
@@ -1455,18 +1455,18 @@ QT_QPA_PLATFORM=wayland                     # Plasma sets this itself; listed fo
 | `kwin-6.8.1-2.fc45.pave1.aarch64.rpm` (+ `kwin-wayland`, `kwin-common`, `kwin-libs` subpackages as Fedora splits them) | KWin with the dma-heap allocator |
 | `pave-guest-<ver>.aarch64.rpm` | `/usr/bin/pave` (the static musl CLI), `/usr/share/pave/` (the session defaults from §9.2), a man page, bash completion |
 | `pave-<ver>.apk` | The app (signed; the key password never touches the repo, R3) |
-| `pave-fedora` | The Termux launcher script (or part of the Termux `pave` package) |
+| `pave` | The Termux launcher script (or part of the Termux `pave` package) |
 
 ### 10.2 Install flow (the user's view)
 1. **In Termux:** `pkg install proot-distro && proot-distro install fedora`. This is already done on the phone.
 2. **In Termux:** `curl -fsSL <release>/install-guest.sh | sh`. It:
-   - Downloads `pave-fedora` to `$PREFIX/bin`.
+   - Downloads `pave` to `$PREFIX/bin`.
    - Downloads the RPMs into `$PREFIX/tmp/pave-rpms/`.
    - Runs `proot-distro login fedora --shared-tmp -- dnf install -y /tmp/pave-rpms/*.rpm`, plus the desktop group from P0.4.
    - Creates the guest user.
    - Prints the one remaining step.
    - Each step prints what it does. Nothing runs without the user's yes when it is large (the desktop group).
-3. **In Termux:** `pave-fedora start plasma`, or inside Fedora `pave start plasma`. Pave opens with Plasma.
+3. **In Termux:** `pave start plasma`, or inside Fedora `pave start plasma`. Pave opens with Plasma.
 
 ### 10.3 Uninstall
 - `proot-distro login fedora -- dnf remove pave-mesa-vulkan-panvk pave-guest`, then `dnf distro-sync kwin` (after removing the `excludepkgs` line) to return to Fedora's KWin.
@@ -1547,7 +1547,7 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 
 | Phase | Content | Sections | Gate (all on the phone) |
 |---|---|---|---|
-| 0 | Prepare the phone and Fedora | §5 | C1–C8 recorded. Packages installed (after the owner's yes). `pave-fedora` works. The dev loop (P0.6) and the CTS (P0.7) work. |
+| 0 | Prepare the phone and Fedora | §5 | C1–C8 recorded. Packages installed (after the owner's yes). `pave` works. The dev loop (P0.6) and the CTS (P0.7) work. |
 | 1 | Driver core (Group A) | §6.1–6.6 | **G1:** `vulkaninfo --summary` shows PanVK 1.4 on kbase. `dEQP-VK.api.smoke.*`, the sync groups from D-0005 and `dEQP-VK.api.external.*sync_fd*` pass. `vkcube --wsi wayland` runs on Pave from Fedora (needs 7.1). |
 | 2 | Driver packaging and CI | §6.4, §10 | **G2 (E3):** `dnf install` and `dnf remove` of the RPM are clean. CI produces the RPM. |
 | 3 | Pave: compositor, app, CLI | §7 | **G3 (E12):** the new controls match kvmdroid; `pave` works inside Fedora; no shim in guest sessions. |
@@ -1660,7 +1660,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 
 **Phase 0**
 - [x] P0.1 checks C1–C8
-- [ ] P0.2 `pave-fedora`
+- [ ] P0.2 `pave`
 - [ ] P0.3 guest user, runtime directory, time zone, locale
 - [ ] P0.4 packages (owner's yes)
 - [ ] P0.5 baselines

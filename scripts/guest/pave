@@ -1,11 +1,17 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# Enter the Fedora guest with the options Pave needs.
+# `pave` in Termux: enter the Fedora guest with the options Pave needs.
 # No arguments: a login shell. With arguments: run `pave <args>` inside the guest.
 #
 # --shared-tmp: the guest's /tmp is Termux's $PREFIX/tmp, so Pave's sockets are
 #   /tmp/wayland-0 and paths stay under the 108-byte Unix socket limit.
 # --no-kill-on-exit: a desktop started here survives the shell that started it.
 set -e
+# The guest PATH ends with $PREFIX/bin: without its own /usr/bin/pave the guest
+# would end up here again.
+if [ -n "${PD_CONTAINER:-}" ]; then
+    echo "pave: the Pave CLI is not installed in this guest" >&2
+    exit 127
+fi
 user="${PAVE_GUEST_USER:-$(cat "$HOME/.config/pave/guest-user" 2>/dev/null || echo pave)}"
 if [ $# -eq 0 ]; then
     exec proot-distro login fedora --user "$user" --shared-tmp --no-kill-on-exit
