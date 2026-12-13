@@ -891,6 +891,12 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
 - `csf/panvk_vX_queue_submit_kernel.c` (new): the existing `GROUP_SUBMIT` path, now calling `pan_kmod_csf_kernel_ring_submit`.
 - Selection happens at queue init, by `dev->ops->csf->submit_model`.
 - **No functional change on panthor.**
+- **Done 2026-12-13 (patch 0008):**
+  - Moved unchanged into `panvk_vX_queue_submit_kernel.c`: `struct panvk_queue_submit` and its helpers, and the `driver_submit` entry point, renamed `queue_kernel_submit` (it still handles device loss and sparse binds first; D-0009 can lift those into a shared prologue).
+  - The setup stream that `init_subqueue` runs and waits for is kernel-ring specific too: it became `queue_kernel_run_stream(queue, subqueue, addr, size)`. `init_subqueue` picks it with a `switch` on the model; D-0009 adds the user-ring case there and in `create_gpu_queue`.
+  - `create_gpu_queue` refuses a user-ring back-end before creating any kernel object (none exists until D-0008/D-0009).
+  - `get_resource_mask` is shared, now `panvk_per_arch(queue_get_resource_mask)`.
+  - Built on the phone with `panthor,kbase`, `panthor` and `kbase`, no warnings. Not run (no panthor hardware; kbase reaches PanVK only with D-0010). `--color-moved` shows the submit path as one move.
 
 #### D-0008: the kbase CSF primitives
 - **`group_create`:**
@@ -1686,7 +1692,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] D-0004 kbase memory
 - [ ] D-0005 sync provider
 - [x] D-0006 kmod CSF primitives (panthor)
-- [ ] D-0007 PanVK uses them
+- [x] D-0007 PanVK uses them
 - [ ] D-0008 kbase CSF primitives
 - [ ] D-0009 user-ring submit
 - [ ] D-0010 enumeration, DRM-less devices
