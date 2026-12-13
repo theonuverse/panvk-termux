@@ -1,0 +1,25 @@
+# PanVK on kbase: the patch series
+
+Patches on upstream Mesa that make PanVK run on Arm's kbase kernel driver (CSF GPUs),
+for the Fedora guest. Plan and design: `docs/PLAN-FEDORA-PANVK.md`. The older series for
+the Termux package (`patches/mesa`) is separate.
+
+- `mesa.lock`: the upstream commit the series applies to, and why that one.
+- `patches/`: `git format-patch` output, one logical change per patch. Written by `export.sh`; do not edit by hand.
+
+## Work on it
+```
+scripts/driver/fetch.sh     # clone Mesa into build/mesa at mesa.lock, branch pave/<date>
+scripts/driver/apply.sh     # apply the series, one commit per patch
+# edit and commit in build/mesa (commit message format: plan §6.3)
+scripts/driver/export.sh    # write the commits back to patches/ and the table below
+PW_SSH=... scripts/driver/phone-sync.sh   # copy the tree's state to the phone
+```
+
+## Patches
+<!-- patches -->
+| Patch | Subject |
+|---|---|
+| [0001](patches/0001-meson-add-the-panfrost-kmds-option.patch) | meson: add the panfrost-kmds option |
+| [0002](patches/0002-panfrost-kmod-add-the-kbase-uAPI-headers.patch) | panfrost/kmod: add the kbase uAPI headers |
+<!-- /patches -->
