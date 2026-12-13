@@ -4,8 +4,9 @@
 use crate::render::{DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888};
 use crate::state::State;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
 use wayland_protocols::wp::linux_dmabuf::zv1::server::{
     zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
     zwp_linux_buffer_params_v1::{self, Error as ParamsError, ZwpLinuxBufferParamsV1},
@@ -17,9 +18,27 @@ use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, 
 pub const FORMATS: [u32; 4] = [DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888];
 const MODIFIERS: [u64; 2] = [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID];
 
-/// The render device clients are told to use: `/dev/dri/renderD128` (226:128). The phone has no DRM node; the shim in `shim/`
-/// provides one for programs that insist on opening it (Chromium, Electron, Xwayland's glamor).
-pub const RENDER_DEV: u64 = (226 << 8) | 128;
+/// The device clients are told buffers come from (`main_device` of the feedback). The phone has no DRM node; shareable
+/// buffers are allocated from this dma-heap, so its device number is the honest answer. Compositors nested in us (KWin)
+/// match it against their allocator, and Mesa's WSI shares dma-bufs directly with a driver that has no DRM info.
+const DMA_HEAP: &str = "/dev/dma_heap/system";
+
+/// The device number of the node at `path`, or 0 ("no device") if there is none to stat.
+fn device_number(path: &str) -> u64 {
+    match std::fs::metadata(path) {
+        Ok(m) => m.rdev(),
+        Err(e) => {
+            log::warn!("linux-dmabuf main_device: {path}: {e}");
+            0
+        }
+    }
+}
+
+/// [`device_number`] of the dma-heap, read once.
+fn main_device() -> u64 {
+    static DEV: OnceLock<u64> = OnceLock::new();
+    *DEV.get_or_init(|| device_number(DMA_HEAP))
+}
 
 /// The format table of the feedback: one 16-byte entry (format, padding, modifier) per format and modifier.
 fn format_table() -> Vec<u8> {
@@ -40,7 +59,7 @@ fn send_feedback(fb: &ZwpLinuxDmabufFeedbackV1) {
     if let Ok(fd) = crate::memfd::sealed(c"twl-dmabuf-formats", &table) {
         fb.format_table(fd.as_fd(), table.len() as u32);
     }
-    let dev = RENDER_DEV.to_ne_bytes().to_vec();
+    let dev = main_device().to_ne_bytes().to_vec();
     fb.main_device(dev.clone());
     fb.tranche_target_device(dev);
     fb.tranche_flags(zwp_linux_dmabuf_feedback_v1::TrancheFlags::empty());
@@ -181,4 +200,16 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ParamsData> for State {
 
 impl Dispatch<WlBuffer, DmabufBuffer> for State {
     fn request(_: &mut Self, _: &Client, _: &WlBuffer, _: wl_buffer::Request, _: &DmabufBuffer, _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::device_number;
+
+    #[test]
+    fn main_device_is_the_nodes_device_number() {
+        // Linux fixes /dev/null at 1:3; a node that does not exist gives 0.
+        assert_eq!(device_number("/dev/null"), (1 << 8) | 3);
+        assert_eq!(device_number("/dev/no-such-dma-heap"), 0);
+    }
 }
