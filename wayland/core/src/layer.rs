@@ -210,10 +210,13 @@ fn place(p: &Props, bounds: Rect) -> Rect {
 }
 
 /// Called from wl_surface.commit with the surface locked: applies the double buffered properties, validates, and maps.
-pub fn on_commit(state: &mut State, s: &mut Surf) {
+/// `committed`: the properties as the commit being applied left them.
+pub fn on_commit(state: &mut State, s: &mut Surf, committed: Option<Props>) {
     let has_buffer = s.size.0 > 0;
     let Some(l) = s.layer.as_mut() else { return };
-    l.cur = l.pending.clone();
+    if let Some(c) = committed {
+        l.cur = c;
+    }
     // a size of 0 asks the compositor to stretch: only possible when anchored to both edges of that axis
     let stretch_w = l.cur.anchor & (LEFT | RIGHT) == LEFT | RIGHT;
     let stretch_h = l.cur.anchor & (TOP | BOTTOM) == TOP | BOTTOM;

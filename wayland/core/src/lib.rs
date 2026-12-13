@@ -169,6 +169,15 @@ pub fn run(socket: &std::path::Path, state: State, mut display: Display<State>, 
             (a, b) => a.or(b),
         };
         ev.dispatch(timeout, &mut data)?;
+        // commits waiting for the GPU work on their dma-buf are applied when its fence signals
+        for (fence, surface) in std::mem::take(&mut data.0.new_fences) {
+            handle
+                .insert_source(Generic::new(fence, Interest::READ, Mode::Level), move |_, _, (state, _)| {
+                    state.apply_ready(&surface);
+                    Ok(PostAction::Remove)
+                })
+                .map_err(|e| io(&e))?;
+        }
         if rebind.replace(false) {
             match listen(&handle, socket, &token) {
                 Ok(()) => log::info!("the socket {} was deleted: bound again", socket.display()),

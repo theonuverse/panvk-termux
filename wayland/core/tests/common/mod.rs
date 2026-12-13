@@ -1612,6 +1612,11 @@ pub fn spawn_dmabuf_server(name: &'static str, output: (i32, i32)) -> Server {
     spawn(name, output, false, true)
 }
 
+/// `spawn_dmabuf_server` with `State` prepared by `setup` before it runs.
+pub fn spawn_dmabuf_with(name: &'static str, output: (i32, i32), setup: impl FnOnce(&mut State) + Send + 'static) -> Server {
+    spawn_inner(name, output, false, true, Some(Box::new(setup)))
+}
+
 /// With the offscreen Vulkan renderer AND the dma-buf global. lavapipe cannot import dma-bufs, so every import fails:
 /// this exercises the lazy-import and release bookkeeping.
 pub fn spawn_gpu_dmabuf_server(name: &'static str, output: (i32, i32)) -> Server {

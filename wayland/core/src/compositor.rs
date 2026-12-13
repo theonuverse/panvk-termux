@@ -6,6 +6,8 @@ use crate::dmabuf::DmabufBuffer;
 use crate::shm::ShmBuffer;
 use crate::state::State;
 use std::time::Instant;
+use std::collections::VecDeque;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Mutex;
 use wayland_server::protocol::{
     wl_buffer::WlBuffer,
@@ -53,6 +55,10 @@ pub(crate) struct Pending {
     pub vp_src: Option<Option<[f64; 4]>>,
     pub vp_dst: Option<Option<(i32, i32)>>,
     pub alpha: Option<f32>,
+    // taken from their objects at commit, so that a commit applied later carries what was set before it
+    feedback: Vec<wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::WpPresentationFeedback>,
+    geometry: Option<crate::xdg::Rect>,
+    layer: Option<crate::layer::Props>,
 }
 
 #[derive(Default)]
@@ -63,6 +69,9 @@ pub struct Surf {
     held: Option<WlBuffer>,
     /// newest committed dma-buf that has not been drawn yet: imported lazily when a frame is rendered
     dma_pending: Option<WlBuffer>,
+    /// commits not applied yet, oldest first: the first one waits for the GPU work on its dma-buf (its fence), the
+    /// later ones for their turn. Empty almost always.
+    blocked: VecDeque<(Pending, Option<OwnedFd>)>,
     /// frame callbacks waiting for the next submitted frame
     frames: Vec<WlCallback>,
     pub scale: i32,
@@ -206,6 +215,12 @@ impl Dispatch<WlSurface, SurfaceData> for State {
             let mut s = data.0.lock().unwrap();
             crate::presentation::discard_all(std::mem::take(&mut s.fb_requested));
             crate::presentation::discard_all(std::mem::take(&mut s.fb_waiting));
+            for (p, _) in std::mem::take(&mut s.blocked) {
+                crate::presentation::discard_all(p.feedback);
+                if let Some(Some(b)) = p.buffer {
+                    b.release(); // never shown
+                }
+            }
         }
         drop_content(state, &mut data.0.lock().unwrap());
         crate::subsurface::detach(surface);
@@ -249,7 +264,41 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
         state.stats.trace -= 1;
         log::info!("trace: commit buffer={} frames_requested={}", s.pending.buffer.is_some(), s.pending.frames.len());
     }
-    let p = std::mem::take(&mut s.pending);
+    let mut p = std::mem::take(&mut s.pending);
+    p.feedback = std::mem::take(&mut s.fb_requested);
+    p.geometry = s.xdg.pending_geometry.take();
+    p.layer = s.layer.as_ref().map(|l| l.pending.clone());
+    let fence = unsignalled_fence(state, &p);
+    if fence.is_none() && s.blocked.is_empty() {
+        return apply(state, surface, s, p);
+    }
+    if let Some(f) = &fence {
+        match f.try_clone() {
+            // the event loop watches this copy and calls State::apply_ready
+            Ok(watch) => state.new_fences.push((watch, surface.clone())),
+            Err(e) => {
+                log::warn!("cannot watch a dma-buf fence: {e}");
+                return apply(state, surface, s, p);
+            }
+        }
+    }
+    state.stats.blocked += 1;
+    s.blocked.push_back((p, fence));
+}
+
+/// The fence of the commit's dma-buf, if the GPU work it stands for is still running. None for any other buffer, a
+/// finished one, or a buffer whose fence cannot be had (then it is shown at once).
+fn unsignalled_fence(state: &mut State, p: &Pending) -> Option<OwnedFd> {
+    let dma = p.buffer.as_ref()?.as_ref()?.data::<DmabufBuffer>()?;
+    let fence = match state.fence_source.as_mut() {
+        Some(f) => f(dma.fd.as_fd()),
+        None => crate::dmabuf::read_fence(dma.fd.as_fd()),
+    }?;
+    (!crate::dmabuf::signalled(fence.as_fd())).then_some(fence)
+}
+
+/// Makes a commit's state current.
+fn apply(state: &mut State, surface: &WlSurface, s: &mut Surf, p: Pending) {
     if let Some(sc) = p.scale {
         s.scale = sc;
     }
@@ -271,9 +320,12 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
             vp.post_error(Error::BadSize, "source size must be an integer without a destination");
         }
     }
+    if let Some(g) = p.geometry {
+        s.xdg.geometry = Some(g);
+    }
     s.frames.extend(p.frames);
     // feedback belongs to this commit's content: content never shown is replaced; no new content = nothing to present
-    let asked = std::mem::take(&mut s.fb_requested);
+    let asked = p.feedback;
     if p.buffer.is_some() {
         crate::presentation::discard_all(std::mem::replace(&mut s.fb_waiting, asked));
     } else {
@@ -333,7 +385,7 @@ fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
     }
     crate::xdg::on_commit(state, surface, s);
     crate::xwayland_wm::on_commit(state, surface, s);
-    crate::layer::on_commit(state, s);
+    crate::layer::on_commit(state, s, p.layer);
     crate::session_lock::on_commit(state, s, surface);
     state.dirty = true;
 }
@@ -366,6 +418,16 @@ fn upload_pixels(r: &mut Renderer, s: &mut Surf, w: u32, h: u32, opaque: bool, s
 }
 
 impl State {
+    /// A dma-buf fence signalled: applies every commit of `surface` that no longer has anything to wait for.
+    pub(crate) fn apply_ready(&mut self, surface: &WlSurface) {
+        let Some(d) = surface.data::<SurfaceData>() else { return };
+        let mut s = d.0.lock().unwrap();
+        while s.blocked.front().is_some_and(|(_, f)| f.as_ref().is_none_or(|f| crate::dmabuf::signalled(f.as_fd()))) {
+            let Some((p, _)) = s.blocked.pop_front() else { break };
+            apply(self, surface, &mut s, p);
+        }
+    }
+
     /// Renders one frame if something changed. Never blocks: when the GPU is still busy the work stays `dirty`
     /// and the event loop polls again in a millisecond.
     pub fn tick(&mut self) {
@@ -671,8 +733,8 @@ impl State {
         self.fps = st.frames;
         if st.commits > 0 || st.frames > 0 || st.cb_done > 0 || st.skipped > 0 || st.busy > 0 {
             log::info!(
-                "stats/s: commits {} frames {} busy {} skipped {} ticks {} imports {} (avg {} us) cb_done {} released {} | waiting: frame_cbs {} dma_pending {} deferred_releases {} dirty {}",
-                st.commits, st.frames, st.busy, st.skipped, st.ticks, st.imports, st.import_us.checked_div(st.imports as u64).unwrap_or(0),
+                "stats/s: commits {} (waited for the GPU {}) frames {} busy {} skipped {} ticks {} imports {} (avg {} us) cb_done {} released {} | waiting: frame_cbs {} dma_pending {} deferred_releases {} dirty {}",
+                st.commits, st.blocked, st.frames, st.busy, st.skipped, st.ticks, st.imports, st.import_us.checked_div(st.imports as u64).unwrap_or(0),
                 st.cb_done, st.released, waiting_cbs, pending, self.releases.len(), self.dirty
             );
         }

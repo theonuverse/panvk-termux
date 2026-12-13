@@ -3,9 +3,8 @@
 
 use crate::render::{DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888};
 use crate::state::State;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Mutex, OnceLock};
-use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use wayland_protocols::wp::linux_dmabuf::zv1::server::{
     zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
@@ -38,6 +37,33 @@ fn device_number(path: &str) -> u64 {
 fn main_device() -> u64 {
     static DEV: OnceLock<u64> = OnceLock::new();
     *DEV.get_or_init(|| device_number(DMA_HEAP))
+}
+
+/// `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` (linux/dma-buf.h): `_IOWR('b', 2, struct dma_buf_export_sync_file)`.
+const EXPORT_SYNC_FILE: u32 = 0xc008_6202;
+/// `DMA_BUF_SYNC_READ`: what a reader has to wait for, i.e. the producer's writes.
+const SYNC_READ: u32 = 1;
+
+#[repr(C)]
+struct ExportSyncFile {
+    flags: u32,
+    fd: i32,
+}
+
+/// A sync_file that signals when the work writing the dma-buf is done (the implicit fence its producer attached).
+/// None when there is no such thing: an old kernel, or an fd that is not a dma-buf.
+pub(crate) fn read_fence(dmabuf: BorrowedFd<'_>) -> Option<OwnedFd> {
+    let mut arg = ExportSyncFile { flags: SYNC_READ, fd: -1 };
+    // SAFETY: the ioctl reads and writes exactly this struct; on success `fd` is a new file descriptor we own
+    let r = unsafe { libc::ioctl(dmabuf.as_raw_fd(), EXPORT_SYNC_FILE as _, &mut arg as *mut ExportSyncFile) };
+    (r == 0 && arg.fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(arg.fd) })
+}
+
+/// Has the fence signalled (or failed)? Never blocks.
+pub(crate) fn signalled(fence: BorrowedFd<'_>) -> bool {
+    let mut p = libc::pollfd { fd: fence.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd, no timeout
+    unsafe { libc::poll(&mut p, 1, 0) != 0 }
 }
 
 /// The format table of the feedback: one 16-byte entry (format, padding, modifier) per format and modifier.
