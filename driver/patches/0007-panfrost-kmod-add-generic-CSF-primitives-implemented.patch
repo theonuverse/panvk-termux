@@ -1,0 +1,1279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 17:07:14 +0100
+Subject: [PATCH 7/7] panfrost/kmod: add generic CSF primitives, implemented by
+ panthor
+
+What: a pan_kmod_csf_ops table in pan_kmod_ops (NULL for job-manager
+back-ends) with the firmware interface info, LATEST_FLUSH_ID, group
+create/destroy/state, tiler heap create/destroy and a kernel-ring submit.
+panthor implements all of them with the ioctl code that PanVK used to
+issue itself, and PanVK's CSF code now goes through them.
+Why: PanVK called panthor ioctls and panthor-only helpers directly, so a
+second CSF kernel driver had no way in. kbase needs the same group, heap
+and state operations behind one interface. Submission is not forced into
+one operation: panthor's kernel writes the rings, while on kbase
+userspace does, so the table says which model a back-end uses and only
+the kernel-ring model has a submit operation here.
+How:
+- New back-end independent types: pan_kmod_csif_info (replaces
+  drm_panthor_csif_info in PanVK, and kbase's private copy),
+  pan_kmod_group_info with per-queue priority and ring size,
+  pan_kmod_group_state (flags with panthor's bit values, and the fatal
+  queue mask), pan_kmod_tiler_heap_info/pan_kmod_tiler_heap,
+  pan_kmod_queue_submit and pan_kmod_csf_sync_op (wait or signal, binary
+  or timeline), and pan_kmod_csf_submit_model.
+- panthor: the GROUP_CREATE, GROUP_DESTROY, GROUP_GET_STATE,
+  TILER_HEAP_CREATE, TILER_HEAP_DESTROY and GROUP_SUBMIT calls move from
+  csf/panvk_vX_gpu_queue.c into panthor_kmod.c. The submit wrapper turns
+  the generic arrays into drm_panthor ones (on the stack up to 8 entries,
+  as PanVK did) and keeps errno for PanVK's %m messages. A submission
+  without syncs keeps an all-zero syncs array, as before.
+- PanVK: the six panthor_kmod_get_csif_props() callers and the
+  panthor_kmod_get_flush_id() callers use pan_kmod_csf_get_csif_info()
+  and pan_kmod_csf_get_flush_id(); csf/ no longer includes panthor_drm.h.
+- meson: PanVK no longer needs panthor in -Dpanfrost-kmds. Kraid's
+  hardware runner (tests only) drives panthor itself, so it is built only
+  with panthor. Gallium still calls panthor helpers and keeps its check.
+- The user-ring operations (ring mapping, kick) come with their kbase
+  implementation.
+Reference: Turnip's tu_knl vtable for the shape; panthor_drm.h for the
+semantics of each field.
+Tested: Fedora 45 guest on a Xiaomi 17T Pro, gcc 16.2.1, debugoptimized:
+PanVK builds without warnings with -Dpanfrost-kmds=panthor,kbase, with
+panthor alone, and with kbase alone. No panthor hardware: the panthor
+paths were reviewed as a move. git diff --color-moved shows the ioctl
+blocks moved, with their inputs renamed to the generic arguments.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ meson.build                                   |   5 +-
+ src/panfrost/compiler/kraid/meson.build       |   3 +-
+ src/panfrost/lib/kmod/kbase_kmod.c            |  28 +-
+ src/panfrost/lib/kmod/pan_kmod.h              | 281 ++++++++++++++++++
+ src/panfrost/lib/kmod/panthor_kmod.c          | 232 +++++++++++++++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c |   6 +-
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   |   6 +-
+ .../vulkan/csf/panvk_vX_exception_handler.c   |   6 +-
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c  | 162 +++++-----
+ src/panfrost/vulkan/csf/panvk_vX_utrace.c     |   6 +-
+ src/panfrost/vulkan/panvk_vX_device.c         |   6 +-
+ 11 files changed, 606 insertions(+), 135 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index fa9fd1ea8a6..adfa430625d 100644
+--- a/meson.build
++++ b/meson.build
+@@ -348,10 +348,7 @@ panfrost_kmds = get_option('panfrost-kmds')
+ foreach kmd : panfrost_kmds
+   pre_args += '-DHAVE_PAN_KMOD_' + kmd.to_upper()
+ endforeach
+-# Both drivers call back-end specific helpers directly, so those can't be left out.
+-if with_panfrost_vk and not panfrost_kmds.contains('panthor')
+-  error('PanVK needs panthor in -Dpanfrost-kmds')
+-endif
++# The Gallium driver calls back-end specific helpers directly, so those can't be left out.
+ if with_gallium_panfrost and not (panfrost_kmds.contains('panfrost') and panfrost_kmds.contains('panthor'))
+   error('The Panfrost Gallium driver needs panfrost and panthor in -Dpanfrost-kmds')
+ endif
+diff --git a/src/panfrost/compiler/kraid/meson.build b/src/panfrost/compiler/kraid/meson.build
+index 4b190a5eaeb..47017d8f9de 100644
+--- a/src/panfrost/compiler/kraid/meson.build
++++ b/src/panfrost/compiler/kraid/meson.build
+@@ -178,7 +178,8 @@ endif
+ # Rust linker.  See also https://github.com/mesonbuild/meson/issues/15222
+ # Cross-compiling for Android with older Meson versions also fails to find
+ # the libdrm pkg-config dependency.
+-if with_tests and \
++# The hardware runner drives panthor directly.
++if with_tests and panfrost_kmds.contains('panthor') and \
+    get_option('b_sanitize') == 'none' and \
+    (not with_platform_android or meson.version().version_compare('>= 1.9.2'))
+   subdir('hw_runner')
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index d2e9b6c0f73..65c828b988e 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -39,16 +39,6 @@
+ 
+ const struct pan_kmod_ops kbase_kmod_ops;
+ 
+-/* What the CSF global interface offers to userspace command streams. */
+-struct kbase_csif_info {
+-   uint32_t group_slot_count;
+-   uint32_t stream_slot_count;
+-   uint32_t cs_reg_count;
+-   uint32_t scoreboard_slot_count;
+-   uint32_t unpreserved_cs_reg_count;
+-   uint32_t stream_features;
+-};
+-
+ struct kbase_kmod_dev {
+    struct pan_kmod_dev base;
+ 
+@@ -71,7 +61,7 @@ struct kbase_kmod_dev {
+    /* Which MEM_IMPORT layout the kernel takes: an enum kbase_import_layout. */
+    int import_layout;
+ 
+-   struct kbase_csif_info csif;
++   struct pan_kmod_csif_info csif;
+ };
+ 
+ struct kbase_kmod_bo {
+@@ -212,7 +202,7 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
+ }
+ 
+ static int
+-kbase_query_csif_info(int fd, struct kbase_csif_info *csif)
++kbase_query_csif_info(int fd, struct pan_kmod_csif_info *csif)
+ {
+    union kbase_ioctl_cs_get_glb_iface iface = {0};
+ 
+@@ -250,16 +240,16 @@ kbase_query_csif_info(int fd, struct kbase_csif_info *csif)
+     * layout of CS_FEATURES as in panthor: work registers - 1 in [7:0],
+     * scoreboard slots in [15:8].
+     */
+-   *csif = (struct kbase_csif_info){
+-      .group_slot_count = group_count,
+-      .stream_slot_count = groups[0].stream_num,
++   *csif = (struct pan_kmod_csif_info){
++      .csg_slot_count = group_count,
++      .cs_slot_count = groups[0].stream_num,
+       .cs_reg_count = (streams[0].features & 0xff) + 1,
+       .scoreboard_slot_count = (streams[0].features >> 8) & 0xff,
+       /* Registers the firmware may clobber; panthor's
+        * CSF_UNPRESERVED_REG_COUNT.
+        */
+       .unpreserved_cs_reg_count = 4,
+-      .stream_features = streams[0].features,
++      .cs_features = streams[0].features,
+    };
+    ret = 0;
+ 
+@@ -288,7 +278,7 @@ static void
+ kbase_log_device(const struct kbase_kmod_dev *kbase_dev)
+ {
+    const struct pan_kmod_dev_props *p = &kbase_dev->base.props;
+-   const struct kbase_csif_info *c = &kbase_dev->csif;
++   const struct pan_kmod_csif_info *c = &kbase_dev->csif;
+ 
+    mesa_logd("kbase: uAPI %u.%u, GPU ID 0x%" PRIx64 " variant %u, shader "
+              "cores 0x%" PRIx64 ", IO coherent %d, timestamp %" PRIu64 " Hz",
+@@ -297,8 +287,8 @@ kbase_log_device(const struct kbase_kmod_dev *kbase_dev)
+              p->shader_present, p->is_io_coherent, p->timestamp_frequency);
+    mesa_logd("kbase: %u groups of %u streams, %u registers, %u scoreboard "
+              "slots (CS_FEATURES 0x%x)",
+-             c->group_slot_count, c->stream_slot_count, c->cs_reg_count,
+-             c->scoreboard_slot_count, c->stream_features);
++             c->csg_slot_count, c->cs_slot_count, c->cs_reg_count,
++             c->scoreboard_slot_count, c->cs_features);
+ }
+ 
+ static struct pan_kmod_dev *
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index b2517087707..54f90982469 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -453,6 +453,220 @@ struct pan_kmod_perf_session {
+    struct pan_kmod_perf_caps caps;
+ };
+ 
++/* What the CSF firmware interface offers to command streams. */
++struct pan_kmod_csif_info {
++   /* Number of command stream group slots. */
++   uint32_t csg_slot_count;
++
++   /* Number of command stream slots per group. */
++   uint32_t cs_slot_count;
++
++   /* Number of command stream registers. */
++   uint32_t cs_reg_count;
++
++   /* Number of scoreboard slots. */
++   uint32_t scoreboard_slot_count;
++
++   /* Number of registers at the top of the register file that the kernel or
++    * the firmware may clobber between two userspace command streams.
++    */
++   uint32_t unpreserved_cs_reg_count;
++
++   /* CS_FEATURES of the streams, zero if the KMD does not report it. */
++   uint32_t cs_features;
++};
++
++/* Scheduling priority of a CSF group. */
++enum pan_kmod_group_priority {
++   PAN_KMOD_GROUP_PRIORITY_LOW,
++   PAN_KMOD_GROUP_PRIORITY_MEDIUM,
++   PAN_KMOD_GROUP_PRIORITY_HIGH,
++   PAN_KMOD_GROUP_PRIORITY_REALTIME,
++};
++
++/* One queue of a CSF group. */
++struct pan_kmod_group_queue_info {
++   /* Priority of the queue inside its group, 0 to 15. */
++   uint8_t priority;
++
++   /* Size of the ring buffer in bytes, a power of two. */
++   uint32_t ring_size;
++};
++
++/* Arguments of pan_kmod_csf_group_create(). */
++struct pan_kmod_group_info {
++   /* Cores the group may run compute, fragment and tiler work on. */
++   uint64_t compute_core_mask;
++   uint64_t fragment_core_mask;
++   uint64_t tiler_core_mask;
++
++   /* How many of those cores the group may use at once. */
++   uint8_t max_compute_cores;
++   uint8_t max_fragment_cores;
++   uint8_t max_tiler_cores;
++
++   enum pan_kmod_group_priority priority;
++
++   /* The queues, indexed by the queue_index of their submissions. */
++   uint32_t queue_count;
++   const struct pan_kmod_group_queue_info *queues;
++};
++
++/* Group state flags. */
++enum pan_kmod_group_state_flags {
++   /* The group had unfinished work when its timeout expired. */
++   PAN_KMOD_GROUP_STATE_TIMEDOUT = BITFIELD_BIT(0),
++
++   /* A queue of the group hit a fatal fault. The group is unusable. */
++   PAN_KMOD_GROUP_STATE_FATAL_FAULT = BITFIELD_BIT(1),
++
++   /* The group was killed because of another group's fault. */
++   PAN_KMOD_GROUP_STATE_INNOCENT = BITFIELD_BIT(2),
++};
++
++/* Result of pan_kmod_csf_group_get_state(). */
++struct pan_kmod_group_state {
++   /* Combination of pan_kmod_group_state_flags. Zero if the group is fine. */
++   uint32_t flags;
++
++   /* Bitmask of the queues that hit a fatal fault. */
++   uint32_t fatal_queues;
++};
++
++/* Arguments of pan_kmod_csf_tiler_heap_create(). */
++struct pan_kmod_tiler_heap_info {
++   /* Size of one heap chunk in bytes. */
++   uint32_t chunk_size;
++
++   /* Chunks allocated at creation time. */
++   uint32_t initial_chunk_count;
++
++   /* Most chunks the heap may grow to. */
++   uint32_t max_chunks;
++
++   /* Render passes in flight beyond which the firmware waits for fragment
++    * work to free chunks, instead of growing the heap.
++    */
++   uint16_t target_in_flight;
++};
++
++/* A tiler heap created by pan_kmod_csf_tiler_heap_create(). */
++struct pan_kmod_tiler_heap {
++   /* Handle passed to pan_kmod_csf_tiler_heap_destroy(). */
++   uint32_t handle;
++
++   /* GPU address of the heap context, the operand of the HEAP_SET
++    * instruction.
++    */
++   uint64_t context_va;
++
++   /* GPU address of the first chunk. */
++   uint64_t first_chunk_va;
++};
++
++/* How work reaches the rings of a CSF group. */
++enum pan_kmod_csf_submit_model {
++   /* The kernel writes the rings: pan_kmod_csf_kernel_ring_submit(). */
++   PAN_KMOD_CSF_SUBMIT_KERNEL_RING,
++
++   /* Userspace writes the rings and rings the doorbell itself. */
++   PAN_KMOD_CSF_SUBMIT_USER_RING,
++};
++
++/* Sync operation flags for kernel-ring submissions. */
++enum pan_kmod_csf_sync_op_flags {
++   /* Signal the object when the stream is done. Without it, the stream
++    * waits for the object.
++    */
++   PAN_KMOD_CSF_SYNC_OP_SIGNAL = BITFIELD_BIT(0),
++
++   /* The object is a timeline, and point is the value to wait for or to
++    * signal.
++    */
++   PAN_KMOD_CSF_SYNC_OP_TIMELINE = BITFIELD_BIT(1),
++};
++
++/* A wait or signal attached to a kernel-ring submission. */
++struct pan_kmod_csf_sync_op {
++   /* Combination of pan_kmod_csf_sync_op_flags. */
++   uint32_t flags;
++
++   /* Handle from the device's sync provider. */
++   uint32_t handle;
++
++   /* Timeline point, zero for binary objects. */
++   uint64_t point;
++};
++
++/* One command stream for one queue of a group, for kernel-ring
++ * submissions.
++ */
++struct pan_kmod_queue_submit {
++   /* Index of the queue in the group. */
++   uint32_t queue_index;
++
++   /* Size of the stream in bytes. Zero for a submission that only carries
++    * sync operations.
++    */
++   uint32_t stream_size;
++
++   /* GPU address of the stream. */
++   uint64_t stream_addr;
++
++   /* Value of pan_kmod_csf_get_flush_id() when the stream was built, so the
++    * kernel can skip cache flushes that already happened.
++    */
++   uint32_t latest_flush;
++
++   /* Waits happen before the stream runs, signals after it. */
++   uint32_t sync_count;
++   const struct pan_kmod_csf_sync_op *syncs;
++};
++
++/* CSF part of the KMD backend vtable. Back-ends for job-manager GPUs leave
++ * pan_kmod_ops::csf NULL.
++ *
++ * All methods return 0 on success, and -1 with errno set on failure, unless
++ * stated otherwise.
++ */
++struct pan_kmod_csf_ops {
++   enum pan_kmod_csf_submit_model submit_model;
++
++   /* Query the firmware interface. The result lives as long as the device. */
++   const struct pan_kmod_csif_info *(*get_csif_info)(
++      const struct pan_kmod_dev *dev);
++
++   /* Read the current LATEST_FLUSH_ID. */
++   uint32_t (*get_flush_id)(const struct pan_kmod_dev *dev);
++
++   /* Create a scheduling group and its queues on a VM. */
++   int (*group_create)(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
++                       const struct pan_kmod_group_info *info,
++                       uint32_t *group_handle);
++
++   /* Destroy a group. Work still queued on it is cancelled. */
++   int (*group_destroy)(struct pan_kmod_dev *dev, uint32_t group_handle);
++
++   /* Report whether the group still runs, and which queues faulted. */
++   int (*group_get_state)(struct pan_kmod_dev *dev, uint32_t group_handle,
++                          struct pan_kmod_group_state *state);
++
++   /* Create a tiler heap on a VM. */
++   int (*tiler_heap_create)(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
++                            const struct pan_kmod_tiler_heap_info *info,
++                            struct pan_kmod_tiler_heap *heap);
++
++   /* Destroy a tiler heap. */
++   int (*tiler_heap_destroy)(struct pan_kmod_dev *dev, uint32_t heap_handle);
++
++   /* Queue command streams on a group, in order. Only for
++    * PAN_KMOD_CSF_SUBMIT_KERNEL_RING. Either all of them are queued or none.
++    */
++   int (*kernel_ring_submit)(struct pan_kmod_dev *dev, uint32_t group_handle,
++                             const struct pan_kmod_queue_submit *submits,
++                             uint32_t submit_count);
++};
++
+ /* KMD backend vtable.
+  *
+  * All methods described there are mandatory, unless explicitly flagged as
+@@ -560,6 +774,9 @@ struct pan_kmod_ops {
+ 
+    /* Destroy a perf session. */
+    void (*perf_destroy)(struct pan_kmod_perf_session *session);
++
++   /* CSF operations. NULL for job-manager back-ends. */
++   const struct pan_kmod_csf_ops *csf;
+ };
+ 
+ static inline bool
+@@ -1057,6 +1274,70 @@ pan_kmod_perf_destroy(struct pan_kmod_perf_session *session)
+    session->dev->ops->perf_destroy(session);
+ }
+ 
++static inline enum pan_kmod_csf_submit_model
++pan_kmod_csf_submit_model(const struct pan_kmod_dev *dev)
++{
++   return dev->ops->csf->submit_model;
++}
++
++static inline const struct pan_kmod_csif_info *
++pan_kmod_csf_get_csif_info(const struct pan_kmod_dev *dev)
++{
++   return dev->ops->csf->get_csif_info(dev);
++}
++
++static inline uint32_t
++pan_kmod_csf_get_flush_id(const struct pan_kmod_dev *dev)
++{
++   return dev->ops->csf->get_flush_id(dev);
++}
++
++static inline int
++pan_kmod_csf_group_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
++                          const struct pan_kmod_group_info *info,
++                          uint32_t *group_handle)
++{
++   return dev->ops->csf->group_create(dev, vm, info, group_handle);
++}
++
++static inline int
++pan_kmod_csf_group_destroy(struct pan_kmod_dev *dev, uint32_t group_handle)
++{
++   return dev->ops->csf->group_destroy(dev, group_handle);
++}
++
++static inline int
++pan_kmod_csf_group_get_state(struct pan_kmod_dev *dev, uint32_t group_handle,
++                             struct pan_kmod_group_state *state)
++{
++   return dev->ops->csf->group_get_state(dev, group_handle, state);
++}
++
++static inline int
++pan_kmod_csf_tiler_heap_create(struct pan_kmod_dev *dev,
++                               struct pan_kmod_vm *vm,
++                               const struct pan_kmod_tiler_heap_info *info,
++                               struct pan_kmod_tiler_heap *heap)
++{
++   return dev->ops->csf->tiler_heap_create(dev, vm, info, heap);
++}
++
++static inline int
++pan_kmod_csf_tiler_heap_destroy(struct pan_kmod_dev *dev, uint32_t heap_handle)
++{
++   return dev->ops->csf->tiler_heap_destroy(dev, heap_handle);
++}
++
++static inline int
++pan_kmod_csf_kernel_ring_submit(struct pan_kmod_dev *dev, uint32_t group_handle,
++                                const struct pan_kmod_queue_submit *submits,
++                                uint32_t submit_count)
++{
++   assert(dev->ops->csf->submit_model == PAN_KMOD_CSF_SUBMIT_KERNEL_RING);
++   return dev->ops->csf->kernel_ring_submit(dev, group_handle, submits,
++                                            submit_count);
++}
++
+ static inline int
+ pan_kmod_sync_reset(const struct pan_kmod_dev *dev, const uint32_t *handles,
+                     uint32_t handle_count)
+diff --git a/src/panfrost/lib/kmod/panthor_kmod.c b/src/panfrost/lib/kmod/panthor_kmod.c
+index 97807445f86..ef373114221 100644
+--- a/src/panfrost/lib/kmod/panthor_kmod.c
++++ b/src/panfrost/lib/kmod/panthor_kmod.c
+@@ -103,6 +103,9 @@ struct panthor_kmod_dev {
+       struct drm_panthor_timestamp_info timestamp;
+       struct drm_panthor_group_priorities_info group_priorities;
+    } props;
++
++   /* props.csif in the back-end independent form. */
++   struct pan_kmod_csif_info csif_info;
+ };
+ 
+ struct panthor_kmod_bo {
+@@ -265,6 +268,16 @@ panthor_kmod_dev_create(int fd, uint32_t flags,
+       goto err_free_dev;
+    }
+ 
++   /* panthor does not report CS_FEATURES. */
++   panthor_dev->csif_info = (struct pan_kmod_csif_info){
++      .csg_slot_count = panthor_dev->props.csif.csg_slot_count,
++      .cs_slot_count = panthor_dev->props.csif.cs_slot_count,
++      .cs_reg_count = panthor_dev->props.csif.cs_reg_count,
++      .scoreboard_slot_count = panthor_dev->props.csif.scoreboard_slot_count,
++      .unpreserved_cs_reg_count =
++         panthor_dev->props.csif.unpreserved_cs_reg_count,
++   };
++
+    if (pan_kmod_driver_version_at_least(&drv_info, 1, 9)) {
+       query = (struct drm_panthor_dev_query){
+          .type = DRM_PANTHOR_DEV_QUERY_MMU_INFO,
+@@ -1481,6 +1494,224 @@ panthor_kmod_bo_label(struct pan_kmod_dev *dev, struct pan_kmod_bo *bo, const ch
+       mesa_loge("DRM_IOCTL_PANTHOR_BO_SET_LABEL failed (err=%d)", errno);
+ }
+ 
++static const struct pan_kmod_csif_info *
++panthor_kmod_get_csif_info(const struct pan_kmod_dev *dev)
++{
++   struct panthor_kmod_dev *panthor_dev =
++      container_of(dev, struct panthor_kmod_dev, base);
++
++   return &panthor_dev->csif_info;
++}
++
++static enum drm_panthor_group_priority
++panthor_kmod_group_priority(enum pan_kmod_group_priority priority)
++{
++   switch (priority) {
++   case PAN_KMOD_GROUP_PRIORITY_LOW:
++      return PANTHOR_GROUP_PRIORITY_LOW;
++   case PAN_KMOD_GROUP_PRIORITY_MEDIUM:
++      return PANTHOR_GROUP_PRIORITY_MEDIUM;
++   case PAN_KMOD_GROUP_PRIORITY_HIGH:
++      return PANTHOR_GROUP_PRIORITY_HIGH;
++   case PAN_KMOD_GROUP_PRIORITY_REALTIME:
++      return PANTHOR_GROUP_PRIORITY_REALTIME;
++   default:
++      UNREACHABLE("Invalid group priority");
++   }
++}
++
++/* The kernel allocates the rings and writes them: we only pass their sizes. */
++static int
++panthor_kmod_group_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
++                          const struct pan_kmod_group_info *info,
++                          uint32_t *group_handle)
++{
++   STACK_ARRAY(struct drm_panthor_queue_create, qc, info->queue_count);
++   if (!qc) {
++      errno = ENOMEM;
++      return -1;
++   }
++
++   for (uint32_t i = 0; i < info->queue_count; i++) {
++      qc[i] = (struct drm_panthor_queue_create){
++         .priority = info->queues[i].priority,
++         .ringbuf_size = info->queues[i].ring_size,
++      };
++   }
++
++   struct drm_panthor_group_create gc = {
++      .compute_core_mask = info->compute_core_mask,
++      .fragment_core_mask = info->fragment_core_mask,
++      .tiler_core_mask = info->tiler_core_mask,
++      .max_compute_cores = info->max_compute_cores,
++      .max_fragment_cores = info->max_fragment_cores,
++      .max_tiler_cores = info->max_tiler_cores,
++      .priority = panthor_kmod_group_priority(info->priority),
++      .queues = DRM_PANTHOR_OBJ_ARRAY(info->queue_count, qc),
++      .vm_id = pan_kmod_vm_handle(vm),
++   };
++
++   int ret = pan_kmod_ioctl(dev->fd, DRM_IOCTL_PANTHOR_GROUP_CREATE, &gc);
++   int err = errno;
++   STACK_ARRAY_FINISH(qc);
++   errno = err;
++   if (!ret)
++      *group_handle = gc.group_handle;
++
++   return ret;
++}
++
++static int
++panthor_kmod_group_destroy(struct pan_kmod_dev *dev, uint32_t group_handle)
++{
++   struct drm_panthor_group_destroy gd = {
++      .group_handle = group_handle,
++   };
++
++   return pan_kmod_ioctl(dev->fd, DRM_IOCTL_PANTHOR_GROUP_DESTROY, &gd);
++}
++
++/* The state is filled even when the ioctl fails, so callers can log it. */
++static int
++panthor_kmod_group_get_state(struct pan_kmod_dev *dev, uint32_t group_handle,
++                             struct pan_kmod_group_state *state)
++{
++   struct drm_panthor_group_get_state gs = {
++      .group_handle = group_handle,
++   };
++
++   int ret = pan_kmod_ioctl(dev->fd, DRM_IOCTL_PANTHOR_GROUP_GET_STATE, &gs);
++
++   *state = (struct pan_kmod_group_state){
++      .fatal_queues = gs.fatal_queues,
++   };
++   if (gs.state & DRM_PANTHOR_GROUP_STATE_TIMEDOUT)
++      state->flags |= PAN_KMOD_GROUP_STATE_TIMEDOUT;
++   if (gs.state & DRM_PANTHOR_GROUP_STATE_FATAL_FAULT)
++      state->flags |= PAN_KMOD_GROUP_STATE_FATAL_FAULT;
++   if (gs.state & DRM_PANTHOR_GROUP_STATE_INNOCENT)
++      state->flags |= PAN_KMOD_GROUP_STATE_INNOCENT;
++
++   return ret;
++}
++
++static int
++panthor_kmod_tiler_heap_create(struct pan_kmod_dev *dev,
++                               struct pan_kmod_vm *vm,
++                               const struct pan_kmod_tiler_heap_info *info,
++                               struct pan_kmod_tiler_heap *heap)
++{
++   struct drm_panthor_tiler_heap_create thc = {
++      .vm_id = pan_kmod_vm_handle(vm),
++      .chunk_size = info->chunk_size,
++      .initial_chunk_count = info->initial_chunk_count,
++      .max_chunks = info->max_chunks,
++      .target_in_flight = info->target_in_flight,
++   };
++
++   int ret = pan_kmod_ioctl(dev->fd, DRM_IOCTL_PANTHOR_TILER_HEAP_CREATE, &thc);
++   if (ret)
++      return ret;
++
++   *heap = (struct pan_kmod_tiler_heap){
++      .handle = thc.handle,
++      .context_va = thc.tiler_heap_ctx_gpu_va,
++      .first_chunk_va = thc.first_heap_chunk_gpu_va,
++   };
++   return 0;
++}
++
++static int
++panthor_kmod_tiler_heap_destroy(struct pan_kmod_dev *dev, uint32_t heap_handle)
++{
++   struct drm_panthor_tiler_heap_destroy thd = {
++      .handle = heap_handle,
++   };
++
++   return pan_kmod_ioctl(dev->fd, DRM_IOCTL_PANTHOR_TILER_HEAP_DESTROY, &thd);
++}
++
++/* A thin wrapper over GROUP_SUBMIT: the kernel queues every stream on its
++ * ring behind the stream's waits, and signals after it.
++ */
++static int
++panthor_kmod_kernel_ring_submit(struct pan_kmod_dev *dev,
++                                uint32_t group_handle,
++                                const struct pan_kmod_queue_submit *submits,
++                                uint32_t submit_count)
++{
++   uint32_t sync_count = 0;
++   for (uint32_t i = 0; i < submit_count; i++)
++      sync_count += submits[i].sync_count;
++
++   STACK_ARRAY(struct drm_panthor_queue_submit, qsubmits, submit_count);
++   STACK_ARRAY(struct drm_panthor_sync_op, syncops, sync_count);
++   int ret = -1;
++   int err = ENOMEM;
++
++   if (!qsubmits || !syncops)
++      goto out;
++
++   struct drm_panthor_sync_op *syncop = syncops;
++   for (uint32_t i = 0; i < submit_count; i++) {
++      const struct pan_kmod_queue_submit *submit = &submits[i];
++
++      for (uint32_t j = 0; j < submit->sync_count; j++) {
++         const struct pan_kmod_csf_sync_op *op = &submit->syncs[j];
++
++         syncop[j] = (struct drm_panthor_sync_op){
++            .flags = (op->flags & PAN_KMOD_CSF_SYNC_OP_TIMELINE
++                         ? DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ
++                         : DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ) |
++                     (op->flags & PAN_KMOD_CSF_SYNC_OP_SIGNAL
++                         ? DRM_PANTHOR_SYNC_OP_SIGNAL
++                         : DRM_PANTHOR_SYNC_OP_WAIT),
++            .handle = op->handle,
++            .timeline_value = op->point,
++         };
++      }
++
++      qsubmits[i] = (struct drm_panthor_queue_submit){
++         .queue_index = submit->queue_index,
++         .stream_size = submit->stream_size,
++         .stream_addr = submit->stream_addr,
++         .latest_flush = submit->latest_flush,
++      };
++      if (submit->sync_count) {
++         qsubmits[i].syncs = (struct drm_panthor_obj_array)
++            DRM_PANTHOR_OBJ_ARRAY(submit->sync_count, syncop);
++      }
++
++      syncop += submit->sync_count;
++   }
++
++   struct drm_panthor_group_submit gsubmit = {
++      .group_handle = group_handle,
++      .queue_submits = DRM_PANTHOR_OBJ_ARRAY(submit_count, qsubmits),
++   };
++
++   ret = pan_kmod_ioctl(dev->fd, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &gsubmit);
++   err = errno;
++
++out:
++   STACK_ARRAY_FINISH(syncops);
++   STACK_ARRAY_FINISH(qsubmits);
++   errno = err;
++   return ret;
++}
++
++static const struct pan_kmod_csf_ops panthor_kmod_csf_ops = {
++   .submit_model = PAN_KMOD_CSF_SUBMIT_KERNEL_RING,
++   .get_csif_info = panthor_kmod_get_csif_info,
++   .get_flush_id = panthor_kmod_get_flush_id,
++   .group_create = panthor_kmod_group_create,
++   .group_destroy = panthor_kmod_group_destroy,
++   .group_get_state = panthor_kmod_group_get_state,
++   .tiler_heap_create = panthor_kmod_tiler_heap_create,
++   .tiler_heap_destroy = panthor_kmod_tiler_heap_destroy,
++   .kernel_ring_submit = panthor_kmod_kernel_ring_submit,
++};
++
+ const struct pan_kmod_ops panthor_kmod_ops = {
+    .dev_create = panthor_kmod_dev_create,
+    .dev_destroy = panthor_kmod_dev_destroy,
+@@ -1498,4 +1729,5 @@ const struct pan_kmod_ops panthor_kmod_ops = {
+    .vm_query_state = panthor_kmod_vm_query_state,
+    .query_timestamp = panthor_kmod_query_timestamp,
+    .bo_set_label = panthor_kmod_bo_label,
++   .csf = &panthor_kmod_csf_ops,
+ };
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 74480a694d4..7e60681881a 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -10,8 +10,6 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
+-#include "drm-uapi/panthor_drm.h"
+-
+ #include "genxml/gen_macros.h"
+ 
+ #include "panvk_buffer.h"
+@@ -846,8 +844,8 @@ init_cs_builders(struct panvk_cmd_buffer *cmdbuf)
+       [PANVK_SUBQUEUE_COMPUTE] = panvk_cs_compute_reg_perm,
+    };
+ 
+-   const struct drm_panthor_csif_info *csif_info =
+-      panthor_kmod_get_csif_props(dev->kmod.dev);
++   const struct pan_kmod_csif_info *csif_info =
++      pan_kmod_csf_get_csif_info(dev->kmod.dev);
+ 
+    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
+       struct cs_builder *b = &cmdbuf->state.cs[i].builder;
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 823b37dd565..38810248391 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -14,8 +14,6 @@
+ #include <stdint.h>
+ #include "genxml/gen_macros.h"
+ 
+-#include "drm-uapi/panthor_drm.h"
+-
+ #include "panvk_buffer.h"
+ #include "panvk_cmd_alloc.h"
+ #include "panvk_cmd_buffer.h"
+@@ -104,8 +102,8 @@ generate_fn_set_fbds_provoking_vertex(struct panvk_device *dev,
+                                       uint32_t rt_count,
+                                       uint32_t *dump_region_size)
+ {
+-   const struct drm_panthor_csif_info *csif_info =
+-      panthor_kmod_get_csif_props(dev->kmod.dev);
++   const struct pan_kmod_csif_info *csif_info =
++      pan_kmod_csf_get_csif_info(dev->kmod.dev);
+ 
+    struct cs_builder b;
+    struct cs_builder_conf conf = {
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c b/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
+index 6d231d70c8a..7b86cbd1143 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
+@@ -3,8 +3,6 @@
+  * Copyright © 2024 Arm Ltd.
+  * SPDX-License-Identifier: MIT
+  */
+-#include "drm-uapi/panthor_drm.h"
+-
+ #include "panvk_cmd_buffer.h"
+ #include "panvk_device.h"
+ 
+@@ -191,8 +189,8 @@ generate_tiler_oom_handler(struct panvk_device *dev,
+    const uint32_t fbd_size = get_fbd_size(has_zs_ext, rt_count);
+    const uint32_t fbd_tag = get_fbd_tag(has_zs_ext, rt_count);
+ 
+-   const struct drm_panthor_csif_info *csif_info =
+-      panthor_kmod_get_csif_props(dev->kmod.dev);
++   const struct pan_kmod_csif_info *csif_info =
++      pan_kmod_csf_get_csif_info(dev->kmod.dev);
+ 
+    struct cs_builder b;
+    struct cs_builder_conf conf = {
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index 6dc23e6cdab..e21fc5c296d 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -4,8 +4,6 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
+-#include "drm-uapi/panthor_drm.h"
+-
+ #include "genxml/cs_builder.h"
+ #include "genxml/decode.h"
+ 
+@@ -403,8 +401,8 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+                           "Failed to create a req_resource buffer");
+ 
+    struct cs_builder b;
+-   const struct drm_panthor_csif_info *csif_info =
+-      panthor_kmod_get_csif_props(dev->kmod.dev);
++   const struct pan_kmod_csif_info *csif_info =
++      pan_kmod_csf_get_csif_info(dev->kmod.dev);
+ 
+    struct cs_buffer root_cs = {
+       .cpu = panvk_priv_mem_host_addr(subq->req_resource.buf),
+@@ -539,30 +537,26 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+ 
+    panvk_priv_mem_flush(queue->tiler_heap.desc, 4096, cs_root_chunk_size(&b));
+ 
+-   struct drm_panthor_sync_op syncop = {
+-      .flags =
+-         DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ | DRM_PANTHOR_SYNC_OP_SIGNAL,
++   struct pan_kmod_csf_sync_op syncop = {
++      .flags = PAN_KMOD_CSF_SYNC_OP_SIGNAL,
+       .handle = queue->syncobj_handle,
+-      .timeline_value = 0,
++      .point = 0,
+    };
+-   struct drm_panthor_queue_submit qsubmit = {
++   struct pan_kmod_queue_submit qsubmit = {
+       .queue_index = subqueue,
+       .stream_size = cs_root_chunk_size(&b),
+       .stream_addr = cs_root_chunk_gpu_addr(&b),
+-      .latest_flush = panthor_kmod_get_flush_id(dev->kmod.dev),
+-      .syncs = DRM_PANTHOR_OBJ_ARRAY(1, &syncop),
+-   };
+-   struct drm_panthor_group_submit gsubmit = {
+-      .group_handle = queue->group_handle,
+-      .queue_submits = DRM_PANTHOR_OBJ_ARRAY(1, &qsubmit),
++      .latest_flush = pan_kmod_csf_get_flush_id(dev->kmod.dev),
++      .sync_count = 1,
++      .syncs = &syncop,
+    };
+ 
+    cs_builder_fini(&b);
+ 
+    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+ 
+-   int ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANTHOR_GROUP_SUBMIT,
+-                            &gsubmit);
++   int ret = pan_kmod_csf_kernel_ring_submit(dev->kmod.dev, queue->group_handle,
++                                             &qsubmit, 1);
+    if (ret)
+       return panvk_errorf(dev->vk.physical, VK_ERROR_INITIALIZATION_FAILED,
+                           "Failed to initialized subqueue: %m");
+@@ -645,28 +639,28 @@ err_cleanup_queue:
+ 
+ static VkResult
+ create_group(struct panvk_gpu_queue *queue,
+-             enum drm_panthor_group_priority group_priority,
++             enum pan_kmod_group_priority group_priority,
+              uint32_t shader_core_count)
+ {
+    const struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    const struct panvk_physical_device *phys_dev =
+       to_panvk_physical_device(queue->vk.base.device->physical);
+ 
+-   struct drm_panthor_queue_create qc[] = {
++   const struct pan_kmod_group_queue_info qc[] = {
+       [PANVK_SUBQUEUE_VERTEX_TILER] =
+          {
+             .priority = 1,
+-            .ringbuf_size = 64 * 1024,
++            .ring_size = 64 * 1024,
+          },
+       [PANVK_SUBQUEUE_FRAGMENT] =
+          {
+             .priority = 1,
+-            .ringbuf_size = 64 * 1024,
++            .ring_size = 64 * 1024,
+          },
+       [PANVK_SUBQUEUE_COMPUTE] =
+          {
+             .priority = 1,
+-            .ringbuf_size = 64 * 1024,
++            .ring_size = 64 * 1024,
+          },
+    };
+ 
+@@ -678,7 +672,7 @@ create_group(struct panvk_gpu_queue *queue,
+       max_fragment_cores = MIN2(shader_core_count, max_fragment_cores);
+    }
+ 
+-   struct drm_panthor_group_create gc = {
++   const struct pan_kmod_group_info gc = {
+       .compute_core_mask = phys_dev->compute_core_mask,
+       .fragment_core_mask = phys_dev->fragment_core_mask,
+       .tiler_core_mask = 1,
+@@ -686,16 +680,16 @@ create_group(struct panvk_gpu_queue *queue,
+       .max_fragment_cores = max_fragment_cores,
+       .max_tiler_cores = 1,
+       .priority = group_priority,
+-      .queues = DRM_PANTHOR_OBJ_ARRAY(ARRAY_SIZE(qc), qc),
+-      .vm_id = pan_kmod_vm_handle(dev->kmod.vm),
++      .queue_count = ARRAY_SIZE(qc),
++      .queues = qc,
+    };
+ 
+-   int ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANTHOR_GROUP_CREATE, &gc);
++   int ret = pan_kmod_csf_group_create(dev->kmod.dev, dev->kmod.vm, &gc,
++                                       &queue->group_handle);
+    if (ret)
+       return panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                           "Failed to create a scheduling group");
+ 
+-   queue->group_handle = gc.group_handle;
+    return VK_SUCCESS;
+ }
+ 
+@@ -703,12 +697,8 @@ static void
+ destroy_group(struct panvk_gpu_queue *queue)
+ {
+    const struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+-   struct drm_panthor_group_destroy gd = {
+-      .group_handle = queue->group_handle,
+-   };
+-
+    ASSERTED int ret =
+-      pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANTHOR_GROUP_DESTROY, &gd);
++      pan_kmod_csf_group_destroy(dev->kmod.dev, queue->group_handle);
+    assert(!ret);
+ }
+ 
+@@ -761,28 +751,28 @@ init_tiler(struct panvk_gpu_queue *queue)
+       goto err_free_desc;
+    }
+ 
+-   struct drm_panthor_tiler_heap_create thc = {
+-      .vm_id = pan_kmod_vm_handle(dev->kmod.vm),
++   const struct pan_kmod_tiler_heap_info thc = {
+       .chunk_size = tiler_heap->chunk_size,
+       .initial_chunk_count = phys_dev->csf.tiler.initial_chunks,
+       .max_chunks = phys_dev->csf.tiler.max_chunks,
+       .target_in_flight = 65535,
+    };
++   struct pan_kmod_tiler_heap heap;
+ 
+-   int ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANTHOR_TILER_HEAP_CREATE,
+-                            &thc);
++   int ret = pan_kmod_csf_tiler_heap_create(dev->kmod.dev, dev->kmod.vm, &thc,
++                                            &heap);
+    if (ret) {
+       result = panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                             "Failed to create a tiler heap context");
+       goto err_free_desc;
+    }
+ 
+-   tiler_heap->context.handle = thc.handle;
+-   tiler_heap->context.dev_addr = thc.tiler_heap_ctx_gpu_va;
++   tiler_heap->context.handle = heap.handle;
++   tiler_heap->context.dev_addr = heap.context_va;
+ 
+    panvk_priv_mem_write_desc(tiler_heap->desc, 0, TILER_HEAP, cfg) {
+       cfg.size = tiler_heap->chunk_size;
+-      cfg.base = thc.first_heap_chunk_gpu_va;
++      cfg.base = heap.first_chunk_va;
+       cfg.bottom = cfg.base + 64;
+       cfg.top = cfg.base + cfg.size;
+    }
+@@ -801,11 +791,8 @@ cleanup_tiler(struct panvk_gpu_queue *queue)
+ {
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    struct panvk_tiler_heap *tiler_heap = &queue->tiler_heap;
+-   struct drm_panthor_tiler_heap_destroy thd = {
+-      .handle = tiler_heap->context.handle,
+-   };
+    ASSERTED int ret =
+-      pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANTHOR_TILER_HEAP_DESTROY, &thd);
++      pan_kmod_csf_tiler_heap_destroy(dev->kmod.dev, tiler_heap->context.handle);
+    assert(!ret);
+ 
+    panvk_pool_free_mem(&tiler_heap->desc);
+@@ -826,9 +813,9 @@ struct panvk_queue_submit {
+    uint32_t signal_queue_mask;
+    uint32_t req_resource_subqueue_mask;
+ 
+-   struct drm_panthor_queue_submit *qsubmits;
+-   struct drm_panthor_sync_op *wait_ops;
+-   struct drm_panthor_sync_op *signal_ops;
++   struct pan_kmod_queue_submit *qsubmits;
++   struct pan_kmod_csf_sync_op *wait_ops;
++   struct pan_kmod_csf_sync_op *signal_ops;
+ 
+    struct {
+       uint32_t queue_mask;
+@@ -843,8 +830,8 @@ struct panvk_queue_submit {
+ };
+ 
+ struct panvk_queue_submit_stack_storage {
+-   struct drm_panthor_queue_submit qsubmits[8];
+-   struct drm_panthor_sync_op syncops[8];
++   struct pan_kmod_queue_submit qsubmits[8];
++   struct pan_kmod_csf_sync_op syncops[8];
+ };
+ 
+ static void
+@@ -1052,12 +1039,12 @@ panvk_queue_submit_init_req_resource(struct panvk_queue_submit *submit)
+       return;
+ 
+    struct panvk_device *dev = submit->dev;
+-   uint32_t flush_id = panthor_kmod_get_flush_id(dev->kmod.dev);
++   uint32_t flush_id = pan_kmod_csf_get_flush_id(dev->kmod.dev);
+ 
+    u_foreach_bit(i, submit->req_resource_subqueue_mask) {
+       struct panvk_subqueue *subq = &submit->queue->subqueues[i];
+       submit->qsubmits[submit->qsubmit_count++] =
+-         (struct drm_panthor_queue_submit){
++         (struct pan_kmod_queue_submit){
+             .queue_index = i,
+             .stream_size = subq->req_resource.cs_buffer_size,
+             .stream_addr = subq->req_resource.cs_buffer_addr,
+@@ -1079,22 +1066,21 @@ panvk_queue_submit_init_waits(struct panvk_queue_submit *submit,
+       const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(wait->sync);
+       assert(syncobj);
+ 
+-      submit->wait_ops[i] = (struct drm_panthor_sync_op){
+-         .flags = (syncobj->base.flags & VK_SYNC_IS_TIMELINE
+-                      ? DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ
+-                      : DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ) |
+-                  DRM_PANTHOR_SYNC_OP_WAIT,
++      submit->wait_ops[i] = (struct pan_kmod_csf_sync_op){
++         .flags = syncobj->base.flags & VK_SYNC_IS_TIMELINE
++                     ? PAN_KMOD_CSF_SYNC_OP_TIMELINE
++                     : 0,
+          .handle = syncobj->syncobj,
+-         .timeline_value = wait->wait_value,
++         .point = wait->wait_value,
+       };
+    }
+ 
+    u_foreach_bit(i, submit->wait_queue_mask) {
+       submit->qsubmits[submit->qsubmit_count++] =
+-         (struct drm_panthor_queue_submit){
++         (struct pan_kmod_queue_submit){
+             .queue_index = i,
+-            .syncs =
+-               DRM_PANTHOR_OBJ_ARRAY(vk_submit->wait_count, submit->wait_ops),
++            .sync_count = vk_submit->wait_count,
++            .syncs = submit->wait_ops,
+          };
+    }
+ }
+@@ -1110,7 +1096,7 @@ panvk_queue_submit_init_cmdbufs(struct panvk_queue_submit *submit,
+       struct panvk_cmd_buffer *cmdbuf = container_of(
+          vk_submit->command_buffers[i], struct panvk_cmd_buffer, vk);
+ 
+-      uint32_t flush_id = panthor_kmod_get_flush_id(dev->kmod.dev);
++      uint32_t flush_id = pan_kmod_csf_get_flush_id(dev->kmod.dev);
+ 
+       for (uint32_t j = 0; j < ARRAY_SIZE(cmdbuf->state.cs); j++) {
+          struct cs_builder *b = panvk_get_cs_builder(cmdbuf, j);
+@@ -1118,7 +1104,7 @@ panvk_queue_submit_init_cmdbufs(struct panvk_queue_submit *submit,
+             continue;
+ 
+          submit->qsubmits[submit->qsubmit_count++] =
+-            (struct drm_panthor_queue_submit){
++            (struct pan_kmod_queue_submit){
+                .queue_index = j,
+                .stream_size = cs_root_chunk_size(b),
+                .stream_addr = cs_root_chunk_gpu_addr(b),
+@@ -1127,7 +1113,7 @@ panvk_queue_submit_init_cmdbufs(struct panvk_queue_submit *submit,
+       }
+ 
+       if (util_bitcount(submit->utrace.queue_mask) > 0)
+-         flush_id = panthor_kmod_get_flush_id(dev->kmod.dev);
++         flush_id = pan_kmod_csf_get_flush_id(dev->kmod.dev);
+ 
+       u_foreach_bit(j, submit->utrace.queue_mask) {
+          struct u_trace *ut = &cmdbuf->utrace.uts[j];
+@@ -1170,7 +1156,7 @@ panvk_queue_submit_init_cmdbufs(struct panvk_queue_submit *submit,
+                u_trace_fini(&clone_ut);
+             } else {
+                submit->qsubmits[submit->qsubmit_count++] =
+-                  (struct drm_panthor_queue_submit){
++                  (struct pan_kmod_queue_submit){
+                      .queue_index = j,
+                      .stream_size = cs_root_chunk_size(&clone_builder),
+                      .stream_addr = cs_root_chunk_gpu_addr(&clone_builder),
+@@ -1199,17 +1185,17 @@ panvk_queue_submit_init_signals(struct panvk_queue_submit *submit,
+ 
+    uint32_t signal_op = 0;
+    u_foreach_bit(i, submit->signal_queue_mask) {
+-      submit->signal_ops[signal_op] = (struct drm_panthor_sync_op){
+-         .flags = DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ |
+-                  DRM_PANTHOR_SYNC_OP_SIGNAL,
++      submit->signal_ops[signal_op] = (struct pan_kmod_csf_sync_op){
++         .flags = PAN_KMOD_CSF_SYNC_OP_TIMELINE | PAN_KMOD_CSF_SYNC_OP_SIGNAL,
+          .handle = queue->syncobj_handle,
+-         .timeline_value = signal_op + 1,
++         .point = signal_op + 1,
+       };
+ 
+       submit->qsubmits[submit->qsubmit_count++] =
+-         (struct drm_panthor_queue_submit){
++         (struct pan_kmod_queue_submit){
+             .queue_index = i,
+-            .syncs = DRM_PANTHOR_OBJ_ARRAY(1, &submit->signal_ops[signal_op++]),
++            .sync_count = 1,
++            .syncs = &submit->signal_ops[signal_op++],
+          };
+    }
+ }
+@@ -1243,13 +1229,9 @@ panvk_queue_submit_ioctl(struct panvk_queue_submit *submit)
+     * make sure things are GPU-visible. */
+    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+ 
+-   struct drm_panthor_group_submit gsubmit = {
+-      .group_handle = queue->group_handle,
+-      .queue_submits =
+-         DRM_PANTHOR_OBJ_ARRAY(submit->qsubmit_count, submit->qsubmits),
+-   };
+-
+-   ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &gsubmit);
++   ret = pan_kmod_csf_kernel_ring_submit(dev->kmod.dev, queue->group_handle,
++                                         submit->qsubmits,
++                                         submit->qsubmit_count);
+    if (ret)
+       return vk_queue_set_lost(&queue->vk, "GROUP_SUBMIT: %m");
+ 
+@@ -1324,7 +1306,7 @@ panvk_queue_submit_process_debug(const struct panvk_queue_submit *submit,
+       pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+ 
+       for (uint32_t i = 0; i < submit->qsubmit_count; i++) {
+-         const struct drm_panthor_queue_submit *qsubmit = &submit->qsubmits[i];
++         const struct pan_kmod_queue_submit *qsubmit = &submit->qsubmits[i];
+          if (!qsubmit->stream_size)
+             continue;
+ 
+@@ -1412,8 +1394,8 @@ out:
+    return result;
+ }
+ 
+-static enum drm_panthor_group_priority
+-get_panthor_group_priority(const VkDeviceQueueCreateInfo *create_info)
++static enum pan_kmod_group_priority
++get_group_priority(const VkDeviceQueueCreateInfo *create_info)
+ {
+    const VkDeviceQueueGlobalPriorityCreateInfoKHR *priority_info =
+       vk_find_struct_const(create_info->pNext,
+@@ -1424,13 +1406,13 @@ get_panthor_group_priority(const VkDeviceQueueCreateInfo *create_info)
+ 
+    switch (priority) {
+    case VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR:
+-      return PANTHOR_GROUP_PRIORITY_LOW;
++      return PAN_KMOD_GROUP_PRIORITY_LOW;
+    case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR:
+-      return PANTHOR_GROUP_PRIORITY_MEDIUM;
++      return PAN_KMOD_GROUP_PRIORITY_MEDIUM;
+    case VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR:
+-      return PANTHOR_GROUP_PRIORITY_HIGH;
++      return PAN_KMOD_GROUP_PRIORITY_HIGH;
+    case VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR:
+-      return PANTHOR_GROUP_PRIORITY_REALTIME;
++      return PAN_KMOD_GROUP_PRIORITY_REALTIME;
+    default:
+       UNREACHABLE("Invalid global priority");
+    }
+@@ -1467,7 +1449,7 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *dev,
+       vk_find_struct_const(create_info->pNext,
+                            DEVICE_QUEUE_SHADER_CORE_CONTROL_CREATE_INFO_ARM);
+ 
+-   result = create_group(queue, get_panthor_group_priority(create_info),
++   result = create_group(queue, get_group_priority(create_info),
+                          core_ctrl ? core_ctrl->shaderCoreCount : 0);
+    if (result != VK_SUCCESS)
+       goto err_cleanup_tiler;
+@@ -1516,9 +1498,7 @@ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
+ {
+    struct panvk_gpu_queue *queue = container_of(vk_queue, struct panvk_gpu_queue, vk);
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+-   struct drm_panthor_group_get_state state = {
+-      .group_handle = queue->group_handle,
+-   };
++   struct pan_kmod_group_state state = {0};
+ 
+    /* check for CS error and treat it as device lost */
+    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+@@ -1533,9 +1513,9 @@ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
+       }
+    }
+ 
+-   int ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANTHOR_GROUP_GET_STATE,
+-                            &state);
+-   if (!ret && !state.state)
++   int ret = pan_kmod_csf_group_get_state(dev->kmod.dev, queue->group_handle,
++                                          &state);
++   if (!ret && !state.flags)
+       return VK_SUCCESS;
+ 
+    /* Check printf buffer one more time before exiting */
+@@ -1543,7 +1523,7 @@ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
+ 
+    vk_queue_set_lost(&queue->vk,
+                      "group state: err=%d, state=0x%x, fatal_queues=0x%x", ret,
+-                     state.state, state.fatal_queues);
++                     state.flags, state.fatal_queues);
+ 
+    return VK_ERROR_DEVICE_LOST;
+ }
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_utrace.c b/src/panfrost/vulkan/csf/panvk_vX_utrace.c
+index 2253c007981..3053dc18e40 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_utrace.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_utrace.c
+@@ -10,8 +10,6 @@
+ #include "util/log.h"
+ #include "util/os_misc.h"
+ 
+-#include "drm-uapi/panthor_drm.h"
+-
+ #include "genxml/cs_builder.h"
+ #include "panvk_cmd_buffer.h"
+ #include "panvk_device.h"
+@@ -265,8 +263,8 @@ panvk_per_arch(utrace_clone_init_builder)(struct cs_builder *b,
+                                           struct panvk_device *dev,
+                                           struct panvk_utrace_clone_cs_ctx *ctx)
+ {
+-   const struct drm_panthor_csif_info *csif_info =
+-      panthor_kmod_get_csif_props(dev->kmod.dev);
++   const struct pan_kmod_csif_info *csif_info =
++      pan_kmod_csf_get_csif_info(dev->kmod.dev);
+    const struct cs_builder_conf builder_conf = {
+       .nr_registers = csif_info->cs_reg_count,
+       .nr_kernel_registers = MAX2(csif_info->unpreserved_cs_reg_count, 4),
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index b4283487ea6..4d01f610bd0 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -10,8 +10,6 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
+-#include "drm-uapi/panthor_drm.h"
+-
+ #include "vk_cmd_enqueue_entrypoints.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_drm_syncobj.h"
+@@ -547,8 +545,8 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+    init_va_heaps(device, user_va_start, user_va_end);
+ 
+ #if PAN_ARCH >= 10
+-   const struct drm_panthor_csif_info *csif_info =
+-      panthor_kmod_get_csif_props(device->kmod.dev);
++   const struct pan_kmod_csif_info *csif_info =
++      pan_kmod_csf_get_csif_info(device->kmod.dev);
+ 
+    assert(csif_info->scoreboard_slot_count <= 16);
+    device->csf.sb.count = csif_info->scoreboard_slot_count;
