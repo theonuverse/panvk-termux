@@ -1,34 +1,50 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 04:11:30 +0100
-Subject: [PATCH 5/5] WIP: panfrost/kmod: add the kbase back-end, part 2:
- memory
+Subject: [PATCH 5/5] panfrost/kmod: add the kbase back-end, part 2: memory
 
 What: BO allocation, import, export, mapping, cache maintenance, eviction
-and the VM operations. NOT WORKING YET: see Tested.
+and the VM operations.
 Why: PanVK cannot run without memory.
 How:
 - Private memory is MEM_ALLOC; shareable memory is a dma-heap buffer
   imported with MEM_IMPORT.
+- On an IO coherent device every region asks for COHERENT_SYSTEM_REQUIRED,
+  so the kernel fails rather than give a non-coherent mapping. kbase refuses
+  COHERENT_SYSTEM together with COHERENT_LOCAL, so LOCAL is only asked for
+  without it.
+- MediaTek's kbase (CONFIG_MALI_MTK_SLC_DYNAMIC_POLICY_V2) takes a 40-byte
+  MEM_IMPORT request and answers ENOTTY to Arm's 24 bytes. On ENOTTY the
+  import is retried with that layout, which is then kept for the device.
+- The kbase mapping of an imported region only places it (CPU access there
+  raises SIGBUS); the CPU maps the dma-buf itself.
 - No ALLOC_ON_FAULT: PanVK only uses it before CSF hardware.
-Reference: zenithblue-oss/panvk-kbase-android kbase_kmod.c (MIT),
-tu_knl_kgsl.cc.
-Tested: FAILS on a Xiaomi 17T Pro (uAPI 1.38), 10 failures in a throwaway
-program. MEM_ALLOC with COHERENT_SYSTEM_REQUIRED returns ENOMEM, MEM_IMPORT
-returns ENOTTY, and a GPU_UNCACHED region reads back wrong through the CPU.
-Only VM creation, export refusal and GPU_UNCACHED allocation pass.
+Reference: zenithblue-oss/panvk-kbase-android kbase_kmod.c and its patch
+csf-v11/186 for the MediaTek layout (MIT), tu_knl_kgsl.cc.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, MediaTek kbase uAPI 1.38), a
+throwaway program through pan_kmod, 0 failures: private plain, WB_MMAP,
+GPU_UNCACHED, executable and NO_MMAP BOs; shareable BOs exported,
+re-imported and seen with the same bytes both ways; eviction rounds keep
+the bytes; 4000 BOs reuse handles below 8; a second VM is refused.
+No GPU job ran yet, so GPU-side coherency is untested.
 No functional change on: panthor, panfrost
 Generated-by: LLM
 Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
 ---
- src/panfrost/lib/kmod/kbase_kmod.c | 580 +++++++++++++++++++++++++++++
- 1 file changed, 580 insertions(+)
+ src/panfrost/lib/kmod/kbase_kmod.c | 668 +++++++++++++++++++++++++++++
+ 1 file changed, 668 insertions(+)
 
 diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
-index b2cf7115d70..ca44ed7a3bb 100644
+index b2cf7115d70..dc6fd262097 100644
 --- a/src/panfrost/lib/kmod/kbase_kmod.c
 +++ b/src/panfrost/lib/kmod/kbase_kmod.c
-@@ -12,9 +12,13 @@
+@@ -7,14 +7,19 @@
+  * hardware. It is not a DRM driver: the fd takes kbase's own ioctls only.
+  */
+ 
++#include <assert.h>
+ #include <errno.h>
+ #include <fcntl.h>
  #include <stdio.h>
  #include <stdlib.h>
  #include <string.h>
@@ -42,7 +58,7 @@ index b2cf7115d70..ca44ed7a3bb 100644
  #include "util/u_math.h"
  
  #include "pan_kmod_backend.h"
-@@ -55,9 +59,34 @@ struct kbase_kmod_dev {
+@@ -55,9 +60,37 @@ struct kbase_kmod_dev {
     /* Source of shareable buffers, or -1. */
     int dma_heap_fd;
  
@@ -52,6 +68,9 @@ index b2cf7115d70..ca44ed7a3bb 100644
 +
 +   /* A kbase context has exactly one GPU address space. */
 +   int vm_in_use;
++
++   /* Which MEM_IMPORT layout the kernel takes: an enum kbase_import_layout. */
++   int import_layout;
 +
     struct kbase_csif_info csif;
  };
@@ -77,7 +96,7 @@ index b2cf7115d70..ca44ed7a3bb 100644
  /* kbase has no syncobjs. This stands in until the kbase sync provider exists;
   * only finalize() may be called on it.
   */
-@@ -171,6 +200,12 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
+@@ -171,6 +204,12 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
        .is_io_coherent =
           coherency == COHERENCY_ACE_LITE || coherency == COHERENCY_ACE,
  
@@ -90,7 +109,7 @@ index b2cf7115d70..ca44ed7a3bb 100644
        /* kbase maps with its own choice of page size; 4k is what it promises. */
        .pgsize_bitmap = PAN_PGSIZE_4K,
  
-@@ -372,6 +407,11 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+@@ -372,6 +411,11 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
                           &kbase_kmod_ops, &kbase_no_sync))
        goto err_unmap_user_regs;
  
@@ -102,7 +121,7 @@ index b2cf7115d70..ca44ed7a3bb 100644
     kbase_dev_query_props(kbase_dev, gpuprops);
  
     struct pan_kmod_dev_props *props = &kbase_dev->base.props;
-@@ -407,6 +447,9 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
+@@ -407,6 +451,9 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
     if (kbase_dev->dma_heap_fd >= 0)
        close(kbase_dev->dma_heap_fd);
  
@@ -112,7 +131,7 @@ index b2cf7115d70..ca44ed7a3bb 100644
     /* The mappings hold a reference on the kernel context: drop them before
      * the fd is closed.
      */
-@@ -460,6 +503,529 @@ kbase_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
+@@ -460,6 +507,613 @@ kbase_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
     };
  }
  
@@ -186,6 +205,9 @@ index b2cf7115d70..ca44ed7a3bb 100644
 + * then nobody does cache maintenance, so the kernel must fail rather than
 + * quietly give a non-coherent mapping. It never gives a coherent one to
 + * GPU_UNCACHED memory.
++ *
++ * COHERENT_SYSTEM already makes the GPU's own caches coherent; kbase refuses
++ * it together with COHERENT_LOCAL.
 + */
 +static uint64_t
 +kbase_base_mem_flags(const struct pan_kmod_dev *dev, uint32_t flags)
@@ -209,8 +231,10 @@ index b2cf7115d70..ca44ed7a3bb 100644
 +                      uint32_t flags)
 +{
 +   uint64_t pages = DIV_ROUND_UP(size, 4096);
-+   uint64_t mem_flags =
-+      kbase_base_mem_flags(dev, flags) | BASE_MEM_COHERENT_LOCAL;
++   uint64_t mem_flags = kbase_base_mem_flags(dev, flags);
++
++   if (!(mem_flags & BASE_MEM_COHERENT_SYSTEM))
++      mem_flags |= BASE_MEM_COHERENT_LOCAL;
 +
 +   if (flags & PAN_KMOD_BO_FLAG_EXECUTABLE) {
 +      /* The kernel enforces W^X, and takes executable memory from the EXEC_VA
@@ -263,6 +287,82 @@ index b2cf7115d70..ca44ed7a3bb 100644
 +   return NULL;
 +}
 +
++enum kbase_import_layout {
++   KBASE_IMPORT_LAYOUT_UNKNOWN,
++   KBASE_IMPORT_LAYOUT_ARM,
++   KBASE_IMPORT_LAYOUT_MTK,
++};
++
++/* MediaTek's kbase built with CONFIG_MALI_MTK_SLC_DYNAMIC_POLICY_V2 (found on
++ * MT6993, uAPI 1.38) adds PBHA hint fields to both halves of the request.
++ * _IOWR encodes the size, so it answers ENOTTY to Arm's 24 bytes. Zeroed
++ * fields ask for no hint.
++ */
++union kbase_mtk_ioctl_mem_import {
++   struct {
++      uint64_t flags;
++      uint64_t phandle;
++      uint32_t type;
++      uint32_t padding;
++      uint32_t alloc_call_id;
++      uint8_t plane_count;
++      uint8_t pbha;
++      uint8_t reserved[6];
++   } in;
++   struct {
++      uint64_t flags;
++      uint64_t gpu_va;
++      uint64_t va_pages;
++      uint8_t pbha;
++      uint8_t reserved[7];
++   } out;
++};
++static_assert(sizeof(union kbase_mtk_ioctl_mem_import) == 40,
++              "MediaTek MEM_IMPORT layout");
++
++#define KBASE_MTK_IOCTL_MEM_IMPORT                                             \
++   _IOWR(KBASE_IOCTL_TYPE, 22, union kbase_mtk_ioctl_mem_import)
++
++/* MEM_IMPORT in whichever layout this kernel takes; learns it on first use. */
++static int
++kbase_mem_import(struct kbase_kmod_dev *kbase_dev,
++                 union kbase_ioctl_mem_import *req)
++{
++   int fd = kbase_dev->base.fd;
++   int layout = p_atomic_read(&kbase_dev->import_layout);
++
++   if (layout != KBASE_IMPORT_LAYOUT_MTK) {
++      int ret = pan_kmod_ioctl(fd, KBASE_IOCTL_MEM_IMPORT, req);
++      if (!ret || layout == KBASE_IMPORT_LAYOUT_ARM || errno != ENOTTY) {
++         if (!ret)
++            p_atomic_set(&kbase_dev->import_layout, KBASE_IMPORT_LAYOUT_ARM);
++         return ret;
++      }
++   }
++
++   union kbase_mtk_ioctl_mem_import mtk = {
++      .in = {
++         .flags = req->in.flags,
++         .phandle = req->in.phandle,
++         .type = req->in.type,
++         .padding = req->in.padding,
++      },
++   };
++   int ret = pan_kmod_ioctl(fd, KBASE_MTK_IOCTL_MEM_IMPORT, &mtk);
++   if (ret)
++      return ret;
++
++   if (layout != KBASE_IMPORT_LAYOUT_MTK) {
++      mesa_logd("kbase: MEM_IMPORT takes MediaTek's layout");
++      p_atomic_set(&kbase_dev->import_layout, KBASE_IMPORT_LAYOUT_MTK);
++   }
++
++   req->out.flags = mtk.out.flags;
++   req->out.gpu_va = mtk.out.gpu_va;
++   req->out.va_pages = mtk.out.va_pages;
++   return 0;
++}
++
 +/* Makes a dma-buf GPU memory. Takes ownership of `dmabuf_fd`. */
 +static struct pan_kmod_bo *
 +kbase_bo_from_dmabuf(struct pan_kmod_dev *dev,
@@ -281,14 +381,17 @@ index b2cf7115d70..ca44ed7a3bb 100644
 +         .type = BASE_MEM_IMPORT_TYPE_UMM,
 +      },
 +   };
-+   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT, &req)) {
++   if (kbase_mem_import(container_of(dev, struct kbase_kmod_dev, base), &req)) {
 +      mesa_loge("kbase: MEM_IMPORT of a dma-buf failed (err=%d)", errno);
 +      goto err_free_bo;
 +   }
 +
 +   uint64_t size = req.out.va_pages * 4096;
 +
-+   /* Either flag means gpu_va is a cookie for mmap(). */
++   /* Either flag means gpu_va is a cookie for mmap(). The mapping only places
++    * the region: touching it raises SIGBUS, since the CPU's view of a dma-buf
++    * is a mapping of the dma-buf itself (bo_mmap).
++    */
 +   bo->same_va = req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP);
 +   bo->gpu_va = req.out.gpu_va;
 +   if (bo->same_va) {
@@ -642,7 +745,7 @@ index b2cf7115d70..ca44ed7a3bb 100644
  static uint64_t
  kbase_kmod_query_timestamp(const struct pan_kmod_dev *dev)
  {
-@@ -477,5 +1043,19 @@ const struct pan_kmod_ops kbase_kmod_ops = {
+@@ -477,5 +1131,19 @@ const struct pan_kmod_ops kbase_kmod_ops = {
     .dev_create = kbase_kmod_dev_create,
     .dev_destroy = kbase_kmod_dev_destroy,
     .dev_query_user_va_range = kbase_kmod_dev_query_user_va_range,

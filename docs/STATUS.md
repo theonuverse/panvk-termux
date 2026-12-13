@@ -1,20 +1,11 @@
 # Status and handoff
 
-## Next session: start here (written 2026-12-13, about 04:20)
-**Next step: make D-0004 (kbase memory) pass on the phone.** The code is patch 0005 (`WIP`, in `build/mesa` and `driver/patches`). The 2026-12-13 run had 10 failures:
-- `MEM_ALLOC` with `COHERENT_SYSTEM | COHERENT_SYSTEM_REQUIRED` returns ENOMEM; without them (GPU_UNCACHED) it works. Suspect `is_io_coherent`: zenithblue always reports false for kbase.
-- `MEM_IMPORT` of a dma-heap buffer returns ENOTTY. Cause unknown.
-- A GPU_UNCACHED region reads back wrong through the CPU. Cause unknown.
+## Next session: start here (written 2026-12-13, about 16:40)
+**Next step: D-0005, the kbase sync provider** (plan §6.6). It needs Opus at high or xhigh; tell the owner before starting. D-0004, P0.6 and P0.7 are done.
 
-**First thing to run:** `build/handoff/kbase_raw.c`, a raw-ioctl program that tries each flag on its own and prints the kernel's coherency mode. It has not run yet (one compile error, since removed). To build it: `scripts/driver/phone-sync.sh`, copy it to the guest's `src/panfrost/lib/kmod/`, append `build/handoff/probe.meson` with `kbase_probe` renamed to `kbase_raw` to `src/panfrost/lib/meson.build`, then `ninja -C ~/build/mesa-dev src/panfrost/lib/kbase_raw`. `kbase_probe.c` next to it is the D-0004 "Done when" test. Never commit either.
+Throwaway programs: `build/handoff/kbase_probe.c` (D-0004's test, 0 failures) and `kbase_raw.c` (raw ioctls). To run one on the phone: `scripts/driver/phone-sync.sh`, copy the `.c` to the guest's `src/panfrost/lib/kmod/`, append `build/handoff/probe.meson` (rename the target for `kbase_raw`) to `src/panfrost/lib/meson.build`, then `ninja -C ~/build/mesa-dev src/panfrost/lib/kbase_probe`. Run it with `stdbuf -o0` so output survives a crash. Never commit either. phone-sync resets the guest tree, so copy them again after each sync.
 
-Then:
-- Reword patch 0005 (drop `WIP`, fix `Tested:`), `scripts/driver/export.sh`, tick D-0004.
-- **P0.7:** the CTS build was at 1395 of 1544 (log `~/logs/cts-build.log`, then `ALLDONE` in `~/logs/d0001.log`; a watcher releases the Termux wake lock when `ninja` ends). Run `deqp-vk --deqp-case=dEQP-VK.api.info.instance.extensions` with `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.aarch64.json`, then tick it.
-- **P0.6:** write the dev ICD, check that `vulkaninfo` loads the dev library, record the build times.
-- **D-0005 and later need Opus at high or xhigh:** tell the owner before starting.
-
-The owner wants one session to do its own share of the plan, write it down and leave the rest to the next one.
+Still open in Phase 0: P0.2 (`pave status` needs the CLI, 7.8), P0.3 (runtime directory, comes with the CLI), P0.5 (Plasma numbers, Phase 4).
 
 `PW_SSH=<ask the owner> scripts/phone/guest.sh '<cmd>'` (`-d` for long jobs). Never write the password anywhere. No AI co-author on commits; Mesa patches end with `Generated-by: LLM`. Ask before installing packages. Stop only processes you started.
 
@@ -29,11 +20,11 @@ The owner wants one session to do its own share of the plan, write it down and l
 - D-0001 done 2026-12-13: default build differs from upstream only in assert line numbers; `-Dpanfrost-kmds=panthor` builds; a PanVK build without panthor is refused.
 - D-0002 done 2026-12-13: `meson test pan_kmod_kbase_uapi` OK (gcc 16.2.1); clang `-Wall -Wextra -Werror` OK. Headers are from the Pixel 9 kernel (r52p0, uAPI 1.33), not developer.arm.com.
 - D-0003 done 2026-12-13: on the phone pan_kmod opens kbase 1.38: Mali-G1-Ultra, 12 cores, 8 CSGs of 8 streams, 128 CS registers, 16 scoreboard slots, IO coherent (now doubted, see D-0004), 1 GHz timestamp. `libvulkan_panfrost.so` with kbase enabled builds.
-- D-0004 open 2026-12-13: written (patches 0004 and 0005), builds on the phone, fails there (see the top section). Differs from the plan: no `ALLOC_ON_FAULT` (PanVK only asks for it on v9 and older).
+- D-0004 done 2026-12-13: `kbase_probe` 0 failures on the phone (private, shareable export and re-import, executable, eviction, handle reuse). Fixes: no `COHERENT_LOCAL` together with `COHERENT_SYSTEM`; MediaTek's 40-byte `MEM_IMPORT` on ENOTTY; CPU maps a dma-buf through its own fd (LESSONS). The device stays IO coherent (ACE-Lite); GPU-side coherency is unproven until D-0009. Differs from the plan: no `ALLOC_ON_FAULT` (PanVK only asks for it on v9 and older).
 - 7.2 code 2026-12-13: a dma-buf commit waits for its implicit fence (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`), later commits queue behind it; host tests `tests/dmabuf_fence.rs`. Open: the phone check (needs our driver as the dma-buf producer). `TWL_GL_FLUSH_SYNC` stays for Termux-native sessions until 7.9 / Phase 9. Subsurface sync mode is still treated as desync, as before.
 - PC build tools reinstalled 2026-12-13 in `~/android` only (`wayland/setup.sh`); the APK builds and installs.
-- P0.6 partly 2026-12-13: `scripts/phone/guest.sh` runs commands (stdin passes, `-d` for long jobs). Meson setup of upstream Mesa e925789d72 works in the guest (crate wraps downloaded once); first full build running.
-- P0.7 open: CTS still building (1395 of 1544).
+- P0.6 done 2026-12-13: `scripts/phone/guest.sh` runs commands (stdin passes, `-d` for long jobs). Full dev build 848 s; sync plus an incremental build after a kmod change 26 s. `VK_DRIVER_FILES=~/.local/share/pave-dev/icd.json vulkaninfo` loads the dev library (no device yet, as expected before D-0010).
+- P0.7 done 2026-12-13: CTS 1.4.7.2 built in 2584 s (`~/cts`, target `pave`). Against lavapipe: `api.device_init.create_instance_unsupported_extensions.basic`, `api.info.vulkan1p2.feature_extensions_consistency` and `api.smoke.*` (8/8) pass; the plan's `api.info.instance.extensions` does not exist in this version. Runner: `tools/cts/run_all.sh --guest`.
 
 ## Pave (the app): how to work
 - Host tests: `scripts/test.sh` (full) or `--quick` (skips tests named `gpu_`, which need lavapipe): Rust, Kotlin logic (`wayland/app/test/`), Android cross-check (must be warning free), shim, smoke-runner self tests, clippy (informational).
