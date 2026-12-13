@@ -41,6 +41,10 @@ Distilled from the archived prototype (Rust compositor + Kotlin app, not in this
 - The plan did not account for this. Its driver phases assume an AI implementer writes the panfrost patches.
 - Decision (owner, 2026-12-13): the patches are written by AI anyway. They live in this repository only and are never submitted to Mesa; each is labelled `Generated-by: LLM`.
 
+## The kbase timestamp frequency cannot be measured in 5 ms (2026-12-13)
+
+- The plan's check (two `GET_CPU_GPU_TIMEINFO` samples 5 ms apart) reported 940 MHz on a 1 GHz counter: the ioctl takes 40 to 1300 us, so the sample time is unknown to that extent. A 1 s window gives 1000.6 MHz. The back-end uses `CNTFRQ_EL0` and does not measure.
+
 ## Carried over from the earlier Termux-native work (2026-12-01 to 12-06)
 
 For the driver:
