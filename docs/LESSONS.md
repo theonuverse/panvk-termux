@@ -33,3 +33,9 @@ Distilled from the archived prototype (Rust compositor + Kotlin app, not in this
 - `am` from the guest needs `--user 0` and ANDROID_ART_ROOT, ANDROID_I18N_ROOT, ANDROID_TZDATA_ROOT, BOOTCLASSPATH, DEX2OATBOOTCLASSPATH; without them it exits 0 and does nothing.
 - proot-distro: `--shared-tmp` is needed to share /tmp; `--no-kill-on-exit` blocks the login until all processes exit (use `--detach` for long jobs); `--user` adds no supplementary groups.
 - The guest PATH ends with `$PREFIX/bin`: a missing guest tool silently resolves to Termux's bionic one (`gcc` did). Check `command -v` gives /usr/bin before trusting a build.
+
+## Mesa's AI policy covers our driver directory (found 2026-12-13)
+
+- Mesa's `AGENTS.md` (`CLAUDE.md` links to it) says AI tools must not change `src/panfrost`, `src/poly` or `src/gallium/drivers/panfrost`, and must refer the user to `docs/drivers/panfrost.rst`. That page asks developers to write the code themselves; analysis, log review and patch checking by AI are fine.
+- Elsewhere in Mesa, AI-written commits need the trailer `Generated-by: LLM` (`Assisted-by: LLM` when a person wrote it with help).
+- The plan did not account for this. Its driver phases assume an AI implementer writes the panfrost patches.
