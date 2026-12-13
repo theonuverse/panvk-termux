@@ -1,0 +1,1549 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 16:45:25 +0100
+Subject: [PATCH 6/6] panfrost/kmod: add the kbase sync provider
+
+What: a util_sync_provider for kbase: binary and timeline syncobjs,
+CPU waits, sync_file import and export, and transfer. Two helpers give
+the submission code the address and value a GPU job waits for or writes.
+Why: kbase has no syncobjs, and PanVK's queues, fences and semaphores
+need them.
+How:
+- An object is a 64-bit CQS object (value, error word: 16 bytes) in
+  CSF event memory. A binary object signals when the counter reaches its
+  target; a reset moves the target past every write already promised.
+- A CPU signal is a store followed by KBASE_IOCTL_CS_EVENT_SIGNAL, which
+  makes the kernel re-check every KCPU and GPU wait.
+- Kernel-side waits go through a pool of KCPU queues, one command per
+  enqueue (kbase refuses more). Exports end in FENCE_SIGNAL; imports are
+  FENCE_WAIT then CQS_SET; transfers are a CQS wait then CQS_SET.
+- KCPU queues run in order, so work goes to an idle queue. A CPU wait
+  reserves its own and deletes it on timeout; nobody else holds its
+  fences, which matters because deleting a queue signals them.
+- Later writes to an object follow its pending deferred write onto the
+  same queue: CQS_SET cannot take a maximum, so this keeps the counter
+  from going back, and matches the drm_syncobj timeline rule.
+- handle_to_fd and fd_to_handle are NULL: Vulkan gets SYNC_FD only.
+Reference: vk_drm_syncobj.c and the drm_syncobj ioctls for the
+semantics; mali_base_csf_kernel.h for the KCPU commands.
+Tested: Xiaomi 17T Pro (MediaTek kbase uAPI 1.38), a throwaway program
+through pan_kmod, with the CPU standing in for the GPU (store, then
+CS_EVENT_SIGNAL). 0 failures in 6 runs: binary and timeline semantics,
+WAIT_FOR_SUBMIT and WAIT_AVAILABLE, export and import of pending and
+signalled payloads, transfer including the many-to-many path, ANY on 3
+and 20 objects, ALL on 40, 300 timed-out waits, 2000 export/import
+rounds (0.25 ms each) with no fd leak, 6 threads x 400 mixed operations.
+The CTS groups of the plan need GPU submission (D-0009, D-0010).
+No functional change on: panthor, panfrost
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c |   23 +-
+ src/panfrost/lib/kmod/kbase_sync.c | 1384 ++++++++++++++++++++++++++++
+ src/panfrost/lib/kmod/kbase_sync.h |   42 +
+ src/panfrost/lib/kmod/meson.build  |    2 +-
+ 4 files changed, 1437 insertions(+), 14 deletions(-)
+ create mode 100644 src/panfrost/lib/kmod/kbase_sync.c
+ create mode 100644 src/panfrost/lib/kmod/kbase_sync.h
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index dc6fd262097..d2e9b6c0f73 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -23,6 +23,7 @@
+ #include "util/u_math.h"
+ 
+ #include "pan_kmod_backend.h"
++#include "kbase_sync.h"
+ 
+ #include "mali_kbase_ioctl.h"
+ #include "mali_base_kernel.h"
+@@ -91,18 +92,6 @@ struct kbase_kmod_bo {
+    bool same_va;
+ };
+ 
+-/* kbase has no syncobjs. This stands in until the kbase sync provider exists;
+- * only finalize() may be called on it.
+- */
+-static void
+-kbase_no_sync_finalize(struct util_sync_provider *p)
+-{
+-}
+-
+-static struct util_sync_provider kbase_no_sync = {
+-   .finalize = kbase_no_sync_finalize,
+-};
+-
+ /* The properties kbase reports, indexed by KBASE_GPUPROP_*. */
+ #define KBASE_GPUPROP_COUNT (KBASE_GPUPROP_RAW_NEURAL_PRESENT + 1)
+ 
+@@ -407,9 +396,17 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+    struct pan_kmod_driver drv_info = {
+       .version = {.major = version.major, .minor = version.minor},
+    };
++   /* kbase has no syncobjs: they are CQS objects in our own memory. */
++   struct util_sync_provider *sync = kbase_sync_provider_create(fd);
++   if (!sync) {
++      mesa_loge("kbase: creating the sync provider failed");
++      goto err_unmap_user_regs;
++   }
+    if (pan_kmod_dev_init(&kbase_dev->base, fd, flags, &drv_info, allocator,
+-                         &kbase_kmod_ops, &kbase_no_sync))
++                         &kbase_kmod_ops, sync)) {
++      sync->finalize(sync);
+       goto err_unmap_user_regs;
++   }
+ 
+    simple_mtx_init(&kbase_dev->handles_lock, mtx_plain);
+    util_idalloc_init(&kbase_dev->handles, 512);
+diff --git a/src/panfrost/lib/kmod/kbase_sync.c b/src/panfrost/lib/kmod/kbase_sync.c
+new file mode 100644
+index 00000000000..e2ed6b4e59b
+--- /dev/null
++++ b/src/panfrost/lib/kmod/kbase_sync.c
+@@ -0,0 +1,1384 @@
++/*
++ * Copyright © 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* The syncobjs of the kbase back-end.
++ *
++ * kbase has no syncobjs. An object here is a 64-bit CQS object (value, then
++ * an error word) in CSF event memory, which the GPU, the firmware and KCPU
++ * queues can all wait on and write.
++ *
++ *  - A timeline object uses the value directly.
++ *  - A binary object lives on the same counter: it is signalled when the
++ *    value reaches `target`. A reset moves `target` past every write already
++ *    promised, so a late write of an old payload does not signal it.
++ *  - `pending` is the highest value a signal operation has promised. It makes
++ *    WAIT_FOR_SUBMIT and "has a fence" (export, transfer) work.
++ *
++ * Writes from the CPU are a store followed by KBASE_IOCTL_CS_EVENT_SIGNAL:
++ * the store alone wakes nobody, the ioctl makes the kernel look at every
++ * KCPU and GPU wait again.
++ *
++ * Everything that has to wait in the kernel goes through KCPU queues: a write
++ * that waits for a sync_file or another object, the sync_file of an export,
++ * and the slow path of a CPU wait. KCPU commands run in order per queue, so
++ * one blocked wait holds back everything behind it on that queue. Hence:
++ *  - a pool of queues, and work goes to an idle one where possible;
++ *  - a CPU wait reserves a queue of its own, and deletes it on timeout. That
++ *    is only safe because nobody else holds its fences: deleting a queue
++ *    signals its pending fences as if they had succeeded;
++ *  - later writes to an object follow its earlier deferred write onto the same
++ *    queue. CQS_SET stores; it cannot take a maximum, so two writes on two
++ *    queues could finish in the wrong order and move the counter back. This
++ *    also gives the timeline rule of drm_syncobj, where a point is signalled
++ *    only once the points before it are.
++ *
++ * Opaque syncobj fds cannot exist for objects in our own memory, so
++ * handle_to_fd and fd_to_handle are left NULL: Vulkan gets SYNC_FD only.
++ */
++
++#include <assert.h>
++#include <errno.h>
++#include <poll.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <linux/sync_file.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++
++#include "drm-uapi/drm.h"
++
++#include "util/cnd_monotonic.h"
++#include "util/log.h"
++#include "util/os_file.h"
++#include "util/os_mman.h"
++#include "util/os_time.h"
++#include "util/timespec.h"
++#include "util/u_atomic.h"
++#include "util/u_dynarray.h"
++#include "util/u_idalloc.h"
++#include "util/u_math.h"
++#include "util/u_memory.h"
++
++#include "pan_kmod.h"
++#include "kbase_sync.h"
++
++#include "mali_kbase_ioctl.h"
++#include "mali_base_kernel.h"
++#include "mali_kbase_mem_flags.h"
++
++#define KBASE_SYNC_CHUNK_SIZE 4096
++#define KBASE_SYNC_OBJS_PER_CHUNK (KBASE_SYNC_CHUNK_SIZE / BASEP_EVENT64_SIZE_BYTES)
++
++/* The kernel allows 256 queues per context. */
++#define KBASE_SYNC_MAX_QUEUES 64
++
++/* A wait for any of several objects needs a queue per object. */
++#define KBASE_SYNC_MAX_ANY_QUEUES 16
++
++/* How often a wait that cannot block on everything it waits for looks again. */
++#define KBASE_SYNC_SLICE_NS (2 * 1000 * 1000)
++
++struct kbase_sync_obj {
++   uint64_t target;
++   uint64_t pending;
++
++   /* The queue holding this object's latest deferred write, or -1. */
++   int write_queue;
++
++   /* Commands on queues that use the object and have not retired. */
++   uint32_t kcpu_refs;
++
++   bool live;
++};
++
++struct kbase_kcpu_queue {
++   bool exists;
++
++   /* A CPU wait owns the queue. */
++   bool reserved;
++
++   uint8_t id;
++
++   /* Our fence behind the queue's last command; -1 when the queue is idle. */
++   int fence_fd;
++
++   /* uint32_t handles used by the commands since the queue was last idle. */
++   struct util_dynarray refs;
++};
++
++struct kbase_sync {
++   int refcount;
++   int fd;
++
++   mtx_t lock;
++   /* Broadcast whenever `pending` of an object grows. */
++   struct u_cnd_monotonic submitted;
++
++   struct util_idalloc handles;
++   /* struct kbase_sync_obj, indexed by handle. */
++   struct util_dynarray objs;
++   /* uint8_t *, one per KBASE_SYNC_OBJS_PER_CHUNK handles. */
++   struct util_dynarray chunks;
++
++   struct kbase_kcpu_queue queues[KBASE_SYNC_MAX_QUEUES];
++   unsigned next_queue;
++   bool warned_busy;
++};
++
++/* An object, and the value it has to reach. */
++struct kbase_sync_wait_obj {
++   uint32_t handle;
++   uint64_t want;
++};
++
++/* A provider and its clones share one kbase_sync: handles must be valid in
++ * all of them.
++ */
++struct kbase_sync_provider {
++   struct util_sync_provider base;
++   struct kbase_sync *sync;
++};
++
++static struct kbase_sync *
++to_sync(struct util_sync_provider *p)
++{
++   return container_of(p, struct kbase_sync_provider, base)->sync;
++}
++
++static struct kbase_sync_obj *
++obj_get(struct kbase_sync *s, uint32_t handle)
++{
++   if (!handle ||
++       handle >= util_dynarray_num_elements(&s->objs, struct kbase_sync_obj))
++      return NULL;
++
++   struct kbase_sync_obj *obj =
++      util_dynarray_element(&s->objs, struct kbase_sync_obj, handle);
++   return obj->live ? obj : NULL;
++}
++
++static volatile uint64_t *
++obj_value(struct kbase_sync *s, uint32_t handle)
++{
++   uint8_t *chunk = *util_dynarray_element(&s->chunks, uint8_t *,
++                                           handle / KBASE_SYNC_OBJS_PER_CHUNK);
++
++   return (volatile uint64_t *)(chunk + (handle % KBASE_SYNC_OBJS_PER_CHUNK) *
++                                           BASEP_EVENT64_SIZE_BYTES);
++}
++
++static uint64_t
++obj_read(struct kbase_sync *s, uint32_t handle)
++{
++   return p_atomic_read(obj_value(s, handle));
++}
++
++/* The point the object's current payload will reach, or 0 if no signal
++ * operation was ever submitted for it ("no fence").
++ */
++static uint64_t
++obj_payload_point(struct kbase_sync *s, uint32_t handle)
++{
++   struct kbase_sync_obj *obj = obj_get(s, handle);
++   uint64_t point = MAX2(obj->pending, obj_read(s, handle));
++
++   return point >= obj->target ? point : 0;
++}
++
++static bool
++obj_submitted(struct kbase_sync *s, uint32_t handle, uint64_t point)
++{
++   return MAX2(obj_get(s, handle)->pending, obj_read(s, handle)) >= point;
++}
++
++static void
++obj_promise(struct kbase_sync *s, struct kbase_sync_obj *obj, uint64_t value)
++{
++   if (value > obj->pending) {
++      obj->pending = value;
++      u_cnd_monotonic_broadcast(&s->submitted);
++   }
++}
++
++/* A new binary payload: past every value written or promised. */
++static uint64_t
++obj_retarget(struct kbase_sync *s, uint32_t handle)
++{
++   struct kbase_sync_obj *obj = obj_get(s, handle);
++
++   obj->target = MAX2(obj->pending, obj_read(s, handle)) + 1;
++   return obj->target;
++}
++
++static void
++obj_unref(struct kbase_sync *s, uint32_t handle)
++{
++   struct kbase_sync_obj *obj =
++      util_dynarray_element(&s->objs, struct kbase_sync_obj, handle);
++
++   assert(obj->kcpu_refs);
++   if (--obj->kcpu_refs == 0 && !obj->live)
++      util_idalloc_free(&s->handles, handle);
++}
++
++static int
++chunk_add(struct kbase_sync *s)
++{
++   /* The kernel makes event memory coherent if it can, and uncached for the
++    * GPU if it cannot; COHERENT_LOCAL is refused.
++    */
++   union kbase_ioctl_mem_alloc req = {
++      .in = {
++         .va_pages = KBASE_SYNC_CHUNK_SIZE / 4096,
++         .commit_pages = KBASE_SYNC_CHUNK_SIZE / 4096,
++         .flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
++                  BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
++                  BASE_MEM_SAME_VA | BASE_MEM_CSF_EVENT,
++      },
++   };
++   if (pan_kmod_ioctl(s->fd, KBASE_IOCTL_MEM_ALLOC, &req)) {
++      mesa_loge("kbase: MEM_ALLOC of sync objects failed (err=%d)", errno);
++      return -1;
++   }
++
++   /* SAME_VA: the address of the mapping is also the GPU address. The
++    * mapping holds the region, which goes away with it.
++    */
++   uint8_t *map = os_mmap(NULL, KBASE_SYNC_CHUNK_SIZE, PROT_READ | PROT_WRITE,
++                       MAP_SHARED, s->fd, req.out.gpu_va);
++   if (map == MAP_FAILED) {
++      mesa_loge("kbase: mapping sync objects failed (err=%d)", errno);
++      struct kbase_ioctl_mem_free free_req = {.gpu_addr = req.out.gpu_va};
++      pan_kmod_ioctl(s->fd, KBASE_IOCTL_MEM_FREE, &free_req);
++      return -1;
++   }
++
++   util_dynarray_append(&s->chunks, map);
++   return 0;
++}
++
++static int
++kcpu_enqueue(struct kbase_sync *s, unsigned qi,
++             const struct base_kcpu_command *cmd)
++{
++   /* The ioctl takes a command count, but kbase refuses anything but 1. */
++   struct kbase_ioctl_kcpu_queue_enqueue req = {
++      .addr = (uintptr_t)cmd,
++      .nr_commands = 1,
++      .id = s->queues[qi].id,
++   };
++
++   if (pan_kmod_ioctl(s->fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &req)) {
++      mesa_loge("kbase: KCPU enqueue of command %u failed (err=%d)", cmd->type,
++                errno);
++      return -1;
++   }
++
++   return 0;
++}
++
++/* Returns a sync_file that signals once the queue gets there, or -1. */
++static int
++kcpu_fence_signal(struct kbase_sync *s, unsigned qi)
++{
++   struct base_fence fence = {.basep = {.fd = -1, .stream_fd = -1}};
++   struct base_kcpu_command cmd = {
++      .type = BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL,
++      .info.fence.fence = (uintptr_t)&fence,
++   };
++
++   if (kcpu_enqueue(s, qi, &cmd))
++      return -1;
++
++   if (fence.basep.fd < 0) {
++      mesa_loge("kbase: KCPU FENCE_SIGNAL returned no fd");
++      errno = EIO;
++   }
++
++   return fence.basep.fd;
++}
++
++static int
++kcpu_fence_wait(struct kbase_sync *s, unsigned qi, int sync_file)
++{
++   struct base_fence fence = {.basep = {.fd = sync_file, .stream_fd = -1}};
++   struct base_kcpu_command cmd = {
++      .type = BASE_KCPU_COMMAND_TYPE_FENCE_WAIT,
++      .info.fence.fence = (uintptr_t)&fence,
++   };
++
++   return kcpu_enqueue(s, qi, &cmd);
++}
++
++/* Waits until every object reaches its value. */
++static int
++kcpu_cqs_wait(struct kbase_sync *s, unsigned qi,
++              const struct kbase_sync_wait_obj *waits, unsigned count)
++{
++   struct base_cqs_wait_operation_info objs[BASEP_KCPU_CQS_MAX_NUM_OBJS];
++
++   for (unsigned i = 0; i < count; i += ARRAY_SIZE(objs)) {
++      unsigned n = MIN2(count - i, ARRAY_SIZE(objs));
++
++      for (unsigned j = 0; j < n; j++) {
++         assert(waits[i + j].want > 0);
++         objs[j] = (struct base_cqs_wait_operation_info){
++            .addr = (uintptr_t)obj_value(s, waits[i + j].handle),
++            .val = waits[i + j].want - 1,
++            .operation = BASEP_CQS_WAIT_OPERATION_GT,
++            .data_type = BASEP_CQS_DATA_TYPE_U64,
++         };
++      }
++
++      struct base_kcpu_command cmd = {
++         .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
++         .info.cqs_wait_operation = {
++            .objs = (uintptr_t)objs,
++            .nr_objs = n,
++         },
++      };
++      if (kcpu_enqueue(s, qi, &cmd))
++         return -1;
++   }
++
++   return 0;
++}
++
++static int
++kcpu_cqs_set(struct kbase_sync *s, unsigned qi, uint32_t handle,
++             uint64_t value)
++{
++   struct base_cqs_set_operation_info obj = {
++      .addr = (uintptr_t)obj_value(s, handle),
++      .val = value,
++      .operation = BASEP_CQS_SET_OPERATION_SET,
++      .data_type = BASEP_CQS_DATA_TYPE_U64,
++   };
++   struct base_kcpu_command cmd = {
++      .type = BASE_KCPU_COMMAND_TYPE_CQS_SET_OPERATION,
++      .info.cqs_set_operation = {
++         .objs = (uintptr_t)&obj,
++         .nr_objs = 1,
++      },
++   };
++
++   return kcpu_enqueue(s, qi, &cmd);
++}
++
++/* 1 signalled, 0 not yet, -1 signalled with an error (errno EIO). */
++static int
++sync_file_state(int fd)
++{
++   struct pollfd pfd = {.fd = fd, .events = POLLIN};
++
++   if (poll(&pfd, 1, 0) <= 0)
++      return 0;
++
++   struct sync_file_info info = {0};
++   if (ioctl(fd, SYNC_IOC_FILE_INFO, &info) == 0 && (int)info.status < 0) {
++      errno = EIO;
++      return -1;
++   }
++
++   return 1;
++}
++
++static void
++queue_retire(struct kbase_sync *s, unsigned qi)
++{
++   struct kbase_kcpu_queue *q = &s->queues[qi];
++
++   if (q->fence_fd >= 0) {
++      close(q->fence_fd);
++      q->fence_fd = -1;
++   }
++
++   util_dynarray_foreach(&q->refs, uint32_t, handle) {
++      struct kbase_sync_obj *obj =
++         util_dynarray_element(&s->objs, struct kbase_sync_obj, *handle);
++
++      if (obj->write_queue == (int)qi)
++         obj->write_queue = -1;
++      obj_unref(s, *handle);
++   }
++   util_dynarray_clear(&q->refs);
++}
++
++static void
++queue_delete(struct kbase_sync *s, unsigned qi)
++{
++   struct kbase_kcpu_queue *q = &s->queues[qi];
++   struct kbase_ioctl_kcpu_queue_delete req = {.id = q->id};
++
++   if (pan_kmod_ioctl(s->fd, KBASE_IOCTL_KCPU_QUEUE_DELETE, &req))
++      mesa_loge("kbase: KCPU queue delete failed (err=%d)", errno);
++
++   queue_retire(s, qi);
++   util_dynarray_fini(&q->refs);
++   q->exists = false;
++   q->reserved = false;
++}
++
++/* Retires the queues whose last command has run, all in one poll(). */
++static void
++queues_reap(struct kbase_sync *s)
++{
++   struct pollfd pfds[KBASE_SYNC_MAX_QUEUES];
++   uint8_t index[KBASE_SYNC_MAX_QUEUES];
++   unsigned n = 0;
++
++   for (unsigned i = 0; i < KBASE_SYNC_MAX_QUEUES; i++) {
++      struct kbase_kcpu_queue *q = &s->queues[i];
++
++      if (q->exists && !q->reserved && q->fence_fd >= 0) {
++         pfds[n] = (struct pollfd){.fd = q->fence_fd, .events = POLLIN};
++         index[n++] = i;
++      }
++   }
++
++   if (!n || poll(pfds, n, 0) <= 0)
++      return;
++
++   for (unsigned i = 0; i < n; i++) {
++      if (pfds[i].revents)
++         queue_retire(s, index[i]);
++   }
++}
++
++static int
++queue_create(struct kbase_sync *s)
++{
++   for (unsigned i = 0; i < KBASE_SYNC_MAX_QUEUES; i++) {
++      struct kbase_kcpu_queue *q = &s->queues[i];
++
++      if (q->exists)
++         continue;
++
++      struct kbase_ioctl_kcpu_queue_new req = {0};
++      if (pan_kmod_ioctl(s->fd, KBASE_IOCTL_KCPU_QUEUE_CREATE, &req)) {
++         mesa_loge("kbase: KCPU queue create failed (err=%d)", errno);
++         return -1;
++      }
++
++      *q = (struct kbase_kcpu_queue){
++         .exists = true,
++         .id = req.id,
++         .fence_fd = -1,
++      };
++      util_dynarray_init(&q->refs, NULL);
++      return i;
++   }
++
++   errno = EBUSY;
++   return -1;
++}
++
++static int
++queue_get_idle(struct kbase_sync *s)
++{
++   for (unsigned i = 0; i < KBASE_SYNC_MAX_QUEUES; i++) {
++      struct kbase_kcpu_queue *q = &s->queues[i];
++
++      if (q->exists && !q->reserved && q->fence_fd < 0)
++         return i;
++   }
++
++   return queue_create(s);
++}
++
++/* A queue for commands that will retire on their own. `after` is a queue the
++ * commands must follow, or -1. The caller reaped the queues.
++ */
++static int
++queue_get(struct kbase_sync *s, int after)
++{
++   if (after >= 0 && s->queues[after].fence_fd >= 0)
++      return after;
++
++   int qi = queue_get_idle(s);
++   if (qi >= 0)
++      return qi;
++
++   /* Every queue is busy: queue behind one of them. */
++   if (!s->warned_busy) {
++      mesa_logw("kbase: all %u KCPU queues are busy, sync operations may "
++                "wait on unrelated ones",
++                KBASE_SYNC_MAX_QUEUES);
++      s->warned_busy = true;
++   }
++
++   for (unsigned i = 0; i < KBASE_SYNC_MAX_QUEUES; i++) {
++      unsigned candidate = (s->next_queue + i) % KBASE_SYNC_MAX_QUEUES;
++      struct kbase_kcpu_queue *q = &s->queues[candidate];
++
++      if (q->exists && !q->reserved) {
++         s->next_queue = candidate + 1;
++         return candidate;
++      }
++   }
++
++   errno = EBUSY;
++   return -1;
++}
++
++static void
++queue_use(struct kbase_sync *s, unsigned qi, uint32_t handle)
++{
++   util_dynarray_append(&s->queues[qi].refs, handle);
++   util_dynarray_element(&s->objs, struct kbase_sync_obj, handle)->kcpu_refs++;
++}
++
++/* Puts our fence behind the queue's commands. */
++static int
++queue_track(struct kbase_sync *s, unsigned qi)
++{
++   int fd = kcpu_fence_signal(s, qi);
++
++   if (fd < 0)
++      return -1;
++
++   struct kbase_kcpu_queue *q = &s->queues[qi];
++   if (q->fence_fd >= 0)
++      close(q->fence_fd);
++   q->fence_fd = fd;
++   return 0;
++}
++
++/* What a deferred write waits for first: a sync_file, or an object. */
++struct kbase_sync_dep {
++   int sync_file;
++   struct kbase_sync_wait_obj obj;
++};
++
++static int
++write_deferred(struct kbase_sync *s, const struct kbase_sync_dep *dep,
++               uint32_t handle, uint64_t value)
++{
++   struct kbase_sync_obj *obj = obj_get(s, handle);
++   int qi = queue_get(s, obj->write_queue);
++
++   if (qi < 0)
++      return -1;
++
++   int ret = 0;
++   if (dep && dep->sync_file >= 0) {
++      ret = kcpu_fence_wait(s, qi, dep->sync_file);
++   } else if (dep && dep->obj.handle) {
++      ret = kcpu_cqs_wait(s, qi, &dep->obj, 1);
++      if (!ret)
++         queue_use(s, qi, dep->obj.handle);
++   }
++
++   if (!ret)
++      ret = kcpu_cqs_set(s, qi, handle, value);
++   if (!ret)
++      ret = queue_track(s, qi);
++
++   queue_use(s, qi, handle);
++   if (ret) {
++      /* A wait may be queued without our fence behind it, and the queue would
++       * look idle. Deleting it signals the fences it gave out, but the kernel
++       * failing here is beyond saving them.
++       */
++      queue_delete(s, qi);
++      return -1;
++   }
++
++   obj->write_queue = qi;
++   return 0;
++}
++
++/* Raises the value; the GPU or a KCPU queue may write it at the same time. */
++static void
++store_max(volatile uint64_t *ptr, uint64_t value)
++{
++   uint64_t cur = p_atomic_read(ptr);
++
++   while (cur < value) {
++      uint64_t prev = p_atomic_cmpxchg(ptr, cur, value);
++      if (prev == cur)
++         break;
++      cur = prev;
++   }
++}
++
++static int
++event_signal(struct kbase_sync *s)
++{
++   if (pan_kmod_ioctl(s->fd, KBASE_IOCTL_CS_EVENT_SIGNAL, NULL)) {
++      mesa_loge("kbase: CS_EVENT_SIGNAL failed (err=%d)", errno);
++      return -1;
++   }
++
++   return 0;
++}
++
++/* Writes from the CPU. An object with a deferred write still queued gets this
++ * one on the same queue, behind it.
++ */
++static int
++write_now(struct kbase_sync *s, const uint32_t *handles,
++          const uint64_t *values, unsigned count)
++{
++   bool stored = false;
++   int ret = 0;
++
++   for (unsigned i = 0; i < count; i++) {
++      struct kbase_sync_obj *obj = obj_get(s, handles[i]);
++
++      if (obj->write_queue >= 0) {
++         ret |= write_deferred(s, NULL, handles[i], values[i]);
++      } else {
++         store_max(obj_value(s, handles[i]), values[i]);
++         stored = true;
++      }
++      obj_promise(s, obj, values[i]);
++   }
++
++   if (stored)
++      ret |= event_signal(s);
++
++   return ret ? -1 : 0;
++}
++
++static int
++kbase_sync_create(struct util_sync_provider *p, uint32_t flags,
++                  uint32_t *handle)
++{
++   struct kbase_sync *s = to_sync(p);
++   int ret = -1;
++
++   mtx_lock(&s->lock);
++
++   uint32_t h = util_idalloc_alloc(&s->handles);
++   while (h / KBASE_SYNC_OBJS_PER_CHUNK >=
++          util_dynarray_num_elements(&s->chunks, uint8_t *)) {
++      if (chunk_add(s)) {
++         util_idalloc_free(&s->handles, h);
++         goto out;
++      }
++   }
++
++   while (util_dynarray_num_elements(&s->objs, struct kbase_sync_obj) <= h)
++      util_dynarray_append(&s->objs, (struct kbase_sync_obj){0});
++
++   /* Nothing uses the slot any more, so plain stores do. */
++   volatile uint64_t *value = obj_value(s, h);
++   bool signaled = flags & DRM_SYNCOBJ_CREATE_SIGNALED;
++   value[0] = signaled ? 1 : 0;
++   value[1] = 0;
++
++   *util_dynarray_element(&s->objs, struct kbase_sync_obj, h) =
++      (struct kbase_sync_obj){
++         .target = 1,
++         .pending = signaled ? 1 : 0,
++         .write_queue = -1,
++         .live = true,
++      };
++
++   *handle = h;
++   ret = 0;
++
++out:
++   mtx_unlock(&s->lock);
++   return ret;
++}
++
++static int
++kbase_sync_destroy(struct util_sync_provider *p, uint32_t handle)
++{
++   struct kbase_sync *s = to_sync(p);
++   int ret = 0;
++
++   mtx_lock(&s->lock);
++
++   struct kbase_sync_obj *obj = obj_get(s, handle);
++   if (obj) {
++      /* Queued commands may still use the object: the slot is free once
++       * they retire.
++       */
++      obj->live = false;
++      if (!obj->kcpu_refs)
++         util_idalloc_free(&s->handles, handle);
++   } else {
++      errno = EINVAL;
++      ret = -1;
++   }
++
++   mtx_unlock(&s->lock);
++   return ret;
++}
++
++static bool
++handles_live(struct kbase_sync *s, const uint32_t *handles, unsigned count)
++{
++   for (unsigned i = 0; i < count; i++) {
++      if (!obj_get(s, handles[i])) {
++         errno = EINVAL;
++         return false;
++      }
++   }
++
++   return true;
++}
++
++/* `points` NULL: binary signal operations. */
++static int
++signal_points(struct kbase_sync *s, const uint32_t *handles,
++              const uint64_t *points, unsigned count)
++{
++   uint64_t *values = malloc(MAX2(count, 1) * sizeof(*values));
++   int ret = -1;
++
++   if (!values) {
++      errno = ENOMEM;
++      return -1;
++   }
++
++   mtx_lock(&s->lock);
++
++   if (handles_live(s, handles, count)) {
++      queues_reap(s);
++      for (unsigned i = 0; i < count; i++) {
++         values[i] = points && points[i] ? points[i]
++                                         : obj_get(s, handles[i])->target;
++      }
++      ret = write_now(s, handles, values, count);
++   }
++
++   mtx_unlock(&s->lock);
++   free(values);
++   return ret;
++}
++
++static int
++kbase_sync_signal(struct util_sync_provider *p, const uint32_t *handles,
++                  uint32_t handle_count)
++{
++   return signal_points(to_sync(p), handles, NULL, handle_count);
++}
++
++static int
++kbase_sync_timeline_signal(struct util_sync_provider *p,
++                           const uint32_t *handles, uint64_t *points,
++                           uint32_t handle_count)
++{
++   return signal_points(to_sync(p), handles, points, handle_count);
++}
++
++static int
++kbase_sync_reset(struct util_sync_provider *p, const uint32_t *handles,
++                 uint32_t handle_count)
++{
++   struct kbase_sync *s = to_sync(p);
++   int ret = -1;
++
++   mtx_lock(&s->lock);
++
++   if (handles_live(s, handles, handle_count)) {
++      for (unsigned i = 0; i < handle_count; i++)
++         obj_retarget(s, handles[i]);
++      ret = 0;
++   }
++
++   mtx_unlock(&s->lock);
++   return ret;
++}
++
++static int
++kbase_sync_query(struct util_sync_provider *p, uint32_t *handles,
++                 uint64_t *points, uint32_t handle_count, uint32_t flags)
++{
++   struct kbase_sync *s = to_sync(p);
++   int ret = -1;
++
++   mtx_lock(&s->lock);
++
++   if (handles_live(s, handles, handle_count)) {
++      for (unsigned i = 0; i < handle_count; i++) {
++         uint64_t value = obj_read(s, handles[i]);
++
++         if (flags & DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED)
++            value = MAX2(value, obj_get(s, handles[i])->pending);
++         points[i] = value;
++      }
++      ret = 0;
++   }
++
++   mtx_unlock(&s->lock);
++   return ret;
++}
++
++/* Waits until the source has a payload (or the point is submitted), when
++ * asked to. Returns the point to wait for, or 0 with errno set.
++ */
++static uint64_t
++source_point(struct kbase_sync *s, uint32_t handle, uint64_t point,
++             bool wait_for_submit)
++{
++   while (true) {
++      uint64_t want = point ? (obj_submitted(s, handle, point) ? point : 0)
++                            : obj_payload_point(s, handle);
++      if (want)
++         return want;
++
++      if (!wait_for_submit) {
++         errno = EINVAL;
++         return 0;
++      }
++
++      u_cnd_monotonic_wait(&s->submitted, &s->lock);
++      if (!obj_get(s, handle)) {
++         errno = EINVAL;
++         return 0;
++      }
++   }
++}
++
++static int
++kbase_sync_transfer(struct util_sync_provider *p, uint32_t dst_handle,
++                    uint64_t dst_point, uint32_t src_handle,
++                    uint64_t src_point, uint32_t flags)
++{
++   struct kbase_sync *s = to_sync(p);
++   int ret = -1;
++
++   mtx_lock(&s->lock);
++
++   if (!obj_get(s, dst_handle) || !obj_get(s, src_handle)) {
++      errno = EINVAL;
++      goto out;
++   }
++
++   uint64_t want =
++      source_point(s, src_handle, src_point,
++                   flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT);
++   if (!want)
++      goto out;
++
++   /* source_point() may have dropped the lock. */
++   if (!obj_get(s, dst_handle)) {
++      errno = EINVAL;
++      goto out;
++   }
++
++   queues_reap(s);
++
++   uint64_t value = dst_point ? dst_point : obj_retarget(s, dst_handle);
++   if (obj_read(s, src_handle) >= want) {
++      ret = write_now(s, &dst_handle, &value, 1);
++   } else {
++      struct kbase_sync_dep dep = {
++         .sync_file = -1,
++         .obj = {.handle = src_handle, .want = want},
++      };
++      ret = write_deferred(s, &dep, dst_handle, value);
++      obj_promise(s, obj_get(s, dst_handle), value);
++   }
++
++out:
++   mtx_unlock(&s->lock);
++   return ret;
++}
++
++static int
++kbase_sync_import_sync_file(struct util_sync_provider *p, uint32_t handle,
++                            int sync_file)
++{
++   struct kbase_sync *s = to_sync(p);
++   int ret = -1;
++
++   mtx_lock(&s->lock);
++
++   if (!obj_get(s, handle) || sync_file < 0) {
++      errno = EINVAL;
++      goto out;
++   }
++
++   queues_reap(s);
++
++   /* The sync_file replaces the payload. An error in it is not carried over:
++    * CQS objects only take one through GPU and KCPU error propagation.
++    */
++   uint64_t value = obj_retarget(s, handle);
++   if (sync_file_state(sync_file) != 0) {
++      ret = write_now(s, &handle, &value, 1);
++   } else {
++      struct kbase_sync_dep dep = {.sync_file = sync_file};
++      ret = write_deferred(s, &dep, handle, value);
++      obj_promise(s, obj_get(s, handle), value);
++   }
++
++out:
++   mtx_unlock(&s->lock);
++   return ret;
++}
++
++static int
++kbase_sync_export_sync_file(struct util_sync_provider *p, uint32_t handle,
++                            int *out_sync_file)
++{
++   struct kbase_sync *s = to_sync(p);
++   int ret = -1;
++
++   mtx_lock(&s->lock);
++
++   if (!obj_get(s, handle)) {
++      errno = EINVAL;
++      goto out;
++   }
++
++   uint64_t want = source_point(s, handle, 0, false);
++   if (!want)
++      goto out;
++
++   /* /dev/sw_sync does not exist on GKI kernels: every sync_file, even an
++    * already signalled one, comes from a KCPU FENCE_SIGNAL.
++    */
++   queues_reap(s);
++   int qi = queue_get(s, -1);
++   if (qi < 0)
++      goto out;
++
++   int fd = -1;
++   if (obj_read(s, handle) < want) {
++      struct kbase_sync_wait_obj wait = {.handle = handle, .want = want};
++
++      if (kcpu_cqs_wait(s, qi, &wait, 1))
++         goto out;
++      queue_use(s, qi, handle);
++      fd = kcpu_fence_signal(s, qi);
++      if (fd < 0) {
++         /* As in write_deferred(): the wait would have no fence behind it. */
++         queue_delete(s, qi);
++         goto out;
++      }
++   } else {
++      fd = kcpu_fence_signal(s, qi);
++      if (fd < 0)
++         goto out;
++   }
++
++   /* Our copy tells when the queue is idle again. */
++   int track = os_dupfd_cloexec(fd);
++   if (track < 0) {
++      close(fd);
++      goto out;
++   }
++   if (s->queues[qi].fence_fd >= 0)
++      close(s->queues[qi].fence_fd);
++   s->queues[qi].fence_fd = track;
++
++   *out_sync_file = fd;
++   ret = 0;
++
++out:
++   mtx_unlock(&s->lock);
++   return ret;
++}
++
++/* Polls the sync_files until one signals or `deadline` (absolute, ns) passes.
++ * Returns the number signalled.
++ */
++static int
++poll_until(const int *fds, unsigned count, int64_t deadline)
++{
++   struct pollfd pfds[KBASE_SYNC_MAX_ANY_QUEUES];
++
++   for (unsigned i = 0; i < count; i++)
++      pfds[i] = (struct pollfd){.fd = fds[i], .events = POLLIN};
++
++   while (true) {
++      struct timespec ts, *tsp = NULL;
++
++      if (deadline != INT64_MAX) {
++         int64_t left = MAX2(deadline - (int64_t)os_time_get_nano(), 0);
++         ts = (struct timespec){
++            .tv_sec = left / NSEC_PER_SEC,
++            .tv_nsec = left % NSEC_PER_SEC,
++         };
++         tsp = &ts;
++      }
++
++      int ret = ppoll(pfds, count, tsp, NULL);
++      if (ret >= 0 || errno != EINTR)
++         return ret;
++   }
++}
++
++/* Blocks in the kernel until the objects reach their values (any one of them
++ * when `any`), or `deadline` passes. Called with the lock held, and drops it
++ * while blocked.
++ */
++static int
++kcpu_block(struct kbase_sync *s, const struct kbase_sync_wait_obj *objs,
++           unsigned count, bool any, int64_t deadline)
++{
++   int queues[KBASE_SYNC_MAX_ANY_QUEUES];
++   int fds[KBASE_SYNC_MAX_ANY_QUEUES];
++   unsigned queue_count = any ? MIN2(count, ARRAY_SIZE(queues)) : 1;
++   unsigned n = 0;
++   int ret = -1;
++
++   /* More objects than queues: wait for some, and come back. */
++   if (any && count > queue_count)
++      deadline = MIN2(deadline, (int64_t)os_time_get_nano() + KBASE_SYNC_SLICE_NS);
++
++   queues_reap(s);
++
++   for (; n < queue_count; n++) {
++      queues[n] = queue_get_idle(s);
++      if (queues[n] < 0)
++         break;
++      s->queues[queues[n]].reserved = true;
++
++      int err = any ? kcpu_cqs_wait(s, queues[n], &objs[n], 1)
++                    : kcpu_cqs_wait(s, queues[n], objs, count);
++
++      fds[n] = err ? -1 : kcpu_fence_signal(s, queues[n]);
++      if (fds[n] < 0) {
++         queue_delete(s, queues[n]);
++         break;
++      }
++   }
++
++   if (n < queue_count) {
++      int err = errno;
++
++      for (unsigned i = 0; i < n; i++) {
++         close(fds[i]);
++         queue_delete(s, queues[i]);
++      }
++
++      if (err != EBUSY) {
++         errno = err;
++         return -1;
++      }
++
++      /* Out of queues: look again a little later. */
++      struct timespec ts;
++      int64_t until = MIN2(deadline, (int64_t)os_time_get_nano() + KBASE_SYNC_SLICE_NS);
++      ts = (struct timespec){until / NSEC_PER_SEC, until % NSEC_PER_SEC};
++      u_cnd_monotonic_timedwait(&s->submitted, &s->lock, &ts);
++      return 0;
++   }
++
++   mtx_unlock(&s->lock);
++   int ready = poll_until(fds, n, deadline);
++   mtx_lock(&s->lock);
++
++   ret = ready < 0 ? -1 : 0;
++   for (unsigned i = 0; i < n; i++) {
++      int state = sync_file_state(fds[i]);
++
++      if (state < 0)
++         ret = -1;
++
++      close(fds[i]);
++      if (state > 0) {
++         s->queues[queues[i]].reserved = false;
++      } else {
++         /* Still blocked, or failed. Nobody else holds its fences, so it can
++          * go.
++          */
++         queue_delete(s, queues[i]);
++      }
++   }
++
++   return ret;
++}
++
++static int
++wait_objs(struct kbase_sync *s, struct kbase_sync_wait_obj *objs,
++          unsigned count, int64_t deadline, unsigned flags,
++          uint32_t *first_signaled)
++{
++   const bool any = !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL);
++   const bool for_submit = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
++   const bool available = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
++   struct kbase_sync_wait_obj *blocked = malloc(MAX2(count, 1) * sizeof(*blocked));
++
++   if (!blocked) {
++      errno = ENOMEM;
++      return -1;
++   }
++
++   int ret = -1;
++   while (true) {
++      unsigned signaled = 0, submitted = 0, unsubmitted = 0;
++      int first = -1;
++
++      for (unsigned i = 0; i < count; i++) {
++         if (!obj_get(s, objs[i].handle)) {
++            errno = EINVAL;
++            goto out;
++         }
++
++         bool done = available
++                        ? obj_submitted(s, objs[i].handle, objs[i].want)
++                        : obj_read(s, objs[i].handle) >= objs[i].want;
++         if (done) {
++            signaled++;
++            if (first < 0)
++               first = i;
++         } else if (obj_submitted(s, objs[i].handle, objs[i].want)) {
++            blocked[submitted++] = objs[i];
++         } else {
++            unsubmitted++;
++         }
++      }
++
++      if (any ? signaled > 0 : signaled == count) {
++         if (first_signaled)
++            *first_signaled = any ? first : 0;
++         ret = 0;
++         goto out;
++      }
++
++      /* drm_syncobj: waiting on an object without a fence is an error unless
++       * WAIT_FOR_SUBMIT asks to wait for one.
++       */
++      if (unsubmitted && !for_submit) {
++         errno = EINVAL;
++         goto out;
++      }
++
++      if ((int64_t)os_time_get_nano() >= deadline) {
++         errno = ETIME;
++         goto out;
++      }
++
++      if (available || !submitted || (unsubmitted && !any)) {
++         /* Only a submission can help. */
++         struct timespec ts = {deadline / NSEC_PER_SEC, deadline % NSEC_PER_SEC};
++         if (deadline == INT64_MAX)
++            u_cnd_monotonic_wait(&s->submitted, &s->lock);
++         else
++            u_cnd_monotonic_timedwait(&s->submitted, &s->lock, &ts);
++         continue;
++      }
++
++      /* With objects still unsubmitted, come back to see if they were. */
++      int64_t until = unsubmitted
++         ? MIN2(deadline, (int64_t)os_time_get_nano() + KBASE_SYNC_SLICE_NS)
++         : deadline;
++      if (kcpu_block(s, blocked, submitted, any, until))
++         goto out;
++   }
++
++out:
++   free(blocked);
++   return ret;
++}
++
++/* drm_syncobj takes an absolute CLOCK_MONOTONIC timeout. */
++static int64_t
++deadline_from(int64_t timeout_nsec)
++{
++   return timeout_nsec < 0 ? INT64_MAX : timeout_nsec;
++}
++
++static int
++kbase_sync_timeline_wait(struct util_sync_provider *p, uint32_t *handles,
++                         uint64_t *points, unsigned num_handles,
++                         int64_t timeout_nsec, unsigned flags,
++                         uint32_t *first_signaled)
++{
++   struct kbase_sync *s = to_sync(p);
++   struct kbase_sync_wait_obj *objs = malloc(MAX2(num_handles, 1) * sizeof(*objs));
++   int ret = -1;
++
++   if (!objs) {
++      errno = ENOMEM;
++      return -1;
++   }
++
++   mtx_lock(&s->lock);
++
++   if (handles_live(s, handles, num_handles)) {
++      for (unsigned i = 0; i < num_handles; i++) {
++         /* `points` NULL is a binary wait on the payload of the moment. */
++         objs[i] = (struct kbase_sync_wait_obj){
++            .handle = handles[i],
++            .want = points ? points[i] : obj_get(s, handles[i])->target,
++         };
++      }
++      ret = wait_objs(s, objs, num_handles, deadline_from(timeout_nsec), flags,
++                      first_signaled);
++   }
++
++   mtx_unlock(&s->lock);
++   free(objs);
++   return ret;
++}
++
++static int
++kbase_sync_wait(struct util_sync_provider *p, uint32_t *handles,
++                unsigned num_handles, int64_t timeout_nsec, unsigned flags,
++                uint32_t *first_signaled)
++{
++   return kbase_sync_timeline_wait(p, handles, NULL, num_handles, timeout_nsec,
++                                   flags, first_signaled);
++}
++
++int
++kbase_sync_gpu_wait_ref(struct util_sync_provider *p, uint32_t handle,
++                        uint64_t point, struct kbase_sync_ref *ref)
++{
++   struct kbase_sync *s = to_sync(p);
++   int ret = -1;
++
++   mtx_lock(&s->lock);
++
++   if (obj_get(s, handle)) {
++      uint64_t want = source_point(s, handle, point, false);
++      if (want) {
++         *ref = (struct kbase_sync_ref){
++            .gpu_va = (uintptr_t)obj_value(s, handle),
++            .value = want,
++         };
++         ret = 0;
++      }
++   } else {
++      errno = EINVAL;
++   }
++
++   mtx_unlock(&s->lock);
++   return ret;
++}
++
++int
++kbase_sync_gpu_signal_ref(struct util_sync_provider *p, uint32_t handle,
++                          uint64_t point, struct kbase_sync_ref *ref)
++{
++   struct kbase_sync *s = to_sync(p);
++   int ret = -1;
++
++   mtx_lock(&s->lock);
++
++   struct kbase_sync_obj *obj = obj_get(s, handle);
++   if (obj) {
++      *ref = (struct kbase_sync_ref){
++         .gpu_va = (uintptr_t)obj_value(s, handle),
++         .value = point ? point : obj->target,
++      };
++      obj_promise(s, obj, ref->value);
++      ret = 0;
++   } else {
++      errno = EINVAL;
++   }
++
++   mtx_unlock(&s->lock);
++   return ret;
++}
++
++static void kbase_sync_finalize(struct util_sync_provider *p);
++static struct util_sync_provider *kbase_sync_clone(struct util_sync_provider *p);
++
++static struct util_sync_provider *
++provider_new(struct kbase_sync *s)
++{
++   struct kbase_sync_provider *provider = CALLOC_STRUCT(kbase_sync_provider);
++
++   if (!provider)
++      return NULL;
++
++   provider->sync = s;
++   provider->base = (struct util_sync_provider){
++      .create = kbase_sync_create,
++      .destroy = kbase_sync_destroy,
++      .import_sync_file = kbase_sync_import_sync_file,
++      .export_sync_file = kbase_sync_export_sync_file,
++      .wait = kbase_sync_wait,
++      .reset = kbase_sync_reset,
++      .signal = kbase_sync_signal,
++      .timeline_signal = kbase_sync_timeline_signal,
++      .timeline_wait = kbase_sync_timeline_wait,
++      .query = kbase_sync_query,
++      .transfer = kbase_sync_transfer,
++      .finalize = kbase_sync_finalize,
++      .clone = kbase_sync_clone,
++   };
++
++   return &provider->base;
++}
++
++static struct util_sync_provider *
++kbase_sync_clone(struct util_sync_provider *p)
++{
++   struct kbase_sync *s = to_sync(p);
++   struct util_sync_provider *clone = provider_new(s);
++
++   if (clone)
++      p_atomic_inc(&s->refcount);
++
++   return clone;
++}
++
++static void
++kbase_sync_finalize(struct util_sync_provider *p)
++{
++   struct kbase_sync *s = to_sync(p);
++
++   FREE(container_of(p, struct kbase_sync_provider, base));
++
++   if (p_atomic_dec_return(&s->refcount))
++      return;
++
++   for (unsigned i = 0; i < KBASE_SYNC_MAX_QUEUES; i++) {
++      if (s->queues[i].exists)
++         queue_delete(s, i);
++   }
++
++   util_dynarray_foreach(&s->chunks, uint8_t *, chunk)
++      os_munmap(*chunk, KBASE_SYNC_CHUNK_SIZE);
++
++   util_dynarray_fini(&s->chunks);
++   util_dynarray_fini(&s->objs);
++   util_idalloc_fini(&s->handles);
++   u_cnd_monotonic_destroy(&s->submitted);
++   mtx_destroy(&s->lock);
++   close(s->fd);
++   FREE(s);
++}
++
++struct util_sync_provider *
++kbase_sync_provider_create(int fd)
++{
++   struct kbase_sync *s = CALLOC_STRUCT(kbase_sync);
++
++   if (!s)
++      return NULL;
++
++   /* Our own fd: pan_kmod closes the device's before it finalizes us. */
++   s->fd = os_dupfd_cloexec(fd);
++   if (s->fd < 0) {
++      FREE(s);
++      return NULL;
++   }
++
++   s->refcount = 1;
++   mtx_init(&s->lock, mtx_plain);
++   u_cnd_monotonic_init(&s->submitted);
++   util_idalloc_init(&s->handles, 64);
++   util_dynarray_init(&s->objs, NULL);
++   util_dynarray_init(&s->chunks, NULL);
++
++   /* Handle 0 is never an object. */
++   util_idalloc_alloc(&s->handles);
++
++   struct util_sync_provider *p = provider_new(s);
++   if (!p) {
++      s->refcount = 1;
++      util_idalloc_fini(&s->handles);
++      u_cnd_monotonic_destroy(&s->submitted);
++      mtx_destroy(&s->lock);
++      close(s->fd);
++      FREE(s);
++   }
++
++   return p;
++}
+diff --git a/src/panfrost/lib/kmod/kbase_sync.h b/src/panfrost/lib/kmod/kbase_sync.h
+new file mode 100644
+index 00000000000..3efab3da011
+--- /dev/null
++++ b/src/panfrost/lib/kmod/kbase_sync.h
+@@ -0,0 +1,42 @@
++/*
++ * Copyright © 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef KBASE_SYNC_H
++#define KBASE_SYNC_H
++
++#include <stdint.h>
++
++#include "util/u_sync_provider.h"
++
++/* A syncobj provider for kbase, which has no syncobjs: each object is a
++ * 64-bit CQS object in GPU-visible memory, and sync_files come from KCPU
++ * queues. `fd` is a kbase fd whose context is set up; the provider keeps its
++ * own duplicate.
++ */
++struct util_sync_provider *kbase_sync_provider_create(int fd);
++
++/* What a GPU job waits for, or writes: the 64-bit word at `gpu_va`. A wait is
++ * satisfied once the word is >= `value`.
++ */
++struct kbase_sync_ref {
++   uint64_t gpu_va;
++   uint64_t value;
++};
++
++/* Only for providers from kbase_sync_provider_create(). `point` 0 means the
++ * object's current binary payload. Both return -1 with errno set on failure.
++ */
++
++/* Fails with EINVAL if no signal operation has been submitted yet. */
++int kbase_sync_gpu_wait_ref(struct util_sync_provider *p, uint32_t handle,
++                            uint64_t point, struct kbase_sync_ref *ref);
++
++/* Also records the signal operation as submitted, which wakes WAIT_FOR_SUBMIT
++ * waiters: call it while submitting the job that does the write.
++ */
++int kbase_sync_gpu_signal_ref(struct util_sync_provider *p, uint32_t handle,
++                              uint64_t point, struct kbase_sync_ref *ref);
++
++#endif
+diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+index 2f0133c7f00..18565a86127 100644
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -15,7 +15,7 @@ if panfrost_kmds.contains('panthor')
+   libpankmod_lib_code += 'panthor_kmod.c'
+ endif
+ if panfrost_kmds.contains('kbase')
+-  libpankmod_lib_code += 'kbase_kmod.c'
++  libpankmod_lib_code += ['kbase_kmod.c', 'kbase_sync.c']
+   libpankmod_lib_args += '-DMALI_USE_CSF=1'
+   libpankmod_lib_inc += include_directories('kbase')
+ endif
