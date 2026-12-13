@@ -2,7 +2,7 @@
 
 ## Fedora + PanVK plan (`docs/PLAN-FEDORA-PANVK.md`)
 - P0.1 done 2026-12-13: C1 kbase CSF 1.38, GPU 0xe8800010 (arch 14); C2 dma-heap `system` 248:0 and `system-uncached` OK; C3 sync_file export and import OK; C4 `wayland-0`, `termux-wayland.ctl` visible; C5 Pave starts from the guest (needs `am start --user 0` and Android variables, plan §3.2); C6 45 globals, `zwp_linux_dmabuf_v1` v4; C7 socket in `/tmp/pave-runtime-<uid>` binds (64-byte host path); C8 guest processes are in `top-app`, 8 CPUs, with Pave in front.
-- P0.2 open: `scripts/guest/pave-fedora` is installed in Termux; `pave-fedora status` needs the guest CLI (7.8).
+- P0.2 open: `scripts/guest/pave` is installed in Termux; `pave status` needs the guest CLI (7.8).
 - P0.3 partly 2026-12-13: guest user `pave` with sudo (`sudo -n id -u` = 0). Time zone, locale and runtime directory come with the packages and the CLI.
 - P0.4 open: waiting for the owner's yes (group sizes in the plan).
 - P0.5 partly 2026-12-13: 1000x `stat /` from `sh`: guest 14.4 s, Termux 10.2 s (mostly process start). Guest `free -m`: 11236 MB total, 5237 available. The rest after the desktop packages.
