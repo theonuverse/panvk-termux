@@ -877,6 +877,14 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
 - **panthor implements every op** by moving the existing ioctl code out of `panvk_vX_gpu_queue.c` into `panthor_kmod.c`. Line references: `GROUP_CREATE` 693, `GROUP_DESTROY` 711, `TILER_HEAP_CREATE` 772, `TILER_HEAP_DESTROY` 808, `GROUP_GET_STATE` 1536, `GROUP_SUBMIT` 564 and 1252.
 - **No functional change on panthor.** Review it as a move: diff the moved blocks with `git diff --color-moved`.
 - **Done when:** the build is clean with `panthor` alone and with `panthor,kbase`; `git diff --color-moved` shows only moves plus the new wrappers.
+- **Changed on 2026-12-13 (patch 0007):**
+  - PanVK already calls the new ops in this patch, because moving the ioctl code out of `panvk_vX_gpu_queue.c` needs a caller. D-0007 keeps the split into `panvk_vX_queue_submit_kernel.c` and the choice by `submit_model`.
+  - `get_csif_info` returns a const pointer that lives as long as the device. Its struct is `pan_kmod_csif_info` (`csg_slot_count`, `cs_slot_count`, `cs_reg_count`, `scoreboard_slot_count`, `unpreserved_cs_reg_count`, `cs_features`), and kbase uses it too now.
+  - `kernel_ring_submit(dev, group, submits, n)`: each `pan_kmod_queue_submit` carries its own `pan_kmod_csf_sync_op` array (wait or signal, binary or timeline), because panthor attaches syncs per stream.
+  - `group_get_state` fills `{flags, fatal_queues}`; the flags are `PAN_KMOD_GROUP_STATE_TIMEDOUT/FATAL_FAULT/INNOCENT`. A group's queues are `{priority, ring_size}`; kbase allocates its rings from `ring_size` in D-0008.
+  - The user-ring ops (`queue_ring_info`, `queue_kick`) are not declared yet. They come with their kbase implementation in D-0008. `PAN_KMOD_CSF_SUBMIT_USER_RING` exists already.
+  - meson: PanVK no longer needs panthor. Kraid's hardware runner (tests only) is built only with panthor. Gallium keeps its check and still calls the panthor helpers (`src/gallium/drivers/panfrost` is not ours to change).
+  - Built on the phone with `panthor,kbase`, `panthor` and `kbase`. The moved blocks show as fragments under `--color-moved`, because they now read the generic arguments.
 
 #### D-0007: PanVK CSF uses the kmod primitives
 - `csf/panvk_vX_gpu_queue.c` keeps the queue logic that does not depend on the kernel: subqueues, CS chunk setup, sync point bookkeeping, and the debug dump.
@@ -1677,7 +1685,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] D-0003 kbase device
 - [x] D-0004 kbase memory
 - [ ] D-0005 sync provider
-- [ ] D-0006 kmod CSF primitives (panthor)
+- [x] D-0006 kmod CSF primitives (panthor)
 - [ ] D-0007 PanVK uses them
 - [ ] D-0008 kbase CSF primitives
 - [ ] D-0009 user-ring submit
