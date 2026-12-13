@@ -25,4 +25,5 @@ PW_SSH=... scripts/driver/phone-sync.sh   # copy the tree's state to the phone
 | [0003](patches/0003-panfrost-kmod-add-the-kbase-back-end-part-1-the-devi.patch) | panfrost/kmod: add the kbase back-end, part 1: the device |
 | [0004](patches/0004-panfrost-kmod-let-back-ends-unmap-BOs.patch) | panfrost/kmod: let back-ends unmap BOs |
 | [0005](patches/0005-panfrost-kmod-add-the-kbase-back-end-part-2-memory.patch) | panfrost/kmod: add the kbase back-end, part 2: memory |
+| [0006](patches/0006-panfrost-kmod-add-the-kbase-sync-provider.patch) | panfrost/kmod: add the kbase sync provider |
 <!-- /patches -->

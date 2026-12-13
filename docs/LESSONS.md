@@ -80,3 +80,12 @@ Found 2026-12-13 while writing D-0004. These matter before `vkCreateDevice` can 
 - Imports come back `NEED_MMAP` (not `SAME_VA`). The mmap through the mali fd at the cookie gives the GPU VA, but touching it raises SIGBUS: the CPU maps the dma-buf fd itself.
 - kbase mappings are not inherited by `fork()` (child gets SIGSEGV): probe with a signal handler, not a child process.
 - The "GPU_UNCACHED reads back wrong" failure of the first D-0004 run was a probe bug (a 32-bit word compared with a 64-bit product), not the driver.
+
+## KCPU queues and CQS objects on the Xiaomi 17T Pro (D-0005, 2026-12-13)
+- `KCPU_QUEUE_ENQUEUE` takes exactly one command: `nr_commands = 2` gives EINVAL. Every command is its own ioctl.
+- A CPU store to a CQS object wakes nobody. A store followed by `KBASE_IOCTL_CS_EVENT_SIGNAL` wakes a KCPU `CQS_WAIT_OPERATION` in about 0.3 ms.
+- A 64-bit CQS object is 16 bytes (value, then error word), 16-byte aligned (`BASEP_EVENT64_*`). At most 32 objects per CQS command.
+- `MEM_ALLOC` with `CSF_EVENT` gets `COHERENT_SYSTEM` and `CACHED_CPU` from the kernel by itself (out flags 0x8340f). With `COHERENT_LOCAL` it fails.
+- Deleting a KCPU queue that is blocked returns at once and signals its pending fences as success (status 1), not as an error. So only delete queues whose fences nobody else holds.
+- 256 KCPU queues per context. `FENCE_WAIT` keeps its own reference: the caller can close the sync_file right after enqueueing.
+- Costs measured through proot: host signal 48 µs, export of a signalled object 38 µs, a full export/import/write/wait round 0.25 ms.
