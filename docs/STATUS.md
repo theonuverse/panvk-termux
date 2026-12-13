@@ -1,5 +1,25 @@
 # Status and handoff (2026-12-01)
 
+## Next session: start here (written 2026-12-13 03:20)
+
+**Unsaved work is in `build/mesa`, which git ignores.** Do not reset, clean or re-fetch it until the patches are committed there and exported.
+- Committed there: D-0001 (`5d725fb3813`; its message still says `Tested: pending`).
+- Staged: D-0002 (kbase headers, `uapi_test.c`, `meson.build` test). `kbase/README.md` is untracked but belongs to it.
+- Unstaged or untracked: D-0003 (`kbase_kmod.c`, its lines in `pan_kmod.c`, `kmod/meson.build`, `meson.options`). `phone-sync.sh` runs `git add -A`, so commit D-0002 first.
+
+**Helpers in `build/handoff/`:** commit messages `d0001.msg`, `d0002.msg` (fill in `@TESTED@`); `kbase_probe.c` and `probe.meson`, the throwaway check for D-0003 (append `probe.meson` to the guest's `kmod/meson.build`, never commit it); `d0001.sh`, the phone job.
+
+**Running on the phone:** `~/d0001.sh` (log `~/logs/d0001.log`): panthor-only build, D-0002 header check, then the CTS build (hours, `~/logs/cts-build.log`). Termux holds a wake lock; release it (`termux-wake-unlock`) when the builds are over.
+
+**Then, in this order:**
+1. D-0001: if the panthor build and the refusal check passed, `git commit --amend --only -F d0001.msg` (`--only` keeps D-0002 out of it).
+2. D-0002: if gcc and clang passed, commit with `d0002.msg`; run `scripts/driver/export.sh`; tick both boxes in the plan.
+3. D-0003: `scripts/driver/phone-sync.sh`, then in the guest `sh ~/mesa-dev.sh ~/build/mesa-dev -Dpanfrost-kmds=panthor,kbase` (copy the current `scripts/guest/mesa-dev.sh` over first) and build and run `kbase_probe`. Check the CS register count it logs: the reference driver saw nonsense on a Pixel 7.
+4. P0.7: `deqp-vk --deqp-case=dEQP-VK.api.info.instance.extensions` on lavapipe, then commit `tools/cts`, `scripts/guest/mesa-dev.sh`, `scripts/driver/{apply,export}.sh` and `driver/README.md`.
+5. D-0004 (kbase memory). D-0005 needs Opus at high or xhigh: tell the owner before starting it.
+
+**How to work:** `PW_SSH=<ask the owner> scripts/phone/guest.sh '<cmd>'` (`-d` for long jobs). Never write the password anywhere. Commits carry no AI co-author; Mesa patches end with `Generated-by: LLM`. Ask before installing packages. Stop only processes you started.
+
 ## Fedora + PanVK plan (`docs/PLAN-FEDORA-PANVK.md`)
 - P0.1 done 2026-12-13: C1 kbase CSF 1.38, GPU 0xe8800010 (arch 14); C2 dma-heap `system` 248:0 and `system-uncached` OK; C3 sync_file export and import OK; C4 `wayland-0`, `termux-wayland.ctl` visible; C5 Pave starts from the guest (needs `am start --user 0` and Android variables, plan §3.2); C6 45 globals, `zwp_linux_dmabuf_v1` v4; C7 socket in `/tmp/pave-runtime-<uid>` binds (64-byte host path); C8 guest processes are in `top-app`, 8 CPUs, with Pave in front.
 - P0.2 open: `scripts/guest/pave` is installed in Termux; `pave status` needs the guest CLI (7.8).
