@@ -472,6 +472,8 @@ dnf install -y plasma-workspace plasma-desktop kwin kscreen powerdevil plasma-br
 
 **4. Games** (Phase 8, later): box64, and Wine ARM64EC from the `lacamar/wine-arm64ec` COPR or a rebuild of it for Fedora 45. Phase 8 has the details.
 
+Fedora 45 had moved on when they were installed (2026-12-13): KWin and plasma-workspace 6.8.4, guest Mesa 26.2.8. §3.4 and §8 were written against KWin 6.8.1: re-check the line references and patch against the installed version.
+
 **Done when:** every package is installed, `vulkaninfo` runs (it shows only llvmpipe until our driver is in), and `wayland-info` reaches Pave (C6).
 
 ### P0.5 Baselines (record them in `docs/STATUS.md`)
@@ -1199,6 +1201,7 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
 ### Compositor (`wayland/core`)
 
 #### 7.1 linux-dmabuf `main_device` is the dma-heap
+- **Open conflict (found 2026-12-13):** the Termux-native shim (`wayland/shim/drm.c`) fakes a node with exactly 226:128 so that it matches Pave's `main_device`. Changing the value breaks Termux-native Plasma and the browser sessions until Phase 9. Settle this with the owner before changing it.
 - **What:** replace the fake render node `RENDER_DEV = (226 << 8) | 128` (`core/src/dmabuf.rs:22`) with the real `st_rdev` of `/dev/dma_heap/system`. Read it with `stat()` once at start-up; on this phone it is 248,0.
   - Use the same value for `main_device` and for every tranche's `target_device` (`dmabuf.rs:43–45`).
   - If the stat fails, fall back to `0` and log a warning.
@@ -1662,7 +1665,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] P0.1 checks C1–C8
 - [ ] P0.2 `pave`
 - [ ] P0.3 guest user, runtime directory, time zone, locale
-- [ ] P0.4 packages (owner's yes)
+- [x] P0.4 packages (owner's yes)
 - [ ] P0.5 baselines
 - [ ] P0.6 development loop (guest.sh, sync, dev build, dev ICD)
 - [ ] P0.7 CTS for the guest

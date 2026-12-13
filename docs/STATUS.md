@@ -3,10 +3,10 @@
 ## Fedora + PanVK plan (`docs/PLAN-FEDORA-PANVK.md`)
 - P0.1 done 2026-12-13: C1 kbase CSF 1.38, GPU 0xe8800010 (arch 14); C2 dma-heap `system` 248:0 and `system-uncached` OK; C3 sync_file export and import OK; C4 `wayland-0`, `termux-wayland.ctl` visible; C5 Pave starts from the guest (needs `am start --user 0` and Android variables, plan §3.2); C6 45 globals, `zwp_linux_dmabuf_v1` v4; C7 socket in `/tmp/pave-runtime-<uid>` binds (64-byte host path); C8 guest processes are in `top-app`, 8 CPUs, with Pave in front.
 - P0.2 open: `scripts/guest/pave` is installed in Termux; `pave status` needs the guest CLI (7.8).
-- P0.3 partly 2026-12-13: guest user `pave` with sudo (`sudo -n id -u` = 0). Time zone, locale and runtime directory come with the packages and the CLI.
-- P0.4 open: waiting for the owner's yes (group sizes in the plan).
-- P0.5 partly 2026-12-13: 1000x `stat /` from `sh`: guest 14.4 s, Termux 10.2 s (mostly process start). Guest `free -m`: 11236 MB total, 5237 available. The rest after the desktop packages.
-- P0.6 partly 2026-12-13: `scripts/phone/guest.sh` runs commands (stdin passes, `-d` for long jobs). Sync, dev build and dev ICD need the packages.
+- P0.3 partly 2026-12-13: guest user `pave` with sudo (`sudo -n id -u` = 0). `/etc/localtime` = Europe/Berlin and `LANG=en_US.UTF-8` set. The runtime directory comes with the CLI.
+- P0.4 done 2026-12-13: all three groups installed (owner's yes), 1257 RPMs. `vulkaninfo` shows llvmpipe only; `wayland-info` reaches Pave (`zwp_linux_dmabuf_v1` v4, main device 0xE280 = 226:128). rustc 1.100.0, bindgen 0.72.1, gcc 16.2.1, meson 1.12.1, KWin 6.8.4, Mesa 26.2.8.
+- P0.5 partly 2026-12-13: 1000x `stat /` from `sh`: guest 14.4 s, Termux 10.2 s (mostly process start). Guest `free -m`: 11236 MB total, 5237 available (5544 after the installs). `ls -R /usr/share/icons`: 0.8 s. Open: memory with Plasma running and its start time (Phase 4).
+- P0.6 partly 2026-12-13: `scripts/phone/guest.sh` runs commands (stdin passes, `-d` for long jobs). Meson setup of upstream Mesa e925789d72 works in the guest (crate wraps downloaded once); first full build running.
 - P0.7 open.
 
 **2026-12-05, cleanup mission (branch `dev`).** Proot support was removed (see ROADMAP "proot guest support (paused)"); older entries below that mention guests or Plasma describe `legacy/proot-guest`. Next: make the device suite test the installed driver package, then make the GPU environment independent of the shim, make Wayland zero-copy the driver default, keep only the `termux-wayland` command, add device-loss recovery. Device baseline before the changes: 21 smoke cases pass, 17 fail (several expect full-screen windows).
