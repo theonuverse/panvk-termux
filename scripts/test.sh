@@ -29,7 +29,8 @@ if [ $rc -ne 0 ] || [ "$failed" != 0 ]; then
 fi
 
 echo "== Kotlin gesture/key logic (host JVM): trackpad, sticky modifiers"
-KC="${KOTLIN_HOME:-$HOME/kotlin}/kotlinc/bin/kotlinc"
+KC="${KOTLIN_HOME:-$HOME/android/kotlin}/kotlinc/bin/kotlinc"
+[ -x "$KC" ] || KC="$HOME/kotlin/kotlinc/bin/kotlinc"
 if [ -x "$KC" ] && command -v java >/dev/null; then
   A="$ROOT/wayland/app"
   for pair in "TouchInput.kt:TrackpadTest.kt" "StickyKeys.kt:StickyKeysTest.kt" "SettingsModel.kt:SettingsModelTest.kt" "TwlConfig.kt:TwlConfigTest.kt" "KeyboardPolicy.kt:KeyboardPolicyTest.kt"; do
