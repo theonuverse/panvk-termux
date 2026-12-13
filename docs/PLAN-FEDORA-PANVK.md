@@ -990,6 +990,9 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
   - Every entry with a stream sets the scoreboard state, the context register, `HEAP_SET` and `REQ_RESOURCE` again, like zenithblue's.
   - The ring size stays a constant (64 KiB); no drirc option yet.
   - Tested by the throwaway `build/handoff/ring_probe.c` (cs_builder, v14), not through Vulkan. **Rungs 5–7 need D-0010 and D-0011:** PanVK on v10+ picks GPU VAs itself (and maps the descriptor ring twice, back to back), which kbase cannot honour.
+  - **Through Vulkan (2026-12-13, patches 0020–0022):** rungs 5–7 pass; `api.smoke` 8/8, `draw.renderpass.simple_draw` 4/4; 10 000 submits of an empty command buffer on one queue in 0.39 s without a hang (throwaway program). Open: `vkcube` (needs §7.1 and D-0012).
+  - **Only the vertex/tiler group may use the tiler heap** (patch 0022). The firmware keeps a copy of a heap context per group and writes it back over the other's (`docs/LESSONS.md`, "Heavy frames lost the device"). The fragment stream passes the chunk ranges of finished passes through a FIFO; the vertex/tiler stream releases them and counts the passes at its next render pass. No incremental rendering on this layout; the heap may grow to 512 chunks.
+  - **Every sync object a stream waits on is CSF event memory** (patches 0020, 0021: `PAN_KMOD_BO_FLAG_CS_SYNC`), and `vkSetEvent()` signals the kernel, or a group the kernel suspended while it waited is never resumed.
   - Not done: per-job timestamps (profiling), and the cross-subqueue syncobjs still live in ordinary memory, not CSF event memory. zenithblue (`csf-v11/082`, `085`) found kbase needs event memory to resume a group that was evicted while waiting; it matters once more than 8 groups compete for the CSG slots.
 
 #### D-0010: enumeration and DRM-less physical devices
@@ -1035,7 +1038,8 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
   - `VK_EXT_device_address_binding_report` stays exposed: it only reports addresses, it needs none chosen (43/43 pass).
   - `VK_EXT_map_memory_placed` is not exposed either (a kbase BO's CPU address is its GPU address).
   - `descriptorBufferCaptureReplay` was already false. The only `util_vma_heap` users left on the path are `panvk_as_alloc()` for the ring and the trace buffer.
-  - The Done-when is **open**: `dEQP-VK.memory.*` (1/4) has 12 crashes in `pipeline_barrier.graphics`, which are the tiler heap, not VAs (`docs/LESSONS.md`, "Heavy frames lose the device").
+  - The first `dEQP-VK.memory.*` (1/4) run had 12 crashes in `pipeline_barrier.graphics`: the tiler heap, not VAs, fixed under D-0009 (patch 0022).
+  - **Done 2026-12-13** (after patches 0020–0022): `memory` (1/4 sample) 1362 pass, 0 fail, 161 not supported, no device loss; `pipeline_barrier.graphics` 104/104 unsampled; `binding_model.buffer_device_address` 1348 pass, 0 fail, 3370 not supported.
 
 #### D-0012: external memory and SYNC_FD
 - **Memory types:**
@@ -1735,7 +1739,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] D-0008 kbase CSF primitives
 - [ ] D-0009 user-ring submit
 - [x] D-0010 enumeration, DRM-less devices
-- [ ] D-0011 AUTO_VA on v10+
+- [x] D-0011 AUTO_VA on v10+
 - [ ] D-0012 external memory, SYNC_FD
 - [ ] D-0013 heaps and budget
 - [ ] D-0014 device loss

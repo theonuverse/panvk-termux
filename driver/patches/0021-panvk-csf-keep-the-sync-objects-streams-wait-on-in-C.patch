@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:52:36 +0100
+Subject: [PATCH 21/22] panvk/csf: keep the sync objects streams wait on in
+ CS_SYNC memory
+
+What: the queue's subqueue sync objects, the render descriptor ring's
+sync object and VkEvent sync objects come from a new device pool of
+PAN_KMOD_BO_FLAG_CS_SYNC memory when the kmod lists that flag, and
+vkSetEvent() tells the kernel with pan_kmod_csf_cpu_sync_update().
+Why: on kbase, a subqueue that waits on another one (a barrier, the
+fragment subqueue waiting for tiling, a full descriptor ring, an
+event) is suspended by the kernel when it idles, and was never resumed
+when the wait was on ordinary memory: the device hung with all streams
+idle, about once in ten runs of
+dEQP-VK.memory.pipeline_barrier.graphics.transfer_dst_uniform_buffer.1048576.
+How:
+- panvk_device_cs_sync_pool() returns the new pool, or the pool each
+  object came from so far where the flag is not listed (panthor,
+  panfrost), so those keep their memory.
+- The kernel keeps that memory coherent, so the pool takes no other
+  flag, and PanVK does no cache maintenance on it.
+- vkResetEvent() needs no notice: no wait passes on a reset event.
+Reference: zenithblue patches 082/085 (csf-v11), which move the same
+objects into CSF event memory; written anew on top of the kmod flag.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, CTS 1.4.7.2, with the tiler heap patch after this one: the
+case above 20/20 with no hang (a hang in about one of ten runs
+before); synchronization.basic.event 5 pass 0 fail (5 not supported),
+synchronization2.basic.event 9 pass 0 fail (8 not supported). Built
+with -Dpanfrost-kmds=panthor,kbase, panthor alone and kbase alone,
+without compiler warnings. Not run: panthor.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_event.c     | 12 +++++++++-
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c |  8 +++++--
+ src/panfrost/vulkan/panvk_device.h           | 25 ++++++++++++++++++++
+ src/panfrost/vulkan/panvk_vX_device.c        | 19 +++++++++++++++
+ 4 files changed, 61 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_event.c b/src/panfrost/vulkan/csf/panvk_vX_event.c
+index eaba53d55e9..8999c227dda 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_event.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_event.c
+@@ -28,7 +28,9 @@ panvk_per_arch(CreateEvent)(VkDevice _device,
+       .alignment = 64,
+    };
+ 
+-   event->syncobjs = panvk_pool_alloc_mem(&device->mempools.rw_nc, info);
++   /* vkCmdWaitEvents2() waits on them from command streams. */
++   event->syncobjs = panvk_pool_alloc_mem(
++      panvk_device_cs_sync_pool(device, &device->mempools.rw_nc), info);
+    if (!panvk_priv_mem_check_alloc(event->syncobjs)) {
+       vk_object_free(&device->vk, pAllocator, event);
+       return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+@@ -77,6 +79,7 @@ panvk_per_arch(GetEventStatus)(VkDevice _device, VkEvent _event)
+ VKAPI_ATTR VkResult VKAPI_CALL
+ panvk_per_arch(SetEvent)(VkDevice _device, VkEvent _event)
+ {
++   VK_FROM_HANDLE(panvk_device, device, _device);
+    VK_FROM_HANDLE(panvk_event, event, _event);
+ 
+    panvk_priv_mem_write_array(event->syncobjs, 0, struct panvk_cs_sync32,
+@@ -85,6 +88,13 @@ panvk_per_arch(SetEvent)(VkDevice _device, VkEvent _event)
+          syncobjs[i].seqno = 1;
+    }
+ 
++   /* A command stream may wait on the event in a group the kernel
++    * suspended; the kernel only looks at such waits again when told.
++    * ResetEvent() needs no notice: no wait passes on a reset event.
++    */
++   if (pan_kmod_csf_cpu_sync_update(device->kmod.dev))
++      return vk_device_set_lost(&device->vk, "Could not signal the event");
++
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index 90181a26b3e..c4def052d40 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -203,7 +203,9 @@ init_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+       .alignment = 64,
+    };
+ 
+-   ringbuf->syncobj = panvk_pool_alloc_mem(&dev->mempools.rw, alloc_info);
++   /* The vertex/tiler subqueue waits on it for free space. */
++   ringbuf->syncobj = panvk_pool_alloc_mem(
++      panvk_device_cs_sync_pool(dev, &dev->mempools.rw), alloc_info);
+    if (!panvk_priv_mem_check_alloc(ringbuf->syncobj))
+       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "Failed to create the render desc ringbuf context");
+@@ -630,7 +632,9 @@ init_queue(struct panvk_gpu_queue *queue)
+       .alignment = 64,
+    };
+ 
+-   queue->syncobjs = panvk_pool_alloc_mem(&dev->mempools.rw, alloc_info);
++   /* Subqueues wait on each other's sync object. */
++   queue->syncobjs = panvk_pool_alloc_mem(
++      panvk_device_cs_sync_pool(dev, &dev->mempools.rw), alloc_info);
+    if (!panvk_priv_mem_check_alloc(queue->syncobjs))
+       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "Failed to allocate subqueue sync objects");
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index 2ee2e8bf842..76ced15a448 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -81,6 +81,12 @@ struct panvk_device {
+       struct panvk_pool rw;
+       struct panvk_pool rw_nc;
+       struct panvk_pool exec;
++
++      /* Sync objects command streams wait on, when the kernel needs them in
++       * memory of their own (PAN_KMOD_BO_FLAG_CS_SYNC). Use it through
++       * panvk_device_cs_sync_pool().
++       */
++      struct panvk_pool cs_sync;
+    } mempools;
+ 
+    struct {
+@@ -197,6 +203,25 @@ panvk_device_adjust_bo_flags(const struct panvk_device *device,
+    return bo_flags;
+ }
+ 
++static inline bool
++panvk_device_has_cs_sync_pool(const struct panvk_device *device)
++{
++   return device->kmod.dev->props.supported_bo_flags &
++          PAN_KMOD_BO_FLAG_CS_SYNC;
++}
++
++/* Pool for sync objects that command streams wait on (SYNC_WAIT32 and
++ * SYNC_WAIT64). Where the kernel needs nothing special for them, they come
++ * from `fallback`, the pool they always came from.
++ */
++static inline struct panvk_pool *
++panvk_device_cs_sync_pool(struct panvk_device *device,
++                          struct panvk_pool *fallback)
++{
++   return panvk_device_has_cs_sync_pool(device) ? &device->mempools.cs_sync
++                                                : fallback;
++}
++
+ static inline uint64_t
+ panvk_get_gpu_page_size(const struct panvk_device *device)
+ {
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index ea9778e8820..50132e3b506 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -108,6 +108,23 @@ panvk_device_init_mempools(struct panvk_device *dev)
+    };
+ 
+    panvk_pool_init(&dev->mempools.exec, dev, NULL, NULL, &exec_pool_props);
++
++   if (panvk_device_has_cs_sync_pool(dev)) {
++      /* The kernel picks the caching of this memory and keeps it coherent,
++       * so it takes no other flag.
++       */
++      struct panvk_pool_properties cs_sync_pool_props = {
++         .create_flags = PAN_KMOD_BO_FLAG_CS_SYNC,
++         .slab_size = 16 * 1024,
++         .label = "Device sync objects waited on by command streams",
++         .owns_bos = false,
++         .needs_locking = true,
++         .prealloc = false,
++      };
++
++      panvk_pool_init(&dev->mempools.cs_sync, dev, NULL, NULL,
++                      &cs_sync_pool_props);
++   }
+ }
+ 
+ static void
+@@ -116,6 +133,8 @@ panvk_device_cleanup_mempools(struct panvk_device *dev)
+    panvk_pool_cleanup(&dev->mempools.rw);
+    panvk_pool_cleanup(&dev->mempools.rw_nc);
+    panvk_pool_cleanup(&dev->mempools.exec);
++   if (panvk_device_has_cs_sync_pool(dev))
++      panvk_pool_cleanup(&dev->mempools.cs_sync);
+ }
+ 
+ /* On JM, this is called during device initialization. On CSF, panthor doesn't
