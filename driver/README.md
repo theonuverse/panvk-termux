@@ -30,4 +30,9 @@ PW_SSH=... scripts/driver/phone-sync.sh   # copy the tree's state to the phone
 | [0008](patches/0008-panvk-csf-move-kernel-ring-submission-into-its-own-f.patch) | panvk/csf: move kernel-ring submission into its own file |
 | [0009](patches/0009-panfrost-kmod-kbase-sync-read-the-clock-once-for-a-p.patch) | panfrost/kmod: kbase sync: read the clock once for a poll timeout |
 | [0010](patches/0010-panfrost-kmod-add-the-kbase-CSF-primitives.patch) | panfrost/kmod: add the kbase CSF primitives |
+| [0011](patches/0011-panfrost-kmod-kbase-ACE-Lite-is-not-coherent-for-GPU.patch) | panfrost/kmod: kbase: ACE-Lite is not coherent for GPU writes |
+| [0012](patches/0012-panfrost-kmod-let-user-ring-command-streams-reach-sy.patch) | panfrost/kmod: let user-ring command streams reach sync objects |
+| [0013](patches/0013-panvk-csf-share-submission-planning-between-the-subm.patch) | panvk/csf: share submission planning between the submit models |
+| [0014](patches/0014-panvk-csf-system-scope-for-shared-syncs-on-user-ring.patch) | panvk/csf: system scope for shared syncs on user-ring back-ends |
+| [0015](patches/0015-panvk-csf-add-the-user-ring-submission-back-end.patch) | panvk/csf: add the user-ring submission back-end |
 <!-- /patches -->

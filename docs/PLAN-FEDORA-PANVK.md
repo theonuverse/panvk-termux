@@ -979,6 +979,18 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
   - `dEQP-VK.api.smoke.*` and `dEQP-VK.draw.renderpass.simple_draw.*` all pass. These need no window system.
   - `vkcube --wsi wayland --c 1000` completes on Pave, once §7.1 is in.
   - 10 000 empty submits run without a hang.
+- **Written 2026-12-13 (patches 0011–0015); rungs 1–4 pass, rungs 5–7 and the Done-when list are open.** Differences from the above, and what the rungs found (facts in `docs/LESSONS.md`):
+  - **Rung 3 failed first: a coherency bug from D-0004.** With ACE-Lite, a value a stream stores into a GPU-cached BO reaches memory, but the CPU keeps reading its stale cached line (kbase maps `COHERENT_SYSTEM` memory CPU-cached). Patch 0011: kbase counts as IO coherent only with full ACE, so BOs are `COHERENT_LOCAL` and write-combined, as on any non-coherent Mali. CQS objects in event memory were never affected.
+  - **A full ring is a `CS_CONFIG_FAULT`** (exception 0x40) once `insert - extract == size`. The back-end keeps at least one line free. 10 000 entries on one queue, one or 100 per publish, run without a fault (about 6 µs each back to back).
+  - **One entry per subqueue and submit**, not one per stream: waits (`SYNC_WAIT64 GREATER value - 1`), then for each stream `FLUSH_CACHE2` with its flush ID and `CALL`, then the progress `SYNC_ADD64`, `ERROR_BARRIER` and NOP padding. Entries wrap around the ring end; the copy splits.
+  - **Signals:** the last subqueue in `signal_queue_mask` waits (`SYNC_WAIT64`) for the progress of the other signalling subqueues, then `SYNC_SET64`s every semaphore. No KCPU on the submit path.
+  - **Sync object addresses** come from a new op, `pan_kmod_csf_sync_ref()` (patch 0012). A timeline wait ref no longer needs its signal submitted (WAIT_PENDING), and a binary signal replaces a payload already promised or reached, as `drm_syncobj_replace_fence` does.
+  - **The planning is shared** (patch 0013, `panvk_vX_queue_submit.c`), as D-0007 suggested; the ring back-end uses the kernel path's plan and ignores its syncobj-specific signals.
+  - **System scope** for every cross-subqueue sync in PanVK's command streams on user-ring back-ends (patch 0014, `panvk_cs_sync_scope()`). Rung 4 shows a system-scope `SYNC_SET64` waking a `SYNC_WAIT64` in another kernel group in 2.6 ms.
+  - Every entry with a stream sets the scoreboard state, the context register, `HEAP_SET` and `REQ_RESOURCE` again, like zenithblue's.
+  - The ring size stays a constant (64 KiB); no drirc option yet.
+  - Tested by the throwaway `build/handoff/ring_probe.c` (cs_builder, v14), not through Vulkan. **Rungs 5–7 need D-0010 and D-0011:** PanVK on v10+ picks GPU VAs itself (and maps the descriptor ring twice, back to back), which kbase cannot honour.
+  - Not done: per-job timestamps (profiling), and the cross-subqueue syncobjs still live in ordinary memory, not CSF event memory. zenithblue (`csf-v11/082`, `085`) found kbase needs event memory to resume a group that was evicted while waiting; it matters once more than 8 groups compete for the CSG slots.
 
 #### D-0010: enumeration and DRM-less physical devices
 - **`panvk_instance.c`:** `instance->vk.physical_devices.enumerate = panvk_enumerate_devices` when `HAVE_PAN_KMOD_KBASE`. Keep `try_create_for_drm` for panthor and panfrost.
