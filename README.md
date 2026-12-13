@@ -24,7 +24,7 @@ curl -fsSL theonuverse.github.io/panvk-termux/setup | bash
 The script enables Termux's x11 repository, installs the driver and the `pave` command, and allows external apps. Then install the
 Pave app (the Wayland compositor), a file of the [latest release](https://github.com/theonuverse/panvk-termux/releases/latest) (`pave.apk`;
 Android asks you to confirm). Run `pave` for a small menu: `d` picks an installed desktop, `s` starts it. `pave start xfce`
-starts a whole XFCE desktop (`pkg install xfce4` first); `pave run <program>` runs any Wayland program. The [user guide](docs/USER-GUIDE.md) walks through everything, including what to do when something goes wrong.
+starts a whole XFCE desktop (`pkg install xfce4` first); `pave run <program>` runs any Wayland program. The [user guide](docs/USER-GUIDE.md) covers the app: windows, keys, touch and what to do when something goes wrong.
 
 ## What you get
 
@@ -72,8 +72,7 @@ please report them. What is known to be missing is in the [user guide](docs/USER
 
 | | |
 |---|---|
-| [User guide](docs/USER-GUIDE.md) | Install, sessions, keys, touch, troubleshooting |
-| [Driver](docs/DRIVER.md) | The PanVK package, its settings, tuning |
+| [User guide](docs/USER-GUIDE.md) | Windows, keys, touch, troubleshooting |
 | [Compositor](wayland/README.md) | Supported protocols, window management, how the parts talk |
 | [Status](docs/STATUS.md), [plan](docs/PLAN-FEDORA-PANVK.md) | Where the project stands and what comes next |
 | [Lessons](docs/LESSONS.md) | What went wrong on the way and why |
@@ -81,8 +80,8 @@ please report them. What is known to be missing is in the [user guide](docs/USER
 ## Building
 
 Releases are built by GitHub Actions ([`release.yml`](.github/workflows/release.yml)); a push builds and tests nothing you have to run
-yourself. To build locally, see [`wayland/README.md`](wayland/README.md) (app, compositor, command) and [`docs/DRIVER.md`](docs/DRIVER.md)
-(driver package, needs Docker). `scripts/test.sh` runs every test that needs no phone.
+yourself. To build locally, see [`wayland/README.md`](wayland/README.md) (app, compositor, command); the driver package is built by
+`scripts/build-package.sh` (needs Docker). `scripts/test.sh` runs every test that needs no phone.
 
 ## License
 
