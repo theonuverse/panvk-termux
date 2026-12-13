@@ -3,7 +3,7 @@
 ## Next session: start here (written 2026-12-13, about 17:10)
 **Next step: D-0006, generic CSF primitives in pan_kmod with panthor implementing them** (plan §6.6), then D-0007 to D-0010. Opus at high or xhigh. D-0005 is written and tested without a GPU (patch 0006); its CTS check waits for D-0009 and D-0010, so its box stays open.
 
-Throwaway programs in `build/handoff/`: `kbase_probe.c` (D-0004's test), `sync_probe.c` (D-0005's test), `kbase_raw.c` and `kcpu_raw.c` (raw ioctls). To run one on the phone: `scripts/driver/phone-sync.sh`, copy the `.c` to the guest's `src/panfrost/lib/kmod/`, append `build/handoff/probe.meson` (rename the target for `kbase_raw`) to `src/panfrost/lib/meson.build`, then `ninja -C ~/build/mesa-dev src/panfrost/lib/kbase_probe`. Run it with `stdbuf -o0` so output survives a crash. Never commit either. phone-sync resets the guest tree, so copy them again after each sync.
+Throwaway programs in `build/handoff/`: `kbase_probe.c` (D-0004's test), `sync_probe.c` (D-0005's test), `kbase_raw.c` and `kcpu_raw.c` (raw ioctls). To run one on the phone: `scripts/driver/phone-sync.sh`, then `PW_SSH=... build/handoff/probe.sh <name>` (copies it, adds the target, builds, runs). By hand: copy the `.c` to the guest's `src/panfrost/lib/kmod/`, append `build/handoff/probe.meson` (rename the target for `kbase_raw`) to `src/panfrost/lib/meson.build`, then `ninja -C ~/build/mesa-dev src/panfrost/lib/kbase_probe`. Run it with `stdbuf -o0` so output survives a crash. Never commit either. phone-sync resets the guest tree, so copy them again after each sync.
 
 Still open in Phase 0: P0.2 (`pave status` needs the CLI, 7.8), P0.3 (runtime directory, comes with the CLI), P0.5 (Plasma numbers, Phase 4).
 
