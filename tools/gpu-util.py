@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GPU clock and activity from a Perfetto trace taken on the phone (see docs/PERFORMANCE.md, "GPU utilisation").
+"""GPU clock and activity from a Perfetto trace taken on the phone.
 usage: gpu-util.py trace.pftrace   (pip install perfetto)"""
 import sys
 from perfetto.trace_processor import TraceProcessor

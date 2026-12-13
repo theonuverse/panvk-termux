@@ -33,7 +33,7 @@
 - P0.6 partly 2026-12-13: `scripts/phone/guest.sh` runs commands (stdin passes, `-d` for long jobs). Meson setup of upstream Mesa e925789d72 works in the guest (crate wraps downloaded once); first full build running.
 - P0.7 open.
 
-**2026-12-05, cleanup mission (branch `dev`).** Proot support was removed (see ROADMAP "proot guest support (paused)"); older entries below that mention guests or Plasma describe `legacy/proot-guest`. Next: make the device suite test the installed driver package, then make the GPU environment independent of the shim, make Wayland zero-copy the driver default, keep only the `termux-wayland` command, add device-loss recovery. Device baseline before the changes: 21 smoke cases pass, 17 fail (several expect full-screen windows).
+**2026-12-05, cleanup mission (branch `dev`).** Proot support was removed; older entries below that mention guests or Plasma describe `legacy/proot-guest`. Next: make the device suite test the installed driver package, then make the GPU environment independent of the shim, make Wayland zero-copy the driver default, keep only the `termux-wayland` command, add device-loss recovery. Device baseline before the changes: 21 smoke cases pass, 17 fail (several expect full-screen windows).
 
 **2026-12-05, state on `dev`:** driver package 26.3.1-2 (patch 0189: dma-bufs by default on Wayland, no variable needed); the shim is preloaded only for browser/Electron programs; device suite 39/39 on the phone. The GPU fatal fault below was also seen twice natively (no guest), each time on the first GPU run of a probe session, with the old and the new driver. X11 behaviour of 0189 is not tested.
 
@@ -53,8 +53,7 @@
 
 **2026-12-01 evening, direction set by the owner: behave like real XFCE on a real Wayland desktop, nothing invented.** Removed: the compositor wallpaper, the app's right-click menu, the full / tiling modes, the Windowed toggle. Fixed at the root: xfdesktop's black background (workspace group must enter every `wl_output` of the client), touch input (focus, raise, popup-grab dismissal), pointer focus when a surface appears under a stationary pointer, output model = connector name (so the Desktop Settings dialog changes the wallpaper xfdesktop actually shows), maximized windows restore when dragged. The floating button now shows only the entries chosen in Settings (Keyboard, Touch/trackpad mode, Extra keys; Settings and Close are always there). Verified on the phone from a cold start: stock XFCE desktop, xfdesktop's own right-click menu, Desktop Settings changing the wallpaper live, panel menus by finger. Open: the device smoke runner needs `vkmark` in Termux (preflight), so the 38 device cases were not re-run after this change; run them after installing it. See `docs/XFCE-PARITY.md`.
 
-Read this first in a new session. **`docs/RELEASE-PLAN.md` says how far the project is and what is left to a 1.0** (public release chosen on 2026-12-01); `docs/USER-GUIDE.md` is the user-facing doc. Details per feature: `docs/ROADMAP.md` (milestones M0-M9, with status notes), `wayland/README.md` (protocol matrix,
-what each part does), `docs/LESSONS.md` (device facts, traps), `docs/EVALUATION.md` (the 2026-11-29 rating, written before M3-M7 work).
+`docs/USER-GUIDE.md` is the user-facing doc of the Termux-native setup. Details: `wayland/README.md` (protocol matrix, what each part does), `docs/LESSONS.md` (device facts, traps).
 
 ## Goal
 A modern Wayland compositor for Termux (Android app `wayland/app`, Rust core `wayland/core`) so Linux programs render with the GPU (PanVK, zero-copy
@@ -75,16 +74,13 @@ dma-bufs) on the phone, usable as a desktop (XFCE panel, windows, input modes, c
 | 9 | M8 product polish: settings UI, `twl` CLI (`doctor`, `desktop`), external display | settings UI done (`SettingsActivity`, Compose Material 3 Expressive, app icon from the archive); `twl` script done (`scripts/twl/twl`: start, stop, status, env, run, desktop, doctor; checked on the phone); external display not started |
 | 10 | M9 release: explicit sync, wp_fifo/commit_timing, more dmabuf formats, damage tracking, CI, signed release | not started |
 
-## Rating
-See the table in `docs/RELEASE-PLAN.md` (it replaces the older per-axis estimates).
-
 ## Lessons from the first real use (2026-12-01)
 - Termux clears its `tmp` directory (where the Wayland socket lives) when it starts: the compositor now re-binds its sockets when they are deleted (inotify), which fixed "only works if Termux was started first".
 - Never overwrite a file in place that programs may have loaded (the shim): copy to `.new` and rename. `termux-wayland env` (evaluated by shell profiles, `/usr/etc/profile.d/termux-wayland.sh` on this phone) must not print LD_PRELOAD or GPU variables; `env --gpu` does.
 - The test runner runs the app in a test mode (`settings put global twl_test_until <ms>`) that overlays safe config values and never writes the owner's config; the floating menu and wallpaper are off in it (pixel checks).
 - Open: the GPU name in GTK's About dialog (Mesa/zink wording) cannot be changed without patching Termux's Mesa; a mouse drag of GTK windows works in tests but one user report is unreproduced.
 
-## Open items (most useful first; the full plan is `docs/RELEASE-PLAN.md`)
+## Open items (most useful first)
 1. Release engineering: CI and release workflows exist (`.github/workflows/`) but have never run (not pushed); the release one needs secrets `TWL_KEYSTORE_B64`, `TWL_KS_PASS`.
 2. Verify in real use: an hour-long XFCE session, X menus (override-redirect) and clipboard X <-> Wayland, several X windows, X scale (X windows are 1 X pixel = 1 logical unit, drawn upscaled).
 3. GPU apps: Chromium GPU stall (~1 in 5 runs), Firefox WebRender, Electron: not started. Software mode is the supported one.
@@ -104,7 +100,7 @@ See the table in `docs/RELEASE-PLAN.md` (it replaces the older per-axis estimate
 - Debug broadcasts (`am broadcast -a com.termux.pave.<X> -p com.termux.pave`): CLIP_SET/CLIP_SET_HTML/CLIP_GET, WM (`--es cmd mode:floating`), LAYOUT,
   KEYBOARD_TOGGLE, IME_*, TOUCH_MODE (`--es mode trackpad|direct`), EXTRA_KEYS (`--ez on true`), SCALE (`--ei scale120 240`, 0 = automatic).
 - Conventions: one module per protocol group in `wayland/core/src`, a global in `EXPECTED_GLOBALS` (`tests/common/mod.rs`) + a behaviour test per protocol, README
-  matrix row, ROADMAP note, one commit per sub-step (attribution line `Co-Authored-By: Claude Sonnet 5.5`). `Draw.uv` is `u0, v0, du, dv` (not corners).
+  matrix row, one commit per sub-step (no AI co-author line). `Draw.uv` is `u0, v0, du, dv` (not corners).
 - The app is built with Gradle (`wayland/app/build.gradle.kts`, Compose Material 3 Expressive settings screen); `build.sh` runs the Rust build, then Gradle (needs Gradle 9.3, JDK 17 with javac, Android platform 37; see `build.sh` header). R8 keeps `com.termux.pave.**` because the Rust core calls into it by name.
 - Repo scripts for users: `scripts/twl/twl` (entry point), `scripts/twl/twl-run` (run a program with the Wayland env, `TWL_GPU=1` for the shim + Zink), `twl-xfce`, `twl-x11`.
 

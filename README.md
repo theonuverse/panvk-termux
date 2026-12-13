@@ -75,7 +75,7 @@ please report them. What is known to be missing is in the [user guide](docs/USER
 | [User guide](docs/USER-GUIDE.md) | Install, sessions, keys, touch, troubleshooting |
 | [Driver](docs/DRIVER.md) | The PanVK package, its settings, tuning |
 | [Compositor](wayland/README.md) | Supported protocols, window management, how the parts talk |
-| [Status](docs/STATUS.md), [roadmap](docs/ROADMAP.md) | Where the project stands |
+| [Status](docs/STATUS.md), [plan](docs/PLAN-FEDORA-PANVK.md) | Where the project stands and what comes next |
 | [Lessons](docs/LESSONS.md) | What went wrong on the way and why |
 
 ## Building
