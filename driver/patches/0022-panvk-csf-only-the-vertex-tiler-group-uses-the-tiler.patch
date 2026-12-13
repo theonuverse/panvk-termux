@@ -1,0 +1,579 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:52:36 +0100
+Subject: [PATCH 22/22] panvk/csf: only the vertex/tiler group uses the tiler
+ heap on kbase
+
+What: where each subqueue is a kernel group of its own (user-ring
+back-ends, kbase), the fragment subqueue no longer sets or updates the
+tiler heap. It hands the heap chunks of the render passes it finishes
+to the vertex/tiler subqueue, which releases them and reports the
+passes to the heap when it starts its next render pass.
+Why: heavy render passes lost the device with "ran out of tiler heap
+memory": kbase terminates a group when the heap statistics the
+firmware reports at an out-of-memory event look impossible. The
+firmware keeps a copy of a heap context for each group that uses it
+and writes it back over the other group's. Read back from the
+kernel's heap context after a run, the counts of started, tiled and
+fragment-finished passes came out different from run to run (3, 8,
+11, 18 for the same test) while both groups used the heap, and equal
+in every run (28 to 30) once only the vertex/tiler group did.
+How:
+- panvk_subqueues_share_group() tells the two layouts apart; the
+  panthor layout keeps the code it had. panvk_cs_sync_scope() uses it.
+- Only the vertex/tiler subqueue gets HEAP_SET, at queue creation and
+  in each ring entry.
+- The fragment subqueue copies the freed-chunk range of each tiler
+  descriptor of a pass (the words at offset 40) into a FIFO of
+  struct panvk_cs_heap_range (256 entries, in GPU-uncached memory),
+  and adds 1 to frag_done once the fragment work of the pass is done.
+- Before VERTEX_TILER_STARTED, the vertex/tiler subqueue issues
+  FINISH_FRAGMENT for each queued range and FRAGMENT_COMPLETED for each
+  finished pass, takes them off frag_done with a SYNC_ADD32 (the
+  fragment subqueue may add at the same time), and reserves the FIFO
+  entries of the new pass. If the FIFO is full, it waits for its
+  deferred work and then for frag_done, which is CS_SYNC memory.
+- The heap gets 512 chunks at most instead of 64 there: without
+  incremental rendering a pass that does not fit is fatal, and the
+  chunks of a finished pass come back one pass late. Chunks are only
+  allocated when the tiler runs out.
+- Not covered: incremental rendering on this layout. The tiler OOM
+  handler is registered on the fragment stream, which is in another
+  group than the stream that runs out.
+Reference: kbase_csf_cs_get_pending_oom() and
+validate_allocation_request() in the Arm kernel driver (r52) for the
+checks; zenithblue (patches/jm-v7-wip/README.md) disarmed chunk
+recycling on kbase and renewed the heap instead.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, CTS 1.4.7.2:
+dEQP-VK.memory.pipeline_barrier.graphics.transfer_dst_uniform_buffer.1048576
+20/20 (failed 6 of 8 before); pipeline_barrier.graphics 104/104 in one
+process (the FIFO wraps); memory (1/4 sample) 1362 pass, 0 fail, 161
+not supported, no device loss (12 before);
+binding_model.buffer_device_address 1348 pass, 0 fail (3370 not
+supported); api.smoke 8/8; draw.renderpass.simple_draw 4/4. Built with
+-Dpanfrost-kmds=panthor,kbase, panthor alone and kbase alone, without
+compiler warnings. Not run: panthor, layered rendering with more than
+one tiler descriptor per pass (v10 to v13).
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c            |   5 +-
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h    |  49 ++++-
+ src/panfrost/vulkan/csf/panvk_queue.h         |  35 ++++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   | 190 +++++++++++++++++-
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c  |  64 +++++-
+ .../vulkan/csf/panvk_vX_queue_submit_ring.c   |   5 +-
+ 6 files changed, 334 insertions(+), 14 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index b0730e87997..165ab6797d6 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -1357,8 +1357,9 @@ kbase_kmod_query_timestamp(const struct pan_kmod_dev *dev)
+  * kernel (uAPI 1.38), the CPU mappings of the input and output pages of all
+  * the queues of one kernel group show the pages of whichever queue was mapped
+  * last, so only one queue per kernel group can be driven (docs/LESSONS.md).
+- * The firmware schedules the kernel groups separately, which only matters to
+- * synchronisation between them: it needs system scope.
++ * The firmware schedules the kernel groups separately. Synchronisation
++ * between them needs system scope, and only one of them may use a tiler heap
++ * (panvk_subqueues_share_group()).
+  *
+  * Errors do not come with the work: kbase posts them as notifications that
+  * read() returns from the device fd, and poll() reports them as POLLIN. The
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index 4e8737e6268..9a248117a3b 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -161,6 +161,25 @@ struct panvk_cs_occlusion_query {
+    uint64_t syncobj;
+ };
+ 
++/* Heap chunks a tiler descriptor of a finished render pass no longer needs:
++ * the words at offset 40 of the descriptor, for FINISH_FRAGMENT. See
++ * reserve_heap_ranges().
++ */
++struct panvk_cs_heap_range {
++   uint64_t first_free_chunk;
++   uint64_t last_free_chunk;
++   /* Tiler descriptors of the render pass after this one: 0 on its last. */
++   uint32_t tds_left;
++   uint32_t pad[3];
++};
++
++#define PANVK_HEAP_RANGE_COUNT 256
++
++static_assert(sizeof(struct panvk_cs_heap_range) == 32, "FIFO entry size");
++static_assert(PANVK_HEAP_RANGE_COUNT >=
++                 DIV_ROUND_UP(MAX_FRAMEBUFFER_LAYERS, MAX_LAYERS_PER_TILER_DESC),
++              "the FIFO holds the tiler descriptors of any render pass");
++
+ struct panvk_cs_subqueue_context {
+    uint64_t syncobjs;
+ #if PAN_ARCH == 10
+@@ -175,6 +194,23 @@ struct panvk_cs_subqueue_context {
+       struct panvk_cs_desc_ringbuf desc_ringbuf;
+       uint64_t tiler_heap;
+       uint64_t geom_buf;
++      /* Only when the subqueues are groups of their own, see
++       * reserve_heap_ranges().
++       */
++      struct {
++         /* Address of panvk_tiler_heap::frag_done. */
++         uint64_t frag_done;
++         /* The FIFO of struct panvk_cs_heap_range. */
++         uint64_t base;
++         /* Next entry the fragment stream writes, or the vertex/tiler
++          * stream reads.
++          */
++         uint64_t next;
++         /* Entries from next to the end of the FIFO. */
++         uint32_t left;
++         /* Vertex/tiler stream: entries no render pass holds. */
++         uint32_t free;
++      } heap_ranges;
+       struct cs_single_link_list oq_chain;
+       /* Timestamp queries that need to happen after the current rp. */
+       struct cs_single_link_list ts_chain;
+@@ -660,20 +696,17 @@ panvk_get_cs_builder(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue)
+    return &cmdbuf->state.cs[subqueue].builder;
+ }
+ 
+-/* Scope of the sync writes other subqueues, or the CPU, wait for. panthor
+- * runs the three subqueues in one group, where CSG scope reaches them all. A
+- * user-ring back-end (kbase) gives each subqueue a group of its own, and only
+- * system-scope writes wake waiters in other groups and in the kernel.
++/* Scope of the sync writes other subqueues, or the CPU, wait for. CSG scope
++ * reaches the subqueues of one group; only system-scope writes wake waiters
++ * in other groups and in the kernel. See panvk_subqueues_share_group().
+  */
+ static inline enum mali_cs_sync_scope
+ panvk_cs_sync_scope(const struct panvk_cmd_buffer *cmdbuf)
+ {
+    const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+ 
+-   return pan_kmod_csf_submit_model(dev->kmod.dev) ==
+-                PAN_KMOD_CSF_SUBMIT_USER_RING
+-             ? MALI_CS_SYNC_SCOPE_SYSTEM
+-             : MALI_CS_SYNC_SCOPE_CSG;
++   return panvk_subqueues_share_group(dev) ? MALI_CS_SYNC_SCOPE_CSG
++                                           : MALI_CS_SYNC_SCOPE_SYSTEM;
+ }
+ 
+ static inline struct panvk_descriptor_state *
+diff --git a/src/panfrost/vulkan/csf/panvk_queue.h b/src/panfrost/vulkan/csf/panvk_queue.h
+index 5b9b042e849..b526fa8f6e2 100644
+--- a/src/panfrost/vulkan/csf/panvk_queue.h
++++ b/src/panfrost/vulkan/csf/panvk_queue.h
+@@ -32,12 +32,47 @@ struct panvk_tiler_heap {
+    struct panvk_priv_mem desc;
+    struct panvk_priv_mem oom_fbd;
+    struct panvk_priv_mem oom_final_fbds;
++
++   /* Only when the subqueues are groups of their own, see
++    * panvk_subqueues_share_group(): a 32-bit count of the render passes the
++    * fragment subqueue finished and the vertex/tiler subqueue did not report
++    * to the heap yet, and a FIFO of PANVK_HEAP_RANGE_COUNT
++    * struct panvk_cs_heap_range with the heap chunks they freed.
++    */
++   struct panvk_priv_mem frag_done;
++   struct panvk_priv_mem ranges;
++
+    struct {
+       uint32_t handle;
+       uint64_t dev_addr;
+    } context;
+ };
+ 
++/* panthor runs the three subqueues of a queue as the streams of one group. A
++ * user-ring back-end (kbase) gives each subqueue a group of its own, because
++ * there user space can drive only one stream per kernel group (see
++ * kbase_kmod.c).
++ *
++ * Things that hold only inside one group:
++ * - CSG-scope sync writes do not reach the other subqueues, see
++ *   panvk_cs_sync_scope();
++ * - the firmware keeps a copy of the tiler heap context for each group that
++ *   uses it, and writes it back over the other's: the counters and the
++ *   free chunk list of the heap end up wrong, and the kernel stops the group
++ *   when the heap next runs out of memory. Only the vertex/tiler stream uses
++ *   the heap then; the fragment stream hands it the chunks of the render
++ *   passes it finished (see reserve_heap_ranges());
++ * - the tiler OOM exception handler, registered on the fragment stream,
++ *   never runs for the vertex/tiler stream, so there is no incremental
++ *   rendering: a render pass must fit in the heap.
++ */
++static inline bool
++panvk_subqueues_share_group(const struct panvk_device *dev)
++{
++   return pan_kmod_csf_submit_model(dev->kmod.dev) !=
++          PAN_KMOD_CSF_SUBMIT_USER_RING;
++}
++
+ struct panvk_subqueue {
+    struct panvk_priv_mem context;
+    uint32_t *reg_file;
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 7547ccd8de7..64ba800d269 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -1476,6 +1476,166 @@ prepare_layer_count_inherited_ctx(struct panvk_cmd_buffer *cmdbuf)
+ #endif
+ }
+ 
++/* When the subqueues are groups of their own, only the vertex/tiler stream
++ * may use the tiler heap (panvk_subqueues_share_group()). The fragment stream
++ * then does not release the heap chunks of the render passes it finishes:
++ * it copies their range from each tiler descriptor into a FIFO of struct
++ * panvk_cs_heap_range, and counts the passes in frag_done when their
++ * fragment work is done. When it starts a render pass, the vertex/tiler
++ * stream releases those chunks, reports those passes to the heap, and
++ * reserves the FIFO entries of the new pass, after waiting for the fragment
++ * stream if the FIFO is full.
++ *
++ * The heap so learns of finished fragment work only at the next render pass.
++ * Until then the kernel counts the pass as in flight, and grows the heap
++ * rather than wait for its chunks.
++ */
++struct heap_ranges_regs {
++   /* Loaded from panvk_cs_subqueue_context::render.heap_ranges, in order. */
++   struct cs_index ctx;
++   struct cs_index frag_done;
++   struct cs_index base;
++   struct cs_index next;
++   struct cs_index left;
++   struct cs_index free;
++
++   struct cs_index passes;
++   struct cs_index minus_passes;
++   struct cs_index range;
++   struct cs_index first_free_chunk;
++   struct cs_index last_free_chunk;
++   struct cs_index tds_left;
++};
++
++static struct heap_ranges_regs
++get_heap_ranges_regs(struct cs_builder *b)
++{
++   return (struct heap_ranges_regs){
++      .ctx = cs_scratch_reg_tuple(b, 0, 8),
++      .frag_done = cs_scratch_reg64(b, 0),
++      .base = cs_scratch_reg64(b, 2),
++      .next = cs_scratch_reg64(b, 4),
++      .left = cs_scratch_reg32(b, 6),
++      .free = cs_scratch_reg32(b, 7),
++      .passes = cs_scratch_reg32(b, 8),
++      .minus_passes = cs_scratch_reg32(b, 9),
++      .range = cs_scratch_reg_tuple(b, 10, 5),
++      .first_free_chunk = cs_scratch_reg64(b, 10),
++      .last_free_chunk = cs_scratch_reg64(b, 12),
++      .tds_left = cs_scratch_reg32(b, 14),
++   };
++}
++
++/* Release the chunks of the render passes the fragment stream finished, and
++ * report these passes to the heap.
++ */
++static void
++release_heap_ranges(struct cs_builder *b, const struct heap_ranges_regs *r)
++{
++   cs_load32_to(b, r->passes, r->frag_done, 0);
++   cs_move32_to(b, r->minus_passes, 0);
++
++   cs_while(b, MALI_CS_CONDITION_NEQUAL, r->passes) {
++      cs_load_to(b, r->range, r->next, BITFIELD_MASK(5), 0);
++      cs_finish_fragment(b, false, r->first_free_chunk, r->last_free_chunk,
++                         cs_now());
++
++      cs_if(b, MALI_CS_CONDITION_EQUAL, r->tds_left) {
++         cs_frag_end(b, cs_now());
++         cs_add_imm32(b, r->passes, r->passes, -1);
++         cs_add_imm32(b, r->minus_passes, r->minus_passes, -1);
++      }
++
++      cs_add_imm64(b, r->next, r->next, sizeof(struct panvk_cs_heap_range));
++      cs_add_imm32(b, r->left, r->left, -1);
++      cs_add_imm32(b, r->free, r->free, 1);
++      cs_if(b, MALI_CS_CONDITION_EQUAL, r->left) {
++         cs_add_imm64(b, r->next, r->base, 0);
++         cs_move32_to(b, r->left, PANVK_HEAP_RANGE_COUNT);
++      }
++   }
++
++   /* Not a store: the fragment stream may add to it at the same time. */
++   cs_sync32_add(b, false, MALI_CS_SYNC_SCOPE_SYSTEM, r->minus_passes,
++                 r->frag_done, cs_now());
++}
++
++static void
++reserve_heap_ranges(struct panvk_cmd_buffer *cmdbuf, uint32_t td_count)
++{
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   struct cs_builder *b =
++      panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
++   const struct heap_ranges_regs r = get_heap_ranges_regs(b);
++   struct cs_index room = cs_scratch_reg32(b, 15);
++
++   cs_load_to(b, r.ctx, cs_subqueue_ctx_reg(b), BITFIELD_MASK(8),
++              offsetof(struct panvk_cs_subqueue_context, render.heap_ranges));
++
++   /* Enter the loop once. */
++   cs_move32_to(b, room, -1);
++   cs_while(b, MALI_CS_CONDITION_LESS, room) {
++      release_heap_ranges(b, &r);
++
++      cs_add_imm32(b, room, r.free, -(int32_t)td_count);
++      cs_if(b, MALI_CS_CONDITION_LESS, room) {
++         /* The FIFO is full of passes the fragment stream has not finished.
++          * Let our deferred work signal it, then wait for it to finish one.
++          */
++         cs_wait_slots(b, dev->csf.sb.all_mask);
++         cs_move32_to(b, r.passes, 0);
++         cs_sync32_wait(b, false, MALI_CS_CONDITION_GREATER, r.passes,
++                        r.frag_done);
++      }
++   }
++
++   cs_add_imm32(b, r.free, r.free, -(int32_t)td_count);
++   cs_store(b, cs_scratch_reg_tuple(b, 4, 4), cs_subqueue_ctx_reg(b),
++            BITFIELD_MASK(4),
++            offsetof(struct panvk_cs_subqueue_context, render.heap_ranges.next));
++   cs_flush_stores(b);
++}
++
++/* Fragment stream: queue the heap chunks of the td_count tiler descriptors
++ * from cur_tiler for the vertex/tiler stream to release.
++ */
++static void
++queue_heap_ranges(struct cs_builder *b, struct cs_index cur_tiler,
++                  uint32_t td_count)
++{
++   const struct heap_ranges_regs r = get_heap_ranges_regs(b);
++   struct cs_index tiler = cs_scratch_reg64(b, 16);
++
++   cs_load_to(b, r.ctx, cs_subqueue_ctx_reg(b), BITFIELD_MASK(8),
++              offsetof(struct panvk_cs_subqueue_context, render.heap_ranges));
++   cs_add_imm64(b, tiler, cur_tiler, 0);
++   cs_move32_to(b, r.tds_left, td_count);
++
++   cs_while(b, MALI_CS_CONDITION_GREATER, r.tds_left) {
++      cs_add_imm32(b, r.tds_left, r.tds_left, -1);
++      cs_load_to(b, cs_scratch_reg_tuple(b, 10, 4), tiler, BITFIELD_MASK(4),
++                 40);
++      cs_store(b, r.range, r.next, BITFIELD_MASK(5), 0);
++
++      cs_add_imm64(b, tiler, tiler, pan_size(TILER_CONTEXT));
++      cs_add_imm64(b, r.next, r.next, sizeof(struct panvk_cs_heap_range));
++      cs_add_imm32(b, r.left, r.left, -1);
++      cs_if(b, MALI_CS_CONDITION_EQUAL, r.left) {
++         cs_add_imm64(b, r.next, r.base, 0);
++         cs_move32_to(b, r.left, PANVK_HEAP_RANGE_COUNT);
++      }
++   }
++
++   cs_store(b, cs_scratch_reg_tuple(b, 4, 3), cs_subqueue_ctx_reg(b),
++            BITFIELD_MASK(3),
++            offsetof(struct panvk_cs_subqueue_context, render.heap_ranges.next));
++
++   /* The vertex/tiler stream reads the entries once frag_done counts the
++    * pass, which is later in this stream.
++    */
++   cs_flush_stores(b);
++}
++
+ static VkResult
+ get_tiler_desc(struct panvk_cmd_buffer *cmdbuf)
+ {
+@@ -1687,6 +1847,9 @@ get_tiler_desc(struct panvk_cmd_buffer *cmdbuf)
+    cs_next_iter_sb(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER,
+                    cs_scratch_reg_tuple(b, 0, 2));
+ 
++   if (!panvk_subqueues_share_group(to_panvk_device(cmdbuf->vk.base.device)))
++      reserve_heap_ranges(cmdbuf, td_count);
++
+    cs_vt_start(b, cs_now());
+    return VK_SUCCESS;
+ }
+@@ -5093,6 +5256,14 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
+    mark_crc_valid_after_fragment(b, cmdbuf);
+ #endif
+ 
++   /* See reserve_heap_ranges(). */
++   const bool frag_uses_heap = panvk_subqueues_share_group(dev);
++
++   if (!frag_uses_heap && td_count > 0) {
++      queue_heap_ranges(b, cs_reg64(b, PANVK_CS_REG_TILER_DESC_PTR),
++                        td_count);
++   }
++
+    struct cs_index sync_addr = cs_scratch_reg64(b, 0);
+    struct cs_index sb_update_scratch_regs = cs_scratch_reg_tuple(b, 2, 2);
+    struct cs_index add_val = cs_scratch_reg64(b, 4);
+@@ -5108,9 +5279,16 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
+    struct cs_index oq_chain = cs_scratch_reg64(b, 10);
+    struct cs_index oq_chain_lo = cs_scratch_reg32(b, 10);
+    struct cs_index oq_syncobj = cs_scratch_reg64(b, 12);
++   struct cs_index frag_done_addr = cs_scratch_reg64(b, 14);
+ 
+    cs_move64_to(b, add_val, 1);
+ 
++   if (!frag_uses_heap) {
++      cs_load64_to(b, frag_done_addr, cs_subqueue_ctx_reg(b),
++                   offsetof(struct panvk_cs_subqueue_context,
++                            render.heap_ranges.frag_done));
++   }
++
+    if (free_render_descs) {
+       cs_move32_to(b, release_sz, calc_render_descs_size(cmdbuf));
+       cs_load64_to(b, ringbuf_sync_addr, cs_subqueue_ctx_reg(b),
+@@ -5143,7 +5321,9 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
+          cs_defer(SB_WAIT_ITER(sb_upd_ctx.cur_sb), SB_ITER(sb_upd_ctx.next_sb));
+ #endif
+ 
+-      if (td_count == 1) {
++      if (!frag_uses_heap) {
++         /* queue_heap_ranges() did it. */
++      } else if (td_count == 1) {
+          cs_load_to(b, completed, cur_tiler, BITFIELD_MASK(4), 40);
+          cs_finish_fragment(b, true, completed_top, completed_bottom, async);
+       } else if (td_count > 1) {
+@@ -5170,6 +5350,14 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
+                        ringbuf_sync_addr, async);
+       }
+ 
++      /* The fragment work of the pass is done: the vertex/tiler stream may
++       * release its heap chunks.
++       */
++      if (!frag_uses_heap && td_count > 0) {
++         cs_sync32_add(b, false, MALI_CS_SYNC_SCOPE_SYSTEM, add_val_lo,
++                       frag_done_addr, async);
++      }
++
+       if (has_oq_chain) {
+          struct cs_index flush_id = oq_chain_lo;
+          cs_move32_to(b, flush_id, 0);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index c4def052d40..d7873c0497c 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -498,6 +498,18 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+          cs_ctx->render.geom_buf =
+             (cs_ctx->render.tiler_heap + 4096) | ((64 * 1024) >> 12);
+ 
++         if (!panvk_subqueues_share_group(dev)) {
++            const uint64_t ranges =
++               panvk_priv_mem_dev_addr(queue->tiler_heap.ranges);
++
++            cs_ctx->render.heap_ranges.frag_done =
++               panvk_priv_mem_dev_addr(queue->tiler_heap.frag_done);
++            cs_ctx->render.heap_ranges.base = ranges;
++            cs_ctx->render.heap_ranges.next = ranges;
++            cs_ctx->render.heap_ranges.left = PANVK_HEAP_RANGE_COUNT;
++            cs_ctx->render.heap_ranges.free = PANVK_HEAP_RANGE_COUNT;
++         }
++
+          /* Initialize the ringbuf */
+          cs_ctx->render.desc_ringbuf = (struct panvk_cs_desc_ringbuf){
+             .syncobj =
+@@ -561,7 +573,10 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+       syncobj->seqno = 1;
+    }
+ 
+-   if (subqueue != PANVK_SUBQUEUE_COMPUTE) {
++   /* See panvk_subqueues_share_group() for the fragment subqueue. */
++   if (subqueue == PANVK_SUBQUEUE_VERTEX_TILER ||
++       (subqueue == PANVK_SUBQUEUE_FRAGMENT &&
++        panvk_subqueues_share_group(dev))) {
+       struct cs_index heap_ctx_addr = cs_scratch_reg64(&b, 0);
+ 
+       /* Pre-set the heap context on the vertex-tiler/fragment queues. */
+@@ -777,10 +792,51 @@ init_tiler(struct panvk_gpu_queue *queue)
+       goto err_free_desc;
+    }
+ 
++   if (!panvk_subqueues_share_group(dev)) {
++      /* Command streams of two groups use both: the fragment one writes
++       * them, the vertex/tiler one reads them, and waits on frag_done when
++       * the FIFO is full. The GPU caches neither, so that loads see what the
++       * other group wrote.
++       */
++      alloc_info = (struct panvk_pool_alloc_info){
++         .size = sizeof(uint32_t),
++         .alignment = 64,
++      };
++      tiler_heap->frag_done = panvk_pool_alloc_mem(
++         panvk_device_cs_sync_pool(dev, &dev->mempools.rw_nc), alloc_info);
++
++      alloc_info = (struct panvk_pool_alloc_info){
++         .size = PANVK_HEAP_RANGE_COUNT * sizeof(struct panvk_cs_heap_range),
++         .alignment = 64,
++      };
++      tiler_heap->ranges =
++         panvk_pool_alloc_mem(&dev->mempools.rw_nc, alloc_info);
++
++      if (!panvk_priv_mem_check_alloc(tiler_heap->frag_done) ||
++          !panvk_priv_mem_check_alloc(tiler_heap->ranges)) {
++         result = panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                               "Failed to allocate the tiler heap FIFO");
++         goto err_free_desc;
++      }
++
++      panvk_priv_mem_write(tiler_heap->frag_done, 0, uint32_t, count)
++         *count = 0;
++   }
++
++   /* Without incremental rendering (panvk_subqueues_share_group()), a
++    * render pass the heap cannot hold is fatal, and the heap gets the chunks
++    * of finished passes back one render pass late. The kernel allocates
++    * chunks only when the tiler runs out, so a larger limit costs nothing
++    * until it is needed.
++    */
++   const uint32_t max_chunks = panvk_subqueues_share_group(dev)
++                                  ? phys_dev->csf.tiler.max_chunks
++                                  : 512;
++
+    const struct pan_kmod_tiler_heap_info thc = {
+       .chunk_size = tiler_heap->chunk_size,
+       .initial_chunk_count = phys_dev->csf.tiler.initial_chunks,
+-      .max_chunks = phys_dev->csf.tiler.max_chunks,
++      .max_chunks = max_chunks,
+       .target_in_flight = 65535,
+    };
+    struct pan_kmod_tiler_heap heap;
+@@ -809,6 +865,8 @@ err_free_desc:
+    panvk_pool_free_mem(&tiler_heap->desc);
+    panvk_pool_free_mem(&tiler_heap->oom_fbd);
+    panvk_pool_free_mem(&tiler_heap->oom_final_fbds);
++   panvk_pool_free_mem(&tiler_heap->frag_done);
++   panvk_pool_free_mem(&tiler_heap->ranges);
+    return result;
+ }
+ 
+@@ -824,6 +882,8 @@ cleanup_tiler(struct panvk_gpu_queue *queue)
+    panvk_pool_free_mem(&tiler_heap->desc);
+    panvk_pool_free_mem(&tiler_heap->oom_fbd);
+    panvk_pool_free_mem(&tiler_heap->oom_final_fbds);
++   panvk_pool_free_mem(&tiler_heap->frag_done);
++   panvk_pool_free_mem(&tiler_heap->ranges);
+ }
+ 
+ static enum pan_kmod_group_priority
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+index f1e4ae5b54b..6e1d5bf84b6 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+@@ -299,7 +299,10 @@ entry_emit_stream_state(struct panvk_gpu_queue *queue, struct ring_entry *e,
+    cs_move64_to(b, cs_subqueue_ctx_reg(b),
+                 panvk_priv_mem_dev_addr(queue->subqueues[subqueue].context));
+ 
+-   if (subqueue != PANVK_SUBQUEUE_COMPUTE &&
++   /* Only the vertex/tiler group uses the heap, see
++    * panvk_subqueues_share_group().
++    */
++   if (subqueue == PANVK_SUBQUEUE_VERTEX_TILER &&
+        queue->tiler_heap.context.dev_addr) {
+       struct cs_index heap = ring_reg64(csif, 0);
+ 

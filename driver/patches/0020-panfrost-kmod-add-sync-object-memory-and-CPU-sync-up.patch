@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:52:36 +0100
+Subject: [PATCH 20/22] panfrost/kmod: add sync object memory and CPU sync
+ updates for kbase
+
+What: a BO flag, PAN_KMOD_BO_FLAG_CS_SYNC, for memory that holds sync
+objects command streams wait on, and an optional CSF op,
+cpu_sync_update(), to call after the CPU writes such objects. The
+kbase back-end implements both.
+Why: kbase suspends a group whose stream waits, and resumes it only
+when evaluate_sync_update() finds the wait satisfied. The kernel reads
+the sync object through its own mapping, which only CSF event memory
+has, so a group waiting on other memory stays suspended for good. A
+CPU store wakes nobody: the kernel looks again only after
+KBASE_IOCTL_CS_EVENT_SIGNAL.
+How:
+- kbase allocates CS_SYNC BOs as SAME_VA CSF event memory. The kernel
+  picks the caching (GPU-uncached and CPU write-combined unless the
+  system is coherent) and refuses COHERENT_LOCAL, so no other flag is
+  passed; CS_SYNC with EXECUTABLE or WB_MMAP is refused, and so is a
+  shareable CS_SYNC BO.
+- cpu_sync_update() is KBASE_IOCTL_CS_EVENT_SIGNAL, as the kbase sync
+  provider already does after host signals.
+- panthor and panfrost do not list the flag, and leave the op NULL:
+  pan_kmod_csf_cpu_sync_update() returns 0 then.
+Reference: kbase evaluate_sync_update() and kbase_phy_alloc_mapping_get()
+in the Arm kernel driver (r52); zenithblue patches 082/085 (csf-v11),
+read for the same finding.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, with the PanVK patch that uses it: see there.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 43 ++++++++++++++++++++++++++++--
+ src/panfrost/lib/kmod/pan_kmod.h   | 24 +++++++++++++++++
+ 2 files changed, 65 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index a7037f7c435..b0730e87997 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -243,7 +243,8 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
+       .supported_bo_flags = PAN_KMOD_BO_FLAG_EXECUTABLE |
+                             PAN_KMOD_BO_FLAG_NO_MMAP |
+                             PAN_KMOD_BO_FLAG_GPU_UNCACHED |
+-                            PAN_KMOD_BO_FLAG_WB_MMAP,
++                            PAN_KMOD_BO_FLAG_WB_MMAP |
++                            PAN_KMOD_BO_FLAG_CS_SYNC,
+ 
+       /* See kbase_vm_map_repeat(). */
+       .supported_vm_op_flags = PAN_KMOD_VM_OP_MAP_REPEAT,
+@@ -657,7 +658,24 @@ kbase_bo_alloc_native(struct pan_kmod_dev *dev,
+    if (!(mem_flags & BASE_MEM_COHERENT_SYSTEM))
+       mem_flags |= BASE_MEM_COHERENT_LOCAL;
+ 
+-   if (flags & PAN_KMOD_BO_FLAG_EXECUTABLE) {
++   if (flags & PAN_KMOD_BO_FLAG_CS_SYNC) {
++      /* CSF event memory. The kernel keeps a mapping of it, which its
++       * scheduler reads to decide whether a group suspended on a SYNC_WAIT
++       * can run again (evaluate_sync_update()); for any other memory the
++       * group stays suspended for good. The kernel picks the caching itself
++       * (COHERENT_SYSTEM and CACHED_CPU where it can) and refuses
++       * COHERENT_LOCAL.
++       */
++      if (flags & (PAN_KMOD_BO_FLAG_EXECUTABLE | PAN_KMOD_BO_FLAG_WB_MMAP)) {
++         mesa_loge("kbase: sync object memory is neither executable nor "
++                   "CPU-cached by request");
++         return NULL;
++      }
++
++      mem_flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
++                  BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
++                  BASE_MEM_SAME_VA | BASE_MEM_CSF_EVENT;
++   } else if (flags & PAN_KMOD_BO_FLAG_EXECUTABLE) {
+       /* The kernel enforces W^X, and takes executable memory from the EXEC_VA
+        * zone, which SAME_VA is not.
+        */
+@@ -867,6 +885,11 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+       return NULL;
+    }
+ 
++   if (flags & PAN_KMOD_BO_FLAG_CS_SYNC) {
++      mesa_loge("kbase: sync object memory cannot be shared");
++      return NULL;
++   }
++
+    struct dma_heap_allocation_data heap = {
+       .len = ALIGN_POT(size, 4096),
+       .fd_flags = O_RDWR | O_CLOEXEC,
+@@ -2225,6 +2248,21 @@ kbase_csf_fini(struct kbase_kmod_dev *kbase_dev)
+    simple_mtx_destroy(&kbase_dev->csf_lock);
+ }
+ 
++/* A CPU store to CSF event memory wakes nobody: KBASE_IOCTL_CS_EVENT_SIGNAL
++ * makes the kernel evaluate the waits of suspended groups again, as it does
++ * for a sync write from a command stream.
++ */
++static int
++kbase_kmod_cpu_sync_update(struct pan_kmod_dev *dev)
++{
++   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_EVENT_SIGNAL, NULL)) {
++      mesa_loge("kbase: CS_EVENT_SIGNAL failed (err=%d)", errno);
++      return -1;
++   }
++
++   return 0;
++}
++
+ static const struct pan_kmod_csf_ops kbase_kmod_csf_ops = {
+    .submit_model = PAN_KMOD_CSF_SUBMIT_USER_RING,
+    .get_csif_info = kbase_kmod_get_csif_info,
+@@ -2237,6 +2275,7 @@ static const struct pan_kmod_csf_ops kbase_kmod_csf_ops = {
+    .queue_ring_info = kbase_kmod_queue_ring_info,
+    .queue_kick = kbase_kmod_queue_kick,
+    .sync_ref = kbase_kmod_sync_ref,
++   .cpu_sync_update = kbase_kmod_cpu_sync_update,
+ };
+ 
+ const struct pan_kmod_ops kbase_kmod_ops = {
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 280e6d6c875..7f361d7b125 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -130,6 +130,15 @@ enum pan_kmod_bo_flags {
+     * the KMD to force non-coherent mappings on IO coherent setup.
+     */
+    PAN_KMOD_BO_FLAG_IO_COHERENT = BITFIELD_BIT(7),
++
++   /* The buffer object holds sync objects that command streams wait on
++    * (SYNC_WAIT32, SYNC_WAIT64). A kernel that suspends a group while it
++    * waits must read the object to know when to resume the group; kbase can
++    * only do that with CSF event memory. Only for private BOs. Back-ends
++    * that do not list it in supported_bo_flags need nothing special for such
++    * memory.
++    */
++   PAN_KMOD_BO_FLAG_CS_SYNC = BITFIELD_BIT(8),
+ };
+ 
+ /* Allowed group priority flags. */
+@@ -750,6 +759,12 @@ struct pan_kmod_csf_ops {
+     */
+    int (*sync_ref)(struct pan_kmod_dev *dev, uint32_t handle, uint64_t point,
+                    bool signal, struct pan_kmod_csf_sync_ref *ref);
++
++   /* Tell the kernel that the CPU wrote sync objects in
++    * PAN_KMOD_BO_FLAG_CS_SYNC memory, so that it looks again at the groups
++    * suspended on them. Optional: NULL when the kernel needs no notice.
++    */
++   int (*cpu_sync_update)(struct pan_kmod_dev *dev);
+ };
+ 
+ /* KMD backend vtable.
+@@ -1449,6 +1464,15 @@ pan_kmod_csf_sync_ref(struct pan_kmod_dev *dev, uint32_t handle,
+    return dev->ops->csf->sync_ref(dev, handle, point, signal, ref);
+ }
+ 
++static inline int
++pan_kmod_csf_cpu_sync_update(struct pan_kmod_dev *dev)
++{
++   if (!dev->ops->csf->cpu_sync_update)
++      return 0;
++
++   return dev->ops->csf->cpu_sync_update(dev);
++}
++
+ static inline int
+ pan_kmod_sync_reset(const struct pan_kmod_dev *dev, const uint32_t *handles,
+                     uint32_t handle_count)

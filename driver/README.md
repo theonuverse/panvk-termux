@@ -39,4 +39,7 @@ PW_SSH=... scripts/driver/phone-sync.sh   # copy the tree's state to the phone
 | [0017](patches/0017-panfrost-kmod-add-repeated-mappings-and-has_explicit.patch) | panfrost/kmod: add repeated mappings and has_explicit_va |
 | [0018](patches/0018-panvk-kernel-assigned-GPU-VAs-on-v10-when-the-kmod-r.patch) | panvk: kernel-assigned GPU VAs on v10+ when the kmod requires them |
 | [0019](patches/0019-panvk-enumerate-v14-without-PAN_I_WANT_A_BROKEN_VULK.patch) | panvk: enumerate v14 without PAN_I_WANT_A_BROKEN_VULKAN_DRIVER |
+| [0020](patches/0020-panfrost-kmod-add-sync-object-memory-and-CPU-sync-up.patch) | panfrost/kmod: add sync object memory and CPU sync updates for kbase |
+| [0021](patches/0021-panvk-csf-keep-the-sync-objects-streams-wait-on-in-C.patch) | panvk/csf: keep the sync objects streams wait on in CS_SYNC memory |
+| [0022](patches/0022-panvk-csf-only-the-vertex-tiler-group-uses-the-tiler.patch) | panvk/csf: only the vertex/tiler group uses the tiler heap on kbase |
 <!-- /patches -->

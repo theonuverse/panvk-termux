@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 04:11:30 +0100
-Subject: [PATCH 05/19] panfrost/kmod: add the kbase back-end, part 2: memory
+Subject: [PATCH 05/22] panfrost/kmod: add the kbase back-end, part 2: memory
 
 What: BO allocation, import, export, mapping, cache maintenance, eviction
 and the VM operations.
