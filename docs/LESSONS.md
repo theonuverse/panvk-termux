@@ -39,3 +39,4 @@ Distilled from the archived prototype (Rust compositor + Kotlin app, not in this
 - Mesa's `AGENTS.md` (`CLAUDE.md` links to it) says AI tools must not change `src/panfrost`, `src/poly` or `src/gallium/drivers/panfrost`, and must refer the user to `docs/drivers/panfrost.rst`. That page asks developers to write the code themselves; analysis, log review and patch checking by AI are fine.
 - Elsewhere in Mesa, AI-written commits need the trailer `Generated-by: LLM` (`Assisted-by: LLM` when a person wrote it with help).
 - The plan did not account for this. Its driver phases assume an AI implementer writes the panfrost patches.
+- Decision (owner, 2026-12-13): the patches are written by AI anyway. They live in this repository only and are never submitted to Mesa; each is labelled `Generated-by: LLM`.
