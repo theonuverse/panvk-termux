@@ -1,11 +1,13 @@
 #!/bin/sh
 # Builds out/pave.apk (Rust core, then the Kotlin + Compose app with Gradle) and the test clients for Termux (out/phone_client ...).
-# Needs: Rust with the aarch64-linux-android target, NDK r30, the Android SDK (ANDROID_SDK, platform 37) and Gradle 9.3 (GRADLE, default ~/android/gradle-dist/gradle-9.3.1/bin/gradle).
+# Needs: Rust with the aarch64-linux-android target, NDK r30, the Android SDK (ANDROID_SDK, platform 37) and Gradle 9.3 (GRADLE, default ~/android/gradle-dist/gradle-9.3.1/bin/gradle); setup.sh installs them.
 # Signing: KEY (a .jks) and TWL_KS_PASS (its password, never stored in the repo); KEY_ALIAS defaults to "alias".
 # The key must be the one Termux itself is signed with, or the shared uid (and so the socket) does not work.
 set -eu
 cd "$(dirname "$0")"
 SDK="${ANDROID_SDK:-$HOME/android/android-sdk}"
+# Gradle's and Android's caches live next to the tools (setup.sh), not in the home directory.
+export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$HOME/android/gradle-home}" ANDROID_USER_HOME="${ANDROID_USER_HOME:-$HOME/android/android-user-home}"
 GRADLE="${GRADLE:-$HOME/android/gradle-dist/gradle-9.3.1/bin/gradle}"
 NDK="${ANDROID_NDK_ROOT:-/opt/android-sdk/ndk/android-ndk-r30}"
 KEY="${KEY:-$HOME/panvk-termux-archive/wl-src/testkey.jks}"
@@ -39,7 +41,8 @@ cp cli/target/aarch64-linux-android/release/pave $OUT/pave
 
 
 echo "== app (Gradle: Kotlin + Compose Material 3 Expressive)"
-[ -z "${JAVA_HOME:-}" ] && [ -d "$HOME/android/jdk/jdk-17.0.21.1+2" ] && JAVA_HOME="$HOME/android/jdk/jdk-17.0.21.1+2"   # a JDK with javac (Gradle needs one)
+# A JDK with javac (Gradle needs one): setup.sh's, unless JAVA_HOME names another.
+for j in "$HOME"/android/jdk/jdk-17*; do [ -z "${JAVA_HOME:-}" ] && [ -x "$j/bin/javac" ] && JAVA_HOME="$j"; done
 export ANDROID_HOME="$SDK" KEY TWL_KS_PASS JAVA_HOME
 quiet "$GRADLE" --no-daemon -q -p . :app:assembleRelease
 cp app/build/outputs/apk/release/app-release.apk $OUT/pave.apk
