@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:11:10 +0100
+Subject: [PATCH 16/16] panvk: enumerate kbase devices, physical devices
+ without DRM
+
+What: PanVK finds the GPU behind /dev/mali0 and creates a physical
+device for it, with no DRM node. Each VkDevice gets a kbase context of
+its own.
+Why: kbase is not a DRM driver, so the runtime's DRM enumeration never
+sees it.
+How:
+- panvk_instance.c: a physical_devices.enumerate hook, built with the
+  kbase back-end, opens /dev/mali0. ENOENT or a back-end that does not
+  take the node returns VK_ERROR_INCOMPATIBLE_DRIVER, and the runtime
+  goes on with DRM enumeration; another open() error fails with
+  VK_ERROR_INITIALIZATION_FAILED and the reason.
+- panvk_physical_device.c: panvk_physical_device_init() is split into
+  init_drm(), init_kbase() and the part they share. create_kmod_dev()
+  takes an fd and owns it, also on failure.
+- panvk_vX_device.c: the physical device remembers the node to reopen.
+  A dup, as used with DRM, would share the kbase context, and a kbase
+  context can be set up only once. The fd is now closed when
+  pan_kmod_dev_create() fails.
+- VK_EXT_physical_device_drm is advertised only with a render node.
+- panvk_can_present_on_device() returns false without a render node:
+  no DRM fd is this GPU.
+Reference: Turnip tu_knl.cc (tu_enumerate_devices, the kgsl load) and
+tu_device.cc (reopening the node for a VkDevice).
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 (v14). A throwaway program:
+one device, "Mali-G1-Ultra MC12", API 1.4.370, conformance 0.0.0.0, no
+DRM or PCI properties; 100 instance create/enumerate/destroy cycles
+leave the fd count unchanged; vkCreateDevice opens its context and
+fails in VA setup without leaking an fd. With
+PAN_KMOD_RESTRICT_TO_BACKENDS=panthor, DRM enumeration runs and finds
+nothing. vulkaninfo --summary still fails, because it creates a
+VkDevice: the render descriptor ring is mapped at a chosen VA. Not
+tested: a missing or inaccessible /dev/mali0, the X11 present check.
+Built with -Dpanfrost-kmds=panthor,kbase, panthor alone and kbase
+alone, without compiler warnings.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_instance.c          | 53 ++++++++++++++-
+ src/panfrost/vulkan/panvk_physical_device.c   | 67 +++++++++++++------
+ src/panfrost/vulkan/panvk_physical_device.h   | 16 ++++-
+ src/panfrost/vulkan/panvk_vX_device.c         | 19 +++++-
+ .../vulkan/panvk_vX_physical_device.c         |  2 +-
+ src/panfrost/vulkan/panvk_wsi.c               |  6 ++
+ 6 files changed, 136 insertions(+), 27 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+index b519885525f..ca08921b993 100644
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -10,6 +10,11 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <errno.h>
++#include <fcntl.h>
++#include <string.h>
++#include <unistd.h>
++
+ #include "util/build_id.h"
+ #include "panvk_drirc.h"
+ #include "util/mesa-blake3.h"
+@@ -146,7 +151,8 @@ panvk_physical_device_try_create(struct vk_instance *vk_instance,
+    if (!device)
+       return panvk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+-   VkResult result = panvk_physical_device_init(device, instance, drm_device);
++   VkResult result =
++      panvk_physical_device_init_drm(device, instance, drm_device);
+    if (result != VK_SUCCESS) {
+       vk_free(&instance->vk.alloc, device);
+       return result;
+@@ -163,6 +169,48 @@ panvk_destroy_physical_device(struct vk_physical_device *device)
+    vk_free(&device->instance->alloc, device);
+ }
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++#define PANVK_KBASE_PATH "/dev/mali0"
++
++/* kbase is not a DRM driver, so the runtime's DRM enumeration never finds it.
++ * VK_ERROR_INCOMPATIBLE_DRIVER falls back to that enumeration.
++ */
++static VkResult
++panvk_enumerate_devices(struct vk_instance *vk_instance)
++{
++   struct panvk_instance *instance =
++      container_of(vk_instance, struct panvk_instance, vk);
++
++   int fd = open(PANVK_KBASE_PATH, O_RDWR | O_CLOEXEC);
++   if (fd < 0) {
++      if (errno == ENOENT)
++         return VK_ERROR_INCOMPATIBLE_DRIVER;
++
++      return panvk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
++                          "cannot open " PANVK_KBASE_PATH ": %s",
++                          strerror(errno));
++   }
++
++   struct panvk_physical_device *device =
++      vk_zalloc(&instance->vk.alloc, sizeof(*device), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (!device) {
++      close(fd);
++      return panvk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
++   VkResult result = panvk_physical_device_init_kbase(device, instance, fd,
++                                                      PANVK_KBASE_PATH);
++   if (result != VK_SUCCESS) {
++      vk_free(&instance->vk.alloc, device);
++      return result;
++   }
++
++   list_addtail(&device->vk.link, &instance->vk.physical_devices.list);
++   return VK_SUCCESS;
++}
++#endif
++
+ static void *
+ panvk_kmod_zalloc(const struct pan_kmod_allocator *allocator, size_t size,
+                   bool transient)
+@@ -255,6 +303,9 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+       .priv = &instance->vk.alloc,
+    };
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++   instance->vk.physical_devices.enumerate = panvk_enumerate_devices;
++#endif
+    instance->vk.physical_devices.try_create_for_drm =
+       panvk_physical_device_try_create;
+    instance->vk.physical_devices.destroy = panvk_destroy_physical_device;
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 37c4a41281d..77eb515cbed 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -72,17 +72,12 @@ PER_ARCH_FUNCS(12);
+ PER_ARCH_FUNCS(13);
+ PER_ARCH_FUNCS(14);
+ 
++/* Takes ownership of fd, also on failure. */
+ static VkResult
+ create_kmod_dev(struct panvk_physical_device *device,
+-                const struct panvk_instance *instance, drmDevicePtr drm_device)
++                const struct panvk_instance *instance, int fd,
++                const char *path)
+ {
+-   const char *path = drm_device->nodes[DRM_NODE_RENDER];
+-   int fd = open(path, O_RDWR | O_CLOEXEC);
+-   if (fd < 0) {
+-      return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+-                          "failed to open device '%s'", path);
+-   }
+-
+    uint32_t flags = PAN_KMOD_DEV_FLAG_OWNS_FD;
+ 
+    if (PANVK_DEBUG(NO_USER_MMAP_SYNC))
+@@ -369,17 +364,13 @@ panvk_physical_device_finish(struct panvk_physical_device *device)
+    vk_physical_device_finish(&device->vk);
+ }
+ 
+-VkResult
+-panvk_physical_device_init(struct panvk_physical_device *device,
+-                           struct panvk_instance *instance,
+-                           drmDevicePtr drm_device)
++/* Everything after the kmod device exists. Destroys it on failure. */
++static VkResult
++init_common(struct panvk_physical_device *device,
++            struct panvk_instance *instance)
+ {
+    VkResult result;
+ 
+-   result = create_kmod_dev(device, instance, drm_device);
+-   if (result != VK_SUCCESS)
+-      return result;
+-
+    unsigned core_count =
+       pan_query_core_count(&device->kmod.dev->props);
+    device->model = pan_get_model(device->kmod.dev->props.gpu_id,
+@@ -422,10 +413,6 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+       goto fail;
+    }
+ 
+-   result = get_drm_device_ids(device, instance, drm_device);
+-   if (result != VK_SUCCESS)
+-      goto fail;
+-
+    device->formats.all = pan_format_table(arch);
+    device->formats.blendable = pan_blendable_format_table(arch);
+ 
+@@ -503,6 +490,46 @@ fail:
+    return result;
+ }
+ 
++VkResult
++panvk_physical_device_init_drm(struct panvk_physical_device *device,
++                               struct panvk_instance *instance,
++                               drmDevicePtr drm_device)
++{
++   const char *path = drm_device->nodes[DRM_NODE_RENDER];
++   int fd = open(path, O_RDWR | O_CLOEXEC);
++   if (fd < 0) {
++      return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
++                          "failed to open device '%s'", path);
++   }
++
++   VkResult result = create_kmod_dev(device, instance, fd, path);
++   if (result != VK_SUCCESS)
++      return result;
++
++   result = get_drm_device_ids(device, instance, drm_device);
++   if (result != VK_SUCCESS) {
++      pan_kmod_dev_destroy(device->kmod.dev);
++      return result;
++   }
++
++   return init_common(device, instance);
++}
++
++VkResult
++panvk_physical_device_init_kbase(struct panvk_physical_device *device,
++                                 struct panvk_instance *instance, int fd,
++                                 const char *path)
++{
++   VkResult result = create_kmod_dev(device, instance, fd, path);
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* No DRM node: drm.primary_rdev and drm.render_rdev stay 0. */
++   device->kmod.path = path;
++
++   return init_common(device, instance);
++}
++
+ static void
+ panvk_fill_global_priority(const struct panvk_physical_device *physical_device,
+                            uint32_t family_idx,
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index f909432f0ec..1f547193edc 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -32,6 +32,11 @@ struct panvk_physical_device {
+ 
+    struct {
+       struct pan_kmod_dev *dev;
++
++      /* Device node that every VkDevice opens again to get a kernel context
++       * of its own (kbase). NULL with DRM, where the fd above is duplicated.
++       */
++      const char *path;
+    } kmod;
+ 
+    const struct pan_model *model;
+@@ -93,9 +98,14 @@ to_panvk_physical_device(struct vk_physical_device *phys_dev)
+ float panvk_get_gpu_system_timestamp_period(
+    const struct panvk_physical_device *device);
+ 
+-VkResult panvk_physical_device_init(struct panvk_physical_device *device,
+-                                    struct panvk_instance *instance,
+-                                    drmDevicePtr drm_device);
++VkResult panvk_physical_device_init_drm(struct panvk_physical_device *device,
++                                        struct panvk_instance *instance,
++                                        drmDevicePtr drm_device);
++
++/* Takes ownership of fd, also on failure. path must outlive the device. */
++VkResult panvk_physical_device_init_kbase(struct panvk_physical_device *device,
++                                          struct panvk_instance *instance,
++                                          int fd, const char *path);
+ 
+ void panvk_physical_device_finish(struct panvk_physical_device *device);
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index 4d01f610bd0..49dc5b93e56 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -10,6 +10,11 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <errno.h>
++#include <fcntl.h>
++#include <string.h>
++#include <unistd.h>
++
+ #include "vk_cmd_enqueue_entrypoints.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_drm_syncobj.h"
+@@ -511,11 +516,21 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+       .free = panvk_kmod_free,
+       .priv = &device->vk.alloc,
+    };
++   /* A dup shares the kernel context. A kbase VkDevice needs its own. */
++   const char *kmod_path = physical_device->kmod.path;
++   int fd = kmod_path ? open(kmod_path, O_RDWR | O_CLOEXEC)
++                      : os_dupfd_cloexec(physical_device->kmod.dev->fd);
++   if (fd < 0) {
++      result = panvk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
++                            "cannot open the GPU device: %s", strerror(errno));
++      goto err_finish_dev;
++   }
++
+    device->kmod.dev = pan_kmod_dev_create(
+-      os_dupfd_cloexec(physical_device->kmod.dev->fd),
+-      physical_device->kmod.dev->flags, &device->kmod.allocator);
++      fd, physical_device->kmod.dev->flags, &device->kmod.allocator);
+ 
+    if (!device->kmod.dev) {
++      close(fd);
+       result = panvk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
+                             "cannot create device");
+       goto err_finish_dev;
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 175991b9ded..30484b693c6 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -193,7 +193,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_non_seamless_cube_map = true,
+       .EXT_mutable_descriptor_type = PAN_ARCH >= 9,
+       .EXT_multisampled_render_to_single_sampled = true,
+-      .EXT_physical_device_drm = true,
++      .EXT_physical_device_drm = device->drm.render_rdev != 0,
+       .EXT_pipeline_creation_cache_control = true,
+       .EXT_pipeline_creation_feedback = true,
+       .EXT_pipeline_robustness = true,
+diff --git a/src/panfrost/vulkan/panvk_wsi.c b/src/panfrost/vulkan/panvk_wsi.c
+index 1b4acc09f2a..345650bd046 100644
+--- a/src/panfrost/vulkan/panvk_wsi.c
++++ b/src/panfrost/vulkan/panvk_wsi.c
+@@ -28,6 +28,12 @@ panvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+ static bool
+ panvk_can_present_on_device(VkPhysicalDevice pdevice, int fd)
+ {
++   VK_FROM_HANDLE(panvk_physical_device, physical_device, pdevice);
++
++   /* A GPU without a DRM node (kbase) is never the device behind a DRM fd. */
++   if (!physical_device->drm.render_rdev)
++      return false;
++
+    drmDevicePtr device;
+    if (drmGetDevice2(fd, 0, &device) != 0)
+       return false;

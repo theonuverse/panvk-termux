@@ -108,3 +108,8 @@ Found 2026-12-13 while writing D-0004. These matter before `vkCreateDevice` can 
 - `CALL` from a ring entry into a stream in a normal BO works with no special setup. Stream address and size go in the top four registers, which the firmware does not preserve.
 - A system-scope `SYNC_SET64` from a queue in one kernel group wakes a `SYNC_WAIT64` of a queue in another group in about 2.5 ms. A wait on a CQS value the CPU sets later stays blocked (50 ms checked) and runs about 2 ms after the CPU write.
 - A binary sync object signalled a second time needs a new payload. Otherwise waits on it pass at once, on the old value.
+
+## Enumeration on kbase (D-0010, 2026-12-13)
+- `vulkaninfo`, also with `--summary`, creates a `VkDevice` and prints nothing when that fails. To check enumeration alone, use a program that stops at `vkEnumeratePhysicalDevices`.
+- Upstream PanVK does not reopen the DRM node for a `VkDevice`, it duplicates the fd. kbase needs a new `open()`: a dup is the same context.
+- The Vulkan loader returns `VK_ERROR_INITIALIZATION_FAILED` (-3) when no driver finds a device. On this phone that is also what the v14 gate looks like from an application.
