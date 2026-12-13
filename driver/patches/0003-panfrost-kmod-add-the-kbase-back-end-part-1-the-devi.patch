@@ -1,0 +1,576 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 03:39:23 +0100
+Subject: [PATCH 3/3] panfrost/kmod: add the kbase back-end, part 1: the device
+
+What: a kbase back-end for pan_kmod, built with -Dpanfrost-kmds=...,kbase:
+device creation and destruction, properties, VA range and timestamps.
+Why: phones run Arm's kbase driver, not a DRM driver.
+How:
+- VERSION_CHECK (uAPI 1.6 or newer), SET_FLAGS, tracking page, GPU
+  properties, JIT init (creates CUSTOM_VA for tiler heaps), EXEC init, CSF
+  global interface, USER register page, dma-heap.
+- Properties come from the registers panthor reports them from.
+- The timestamp frequency is CNTFRQ_EL0.
+- Memory, sync and submission follow in later patches: a stub sync
+  provider stands in, and the other ops are unset.
+Reference: zenithblue-oss/panvk-kbase-android kbase_kmod.c (MIT),
+panthor_kmod.c, tu_knl_kgsl.cc.
+Tested: Xiaomi 17T Pro, uAPI 1.38, a throwaway program through pan_kmod:
+Mali-G1-Ultra, 12 cores (0x3300ff), GPU ID 0xe8800010, IO coherent,
+1 GHz timestamp, 8 CSGs of 8 streams, 128 registers, 16 scoreboard slots.
+libvulkan_panfrost.so with kbase enabled was not built yet.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ meson.options                      |   2 +-
+ src/panfrost/lib/kmod/kbase_kmod.c | 481 +++++++++++++++++++++++++++++
+ src/panfrost/lib/kmod/meson.build  |   5 +
+ src/panfrost/lib/kmod/pan_kmod.c   |   9 +
+ 4 files changed, 496 insertions(+), 1 deletion(-)
+ create mode 100644 src/panfrost/lib/kmod/kbase_kmod.c
+
+diff --git a/meson.options b/meson.options
+index 7f4f9b7f11c..9b3c98aa3ad 100644
+--- a/meson.options
++++ b/meson.options
+@@ -217,7 +217,7 @@ option(
+   'panfrost-kmds',
+   type : 'array',
+   value : ['panfrost', 'panthor'],
+-  choices : ['panfrost', 'panthor'],
++  choices : ['panfrost', 'panthor', 'kbase'],
+   description : 'List of kernel-mode drivers to enable for panfrost ' +
+                 'gallium and vulkan driver',
+ )
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+new file mode 100644
+index 00000000000..b2cf7115d70
+--- /dev/null
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -0,0 +1,481 @@
++/*
++ * Copyright © 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* pan_kmod back-end for kbase, Arm's kernel driver (/dev/mali0), on CSF
++ * hardware. It is not a DRM driver: the fd takes kbase's own ioctls only.
++ */
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "util/detect_arch.h"
++#include "util/timespec.h"
++#include "util/u_math.h"
++
++#include "pan_kmod_backend.h"
++
++#include "mali_kbase_ioctl.h"
++#include "mali_base_kernel.h"
++#include "mali_kbase_mem_flags.h"
++#include "gpu/mali_kbase_gpu_coherency.h"
++
++/* The oldest uAPI with KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6. */
++#define KBASE_MIN_CSF_MAJOR 1
++#define KBASE_MIN_CSF_MINOR 6
++
++/* GPU VAs below this are never handed to users. */
++#define KBASE_VA_RESERVE 0x2000000ull
++
++const struct pan_kmod_ops kbase_kmod_ops;
++
++/* What the CSF global interface offers to userspace command streams. */
++struct kbase_csif_info {
++   uint32_t group_slot_count;
++   uint32_t stream_slot_count;
++   uint32_t cs_reg_count;
++   uint32_t scoreboard_slot_count;
++   uint32_t unpreserved_cs_reg_count;
++   uint32_t stream_features;
++};
++
++struct kbase_kmod_dev {
++   struct pan_kmod_dev base;
++
++   /* The kernel requires this mapping to exist before it allocates memory. */
++   void *tracking_page;
++
++   /* CSF USER register page; its first word is LATEST_FLUSH. */
++   const uint32_t *user_reg_page;
++
++   /* Source of shareable buffers, or -1. */
++   int dma_heap_fd;
++
++   struct kbase_csif_info csif;
++};
++
++/* kbase has no syncobjs. This stands in until the kbase sync provider exists;
++ * only finalize() may be called on it.
++ */
++static void
++kbase_no_sync_finalize(struct util_sync_provider *p)
++{
++}
++
++static struct util_sync_provider kbase_no_sync = {
++   .finalize = kbase_no_sync_finalize,
++};
++
++/* The properties kbase reports, indexed by KBASE_GPUPROP_*. */
++#define KBASE_GPUPROP_COUNT (KBASE_GPUPROP_RAW_NEURAL_PRESENT + 1)
++
++/* The kernel's answer is a stream of (u32 key, value) pairs; the two low bits
++ * of the key give the size of the value. Keys newer than our headers are
++ * skipped.
++ */
++static int
++kbase_get_gpuprops(int fd, uint64_t values[KBASE_GPUPROP_COUNT])
++{
++   struct kbase_ioctl_get_gpuprops req = {0};
++
++   /* With size 0 the ioctl only returns the size it needs. */
++   int size = pan_kmod_ioctl(fd, KBASE_IOCTL_GET_GPUPROPS, &req);
++   if (size <= 0)
++      return -1;
++
++   uint8_t *buf = malloc(size);
++   if (!buf)
++      return -1;
++
++   req.buffer = (uintptr_t)buf;
++   req.size = size;
++   if (pan_kmod_ioctl(fd, KBASE_IOCTL_GET_GPUPROPS, &req) != size) {
++      free(buf);
++      return -1;
++   }
++
++   memset(values, 0, KBASE_GPUPROP_COUNT * sizeof(values[0]));
++
++   for (int off = 0; off + 4 <= size;) {
++      uint32_t key;
++      memcpy(&key, buf + off, 4);
++      off += 4;
++
++      int len = 1 << (key & 3);
++      if (off + len > size)
++         break;
++
++      key >>= 2;
++      if (key < KBASE_GPUPROP_COUNT)
++         memcpy(&values[key], buf + off, len);
++      off += len;
++   }
++
++   free(buf);
++   return 0;
++}
++
++static void
++kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
++                      const uint64_t v[KBASE_GPUPROP_COUNT])
++{
++   struct pan_kmod_dev_props *props = &kbase_dev->base.props;
++   uint32_t thread_features = v[KBASE_GPUPROP_RAW_THREAD_FEATURES];
++   uint32_t coherency = v[KBASE_GPUPROP_RAW_COHERENCY_MODE];
++
++   /* Each field is filled from the raw register panthor_dev_query_props()
++    * reads it from, so the two back-ends agree on the same GPU.
++    */
++   *props = (struct pan_kmod_dev_props){
++      /* GPU_ID */
++      .gpu_id = v[KBASE_GPUPROP_RAW_GPU_ID],
++      /* CORE_FEATURES[7:0] */
++      .gpu_variant = v[KBASE_GPUPROP_RAW_CORE_FEATURES] & 0xff,
++      /* GPU_FEATURES */
++      .gpu_features = v[KBASE_GPUPROP_RAW_GPU_FEATURES],
++      /* SHADER_PRESENT */
++      .shader_present = v[KBASE_GPUPROP_RAW_SHADER_PRESENT],
++      /* TILER_FEATURES */
++      .tiler_features = v[KBASE_GPUPROP_RAW_TILER_FEATURES],
++      /* MEM_FEATURES */
++      .mem_features = v[KBASE_GPUPROP_RAW_MEM_FEATURES],
++      /* MMU_FEATURES */
++      .mmu_features = v[KBASE_GPUPROP_RAW_MMU_FEATURES],
++      /* L2_FEATURES */
++      .l2_features = v[KBASE_GPUPROP_RAW_L2_FEATURES],
++      /* TEXTURE_FEATURES_0..3 */
++      .texture_features = {
++         v[KBASE_GPUPROP_RAW_TEXTURE_FEATURES_0],
++         v[KBASE_GPUPROP_RAW_TEXTURE_FEATURES_1],
++         v[KBASE_GPUPROP_RAW_TEXTURE_FEATURES_2],
++         v[KBASE_GPUPROP_RAW_TEXTURE_FEATURES_3],
++      },
++      /* THREAD_MAX_THREADS, THREAD_MAX_WORKGROUP_SIZE, THREAD_FEATURES */
++      .max_threads_per_core = v[KBASE_GPUPROP_RAW_THREAD_MAX_THREADS],
++      .max_threads_per_wg = v[KBASE_GPUPROP_RAW_THREAD_MAX_WORKGROUP_SIZE],
++      .max_tasks_per_core = thread_features >> 24,
++      .num_registers_per_core = thread_features & 0x3fffff,
++      /* No THREAD_TLS_ALLOC on v10+: one TLS instance per thread. */
++      .max_tls_instance_per_core = v[KBASE_GPUPROP_RAW_THREAD_MAX_THREADS],
++
++      /* AFBC is not optional on CSF hardware. */
++      .afbc_features = 0,
++
++      /* The coherency protocol the kernel enabled, not the ones the GPU
++       * could do.
++       */
++      .is_io_coherent =
++         coherency == COHERENCY_ACE_LITE || coherency == COHERENCY_ACE,
++
++      /* kbase maps with its own choice of page size; 4k is what it promises. */
++      .pgsize_bitmap = PAN_PGSIZE_4K,
++
++      .gpu_can_query_timestamp = true,
++      .timestamp_device_coherent = true,
++
++      /* HIGH needs a privilege that only group creation can probe. */
++      .allowed_group_priorities_mask = PAN_KMOD_GROUP_ALLOW_PRIORITY_LOW |
++                                       PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM,
++   };
++}
++
++static int
++kbase_query_csif_info(int fd, struct kbase_csif_info *csif)
++{
++   union kbase_ioctl_cs_get_glb_iface iface = {0};
++
++   /* With no room for entries the kernel returns only the counts. */
++   if (pan_kmod_ioctl(fd, KBASE_IOCTL_CS_GET_GLB_IFACE, &iface) < 0)
++      return -1;
++
++   uint32_t group_count = iface.out.group_num;
++   uint32_t stream_count = iface.out.total_stream_num;
++   if (!group_count || !stream_count)
++      return -1;
++
++   struct basep_cs_group_control *groups =
++      calloc(group_count, sizeof(*groups));
++   struct basep_cs_stream_control *streams =
++      calloc(stream_count, sizeof(*streams));
++   int ret = -1;
++
++   if (!groups || !streams)
++      goto out;
++
++   /* in and out overlap, so the request is rebuilt from scratch. */
++   iface = (union kbase_ioctl_cs_get_glb_iface){
++      .in = {
++         .max_group_num = group_count,
++         .max_total_stream_num = stream_count,
++         .groups_ptr = (uintptr_t)groups,
++         .streams_ptr = (uintptr_t)streams,
++      },
++   };
++   if (pan_kmod_ioctl(fd, KBASE_IOCTL_CS_GET_GLB_IFACE, &iface) < 0)
++      goto out;
++
++   /* The firmware gives every group and stream the same capabilities. Field
++    * layout of CS_FEATURES as in panthor: work registers - 1 in [7:0],
++    * scoreboard slots in [15:8].
++    */
++   *csif = (struct kbase_csif_info){
++      .group_slot_count = group_count,
++      .stream_slot_count = groups[0].stream_num,
++      .cs_reg_count = (streams[0].features & 0xff) + 1,
++      .scoreboard_slot_count = (streams[0].features >> 8) & 0xff,
++      /* Registers the firmware may clobber; panthor's
++       * CSF_UNPRESERVED_REG_COUNT.
++       */
++      .unpreserved_cs_reg_count = 4,
++      .stream_features = streams[0].features,
++   };
++   ret = 0;
++
++out:
++   free(groups);
++   free(streams);
++   return ret;
++}
++
++/* kbase does not report the timestamp frequency. The GPU timestamp is the
++ * system counter, whose frequency every AArch64 process can read. Timing it
++ * through GET_CPU_GPU_TIMEINFO is no check: the ioctl's duration varies by
++ * far more than the error it would look for. Returns 0 if unknown.
++ */
++static uint64_t
++kbase_timestamp_frequency(void)
++{
++   uint64_t frequency = 0;
++#if DETECT_ARCH_AARCH64
++   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
++#endif
++   return frequency;
++}
++
++static void
++kbase_log_device(const struct kbase_kmod_dev *kbase_dev)
++{
++   const struct pan_kmod_dev_props *p = &kbase_dev->base.props;
++   const struct kbase_csif_info *c = &kbase_dev->csif;
++
++   mesa_logd("kbase: uAPI %u.%u, GPU ID 0x%" PRIx64 " variant %u, shader "
++             "cores 0x%" PRIx64 ", IO coherent %d, timestamp %" PRIu64 " Hz",
++             kbase_dev->base.driver.version.major,
++             kbase_dev->base.driver.version.minor, p->gpu_id, p->gpu_variant,
++             p->shader_present, p->is_io_coherent, p->timestamp_frequency);
++   mesa_logd("kbase: %u groups of %u streams, %u registers, %u scoreboard "
++             "slots (CS_FEATURES 0x%x)",
++             c->group_slot_count, c->stream_slot_count, c->cs_reg_count,
++             c->scoreboard_slot_count, c->stream_features);
++}
++
++static struct pan_kmod_dev *
++kbase_kmod_dev_create(int fd, uint32_t flags,
++                      const struct pan_kmod_allocator *allocator)
++{
++   /* The version check comes first: every other ioctl fails with EPERM until
++    * it has succeeded. Sending 0.0 makes the kernel answer with its own.
++    */
++   struct kbase_ioctl_version_check version = {0};
++   if (pan_kmod_ioctl(fd, KBASE_IOCTL_VERSION_CHECK, &version)) {
++      /* A job manager kbase answers EPERM here and accepts ioctl 0. Anything
++       * else is not kbase, which is normal while probing a DRM fd.
++       */
++      if (errno == EPERM &&
++          !pan_kmod_ioctl(fd, KBASE_IOCTL_VERSION_CHECK_RESERVED, &version))
++         mesa_loge("kbase: job manager GPUs are not supported");
++      return NULL;
++   }
++
++   if (version.major != KBASE_MIN_CSF_MAJOR ||
++       version.minor < KBASE_MIN_CSF_MINOR) {
++      mesa_loge("kbase: uAPI %u.%u is not supported, %u.%u or newer is needed",
++                version.major, version.minor, KBASE_MIN_CSF_MAJOR,
++                KBASE_MIN_CSF_MINOR);
++      return NULL;
++   }
++
++   /* Creates the kernel context. */
++   struct kbase_ioctl_set_flags set_flags = {0};
++   if (pan_kmod_ioctl(fd, KBASE_IOCTL_SET_FLAGS, &set_flags)) {
++      mesa_loge("kbase: SET_FLAGS failed (err=%d)", errno);
++      return NULL;
++   }
++
++   struct kbase_kmod_dev *kbase_dev =
++      pan_kmod_alloc(allocator, sizeof(*kbase_dev));
++   if (!kbase_dev) {
++      mesa_loge("failed to allocate a kbase_kmod_dev object");
++      return NULL;
++   }
++   kbase_dev->dma_heap_fd = -1;
++
++   /* The kernel needs the tracking page before any memory operation. */
++   kbase_dev->tracking_page = os_mmap(NULL, getpagesize(), PROT_NONE,
++                                      MAP_SHARED, fd,
++                                      BASE_MEM_MAP_TRACKING_HANDLE);
++   if (kbase_dev->tracking_page == MAP_FAILED) {
++      mesa_loge("kbase: mapping the tracking page failed (err=%d)", errno);
++      goto err_free_dev;
++   }
++
++   uint64_t gpuprops[KBASE_GPUPROP_COUNT];
++   if (kbase_get_gpuprops(fd, gpuprops)) {
++      mesa_loge("kbase: GET_GPUPROPS failed (err=%d)", errno);
++      goto err_unmap_tracking;
++   }
++
++   /* Before the first allocation: on 64-bit processes this also creates the
++    * CUSTOM_VA zone, which the kernel allocates tiler heaps from.
++    */
++   struct kbase_ioctl_mem_jit_init jit_init = {
++      .va_pages = 1ull << 25,
++      .max_allocations = 255,
++      .phys_pages = 1ull << 25,
++   };
++   if (pan_kmod_ioctl(fd, KBASE_IOCTL_MEM_JIT_INIT, &jit_init)) {
++      mesa_loge("kbase: MEM_JIT_INIT failed (err=%d)", errno);
++      goto err_unmap_tracking;
++   }
++
++   /* 4 GiB of executable VA for shaders. Newer kernels set the zone up
++    * themselves and may refuse with EINVAL.
++    */
++   struct kbase_ioctl_mem_exec_init exec_init = {.va_pages = 0x100000};
++   if (pan_kmod_ioctl(fd, KBASE_IOCTL_MEM_EXEC_INIT, &exec_init) &&
++       errno != EINVAL) {
++      mesa_loge("kbase: MEM_EXEC_INIT failed (err=%d)", errno);
++      goto err_unmap_tracking;
++   }
++
++   if (kbase_query_csif_info(fd, &kbase_dev->csif)) {
++      mesa_loge("kbase: CS_GET_GLB_IFACE failed (err=%d)", errno);
++      goto err_unmap_tracking;
++   }
++
++   kbase_dev->user_reg_page =
++      os_mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, fd,
++              BASEP_MEM_CSF_USER_REG_PAGE_HANDLE);
++   if (kbase_dev->user_reg_page == MAP_FAILED) {
++      mesa_loge("kbase: mapping the USER register page failed (err=%d)", errno);
++      goto err_unmap_tracking;
++   }
++
++   struct pan_kmod_driver drv_info = {
++      .version = {.major = version.major, .minor = version.minor},
++   };
++   if (pan_kmod_dev_init(&kbase_dev->base, fd, flags, &drv_info, allocator,
++                         &kbase_kmod_ops, &kbase_no_sync))
++      goto err_unmap_user_regs;
++
++   kbase_dev_query_props(kbase_dev, gpuprops);
++
++   struct pan_kmod_dev_props *props = &kbase_dev->base.props;
++   props->timestamp_frequency = kbase_timestamp_frequency();
++   if (props->timestamp_frequency) {
++      props->timestamp_cycles_to_ns_factor =
++         (double)NSEC_PER_SEC / props->timestamp_frequency;
++   }
++
++   /* Without it nothing can be shared with other devices or processes. */
++   kbase_dev->dma_heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
++   if (kbase_dev->dma_heap_fd < 0)
++      mesa_logw("kbase: no dma-heap (err=%d), memory cannot be shared", errno);
++
++   kbase_log_device(kbase_dev);
++   return &kbase_dev->base;
++
++err_unmap_user_regs:
++   os_munmap((void *)kbase_dev->user_reg_page, getpagesize());
++err_unmap_tracking:
++   os_munmap(kbase_dev->tracking_page, getpagesize());
++err_free_dev:
++   pan_kmod_free(allocator, kbase_dev);
++   return NULL;
++}
++
++static void
++kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
++{
++   struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, struct kbase_kmod_dev, base);
++
++   if (kbase_dev->dma_heap_fd >= 0)
++      close(kbase_dev->dma_heap_fd);
++
++   /* The mappings hold a reference on the kernel context: drop them before
++    * the fd is closed.
++    */
++   os_munmap((void *)kbase_dev->user_reg_page, getpagesize());
++   os_munmap(kbase_dev->tracking_page, getpagesize());
++   pan_kmod_dev_cleanup(dev);
++   pan_kmod_free(dev->allocator, kbase_dev);
++}
++
++/* Number of address bits of this process, from its highest mapping. */
++static unsigned
++kbase_cpu_va_bits(void)
++{
++   uint64_t highest = 0;
++   FILE *maps = fopen("/proc/self/maps", "re");
++
++   if (maps) {
++      char *line = NULL;
++      size_t len = 0;
++
++      while (getline(&line, &len, maps) >= 0) {
++         uint64_t start, end;
++
++         /* Kernel addresses, such as vsyscall on x86, have the top bits set. */
++         if (sscanf(line, "%" SCNx64 "-%" SCNx64, &start, &end) == 2 &&
++             !(start >> 56))
++            highest = MAX2(highest, end);
++      }
++
++      free(line);
++      fclose(maps);
++   }
++
++   /* 39 is the smallest user address space of an arm64 kernel. */
++   return highest ? util_logbase2_ceil64(highest) : 39;
++}
++
++/* With SAME_VA the GPU VA of a buffer is its CPU address, so the range is
++ * bounded by the process address space as well as by the GPU MMU. On a kernel
++ * with 39-bit VAs this is 256 GiB.
++ */
++static struct pan_kmod_va_range
++kbase_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
++{
++   unsigned va_bits = MIN2(MMU_FEATURES_VA_BITS(dev->props.mmu_features),
++                           kbase_cpu_va_bits());
++
++   return (struct pan_kmod_va_range){
++      .start = KBASE_VA_RESERVE,
++      .size = (1ull << (va_bits - 1)) - KBASE_VA_RESERVE,
++   };
++}
++
++static uint64_t
++kbase_kmod_query_timestamp(const struct pan_kmod_dev *dev)
++{
++   union kbase_ioctl_get_cpu_gpu_timeinfo info = {
++      .in.request_flags = BASE_TIMEINFO_TIMESTAMP_FLAG,
++   };
++
++   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_GET_CPU_GPU_TIMEINFO, &info) < 0)
++      return 0;
++
++   return info.out.timestamp;
++}
++
++const struct pan_kmod_ops kbase_kmod_ops = {
++   .dev_create = kbase_kmod_dev_create,
++   .dev_destroy = kbase_kmod_dev_destroy,
++   .dev_query_user_va_range = kbase_kmod_dev_query_user_va_range,
++   .query_timestamp = kbase_kmod_query_timestamp,
++};
+diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+index 76466fba2fc..2f0133c7f00 100644
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -14,6 +14,11 @@ endif
+ if panfrost_kmds.contains('panthor')
+   libpankmod_lib_code += 'panthor_kmod.c'
+ endif
++if panfrost_kmds.contains('kbase')
++  libpankmod_lib_code += 'kbase_kmod.c'
++  libpankmod_lib_args += '-DMALI_USE_CSF=1'
++  libpankmod_lib_inc += include_directories('kbase')
++endif
+ 
+ if with_panfrost_vdrm
+   libpankmod_lib_inc += [inc_virtio_gpu, inc_virtio_vdrm, include_directories('virtio')]
+diff --git a/src/panfrost/lib/kmod/pan_kmod.c b/src/panfrost/lib/kmod/pan_kmod.c
+index cf4b294541d..655f20d481b 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -18,6 +18,9 @@ extern const struct pan_kmod_ops panfrost_kmod_ops;
+ #ifdef HAVE_PAN_KMOD_PANTHOR
+ extern const struct pan_kmod_ops panthor_kmod_ops;
+ #endif
++#ifdef HAVE_PAN_KMOD_KBASE
++extern const struct pan_kmod_ops kbase_kmod_ops;
++#endif
+ #ifdef HAVE_PANFROST_VDRM
+ extern const struct pan_kmod_ops panfrost_virtio_gpu_ops;
+ extern const struct pan_kmod_ops panfrost_vpipe_ops;
+@@ -39,6 +42,12 @@ static const struct backend {
+       &panthor_kmod_ops,
+    },
+ #endif
++#ifdef HAVE_PAN_KMOD_KBASE
++   {
++      "kbase",
++      &kbase_kmod_ops,
++   },
++#endif
+ #ifdef HAVE_PANFROST_VDRM
+    {
+       "panfrost_virtio_gpu",

@@ -1,24 +1,12 @@
 # Status and handoff
 
-## Next session: start here (written 2026-12-13 03:20)
-
-**Unsaved work is in `build/mesa`, which git ignores.** Do not reset, clean or re-fetch it until the patches are committed there and exported.
-- Committed there: D-0001 (`5d725fb3813`; its message still says `Tested: pending`).
-- Staged: D-0002 (kbase headers, `uapi_test.c`, `meson.build` test). `kbase/README.md` is untracked but belongs to it.
-- Unstaged or untracked: D-0003 (`kbase_kmod.c`, its lines in `pan_kmod.c`, `kmod/meson.build`, `meson.options`). `phone-sync.sh` runs `git add -A`, so commit D-0002 first.
-
-**Helpers in `build/handoff/`:** commit messages `d0001.msg`, `d0002.msg` (fill in `@TESTED@`); `kbase_probe.c` and `probe.meson`, the throwaway check for D-0003 (append `probe.meson` to the guest's `kmod/meson.build`, never commit it); `d0001.sh`, the phone job.
-
-**Running on the phone:** `~/d0001.sh` (log `~/logs/d0001.log`): panthor-only build, D-0002 header check, then the CTS build (hours, `~/logs/cts-build.log`). Termux holds a wake lock; release it (`termux-wake-unlock`) when the builds are over.
-
-**Then, in this order:**
-1. D-0001: if the panthor build and the refusal check passed, `git commit --amend --only -F d0001.msg` (`--only` keeps D-0002 out of it).
-2. D-0002: if gcc and clang passed, commit with `d0002.msg`; run `scripts/driver/export.sh`; tick both boxes in the plan.
-3. D-0003: `scripts/driver/phone-sync.sh`, then in the guest `sh ~/mesa-dev.sh ~/build/mesa-dev -Dpanfrost-kmds=panthor,kbase` (copy the current `scripts/guest/mesa-dev.sh` over first) and build and run `kbase_probe`. Check the CS register count it logs: the reference driver saw nonsense on a Pixel 7.
-4. P0.7: `deqp-vk --deqp-case=dEQP-VK.api.info.instance.extensions` on lavapipe, then commit `tools/cts`, `scripts/guest/mesa-dev.sh`, `scripts/driver/{apply,export}.sh` and `driver/README.md`.
-5. D-0004 (kbase memory). D-0005 needs Opus at high or xhigh: tell the owner before starting it.
-
-**How to work:** `PW_SSH=<ask the owner> scripts/phone/guest.sh '<cmd>'` (`-d` for long jobs). Never write the password anywhere. Commits carry no AI co-author; Mesa patches end with `Generated-by: LLM`. Ask before installing packages. Stop only processes you started.
+## Next session: start here (written 2026-12-13, about 03:45)
+- D-0001 to D-0003 are committed in `build/mesa` and exported to `driver/patches`.
+- Running on the phone: the CTS build (`~/build-guest.sh`, log `~/logs/cts-build.log`, then `ALLDONE` in `~/logs/d0001.log`). Termux holds a wake lock: `termux-wake-unlock` when it is done.
+- Open for D-0003: build `libvulkan_panfrost.so` with kbase enabled (`sh ~/mesa-dev.sh`, after `phone-sync.sh`; the guest tree still holds the throwaway probe, which the sync removes).
+- Then P0.7 (`deqp-vk --deqp-case=dEQP-VK.api.info.instance.extensions` on lavapipe; commit `tools/cts` and `scripts/guest/mesa-dev.sh`), then D-0004. D-0005 needs Opus at high or xhigh: tell the owner first.
+- `build/handoff/` holds the throwaway probe (`kbase_probe.c`, `probe.meson`).
+- `PW_SSH=<ask the owner> scripts/phone/guest.sh '<cmd>'` (`-d` for long jobs). Never write the password anywhere. No AI co-author on commits; Mesa patches end with `Generated-by: LLM`. Ask before installing packages. Stop only processes you started.
 
 ## Fedora + PanVK plan (`docs/PLAN-FEDORA-PANVK.md`)
 - P0.1 done 2026-12-13: C1 kbase CSF 1.38, GPU 0xe8800010 (arch 14); C2 dma-heap `system` 248:0 and `system-uncached` OK; C3 sync_file export and import OK; C4 `wayland-0`, `termux-wayland.ctl` visible; C5 Pave starts from the guest (needs `am start --user 0` and Android variables, plan §3.2); C6 45 globals, `zwp_linux_dmabuf_v1` v4; C7 socket in `/tmp/pave-runtime-<uid>` binds (64-byte host path); C8 guest processes are in `top-app`, 8 CPUs, with Pave in front.
@@ -30,6 +18,7 @@
 - Driver series 2026-12-13: owner decided it is written by AI despite Mesa's `AGENTS.md`, for this repo only, never submitted upstream.
 - D-0001 done 2026-12-13: default build differs from upstream only in assert line numbers; `-Dpanfrost-kmds=panthor` builds; a PanVK build without panthor is refused.
 - D-0002 done 2026-12-13: `meson test pan_kmod_kbase_uapi` OK (gcc 16.2.1); clang `-Wall -Wextra -Werror` OK. Headers are from the Pixel 9 kernel (r52p0, uAPI 1.33), not developer.arm.com.
+- D-0003 done 2026-12-13: on the phone pan_kmod opens kbase 1.38: Mali-G1-Ultra, 12 cores, 8 CSGs of 8 streams, 128 CS registers, 16 scoreboard slots, IO coherent, 1 GHz timestamp.
 - 7.2 code 2026-12-13: a dma-buf commit waits for its implicit fence (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`), later commits queue behind it; host tests `tests/dmabuf_fence.rs`. Open: the phone check (needs our driver as the dma-buf producer). `TWL_GL_FLUSH_SYNC` stays for Termux-native sessions until 7.9 / Phase 9. Subsurface sync mode is still treated as desync, as before.
 - PC build tools reinstalled 2026-12-13 in `~/android` only (`wayland/setup.sh`); the APK builds and installs.
 - P0.6 partly 2026-12-13: `scripts/phone/guest.sh` runs commands (stdin passes, `-d` for long jobs). Meson setup of upstream Mesa e925789d72 works in the guest (crate wraps downloaded once); first full build running.

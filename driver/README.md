@@ -22,4 +22,5 @@ PW_SSH=... scripts/driver/phone-sync.sh   # copy the tree's state to the phone
 |---|---|
 | [0001](patches/0001-meson-add-the-panfrost-kmds-option.patch) | meson: add the panfrost-kmds option |
 | [0002](patches/0002-panfrost-kmod-add-the-kbase-uAPI-headers.patch) | panfrost/kmod: add the kbase uAPI headers |
+| [0003](patches/0003-panfrost-kmod-add-the-kbase-back-end-part-1-the-devi.patch) | panfrost/kmod: add the kbase back-end, part 1: the device |
 <!-- /patches -->
