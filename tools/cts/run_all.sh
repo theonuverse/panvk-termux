@@ -5,23 +5,35 @@
 # Progress: logcat tag cts, and ~/cts/out/progress.txt. Finished groups get out/<group>/DONE.
 # CTS_FRACTION=I,N runs 1/N of the cases (deqp --deqp-fraction, mandatory list always included): a quick triage run.
 # Usage: sh run_all.sh [group ...]   (default: all groups of vk-default.txt)
+# In the Fedora guest: sh run_all.sh --guest [group ...]  (build-guest.sh lays out ~/cts). There the
+# default ICD is the dev build's, the loader is Fedora's and deqp's watchdog ends a hung case.
 cd "$HOME/cts"
 unset LD_PRELOAD
-export PANVK_KBASE_DRI3=1
+guest=
+[ "${1:-}" = --guest ] && { guest=1; shift; }
+if [ -n "$guest" ]; then
+  ICD="${CTS_ICD:-$HOME/.local/share/pave-dev/icd.json}"
+  LOADER=/usr/lib64/libvulkan.so.1
+  EXTRA=--deqp-watchdog=enable
+else
+  export PANVK_KBASE_DRI3=1
+  ICD="${CTS_ICD:-$PREFIX/share/vulkan/icd.d/panfrost_icd.aarch64.json}"
+  LOADER="$PREFIX/lib/libvulkan.so.1"
+  EXTRA=
+fi
 # Termux's loader reads VK_DRIVER_FILES; CTS_ICD picks another ICD json (default: the installed package).
-ICD="${CTS_ICD:-$PREFIX/share/vulkan/icd.d/panfrost_icd.aarch64.json}"
 export VK_ICD_FILENAMES="$ICD" VK_DRIVER_FILES="$ICD"
-command -v termux-wake-lock >/dev/null && termux-wake-lock
+[ -z "$guest" ] && command -v termux-wake-lock >/dev/null && termux-wake-lock
 if [ $# -gt 0 ]; then groups="$*"; else groups=$(sed 's|vk-default/||;s|\.txt$||' vk-default.txt); fi
 P=out/progress.txt; mkdir -p out
-say() { echo "$(date +%H:%M:%S) $*" >> $P; /system/bin/log -t cts "$*"; }
+say() { echo "$(date +%H:%M:%S) $*" >> $P; [ -n "$guest" ] && echo "$*" || /system/bin/log -t cts "$*"; }
 for g in $groups; do
   d=out/$g; [ -f $d/DONE ] && continue
   mkdir -p $d; cp vk-default/$g.txt $d/remaining.txt; n=0
   say "group $g: $(wc -l < $d/remaining.txt) cases"
   while [ -s $d/remaining.txt ]; do
     n=$((n+1))
-    ./deqp-vk --deqp-archive-dir=. --deqp-vk-library-path="$PREFIX/lib/libvulkan.so.1" \
+    ./deqp-vk --deqp-archive-dir=. --deqp-vk-library-path="$LOADER" $EXTRA \
       --deqp-caselist-file=$d/remaining.txt --deqp-log-filename=$d/part$n.qpa \
       ${CTS_FRACTION:+--deqp-fraction=$CTS_FRACTION --deqp-fraction-mandatory-caselist-file=vk-fraction-mandatory-tests.txt} \
       --deqp-log-images=disable --deqp-log-shader-sources=disable --deqp-shadercache=disable \

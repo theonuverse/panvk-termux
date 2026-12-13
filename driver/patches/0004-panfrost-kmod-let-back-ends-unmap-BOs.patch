@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 04:11:30 +0100
+Subject: [PATCH 4/5] panfrost/kmod: let back-ends unmap BOs
+
+What: an optional pan_kmod_ops.bo_munmap, a pan_kmod_bo_munmap() helper,
+and PanVK using it for every BO mapping.
+Why: a kbase region has one mapping, and unmapping it frees the GPU
+memory.
+How: without the op the helper calls os_munmap(), as before.
+Reference: none.
+Tested: built on the phone with -Dpanfrost-kmds=panthor,kbase. Not tested
+on a panthor device.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/pan_kmod.h             | 14 ++++++++++++++
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c |  4 ++--
+ src/panfrost/vulkan/panvk_device_memory.c    |  6 +++---
+ src/panfrost/vulkan/panvk_host_copy.c        |  2 +-
+ src/panfrost/vulkan/panvk_image.c            |  2 +-
+ src/panfrost/vulkan/panvk_priv_bo.c          |  4 ++--
+ 6 files changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index a332962c8ca..b2517087707 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -497,6 +497,11 @@ struct pan_kmod_ops {
+    /* Map the buffer object to device memory. */
+    void *(*bo_mmap)(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr);
+ 
++   /* Unmap a mapping returned by bo_mmap. This method is optional; without it
++    * the mapping is removed with munmap().
++    */
++   int (*bo_munmap)(struct pan_kmod_bo *bo, void *host_addr);
++
+    /* Flush the pending BO map syncs. */
+    int (*flush_bo_map_syncs)(struct pan_kmod_dev *dev);
+ 
+@@ -754,6 +759,15 @@ pan_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
+    return host_addr;
+ }
+ 
++static inline int
++pan_kmod_bo_munmap(struct pan_kmod_bo *bo, void *host_addr)
++{
++   if (bo->dev->ops->bo_munmap)
++      return bo->dev->ops->bo_munmap(bo, host_addr);
++
++   return os_munmap(host_addr, bo->size);
++}
++
+ static inline bool
+ pan_kmod_can_sync_bo_map_from_userland(struct pan_kmod_dev *dev)
+ {
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index 4c1b65159f4..6dc23e6cdab 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -69,7 +69,7 @@ finish_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+ 
+    if (ringbuf->addr.host) {
+       ASSERTED int ret =
+-         os_munmap(ringbuf->addr.host, ringbuf->size);
++         pan_kmod_bo_munmap(ringbuf->bo, ringbuf->addr.host);
+       assert(!ret);
+    }
+ 
+@@ -225,7 +225,7 @@ finish_subqueue_tracing(struct panvk_gpu_queue *queue,
+ 
+    if (subq->tracebuf.addr.host) {
+       ASSERTED int ret =
+-         os_munmap(subq->tracebuf.addr.host, subq->tracebuf.size);
++         pan_kmod_bo_munmap(subq->tracebuf.bo, subq->tracebuf.addr.host);
+       assert(!ret);
+    }
+ 
+diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+index baf3db2d68e..60fc5fb5dba 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -284,11 +284,11 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
+                             pan_kmod_bo_size(mem->bo));
+ 
+       if (mem->debug.host_mapping)
+-         os_munmap(mem->debug.host_mapping, pan_kmod_bo_size(mem->bo));
++         pan_kmod_bo_munmap(mem->bo, mem->debug.host_mapping);
+    }
+ 
+    if (mem->addr.host) {
+-      ASSERTED int ret = os_munmap(mem->addr.host, pan_kmod_bo_size(mem->bo));
++      ASSERTED int ret = pan_kmod_bo_munmap(mem->bo, mem->addr.host);
+       assert(!ret);
+    }
+ 
+@@ -398,7 +398,7 @@ panvk_UnmapMemory2KHR(VkDevice _device,
+          return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                              "Failed to reserve VA on unmap.");
+    } else {
+-      ASSERTED int ret = os_munmap(mem->addr.host, pan_kmod_bo_size(mem->bo));
++      ASSERTED int ret = pan_kmod_bo_munmap(mem->bo, mem->addr.host);
+       assert(!ret);
+    }
+ 
+diff --git a/src/panfrost/vulkan/panvk_host_copy.c b/src/panfrost/vulkan/panvk_host_copy.c
+index fa5f2b9c852..02503d9f13e 100644
+--- a/src/panfrost/vulkan/panvk_host_copy.c
++++ b/src/panfrost/vulkan/panvk_host_copy.c
+@@ -261,7 +261,7 @@ munmap_planes(struct panvk_image *img,
+       /* No need to call pan_kmod_flush_bo_map_syncs() even if we've written to
+        * the image. This will be done just before the next submit. */
+       ASSERTED int ret =
+-         os_munmap(plane_ptrs[i], pan_kmod_bo_size(img->planes[i].mem->bo));
++         pan_kmod_bo_munmap(img->planes[i].mem->bo, plane_ptrs[i]);
+       assert(!ret);
+ 
+       /* Make sure we reset all mapping entries pointing to the same virtual
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index e1ae24cb0bd..85f31aeed19 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -705,7 +705,7 @@ panvk_image_plane_bind_mem(struct panvk_device *dev,
+                                  crc_size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+ 
+       if (temporary_map) {
+-         int ret = os_munmap(cpu_map, pan_kmod_bo_size(mem->bo));
++         int ret = pan_kmod_bo_munmap(mem->bo, cpu_map);
+          assert(!ret);
+       }
+    }
+diff --git a/src/panfrost/vulkan/panvk_priv_bo.c b/src/panfrost/vulkan/panvk_priv_bo.c
+index e9b196ef83c..2a1297d17e3 100644
+--- a/src/panfrost/vulkan/panvk_priv_bo.c
++++ b/src/panfrost/vulkan/panvk_priv_bo.c
+@@ -106,7 +106,7 @@ err_return_va:
+ 
+ err_munmap_bo:
+    if (priv_bo->addr.host) {
+-      ret = os_munmap(priv_bo->addr.host, pan_kmod_bo_size(bo));
++      ret = pan_kmod_bo_munmap(bo, priv_bo->addr.host);
+       assert(!ret);
+    }
+ 
+@@ -166,7 +166,7 @@ panvk_priv_bo_destroy(struct panvk_priv_bo *priv_bo)
+    }
+ 
+    if (priv_bo->addr.host) {
+-      ret = os_munmap(priv_bo->addr.host, pan_kmod_bo_size(priv_bo->bo));
++      ret = pan_kmod_bo_munmap(priv_bo->bo, priv_bo->addr.host);
+       assert(!ret);
+    }
+ 

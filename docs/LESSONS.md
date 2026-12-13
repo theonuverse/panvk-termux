@@ -68,3 +68,8 @@ For Pave:
 - Termux clears its `tmp` directory on start, where the Wayland socket lives: the compositor binds the socket again (inotify).
 - Never overwrite in place a library that programs may have loaded: copy to a new name and rename.
 
+## A kbase buffer has one mapping, and PanVK assumes it can do more
+Found 2026-12-13 while writing D-0004. These matter before `vkCreateDevice` can work:
+- Unmapping a region's mapping frees its GPU memory, so PanVK unmaps through `pan_kmod_bo_munmap()`.
+- `init_render_desc_ringbuf()` maps one BO twice, back to back, at an address PanVK picks. kbase cannot; it needs `KBASE_IOCTL_MEM_ALIAS`. The `TRACE` buffers pick their address too.
+- `VK_EXT_map_memory_placed` (and unmap with reserve) cannot work on private kbase memory: allocate such memory from the dma-heap, or do not expose the extension.
