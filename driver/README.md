@@ -36,4 +36,7 @@ PW_SSH=... scripts/driver/phone-sync.sh   # copy the tree's state to the phone
 | [0014](patches/0014-panvk-csf-system-scope-for-shared-syncs-on-user-ring.patch) | panvk/csf: system scope for shared syncs on user-ring back-ends |
 | [0015](patches/0015-panvk-csf-add-the-user-ring-submission-back-end.patch) | panvk/csf: add the user-ring submission back-end |
 | [0016](patches/0016-panvk-enumerate-kbase-devices-physical-devices-witho.patch) | panvk: enumerate kbase devices, physical devices without DRM |
+| [0017](patches/0017-panfrost-kmod-add-repeated-mappings-and-has_explicit.patch) | panfrost/kmod: add repeated mappings and has_explicit_va |
+| [0018](patches/0018-panvk-kernel-assigned-GPU-VAs-on-v10-when-the-kmod-r.patch) | panvk: kernel-assigned GPU VAs on v10+ when the kmod requires them |
+| [0019](patches/0019-panvk-enumerate-v14-without-PAN_I_WANT_A_BROKEN_VULK.patch) | panvk: enumerate v14 without PAN_I_WANT_A_BROKEN_VULKAN_DRIVER |
 <!-- /patches -->

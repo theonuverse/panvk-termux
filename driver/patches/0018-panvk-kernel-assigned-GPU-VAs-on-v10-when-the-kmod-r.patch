@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:13:41 +0100
+Subject: [PATCH 18/19] panvk: kernel-assigned GPU VAs on v10+ when the kmod
+ requires them
+
+What: on a back-end without has_explicit_va, PanVK on v10+ creates its
+VM with PAN_KMOD_VM_FLAG_AUTO_VA and stops offering what needs a
+chosen address.
+Why: kbase places every mapping itself, so vkCreateDevice failed while
+mapping the render descriptor ring.
+How:
+- The descriptor ring asks for both copies at once with
+  PAN_KMOD_VM_OP_MAP_REPEAT and unmaps them as a whole.
+- The CS trace buffer (PANVK_DEBUG=trace) takes the address it is
+  given, without its guard page.
+- Not exposed there: sparseBinding and sparseResidency* (and with them
+  the sparse queue), bufferDeviceAddressCaptureReplay, and
+  VK_EXT_map_memory_placed (a BO's CPU address is its GPU address, so
+  it cannot be chosen either).
+- VK_EXT_device_address_binding_report stays: it only reports the
+  addresses.
+Reference: the panfrost (v6, v7) path, which already uses AUTO_VA.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 (v14), CTS 1.4.7.2:
+vkCreateDevice and vulkaninfo --summary work. api.smoke 8/8,
+draw.renderpass.simple_draw 4/4, api.info 10108 pass 0 fail,
+api.device_init 244 pass 0 fail, device address binding report 43/43,
+binding_model.buffer_device_address 1348 pass 0 fail (3370 not
+supported). memory (1/4 sample): 5046 pass, 0 fail, 785 not supported,
+12 lose the device, all in pipeline_barrier.graphics with large
+buffers: the tiler heap with separate kbase groups per subqueue, not
+addressed here. Built with -Dpanfrost-kmds=panthor,kbase, panthor
+alone and kbase alone, without compiler warnings. Not run: panthor,
+PANVK_DEBUG=trace.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c  | 73 ++++++++++++++-----
+ src/panfrost/vulkan/panvk_vX_device.c         |  6 +-
+ .../vulkan/panvk_vX_physical_device.c         | 12 +--
+ 3 files changed, 66 insertions(+), 25 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index a84271fd829..90181a26b3e 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -50,6 +50,7 @@ finish_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+       panvk_address_binding_report(dev, NULL, ringbuf->addr.dev, ringbuf->size,
+                                    VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+ 
++      const bool auto_va = dev->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA;
+       struct pan_kmod_vm_op op = {
+          .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
+          .va = {
+@@ -58,11 +59,16 @@ finish_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+          },
+       };
+ 
++      /* A repeated mapping goes as a whole. */
++      if (auto_va)
++         op.va.size = ringbuf->size * (tracing_enabled ? 1 : 2);
++
+       ASSERTED int ret =
+          pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &op, 1);
+       assert(!ret);
+ 
+-      panvk_as_free(dev, ringbuf->addr.dev, ringbuf->size * 2);
++      if (!auto_va)
++         panvk_as_free(dev, ringbuf->addr.dev, ringbuf->size * 2);
+    }
+ 
+    if (ringbuf->addr.host) {
+@@ -111,15 +117,18 @@ init_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+                              "Failed to CPU map ringbuf BO");
+    }
+ 
++   const bool auto_va = dev->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA;
++
+    /* We choose the alignment to guarantee that we won't ever cross a 4G
+     * boundary when accessing the mapping. This way we can encode the wraparound
+     * using 32-bit operations. */
+-   dev_addr = panvk_as_alloc(dev, PANVK_NO_EXEC_VA_HEAP, ringbuf->size * 2,
+-                             ringbuf->size * 2);
+-
+-   if (!dev_addr)
+-      return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+-                          "Failed to allocate virtual address for ringbuf BO");
++   if (!auto_va) {
++      dev_addr = panvk_as_alloc(dev, PANVK_NO_EXEC_VA_HEAP, ringbuf->size * 2,
++                                ringbuf->size * 2);
++      if (!dev_addr)
++         return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                             "Failed to allocate virtual address for ringbuf BO");
++   }
+ 
+    struct pan_kmod_vm_op vm_ops[] = {
+       {
+@@ -148,14 +157,33 @@ init_render_desc_ringbuf(struct panvk_gpu_queue *queue)
+ 
+    /* If tracing is enabled, we keep the second part of the mapping unmapped
+     * to serve as a guard region. */
++   uint32_t vm_op_count = tracing_enabled ? 1 : ARRAY_SIZE(vm_ops);
++
++   /* The kmod picks the address, so ask it for both copies at once. It keeps
++    * them from crossing a 4G boundary. */
++   if (auto_va) {
++      vm_ops[0].va.start = PAN_KMOD_VM_MAP_AUTO_VA;
++      if (!tracing_enabled) {
++         assert(dev->kmod.dev->props.supported_vm_op_flags &
++                PAN_KMOD_VM_OP_MAP_REPEAT);
++         vm_ops[0].va.size = ringbuf->size * 2;
++         vm_ops[0].flags = PAN_KMOD_VM_OP_MAP_REPEAT;
++         vm_op_count = 1;
++      }
++   }
++
+    ret = pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, vm_ops,
+-                          tracing_enabled ? 1 : ARRAY_SIZE(vm_ops));
++                          vm_op_count);
+    if (ret) {
+-      panvk_as_free(dev, dev_addr, ringbuf->size * 2);
++      if (!auto_va)
++         panvk_as_free(dev, dev_addr, ringbuf->size * 2);
+       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "Failed to GPU map ringbuf BO");
+    }
+ 
++   if (auto_va)
++      dev_addr = vm_ops[0].va.start;
++
+    ringbuf->addr.dev = dev_addr;
+ 
+    panvk_address_binding_report(dev, NULL, ringbuf->addr.dev, ringbuf->size,
+@@ -218,7 +246,10 @@ finish_subqueue_tracing(struct panvk_gpu_queue *queue,
+          pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &op, 1);
+       assert(!ret);
+ 
+-      panvk_as_free(dev, subq->tracebuf.addr.dev, subq->tracebuf.size + pgsize);
++      if (!(dev->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA)) {
++         panvk_as_free(dev, subq->tracebuf.addr.dev,
++                       subq->tracebuf.size + pgsize);
++      }
+    }
+ 
+    if (subq->tracebuf.addr.host) {
+@@ -272,14 +303,17 @@ init_subqueue_tracing(struct panvk_gpu_queue *queue,
+                           "Failed to CPU map tracebuf");
+    }
+ 
+-   /* Add a guard page. */
++   /* Add a guard page. A VM that picks its own addresses gives none. */
++   const bool auto_va = dev->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA;
+    uint64_t pgsize = panvk_get_gpu_page_size(dev);
+-   dev_addr = panvk_as_alloc(dev, PANVK_NO_EXEC_VA_HEAP,
+-                             subq->tracebuf.size + pgsize, pgsize);
+-
+-   if (!dev_addr)
+-      return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+-                          "Failed to allocate virtual address for tracebuf");
++   dev_addr = PAN_KMOD_VM_MAP_AUTO_VA;
++   if (!auto_va) {
++      dev_addr = panvk_as_alloc(dev, PANVK_NO_EXEC_VA_HEAP,
++                                subq->tracebuf.size + pgsize, pgsize);
++      if (!dev_addr)
++         return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                             "Failed to allocate virtual address for tracebuf");
++   }
+ 
+    struct pan_kmod_vm_op vm_op = {
+       .type = PAN_KMOD_VM_OP_TYPE_MAP,
+@@ -298,12 +332,13 @@ init_subqueue_tracing(struct panvk_gpu_queue *queue,
+    int ret =
+       pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &vm_op, 1);
+    if (ret) {
+-      panvk_as_free(dev, dev_addr, subq->tracebuf.size + pgsize);
++      if (!auto_va)
++         panvk_as_free(dev, dev_addr, subq->tracebuf.size + pgsize);
+       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "Failed to GPU map ringbuf BO");
+    }
+ 
+-   subq->tracebuf.addr.dev = dev_addr;
++   subq->tracebuf.addr.dev = vm_op.va.start;
+ 
+    panvk_address_binding_report(dev, NULL, subq->tracebuf.addr.dev,
+                                 subq->tracebuf.size,
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index 49dc5b93e56..ea9778e8820 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -546,7 +546,11 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+    uint64_t user_va_start = pan_clamp_to_usable_va_range(
+       device->kmod.dev, PANVK_VA_RESERVE_BOTTOM);
+    uint64_t user_va_end = physical_device->memory.max_supported_va;
+-   uint32_t vm_flags = PAN_ARCH < 10 ? PAN_KMOD_VM_FLAG_AUTO_VA : 0;
++   /* v10+ picks the addresses itself, unless the kernel cannot map there. */
++   uint32_t vm_flags =
++      PAN_ARCH < 10 || !device->kmod.dev->props.has_explicit_va
++         ? PAN_KMOD_VM_FLAG_AUTO_VA
++         : 0;
+ 
+    device->kmod.vm =
+       pan_kmod_vm_create(device->kmod.dev, vm_flags,
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 30484b693c6..4fae4bedcb2 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -187,7 +187,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_legacy_dithering = true,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
+-      .EXT_map_memory_placed = true,
++      .EXT_map_memory_placed = device->kmod.dev->props.has_explicit_va,
+       .EXT_nested_command_buffer = PAN_ARCH >= 10,
+       .EXT_memory_budget = true,
+       .EXT_non_seamless_cube_map = true,
+@@ -305,7 +305,8 @@ panvk_per_arch(get_physical_device_features)(
+    const struct panvk_physical_device *device, struct vk_features *features)
+ {
+    const bool has_gralloc = vk_android_get_ugralloc() != NULL;
+-   bool has_sparse = PAN_ARCH >= 10;
++   /* Sparse binding maps at chosen addresses. */
++   bool has_sparse = PAN_ARCH >= 10 && device->kmod.dev->props.has_explicit_va;
+ 
+    *features = (struct vk_features){
+       /* Vulkan 1.0 */
+@@ -429,7 +430,8 @@ panvk_per_arch(get_physical_device_features)(
+       .bufferDeviceAddress = true,
+       /* only expose for CSF/panthor, and if we have extended VA ranges */
+       .bufferDeviceAddressCaptureReplay =
+-         (PAN_ARCH >= 10) && (device->memory.max_supported_va > (1ull << 32)),
++         (PAN_ARCH >= 10) && device->kmod.dev->props.has_explicit_va &&
++         (device->memory.max_supported_va > (1ull << 32)),
+       .bufferDeviceAddressMultiDevice = false,
+       .vulkanMemoryModel = true,
+       .vulkanMemoryModelDeviceScope = true,
+@@ -726,9 +728,9 @@ panvk_per_arch(get_physical_device_features)(
+       .nestedCommandBufferSimultaneousUse = PAN_ARCH >= 10,
+ 
+       /* VK_EXT_map_memory_placed */
+-      .memoryMapPlaced = true,
++      .memoryMapPlaced = device->kmod.dev->props.has_explicit_va,
+       .memoryMapRangePlaced = false,
+-      .memoryUnmapReserve = true,
++      .memoryUnmapReserve = device->kmod.dev->props.has_explicit_va,
+ 
+       /* VK_EXT_non_seamless_cube_map */
+       .nonSeamlessCubeMap = true,
