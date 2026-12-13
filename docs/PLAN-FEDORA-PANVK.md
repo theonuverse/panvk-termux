@@ -1671,8 +1671,8 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [ ] P0.7 CTS for the guest
 
 **Phase 1**
-- [ ] D-0001 meson option
-- [ ] D-0002 uAPI headers
+- [x] D-0001 meson option
+- [x] D-0002 uAPI headers
 - [ ] D-0003 kbase device
 - [ ] D-0004 kbase memory
 - [ ] D-0005 sync provider

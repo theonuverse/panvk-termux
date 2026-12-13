@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 02:58:37 +0100
+Subject: [PATCH 1/2] meson: add the panfrost-kmds option
+
+What: a panfrost-kmds array option (panfrost, panthor; default both) that
+selects which pan_kmod back-ends are built, with HAVE_PAN_KMOD_<NAME>
+defines.
+Why: a kbase back-end is coming, and kbase-only systems (Android, and
+Linux distributions running on an Android kernel) need neither DRM
+back-end. This mirrors freedreno-kmds.
+How:
+- panfrost_kmod.c and panthor_kmod.c are only compiled when selected, and
+  their entries in the pan_kmod_dev_create() table are guarded.
+- PanVK calls panthor_kmod_get_flush_id() and
+  panthor_kmod_get_csif_props() (csf/panvk_vX_gpu_queue.c,
+  csf/panvk_vX_cmd_buffer.c, csf/panvk_vX_cmd_draw.c,
+  csf/panvk_vX_utrace.c, csf/panvk_vX_exception_handler.c,
+  panvk_vX_device.c), so meson refuses a PanVK build without panthor.
+- The Gallium driver calls panfrost_kmod_submit() (pan_jm.c) and the
+  panthor_kmod_* sync and CSF helpers (pan_csf.c), so it needs both.
+Reference: meson.build freedreno_kmds, src/freedreno/vulkan/meson.build.
+Tested: Xiaomi 17T Pro, Fedora 45 guest, gcc 16.2.1: the default build differs from
+the upstream library only in assert line numbers (25 bytes, stripped
+debugoptimized build); -Dpanfrost-kmds=panthor builds; meson refuses a PanVK
+build without panthor.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ meson.build                       | 12 ++++++++++++
+ meson.options                     |  9 +++++++++
+ src/panfrost/lib/kmod/meson.build |  9 +++++++--
+ src/panfrost/lib/kmod/pan_kmod.c  |  8 ++++++++
+ 4 files changed, 36 insertions(+), 2 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index 7b656caccd8..fa9fd1ea8a6 100644
+--- a/meson.build
++++ b/meson.build
+@@ -344,6 +344,18 @@ if freedreno_kmds.length() != 0 and freedreno_kmds != [ 'msm' ] and with_freedre
+   endif
+ endif
+ 
++panfrost_kmds = get_option('panfrost-kmds')
++foreach kmd : panfrost_kmds
++  pre_args += '-DHAVE_PAN_KMOD_' + kmd.to_upper()
++endforeach
++# Both drivers call back-end specific helpers directly, so those can't be left out.
++if with_panfrost_vk and not panfrost_kmds.contains('panthor')
++  error('PanVK needs panthor in -Dpanfrost-kmds')
++endif
++if with_gallium_panfrost and not (panfrost_kmds.contains('panfrost') and panfrost_kmds.contains('panthor'))
++  error('The Panfrost Gallium driver needs panfrost and panthor in -Dpanfrost-kmds')
++endif
++
+ # This has to be below the freedreno_kmds check since that can change system_has_kms_drm
+ with_gallium_kmsro = with_gallium_drm or (system_has_kms_drm and with_gallium_zink)
+ 
+diff --git a/meson.options b/meson.options
+index f3b9e887c45..7f4f9b7f11c 100644
+--- a/meson.options
++++ b/meson.options
+@@ -213,6 +213,15 @@ option(
+                 'gallium and vulkan driver',
+ )
+ 
++option(
++  'panfrost-kmds',
++  type : 'array',
++  value : ['panfrost', 'panthor'],
++  choices : ['panfrost', 'panthor'],
++  description : 'List of kernel-mode drivers to enable for panfrost ' +
++                'gallium and vulkan driver',
++)
++
+ option(
+   'amd-options',
+   type : 'array',
+diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+index 20ee6db8dbd..068ccb9c244 100644
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -6,10 +6,15 @@ libpankmod_lib_link_with = []
+ libpankmod_lib_inc = []
+ libpankmod_lib_code = [
+   'pan_kmod.c',
+-  'panfrost_kmod.c',
+-  'panthor_kmod.c',
+ ]
+ 
++if panfrost_kmds.contains('panfrost')
++  libpankmod_lib_code += 'panfrost_kmod.c'
++endif
++if panfrost_kmds.contains('panthor')
++  libpankmod_lib_code += 'panthor_kmod.c'
++endif
++
+ if with_panfrost_vdrm
+   libpankmod_lib_inc += [inc_virtio_gpu, inc_virtio_vdrm, include_directories('virtio')]
+   libpankmod_lib_args += '-DHAVE_PANFROST_VDRM'
+diff --git a/src/panfrost/lib/kmod/pan_kmod.c b/src/panfrost/lib/kmod/pan_kmod.c
+index 141bb49d8c0..cf4b294541d 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -12,8 +12,12 @@
+ #include "pan_kmod.h"
+ #include "pan_kmod_backend.h"
+ 
++#ifdef HAVE_PAN_KMOD_PANFROST
+ extern const struct pan_kmod_ops panfrost_kmod_ops;
++#endif
++#ifdef HAVE_PAN_KMOD_PANTHOR
+ extern const struct pan_kmod_ops panthor_kmod_ops;
++#endif
+ #ifdef HAVE_PANFROST_VDRM
+ extern const struct pan_kmod_ops panfrost_virtio_gpu_ops;
+ extern const struct pan_kmod_ops panfrost_vpipe_ops;
+@@ -23,14 +27,18 @@ static const struct backend {
+    const char *name;
+    const struct pan_kmod_ops *ops;
+ } backends[] = {
++#ifdef HAVE_PAN_KMOD_PANFROST
+    {
+       "panfrost",
+       &panfrost_kmod_ops,
+    },
++#endif
++#ifdef HAVE_PAN_KMOD_PANTHOR
+    {
+       "panthor",
+       &panthor_kmod_ops,
+    },
++#endif
+ #ifdef HAVE_PANFROST_VDRM
+    {
+       "panfrost_virtio_gpu",
