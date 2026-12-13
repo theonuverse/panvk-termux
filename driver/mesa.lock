@@ -1,0 +1,5 @@
+# The upstream Mesa commit the patch series in driver/patches applies to.
+# url:    https://gitlab.freedesktop.org/mesa/mesa.git
+# date:   2026-12-12 (27.0.0-devel)
+# reason: first pin; upstream main when docs/PLAN-FEDORA-PANVK.md was written.
+e925789d72dfd3ea553630a49d0a7be9cb3c8211

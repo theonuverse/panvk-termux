@@ -25,3 +25,11 @@ Distilled from the archived prototype (Rust compositor + Kotlin app, not in this
 
 ## Xwayland (2026-12-01)
 - When an accelerated X client stalls, trace Xwayland with `WAYLAND_DEBUG=1` *with the compositor window in the foreground* (in the background no frame callbacks are answered, which looks like a stall too). The compositor logs `stall:` warnings when a loop phase takes 100 ms or more; none appear, so the 12 s gaps are inside Xwayland.
+
+## Fedora guest (2026-12-13, proot-distro 5.11, Android 16)
+- kbase: CSF uAPI 1.38, GPU id 0xe8800010 (arch 14), 12 shader cores (shader_present 0x3300ff), RAW_COHERENCY_MODE 0, MMU features 0x2830.
+- `/dev/dma_heap/system` (248:0) and `system-uncached` (248:1) both allocate and mmap; `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` and `IMPORT_SYNC_FILE` work on both.
+- A static glibc binary dies with SIGSYS (signal 31) in native Termux (Android seccomp) and runs under proot. Do not use one as a native Termux tool.
+- `am` from the guest needs `--user 0` and ANDROID_ART_ROOT, ANDROID_I18N_ROOT, ANDROID_TZDATA_ROOT, BOOTCLASSPATH, DEX2OATBOOTCLASSPATH; without them it exits 0 and does nothing.
+- proot-distro: `--shared-tmp` is needed to share /tmp; `--no-kill-on-exit` blocks the login until all processes exit (use `--detach` for long jobs); `--user` adds no supplementary groups.
+- The guest PATH ends with `$PREFIX/bin`: a missing guest tool silently resolves to Termux's bionic one (`gcc` did). Check `command -v` gives /usr/bin before trusting a build.
