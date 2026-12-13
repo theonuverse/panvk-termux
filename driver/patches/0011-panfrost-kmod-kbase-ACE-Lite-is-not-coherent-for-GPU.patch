@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:57:27 +0100
+Subject: [PATCH 11/15] panfrost/kmod: kbase: ACE-Lite is not coherent for GPU
+ writes
+
+What: the kbase back-end reports the device IO coherent only when the
+kernel enabled full ACE coherency, no longer for ACE-Lite.
+Why: with ACE-Lite the GPU snoops the CPU's caches, but its own writes
+do not reach a CPU-cached mapping. kbase maps COHERENT_SYSTEM memory
+CPU-cached, and pan_kmod does no cache maintenance on a coherent device,
+so the CPU kept reading stale lines of everything the GPU wrote: query
+results, mapped buffers, the subqueue contexts PanVK reads back.
+How: is_io_coherent is COHERENCY_ACE only. Memory then comes from the
+non-coherent path that was already there: COHERENT_LOCAL,
+write-combined on the CPU unless WB_MMAP asks for a cached mapping with
+explicit MEM_SYNC maintenance; PanVK offers its HOST_COHERENT (uncached)
+and HOST_CACHED (non-coherent) memory types as on any non-coherent
+Mali. The GPU still cleans its caches through the FLUSH_CACHE2 that
+every command stream and ring entry issues.
+Reference: Arm kbase r52p0 mali_kbase_mem_linux.c (CPU mapping
+attributes of coherent memory); the coherency table above
+kbase_base_mem_flags().
+Tested: Xiaomi 17T Pro (MT6993, kbase uAPI 1.38, RAW_COHERENCY_MODE 0 =
+ACE-Lite), Fedora 45 guest, throwaway ring_probe: a ring entry stores a
+word to a BO allocated with no flags, cleans the GPU caches, then adds 1
+to a progress object. Before: the CPU read 0 every time, also from a
+fresh BO it never wrote; after dc civac it read the value; the GPU,
+loading the word back, saw it; with GPU_UNCACHED BOs it worked. After:
+the CPU reads the value in all five cases, and a stream called from the
+ring stores two words the CPU reads back. kbase_probe, sync_probe and
+csf_probe: 0 failures.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 6a308a4528b..194f9077aef 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -214,10 +214,14 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
+       .afbc_features = 0,
+ 
+       /* The coherency protocol the kernel enabled, not the ones the GPU
+-       * could do.
++       * could do. With ACE-Lite the GPU sees the CPU's caches, but its own
++       * writes do not reach a CPU-cached mapping: on the MT6993
++       * (Mali-G1-Ultra), a value stored by a command stream and cleaned out
++       * of the GPU caches is in memory (dc civac shows it) while the CPU
++       * keeps reading the stale line. kbase maps COHERENT_SYSTEM memory
++       * CPU-cached, so only full ACE counts as coherent here.
+        */
+-      .is_io_coherent =
+-         coherency == COHERENCY_ACE_LITE || coherency == COHERENCY_ACE,
++      .is_io_coherent = coherency == COHERENCY_ACE,
+ 
+       /* No ALLOC_ON_FAULT: PanVK does not use it on CSF hardware. */
+       .supported_bo_flags = PAN_KMOD_BO_FLAG_EXECUTABLE |

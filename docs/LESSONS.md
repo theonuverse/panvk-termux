@@ -100,3 +100,11 @@ Found 2026-12-13 while writing D-0004. These matter before `vkCreateDevice` can 
 - A failed `mmap` of the IO-page cookie (wrong size) unbinds the queue in the kernel.
 - `MAX2(deadline - os_time_get_nano(), 0)` reads the clock twice and can give a negative timeout; `ppoll` then fails with EINVAL. It made timed-out waits in the D-0005 sync provider fail with EINVAL instead of ETIME, rarely, and often once waits woke for CSF notifications.
 - Not checked yet: whether tiler heap chunks are recycled on kbase (needs a draw; the plan's D-0008 asks for it with a long `vkcube`, which needs D-0009 and D-0010).
+
+## User-ring submission on the Xiaomi 17T Pro (D-0009, 2026-12-13)
+- **ACE-Lite is not coherent for GPU writes.** `RAW_COHERENCY_MODE` is 0 (ACE-Lite). A command stream stores a word into a BO allocated with no flags, cleans the GPU caches (`FLUSH_CACHE2` clean+invalidate), and then signals a CQS object. The CPU reads 0 every time, even from a fresh BO it never wrote. After `dc civac` on the line it reads the value. A second stream that loads the word sees it, and with `GPU_UNCACHED` it works. So the data is in memory, and the CPU keeps a stale line of a mapping kbase made cached (`COHERENT_SYSTEM`). Since D-0004, the kbase back-end has treated ACE-Lite as coherent; now only full ACE counts. CQS objects in CSF event memory were always fine.
+- **A completely full ring faults.** Publishing so that `insert - extract == ring size` gives `CS_CONFIG_FAULT` (exception 0x40) and kills the group. Keep at least one 64-byte line free; 64 or 4096 bytes of margin both work.
+- Back to back, with no CPU wait between entries, 10 000 entries of about 64 bytes (ten trips around a 64 KiB ring) run in 50 to 60 ms, about 6 µs each, with no fault. One at a time with a CPU wait for each, an entry takes 1 to 2 ms.
+- `CALL` from a ring entry into a stream in a normal BO works with no special setup. Stream address and size go in the top four registers, which the firmware does not preserve.
+- A system-scope `SYNC_SET64` from a queue in one kernel group wakes a `SYNC_WAIT64` of a queue in another group in about 2.5 ms. A wait on a CQS value the CPU sets later stays blocked (50 ms checked) and runs about 2 ms after the CPU write.
+- A binary sync object signalled a second time needs a new payload. Otherwise waits on it pass at once, on the old value.

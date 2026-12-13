@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:02:13 +0100
+Subject: [PATCH 14/15] panvk/csf: system scope for shared syncs on user-ring
+ back-ends
+
+What: every sync write in PanVK's command streams that another subqueue
+or the CPU waits for (subqueue progress, barriers, the descriptor ring
+buffer, VkEvent, query availability) uses system scope on back-ends with
+user-ring submission, and keeps CSG scope on panthor.
+Why: panthor runs the three subqueues of a queue in one CSG, where a
+CSG-scope update wakes them all. The kbase back-end gives each subqueue
+a kernel group of its own (one queue per kbase group works on the
+MT6993 kernel, D-0008), and only system-scope updates wake waiters in
+other groups, in KCPU queues and in the kernel.
+How: panvk_cs_sync_scope(cmdbuf) in panvk_cmd_buffer.h picks the scope
+from pan_kmod_csf_submit_model(); the fourteen MALI_CS_SYNC_SCOPE_CSG
+call sites use it. cs_render_desc_ringbuf_reserve() takes the command
+buffer for that.
+Reference: zenithblue csf-v11/077 (system scope for subqueue sync
+signals on kbase, with the CTS timeouts it fixed).
+Tested: Xiaomi 17T Pro (kbase uAPI 1.38), Fedora 45 guest, throwaway
+ring_probe: an entry on one subqueue blocked on SYNC_WAIT64 is woken by
+a system-scope SYNC_SET64 from another subqueue's kernel group in
+2.6 ms. PanVK builds without warnings with -Dpanfrost-kmds=panthor,kbase,
+panthor alone and kbase alone. PanVK itself does not run on kbase yet
+(needs D-0010 and D-0011).
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h      | 16 ++++++++++++++++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c   |  4 ++--
+ src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c |  4 ++--
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c     | 17 +++++++++--------
+ src/panfrost/vulkan/csf/panvk_vX_cmd_event.c    |  4 ++--
+ src/panfrost/vulkan/csf/panvk_vX_cmd_query.c    |  4 ++--
+ 6 files changed, 33 insertions(+), 16 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index d3ea62eca69..4e8737e6268 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -660,6 +660,22 @@ panvk_get_cs_builder(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue)
+    return &cmdbuf->state.cs[subqueue].builder;
+ }
+ 
++/* Scope of the sync writes other subqueues, or the CPU, wait for. panthor
++ * runs the three subqueues in one group, where CSG scope reaches them all. A
++ * user-ring back-end (kbase) gives each subqueue a group of its own, and only
++ * system-scope writes wake waiters in other groups and in the kernel.
++ */
++static inline enum mali_cs_sync_scope
++panvk_cs_sync_scope(const struct panvk_cmd_buffer *cmdbuf)
++{
++   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++
++   return pan_kmod_csf_submit_model(dev->kmod.dev) ==
++                PAN_KMOD_CSF_SUBMIT_USER_RING
++             ? MALI_CS_SYNC_SCOPE_SYSTEM
++             : MALI_CS_SYNC_SCOPE_CSG;
++}
++
+ static inline struct panvk_descriptor_state *
+ panvk_cmd_get_desc_state(struct panvk_cmd_buffer *cmdbuf,
+                          VkPipelineBindPoint bindpoint)
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 7e60681881a..52e4a2fa3c8 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -224,7 +224,7 @@ finish_queries(struct panvk_cmd_buffer *cmdbuf)
+                    offsetof(struct panvk_cs_timestamp_query, avail));
+ 
+       cs_move32_to(b, signal_val, 1);
+-      cs_sync32_set(b, true, MALI_CS_SYNC_SCOPE_CSG, signal_val, syncobj,
++      cs_sync32_set(b, true, panvk_cs_sync_scope(cmdbuf), signal_val, syncobj,
+                     cs_defer(SB_IMM_MASK, SB_ID(DEFERRED_SYNC)));
+    }
+ 
+@@ -655,7 +655,7 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
+          cs_add_imm64(b, sync_addr, sync_addr,
+                       sizeof(struct panvk_cs_sync64) * i);
+          cs_move64_to(b, add_val, 1);
+-         panvk_instr_sync64_add(cmdbuf, i, true, MALI_CS_SYNC_SCOPE_CSG,
++         panvk_instr_sync64_add(cmdbuf, i, true, panvk_cs_sync_scope(cmdbuf),
+                                 add_val, sync_addr, cs_now());
+          ++cs_state->relative_sync_point;
+       }
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+index d69a81571f6..1252480d428 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+@@ -51,7 +51,7 @@ void panvk_per_arch(cmd_signal_barrier)(
+                PANVK_SUBQUEUE_COMPUTE * sizeof(struct panvk_cs_sync64));
+       cs_move64_to(b, add_val, 1);
+       panvk_instr_sync64_add(cmdbuf, PANVK_SUBQUEUE_COMPUTE, true,
+-                             MALI_CS_SYNC_SCOPE_CSG, add_val, sync_addr,
++                             panvk_cs_sync_scope(cmdbuf), add_val, sync_addr,
+                              cs_defer_indirect());
+ #else
+       struct cs_index sync_addr = cs_scratch_reg64(b, 0);
+@@ -69,7 +69,7 @@ void panvk_per_arch(cmd_signal_barrier)(
+ 
+       cs_match_iter_sb(b, x, iter_sb, cmp_scratch) {
+          panvk_instr_sync64_add(cmdbuf, PANVK_SUBQUEUE_COMPUTE, true,
+-                                MALI_CS_SYNC_SCOPE_CSG, add_val, sync_addr,
++                                panvk_cs_sync_scope(cmdbuf), add_val, sync_addr,
+                                 cs_defer(SB_WAIT_ITER(x), SB_ID(DEFERRED_SYNC)));
+       }
+ #endif
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 38810248391..7547ccd8de7 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -1360,7 +1360,8 @@ calc_render_descs_size(struct panvk_cmd_buffer *cmdbuf)
+ }
+ 
+ static void
+-cs_render_desc_ringbuf_reserve(struct cs_builder *b, uint32_t size)
++cs_render_desc_ringbuf_reserve(struct panvk_cmd_buffer *cmdbuf,
++                               struct cs_builder *b, uint32_t size)
+ {
+    /* Make sure we don't allocate more than the ringbuf size. */
+    assert(size <= RENDER_DESC_RINGBUF_SIZE);
+@@ -1381,7 +1382,7 @@ cs_render_desc_ringbuf_reserve(struct cs_builder *b, uint32_t size)
+ 
+    /* Decrement the syncobj to reflect the fact we're reserving memory. */
+    cs_move32_to(b, sz_reg, -size);
+-   cs_sync32_add(b, false, MALI_CS_SYNC_SCOPE_CSG, sz_reg, ringbuf_sync,
++   cs_sync32_add(b, false, panvk_cs_sync_scope(cmdbuf), sz_reg, ringbuf_sync,
+                  cs_now());
+ }
+ 
+@@ -1549,7 +1550,7 @@ get_tiler_desc(struct panvk_cmd_buffer *cmdbuf)
+    if (simul_use) {
+       uint32_t descs_sz = calc_render_descs_size(cmdbuf);
+ 
+-      cs_render_desc_ringbuf_reserve(b, descs_sz);
++      cs_render_desc_ringbuf_reserve(cmdbuf, b, descs_sz);
+ 
+       /* Reserve ringbuf mem. */
+       cs_update_vt_ctx(b) {
+@@ -4734,7 +4735,7 @@ flush_tiling(struct panvk_cmd_buffer *cmdbuf)
+    cs_move64_to(b, add_val, 1);
+    cs_vt_end(b, cs_defer_indirect());
+    panvk_instr_sync64_add(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER, true,
+-                          MALI_CS_SYNC_SCOPE_CSG, add_val, sync_addr,
++                          panvk_cs_sync_scope(cmdbuf), add_val, sync_addr,
+                           cs_defer_indirect());
+ #else
+    struct cs_index sync_addr = cs_scratch_reg64(b, 0);
+@@ -4751,7 +4752,7 @@ flush_tiling(struct panvk_cmd_buffer *cmdbuf)
+    cs_match_iter_sb(b, x, iter_sb, cmp_scratch) {
+       cs_vt_end(b, cs_defer(SB_WAIT_ITER(x), SB_ID(DEFERRED_SYNC)));
+       panvk_instr_sync64_add(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER, true,
+-                             MALI_CS_SYNC_SCOPE_CSG, add_val, sync_addr,
++                             panvk_cs_sync_scope(cmdbuf), add_val, sync_addr,
+                              cs_defer(SB_WAIT_ITER(x), SB_ID(DEFERRED_SYNC)));
+    }
+ #endif
+@@ -5165,7 +5166,7 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
+ #endif
+ 
+       if (free_render_descs) {
+-         cs_sync32_add(b, true, MALI_CS_SYNC_SCOPE_CSG, release_sz,
++         cs_sync32_add(b, true, panvk_cs_sync_scope(cmdbuf), release_sz,
+                        ringbuf_sync_addr, async);
+       }
+ 
+@@ -5206,13 +5207,13 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
+                                            struct panvk_cs_occlusion_query, node) {
+             cs_load64_to(b, oq_syncobj, oq_chain,
+                          offsetof(struct panvk_cs_occlusion_query, syncobj));
+-            cs_sync32_set(b, true, MALI_CS_SYNC_SCOPE_CSG, add_val_lo, oq_syncobj,
++            cs_sync32_set(b, true, panvk_cs_sync_scope(cmdbuf), add_val_lo, oq_syncobj,
+                           cs_defer(SB_MASK(DEFERRED_FLUSH), SB_ID(DEFERRED_SYNC)));
+          }
+       }
+ 
+       panvk_instr_sync64_add(cmdbuf, PANVK_SUBQUEUE_FRAGMENT, true,
+-                             MALI_CS_SYNC_SCOPE_CSG, add_val, sync_addr, async);
++                             panvk_cs_sync_scope(cmdbuf), add_val, sync_addr, async);
+    }
+ 
+    /* Update the ring buffer position. */
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
+index 4efaefea840..77a2e43389e 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
+@@ -51,7 +51,7 @@ panvk_per_arch(CmdResetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
+ 
+          cs_default(b) {
+             cs_move32_to(b, seqno, 0);
+-            cs_sync32_set(b, false, MALI_CS_SYNC_SCOPE_CSG, seqno, sync_addr,
++            cs_sync32_set(b, false, panvk_cs_sync_scope(cmdbuf), seqno, sync_addr,
+                           cs_defer(sb_mask | SB_MASK(DEFERRED_FLUSH),
+                                    SB_ID(DEFERRED_SYNC)));
+          }
+@@ -158,7 +158,7 @@ panvk_per_arch(CmdSetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
+             }
+ 
+             cs_move32_to(b, seqno, 1);
+-            cs_sync32_set(b, false, MALI_CS_SYNC_SCOPE_CSG, seqno, sync_addr,
++            cs_sync32_set(b, false, panvk_cs_sync_scope(cmdbuf), seqno, sync_addr,
+                           cs_defer(sb_mask | SB_MASK(DEFERRED_FLUSH),
+                                    SB_ID(DEFERRED_SYNC)));
+          }
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+index 140c969f20b..d6b69251e00 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+@@ -333,7 +333,7 @@ panvk_cmd_end_occlusion_query(struct panvk_cmd_buffer *cmd,
+    /* Signal the query syncobj after the flush is effective. */
+    cs_move32_to(b, val, 1);
+    cs_move64_to(b, oq_syncobj, panvk_query_available_dev_addr(pool, query));
+-   cs_sync32_set(b, true, MALI_CS_SYNC_SCOPE_CSG, val, oq_syncobj,
++   cs_sync32_set(b, true, panvk_cs_sync_scope(cmd), val, oq_syncobj,
+                  cs_defer(SB_MASK(DEFERRED_FLUSH), SB_ID(DEFERRED_SYNC)));
+ }
+ 
+@@ -724,7 +724,7 @@ panvk_cmd_end_prims_generated_query(
+    /* Signal the query syncobj after the flush is effective. */
+    cs_move32_to(b, val, 1);
+    cs_move64_to(b, query_syncobj, panvk_query_available_dev_addr(pool, query));
+-   cs_sync32_set(b, true, MALI_CS_SYNC_SCOPE_CSG, val, query_syncobj,
++   cs_sync32_set(b, true, panvk_cs_sync_scope(cmd), val, query_syncobj,
+                  cs_defer(SB_MASK(DEFERRED_FLUSH), SB_ID(DEFERRED_SYNC)));
+ }
+ 

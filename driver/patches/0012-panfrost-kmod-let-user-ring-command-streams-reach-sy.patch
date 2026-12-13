@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:57:41 +0100
+Subject: [PATCH 12/15] panfrost/kmod: let user-ring command streams reach sync
+ objects
+
+What: a new user-ring operation, sync_ref, gives the GPU address and
+value a command stream waits for or writes to wait on or signal a sync
+object of the device's sync provider. kbase implements it with the
+provider's GPU refs. A binary signal now replaces a payload that was
+already promised or reached, and a wait ref of a timeline point no
+longer needs its signal to be submitted.
+Why: with kernel-ring submission the kernel resolves waits and signals;
+on kbase PanVK writes the rings, so it has to put SYNC_WAIT64 and
+SYNC_SET64 on the sync objects' memory into them itself.
+How:
+- pan_kmod.h: struct pan_kmod_csf_sync_ref {gpu_va, value} and the
+  sync_ref op with its wrapper (user-ring only).
+- kbase: kbase_kmod_sync_ref() calls kbase_sync_gpu_wait_ref() or
+  kbase_sync_gpu_signal_ref() on dev->sync_ops.
+- kbase_sync_gpu_signal_ref(), point 0: retarget the binary object when
+  its current payload is already promised or reached, as
+  drm_syncobj_replace_fence() does; without it a binary semaphore that
+  was signalled once looked signalled again before the GPU wrote it.
+- kbase_sync_gpu_wait_ref(), point != 0: return {object, point}
+  directly. A GPU wait for a timeline value works whether or not its
+  signal was submitted, which is what WAIT_PENDING promises to the
+  Vulkan runtime.
+Reference: drm_syncobj.c (replace_fence, timeline waits);
+vk_drm_syncobj.c (WAIT_PENDING).
+Tested: Xiaomi 17T Pro (kbase uAPI 1.38), Fedora 45 guest, throwaway
+ring_probe: the progress objects of three queues get their addresses
+from wait refs of unsubmitted points; ring entries wait on and add to
+objects through these refs (rungs 1 to 4 of the plan's D-0009 ladder);
+a binary object signalled, then signalled again, moves its payload
+1 -> 2 and waits want 2. sync_probe: 0 failures.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 18 +++++++++++++++++
+ src/panfrost/lib/kmod/kbase_sync.c | 11 +++++++++-
+ src/panfrost/lib/kmod/kbase_sync.h |  7 +++++--
+ src/panfrost/lib/kmod/pan_kmod.h   | 32 ++++++++++++++++++++++++++++++
+ 4 files changed, 65 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 194f9077aef..0b39882f5e1 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -1992,6 +1992,23 @@ kbase_kmod_tiler_heap_destroy(struct pan_kmod_dev *dev, uint32_t heap_handle)
+    return 0;
+ }
+ 
++static int
++kbase_kmod_sync_ref(struct pan_kmod_dev *dev, uint32_t handle, uint64_t point,
++                    bool signal, struct pan_kmod_csf_sync_ref *ref)
++{
++   struct kbase_sync_ref r;
++   int ret = signal ? kbase_sync_gpu_signal_ref(dev->sync_ops, handle, point, &r)
++                    : kbase_sync_gpu_wait_ref(dev->sync_ops, handle, point, &r);
++
++   if (!ret)
++      *ref = (struct pan_kmod_csf_sync_ref){
++         .gpu_va = r.gpu_va,
++         .value = r.value,
++      };
++
++   return ret;
++}
++
+ static void
+ kbase_csf_init(struct kbase_kmod_dev *kbase_dev)
+ {
+@@ -2053,6 +2070,7 @@ static const struct pan_kmod_csf_ops kbase_kmod_csf_ops = {
+    .tiler_heap_destroy = kbase_kmod_tiler_heap_destroy,
+    .queue_ring_info = kbase_kmod_queue_ring_info,
+    .queue_kick = kbase_kmod_queue_kick,
++   .sync_ref = kbase_kmod_sync_ref,
+ };
+ 
+ const struct pan_kmod_ops kbase_kmod_ops = {
+diff --git a/src/panfrost/lib/kmod/kbase_sync.c b/src/panfrost/lib/kmod/kbase_sync.c
+index cc416ce47b7..0202e73b2bc 100644
+--- a/src/panfrost/lib/kmod/kbase_sync.c
++++ b/src/panfrost/lib/kmod/kbase_sync.c
+@@ -1274,7 +1274,10 @@ kbase_sync_gpu_wait_ref(struct util_sync_provider *p, uint32_t handle,
+    mtx_lock(&s->lock);
+ 
+    if (obj_get(s, handle)) {
+-      uint64_t want = source_point(s, handle, point, false);
++      /* A timeline point is a value, whether or not its signal was
++       * submitted yet: the GPU just waits for it.
++       */
++      uint64_t want = point ? point : source_point(s, handle, 0, false);
+       if (want) {
+          *ref = (struct kbase_sync_ref){
+             .gpu_va = (uintptr_t)obj_value(s, handle),
+@@ -1301,6 +1304,12 @@ kbase_sync_gpu_signal_ref(struct util_sync_provider *p, uint32_t handle,
+ 
+    struct kbase_sync_obj *obj = obj_get(s, handle);
+    if (obj) {
++      /* A binary signal replaces the payload, as drm_syncobj does: once the
++       * current one is promised or reached, later waits are for this signal.
++       */
++      if (!point && obj_payload_point(s, handle))
++         obj_retarget(s, handle);
++
+       *ref = (struct kbase_sync_ref){
+          .gpu_va = (uintptr_t)obj_value(s, handle),
+          .value = point ? point : obj->target,
+diff --git a/src/panfrost/lib/kmod/kbase_sync.h b/src/panfrost/lib/kmod/kbase_sync.h
+index b4b83bb7269..ca643a44644 100644
+--- a/src/panfrost/lib/kmod/kbase_sync.h
++++ b/src/panfrost/lib/kmod/kbase_sync.h
+@@ -29,12 +29,15 @@ struct kbase_sync_ref {
+  * object's current binary payload. Both return -1 with errno set on failure.
+  */
+ 
+-/* Fails with EINVAL if no signal operation has been submitted yet. */
++/* For the binary payload (point 0), fails with EINVAL if no signal operation
++ * has been submitted yet. A timeline point is returned either way.
++ */
+ int kbase_sync_gpu_wait_ref(struct util_sync_provider *p, uint32_t handle,
+                             uint64_t point, struct kbase_sync_ref *ref);
+ 
+ /* Also records the signal operation as submitted, which wakes WAIT_FOR_SUBMIT
+- * waiters: call it while submitting the job that does the write.
++ * waiters: call it while submitting the job that does the write. A binary
++ * signal (point 0) replaces a payload that is already promised or reached.
+  */
+ int kbase_sync_gpu_signal_ref(struct util_sync_provider *p, uint32_t handle,
+                               uint64_t point, struct kbase_sync_ref *ref);
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 5be7704b40e..e68cce7fdb4 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -659,6 +659,18 @@ struct pan_kmod_user_ring {
+    const volatile struct pan_kmod_csf_ring_output *output;
+ };
+ 
++/* Where a command stream finds a sync object, for user-ring back-ends, whose
++ * streams wait on and write sync objects themselves. The object is a 64-bit
++ * value at gpu_va followed by a 32-bit error word, the layout SYNC_WAIT64 and
++ * SYNC_SET64 use.
++ */
++struct pan_kmod_csf_sync_ref {
++   uint64_t gpu_va;
++
++   /* A wait is satisfied once the value is >= this. A signal stores this. */
++   uint64_t value;
++};
++
+ /* CSF part of the KMD backend vtable. Back-ends for job-manager GPUs leave
+  * pan_kmod_ops::csf NULL.
+  *
+@@ -715,6 +727,17 @@ struct pan_kmod_csf_ops {
+     */
+    int (*queue_kick)(struct pan_kmod_dev *dev, uint32_t group_handle,
+                      uint32_t queue_index);
++
++   /* Describe a sync object of pan_kmod_dev::sync_ops for a command stream.
++    * `point` is a timeline point, or 0 for the binary payload. A signal
++    * replaces the binary payload, and the call records it as submitted, so
++    * make it while submitting the stream that writes the object, which must
++    * do so with system scope. A wait on a binary payload fails with EINVAL
++    * while no signal of it was submitted. Only for
++    * PAN_KMOD_CSF_SUBMIT_USER_RING.
++    */
++   int (*sync_ref)(struct pan_kmod_dev *dev, uint32_t handle, uint64_t point,
++                   bool signal, struct pan_kmod_csf_sync_ref *ref);
+ };
+ 
+ /* KMD backend vtable.
+@@ -1405,6 +1428,15 @@ pan_kmod_csf_queue_kick(struct pan_kmod_dev *dev, uint32_t group_handle,
+    return dev->ops->csf->queue_kick(dev, group_handle, queue_index);
+ }
+ 
++static inline int
++pan_kmod_csf_sync_ref(struct pan_kmod_dev *dev, uint32_t handle,
++                      uint64_t point, bool signal,
++                      struct pan_kmod_csf_sync_ref *ref)
++{
++   assert(dev->ops->csf->submit_model == PAN_KMOD_CSF_SUBMIT_USER_RING);
++   return dev->ops->csf->sync_ref(dev, handle, point, signal, ref);
++}
++
+ static inline int
+ pan_kmod_sync_reset(const struct pan_kmod_dev *dev, const uint32_t *handles,
+                     uint32_t handle_count)

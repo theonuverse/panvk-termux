@@ -1,0 +1,983 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:02:39 +0100
+Subject: [PATCH 15/15] panvk/csf: add the user-ring submission back-end
+
+What: PanVK drives back-ends whose submit model is
+PAN_KMOD_CSF_SUBMIT_USER_RING (kbase): it writes each subqueue's ring,
+publishes CS_INSERT and kicks the queue, with waits and signals as
+instructions in the ring. create_gpu_queue() no longer refuses these
+back-ends.
+Why: kbase has no submit ioctl. Userspace owns the rings, so PanVK has
+to write what panthor's scheduler writes for it (queue_run_job()) and
+also resolve the dependencies the scheduler would hold a job back for.
+How:
+- New csf/panvk_vX_queue_submit_ring.c, taking the plan of
+  panvk_vX_queue_submit.c. One ring entry per subqueue and submission:
+  SYNC_WAIT64 (GREATER, value - 1) on every semaphore the subqueue
+  waits for; per stream FLUSH_CACHE2 (clean+invalidate, the stream's
+  LATEST_FLUSH_ID), WAIT, CALL; on the last subqueue of
+  signal_queue_mask, SYNC_WAIT64 on the other signalling subqueues'
+  progress, WAIT on all slots, SYNC_SET64 on every semaphore (and the
+  utrace timeline); WAIT on all slots, SYNC_ADD64 +1 on the subqueue's
+  progress object; ERROR_BARRIER; NOPs to the next 64-byte line. All
+  sync writes have system scope and propagate errors.
+- Before its first stream an entry sets the scoreboard state, the
+  subqueue context register, the tiler heap (HEAP_SET) and
+  REQ_RESOURCE again, as the setup stream does once: cheap, and it does
+  not depend on the firmware keeping them while the group is suspended.
+- Entries use only the top four registers, which the firmware does not
+  preserve and cs_builder never hands to PanVK's streams.
+- Addresses and values of sync objects come from
+  pan_kmod_csf_sync_ref(); every ref is taken before a ring is written,
+  so a failure leaves the rings as they were.
+- Progress: one sync object per subqueue that each entry adds 1 to. The
+  setup streams of init_subqueue() go through queue_ring_run_stream(),
+  which waits on it; PANVK_DEBUG=sync waits on it after each submit.
+- Publishing: copy the entry into the write-combined ring, wrapping at
+  its end; dsb sy; store CS_INSERT; pan_kmod_csf_queue_kick().
+- Back-pressure: an entry needs insert - extract + size < ring size (a
+  full ring raises CS_CONFIG_FAULT). Otherwise wait for the subqueue's
+  progress, bounded by 10 s, then for CS_EXTRACT; a timeout or a dead
+  group makes the queue lost and prints insert, extract, CS_ACTIVE, the
+  progress value and the 64 bytes at extract.
+- Sparse binds take the existing vm_bind path, as on kernel rings.
+- panvk_queue.h: per-subqueue ring state; queue_ring_init() after the
+  group is created, queue_ring_finish() after it is destroyed.
+Reference: panthor_sched.c queue_run_job() (the entry to mirror);
+zenithblue csf/007 kbase_subqueue_emit_job() and
+kbase_subqueue_publish(), read for behaviour on this phone.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, throwaway ring_probe with entries built the same way (cs_builder,
+v14): rung 1 (SYNC_ADD64) as in D-0008; rung 2, CALL of a one-NOP
+stream, 2 ms; rung 3, a called stream stores two words the CPU reads
+back after the progress write; rung 4, an entry blocked on SYNC_WAIT64
+stays blocked 50 ms and runs 2 ms after the CPU signals, and an entry
+on another subqueue's kernel group is woken by a system-scope
+SYNC_SET64 in 2.6 ms; 10000 entries on one queue (ten trips round the
+64 KiB ring), published one at a time or 100 at once, run without a
+fault; with the ring allowed to fill completely the firmware raised
+CS_CONFIG_FAULT (exception 0x40). PanVK builds without warnings with
+-Dpanfrost-kmds=panthor,kbase, panthor alone and kbase alone. Not run
+through Vulkan yet: PanVK reaches kbase only with D-0010, and on v10+
+it picks GPU VAs itself, which kbase cannot honour until D-0011.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_queue.h         |  32 +
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c  |  30 +-
+ .../vulkan/csf/panvk_vX_queue_submit_ring.c   | 763 ++++++++++++++++++
+ src/panfrost/vulkan/meson.build               |   1 +
+ 4 files changed, 816 insertions(+), 10 deletions(-)
+ create mode 100644 src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+
+diff --git a/src/panfrost/vulkan/csf/panvk_queue.h b/src/panfrost/vulkan/csf/panvk_queue.h
+index 9c1de1c6bb3..5b9b042e849 100644
+--- a/src/panfrost/vulkan/csf/panvk_queue.h
++++ b/src/panfrost/vulkan/csf/panvk_queue.h
+@@ -16,6 +16,8 @@
+ 
+ #include "panvk_device.h"
+ 
++#include "kmod/pan_kmod.h"
++
+ #include "vk_queue.h"
+ 
+ enum panvk_subqueue_id {
+@@ -65,6 +67,22 @@ struct panvk_subqueue {
+          void *host;
+       } addr;
+    } tracebuf;
++
++   /* Only for user-ring back-ends (PAN_KMOD_CSF_SUBMIT_USER_RING). */
++   struct {
++      struct pan_kmod_user_ring ring;
++
++      /* Byte offset, never wrapped, where the next entry goes. */
++      uint64_t insert;
++
++      /* Sync object every entry adds 1 to when it is done, and the number
++       * of entries written so far.
++       */
++      uint32_t progress;
++      bool has_progress;
++      uint64_t progress_va;
++      uint64_t seqno;
++   } uring;
+ };
+ 
+ struct panvk_desc_ringbuf {
+@@ -115,4 +133,18 @@ VkResult panvk_per_arch(queue_kernel_run_stream)(struct panvk_gpu_queue *queue,
+                                                  uint64_t stream_addr,
+                                                  uint32_t stream_size);
+ 
++/* Submission when userspace writes the rings
++ * (PAN_KMOD_CSF_SUBMIT_USER_RING), in panvk_vX_queue_submit_ring.c.
++ * queue_ring_init() runs once the group exists, queue_ring_finish() once it
++ * is destroyed.
++ */
++VkResult panvk_per_arch(queue_ring_init)(struct panvk_gpu_queue *queue);
++void panvk_per_arch(queue_ring_finish)(struct panvk_gpu_queue *queue);
++VkResult panvk_per_arch(queue_ring_submit)(struct vk_queue *vk_queue,
++                                           struct vk_queue_submit *vk_submit);
++VkResult panvk_per_arch(queue_ring_run_stream)(struct panvk_gpu_queue *queue,
++                                               enum panvk_subqueue_id subqueue,
++                                               uint64_t stream_addr,
++                                               uint32_t stream_size);
++
+ #endif
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index 2c742192d1f..a84271fd829 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -547,8 +547,12 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+       result = panvk_per_arch(queue_kernel_run_stream)(queue, subqueue,
+                                                        stream_addr, stream_size);
+       break;
++   case PAN_KMOD_CSF_SUBMIT_USER_RING:
++      result = panvk_per_arch(queue_ring_run_stream)(queue, subqueue,
++                                                     stream_addr, stream_size);
++      break;
+    default:
+-      UNREACHABLE("submit model checked in create_gpu_queue()");
++      UNREACHABLE("unknown submit model");
+    }
+    if (result != VK_SUCCESS)
+       return result;
+@@ -813,14 +817,8 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *dev,
+                                  uint32_t queue_idx,
+                                  struct vk_queue **out_queue)
+ {
+-   /* The kernel-ring model is the only one PanVK drives so far. Refuse the
+-    * others before any kernel object exists, so nothing has to be undone.
+-    */
+-   if (pan_kmod_csf_submit_model(dev->kmod.dev) !=
+-       PAN_KMOD_CSF_SUBMIT_KERNEL_RING)
+-      return panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+-                          "User-ring submission is not supported yet");
+-
++   const bool user_ring = pan_kmod_csf_submit_model(dev->kmod.dev) ==
++                          PAN_KMOD_CSF_SUBMIT_USER_RING;
+    struct panvk_gpu_queue *queue = vk_zalloc(&dev->vk.alloc, sizeof(*queue), 8,
+                                          VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+    if (!queue)
+@@ -851,16 +849,25 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *dev,
+    if (result != VK_SUCCESS)
+       goto err_cleanup_tiler;
+ 
++   if (user_ring) {
++      result = panvk_per_arch(queue_ring_init)(queue);
++      if (result != VK_SUCCESS)
++         goto err_destroy_group;
++   }
++
+    result = init_queue(queue);
+    if (result != VK_SUCCESS)
+       goto err_destroy_group;
+ 
+-   queue->vk.driver_submit = panvk_per_arch(queue_kernel_submit);
++   queue->vk.driver_submit = user_ring ? panvk_per_arch(queue_ring_submit)
++                                       : panvk_per_arch(queue_kernel_submit);
+    *out_queue = &queue->vk;
+    return VK_SUCCESS;
+ 
+ err_destroy_group:
+    destroy_group(queue);
++   if (user_ring)
++      panvk_per_arch(queue_ring_finish)(queue);
+ 
+ err_cleanup_tiler:
+    cleanup_tiler(queue);
+@@ -884,6 +891,9 @@ panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
+ 
+    cleanup_queue(queue);
+    destroy_group(queue);
++   if (pan_kmod_csf_submit_model(dev->kmod.dev) ==
++       PAN_KMOD_CSF_SUBMIT_USER_RING)
++      panvk_per_arch(queue_ring_finish)(queue);
+    cleanup_tiler(queue);
+    pan_kmod_sync_destroy(dev->kmod.dev, queue->syncobj_handle);
+    vk_queue_finish(&queue->vk);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+new file mode 100644
+index 00000000000..f1e4ae5b54b
+--- /dev/null
++++ b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+@@ -0,0 +1,763 @@
++/*
++ * Copyright © 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Queue submission for kernels where userspace writes the CSF rings
++ * (PAN_KMOD_CSF_SUBMIT_USER_RING, kbase).
++ *
++ * The kernel-ring model hands the kernel a list of streams, and panthor writes
++ * a small entry per stream into the queue's ring (panthor_sched.c,
++ * queue_run_job()): flush the caches, CALL the stream, wait for everything,
++ * add 1 to a per-queue sync object. Here PanVK writes those entries itself,
++ * one per subqueue and submission, and also turns the waits and signals into
++ * instructions, because there is no kernel scheduler that holds a job back
++ * until its dependencies signal:
++ *
++ *   SYNC_WAIT64 on each semaphore the subqueue waits for
++ *   for each stream: FLUSH_CACHE2, then CALL
++ *   on the last subqueue that signals: SYNC_WAIT64 on the progress object of
++ *     every other subqueue that signals, then SYNC_SET64 on each semaphore
++ *   WAIT on all scoreboard slots, SYNC_ADD64 +1 on the progress object
++ *   ERROR_BARRIER
++ *
++ * Every sync operation uses system scope: the kbase back-end puts each
++ * subqueue in a kernel group of its own, and the kernel and other groups only
++ * learn about system-scope updates.
++ *
++ * Entries only touch the top four registers, which the firmware does not
++ * preserve and PanVK's streams never use (cs_builder_conf::
++ * nr_kernel_registers). Each entry is padded to 64 bytes: the firmware may
++ * already have fetched the rest of a line that it consumed (docs/LESSONS.md of
++ * the porting project).
++ *
++ * The ring is mapped write-combined, so a `dsb sy` publishes it; the firmware
++ * reads it uncached. pan_kmod_csf_queue_kick() issues another before ringing
++ * the doorbell, for the insert pointer.
++ */
++
++#include <inttypes.h>
++#include <sched.h>
++#include <string.h>
++
++#include "genxml/cs_builder.h"
++#include "genxml/decode.h"
++
++#include "panvk_cmd_buffer.h"
++#include "panvk_macros.h"
++#include "panvk_queue.h"
++#include "panvk_queue_submit.h"
++#include "panvk_utrace.h"
++
++#include "pan_trace.h"
++
++#include "kmod/pan_kmod.h"
++
++#include "util/bitscan.h"
++#include "util/log.h"
++#include "util/os_time.h"
++#include "vk_drm_syncobj.h"
++#include "vk_log.h"
++
++/* How long a CPU wait for a subqueue may take before we call the device lost
++ * and print its state.
++ */
++#define RING_WAIT_TIMEOUT_NS (10ull * 1000 * 1000 * 1000)
++
++/* Instructions an entry needs at most, besides the per-item ones below. */
++#define RING_ENTRY_FIXED_INSTRS 48
++#define RING_INSTRS_PER_SYNC    5
++#define RING_INSTRS_PER_STREAM  8
++
++static inline void
++ring_barrier(void)
++{
++#if defined(__aarch64__)
++   /* The GPU is outside the CPU's inner shareable domain: `dmb ish`, which
++    * is what __sync_synchronize() gives, does not order our stores against
++    * its reads.
++    */
++   __asm__ volatile("dsb sy" ::: "memory");
++#else
++   __sync_synchronize();
++#endif
++}
++
++/* The four registers ring entries may clobber. */
++static struct cs_index
++ring_reg64(const struct pan_kmod_csif_info *csif, unsigned idx)
++{
++   return (struct cs_index){
++      .type = CS_INDEX_REGISTER,
++      .size = 2,
++      .reg = csif->cs_reg_count - 4 + idx,
++   };
++}
++
++static struct cs_index
++ring_reg32(const struct pan_kmod_csif_info *csif, unsigned idx)
++{
++   return (struct cs_index){
++      .type = CS_INDEX_REGISTER,
++      .size = 1,
++      .reg = csif->cs_reg_count - 4 + idx,
++   };
++}
++
++static void
++log_subqueue_state(struct panvk_gpu_queue *queue,
++                   enum panvk_subqueue_id subqueue)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   struct panvk_subqueue *subq = &queue->subqueues[subqueue];
++   const struct pan_kmod_user_ring *ring = &subq->uring.ring;
++   uint64_t progress = 0;
++   struct pan_kmod_group_state state = {0};
++
++   struct util_sync_provider *sync = dev->kmod.dev->sync_ops;
++   sync->query(sync, &subq->uring.progress, &progress, 1, 0);
++   pan_kmod_csf_group_get_state(dev->kmod.dev, queue->group_handle, &state);
++
++   uint64_t extract = ring->output->extract;
++   mesa_loge("panvk: subqueue %u: insert %" PRIu64 " (ours %" PRIu64
++             "), extract %" PRIu64 ", active %u, progress %" PRIu64
++             " of %" PRIu64 ", group flags 0x%x fatal queues 0x%x",
++             subqueue, ring->input->insert, subq->uring.insert, extract,
++             ring->output->active, progress, subq->uring.seqno, state.flags,
++             state.fatal_queues);
++
++   /* The 64 bytes the firmware reads next. */
++   const volatile uint64_t *instrs = ring->cpu;
++   uint32_t first = (extract % ring->size) / 8, count = ring->size / 8;
++   for (unsigned i = 0; i < 8; i += 4) {
++      mesa_loge("panvk:   @%" PRIu64 ": %016" PRIx64 " %016" PRIx64
++                " %016" PRIx64 " %016" PRIx64,
++                extract + i * 8, instrs[(first + i) % count],
++                instrs[(first + i + 1) % count],
++                instrs[(first + i + 2) % count],
++                instrs[(first + i + 3) % count]);
++   }
++}
++
++/* Wait until the subqueue finished entry `seqno`. */
++static VkResult
++wait_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue,
++              uint64_t seqno)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   struct panvk_subqueue *subq = &queue->subqueues[subqueue];
++
++   int ret = pan_kmod_sync_timeline_wait(
++      dev->kmod.dev, &subq->uring.progress, &seqno, 1,
++      os_time_get_absolute_timeout(RING_WAIT_TIMEOUT_NS),
++      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
++   if (!ret)
++      return VK_SUCCESS;
++
++   int err = errno;
++   log_subqueue_state(queue, subqueue);
++   return vk_queue_set_lost(&queue->vk,
++                            "kbase: subqueue %u did not reach %" PRIu64 ": %s",
++                            subqueue, seqno, strerror(err));
++}
++
++/* Whether `size` more bytes fit in the ring. A full ring is not allowed:
++ * with insert - extract == size the firmware raises CS_CONFIG_FAULT, so one
++ * line always stays free.
++ */
++static bool
++ring_has_room(const struct panvk_subqueue *subq, uint32_t size)
++{
++   const struct pan_kmod_user_ring *ring = &subq->uring.ring;
++
++   return subq->uring.insert - ring->output->extract + size < ring->size;
++}
++
++/* Make room for `size` bytes in the ring of `subqueue`. */
++static VkResult
++reserve_ring(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue,
++             uint32_t size)
++{
++   struct panvk_subqueue *subq = &queue->subqueues[subqueue];
++
++   if (ring_has_room(subq, size))
++      return VK_SUCCESS;
++
++   /* Rare with a 64 KiB ring, so simply let the subqueue drain. */
++   VkResult result = wait_subqueue(queue, subqueue, subq->uring.seqno);
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* The firmware moves extract past the end of the entry, its ERROR_BARRIER
++    * and padding, right after the progress write we just saw.
++    */
++   int64_t deadline = os_time_get_absolute_timeout(1000 * 1000 * 1000);
++   while (!ring_has_room(subq, size)) {
++      if (os_time_get_nano() > deadline) {
++         log_subqueue_state(queue, subqueue);
++         return vk_queue_set_lost(&queue->vk,
++                                  "kbase: subqueue %u ring does not drain",
++                                  subqueue);
++      }
++      sched_yield();
++   }
++
++   return VK_SUCCESS;
++}
++
++/* Copy an entry to the ring, wrapping at its end. Does not publish it. */
++static void
++write_ring(struct panvk_subqueue *subq, const void *entry, uint32_t size)
++{
++   const struct pan_kmod_user_ring *ring = &subq->uring.ring;
++   uint32_t offset = subq->uring.insert % ring->size;
++   uint32_t first = MIN2(size, ring->size - offset);
++
++   memcpy((uint8_t *)ring->cpu + offset, entry, first);
++   if (first < size)
++      memcpy(ring->cpu, (const uint8_t *)entry + first, size - first);
++
++   subq->uring.insert += size;
++}
++
++/* Make written entries visible and tell the firmware about them. */
++static VkResult
++publish_rings(struct panvk_gpu_queue *queue, uint32_t subqueue_mask)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++
++   /* The ring contents before the insert pointers. */
++   ring_barrier();
++
++   u_foreach_bit(i, subqueue_mask) {
++      struct panvk_subqueue *subq = &queue->subqueues[i];
++
++      subq->uring.ring.input->insert = subq->uring.insert;
++      if (pan_kmod_csf_queue_kick(dev->kmod.dev, queue->group_handle, i))
++         return vk_queue_set_lost(&queue->vk, "kbase: kick of subqueue %u: %m",
++                                  i);
++   }
++
++   return VK_SUCCESS;
++}
++
++struct ring_entry {
++   struct cs_builder b;
++   uint64_t *instrs;
++   bool used;
++   bool has_stream;
++};
++
++static void
++entry_begin(struct panvk_gpu_queue *queue, struct ring_entry *e,
++            enum panvk_subqueue_id subqueue, uint64_t *instrs,
++            uint32_t capacity)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   const struct pan_kmod_csif_info *csif =
++      pan_kmod_csf_get_csif_info(dev->kmod.dev);
++   const struct cs_builder_conf conf = {
++      .nr_registers = csif->cs_reg_count,
++      .nr_kernel_registers = MAX2(csif->unpreserved_cs_reg_count, 4),
++      .ls_sb_slot = SB_ID(LS),
++   };
++
++   *e = (struct ring_entry){.instrs = instrs};
++   cs_builder_init(&e->b, &conf,
++                   (struct cs_buffer){
++                      .cpu = instrs,
++                      .capacity = capacity,
++                   });
++}
++
++/* State a stream relies on. The setup stream of init_subqueue() sets it once,
++ * like it does for the kernel-ring model, but a ring entry costs nothing
++ * next to the work it calls, and this does not depend on the firmware
++ * keeping it across suspends of the group.
++ */
++static void
++entry_emit_stream_state(struct panvk_gpu_queue *queue, struct ring_entry *e,
++                        enum panvk_subqueue_id subqueue)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   const struct pan_kmod_csif_info *csif =
++      pan_kmod_csf_get_csif_info(dev->kmod.dev);
++   struct cs_builder *b = &e->b;
++
++#if PAN_ARCH >= 11
++   cs_set_state_imm32(b, MALI_CS_SET_STATE_TYPE_SB_SEL_ENDPOINT, SB_ITER(0));
++   cs_set_state_imm32(b, MALI_CS_SET_STATE_TYPE_SB_MASK_WAIT, SB_WAIT_ITER(0));
++   cs_set_state_imm32(b, MALI_CS_SET_STATE_TYPE_SB_SEL_OTHER, SB_ID(LS));
++   cs_set_state_imm32(b, MALI_CS_SET_STATE_TYPE_SB_SEL_DEFERRED,
++                      SB_ID(DEFERRED_SYNC));
++   cs_set_state_imm32(b, MALI_CS_SET_STATE_TYPE_SB_MASK_STREAM,
++                      dev->csf.sb.all_iters_mask & ~SB_WAIT_ITER(0));
++#else
++   cs_set_scoreboard_entry(b, SB_ITER(0), SB_ID(LS));
++#endif
++
++   cs_move64_to(b, cs_subqueue_ctx_reg(b),
++                panvk_priv_mem_dev_addr(queue->subqueues[subqueue].context));
++
++   if (subqueue != PANVK_SUBQUEUE_COMPUTE &&
++       queue->tiler_heap.context.dev_addr) {
++      struct cs_index heap = ring_reg64(csif, 0);
++
++      cs_move64_to(b, heap, queue->tiler_heap.context.dev_addr);
++      cs_heap_set(b, heap);
++   }
++
++   cs_req_res(b, panvk_per_arch(queue_get_resource_mask)(subqueue));
++}
++
++static void
++entry_emit_wait(struct panvk_device *dev, struct ring_entry *e,
++                const struct pan_kmod_csf_sync_ref *ref)
++{
++   const struct pan_kmod_csif_info *csif =
++      pan_kmod_csf_get_csif_info(dev->kmod.dev);
++   struct cs_index addr = ring_reg64(csif, 0);
++   struct cs_index val = ring_reg64(csif, 2);
++
++   e->used = true;
++   cs_move64_to(&e->b, addr, ref->gpu_va);
++   cs_move64_to(&e->b, val, ref->value - 1);
++   cs_sync64_wait(&e->b, false, MALI_CS_CONDITION_GREATER, val, addr);
++}
++
++/* Callers wait for the scoreboard first: a set must not overtake the work it
++ * signals.
++ */
++static void
++entry_emit_set(struct panvk_device *dev, struct ring_entry *e,
++               const struct pan_kmod_csf_sync_ref *ref)
++{
++   const struct pan_kmod_csif_info *csif =
++      pan_kmod_csf_get_csif_info(dev->kmod.dev);
++   struct cs_index addr = ring_reg64(csif, 0);
++   struct cs_index val = ring_reg64(csif, 2);
++
++   cs_move64_to(&e->b, addr, ref->gpu_va);
++   cs_move64_to(&e->b, val, ref->value);
++   cs_sync64_set(&e->b, true, MALI_CS_SYNC_SCOPE_SYSTEM, val, addr, cs_now());
++}
++
++static void
++entry_emit_stream(struct panvk_gpu_queue *queue, struct ring_entry *e,
++                  enum panvk_subqueue_id subqueue, uint64_t addr,
++                  uint32_t size, uint32_t latest_flush)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   const struct pan_kmod_csif_info *csif =
++      pan_kmod_csf_get_csif_info(dev->kmod.dev);
++   struct cs_builder *b = &e->b;
++   struct cs_index stream = ring_reg64(csif, 0);
++   struct cs_index val = ring_reg32(csif, 2);
++
++   if (!e->has_stream)
++      entry_emit_stream_state(queue, e, subqueue);
++
++   e->used = true;
++   e->has_stream = true;
++
++   /* What panthor emits for each job: make CPU writes and earlier GPU work
++    * visible, unless the flush ID says it already happened.
++    */
++   cs_move32_to(b, val, latest_flush);
++   cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
++                   MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
++                   MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, val,
++                   cs_defer(0, SB_ID(IMM_FLUSH)));
++   cs_wait_slot(b, SB_ID(IMM_FLUSH));
++
++   cs_move64_to(b, stream, addr);
++   cs_move32_to(b, val, size);
++   cs_call(b, stream, val);
++}
++
++/* Close the entry: progress write, error barrier, padding. Returns its size
++ * in bytes, 0 if it did not fit.
++ */
++static uint32_t
++entry_end(struct panvk_gpu_queue *queue, struct ring_entry *e,
++          enum panvk_subqueue_id subqueue)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   struct panvk_subqueue *subq = &queue->subqueues[subqueue];
++   const struct pan_kmod_csif_info *csif =
++      pan_kmod_csf_get_csif_info(dev->kmod.dev);
++   struct cs_builder *b = &e->b;
++   struct cs_index addr = ring_reg64(csif, 0);
++   struct cs_index one = ring_reg64(csif, 2);
++
++   cs_wait_slots(b, dev->csf.sb.all_mask);
++   cs_move64_to(b, addr, subq->uring.progress_va);
++   cs_move64_to(b, one, 1);
++   cs_sync64_add(b, true, MALI_CS_SYNC_SCOPE_SYSTEM, one, addr, cs_now());
++   cs_error_barrier(b);
++   cs_end(b);
++
++   uint32_t size = 0;
++   if (cs_is_valid(b)) {
++      size = cs_root_chunk_size(b);
++      uint32_t padded = ALIGN_POT(size, 64);
++
++      memset((uint8_t *)e->instrs + size, 0, padded - size);
++      size = padded;
++   }
++
++   cs_builder_fini(b);
++   return size;
++}
++
++/* Run one stream on a subqueue and wait for it, for the setup streams that
++ * create_gpu_queue() emits before the queue takes work.
++ */
++VkResult
++panvk_per_arch(queue_ring_run_stream)(struct panvk_gpu_queue *queue,
++                                      enum panvk_subqueue_id subqueue,
++                                      uint64_t stream_addr,
++                                      uint32_t stream_size)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   struct panvk_subqueue *subq = &queue->subqueues[subqueue];
++   uint64_t instrs[RING_ENTRY_FIXED_INSTRS + RING_INSTRS_PER_STREAM];
++   struct ring_entry e;
++
++   entry_begin(queue, &e, subqueue, instrs, ARRAY_SIZE(instrs) - 8);
++   entry_emit_stream(queue, &e, subqueue, stream_addr, stream_size,
++                     pan_kmod_csf_get_flush_id(dev->kmod.dev));
++   uint32_t size = entry_end(queue, &e, subqueue);
++   assert(size && size <= sizeof(instrs));
++
++   VkResult result = reserve_ring(queue, subqueue, size);
++   if (result != VK_SUCCESS)
++      return result;
++
++   struct pan_kmod_csf_sync_ref ref;
++   if (pan_kmod_csf_sync_ref(dev->kmod.dev, subq->uring.progress,
++                             subq->uring.seqno + 1, true, &ref))
++      return panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
++                          "kbase: no progress object: %m");
++
++   pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
++
++   write_ring(subq, instrs, size);
++   subq->uring.seqno++;
++
++   result = publish_rings(queue, BITFIELD_BIT(subqueue));
++   if (result != VK_SUCCESS)
++      return result;
++
++   return wait_subqueue(queue, subqueue, subq->uring.seqno);
++}
++
++/* The refs of all waits and signals, taken before any ring is written, so a
++ * failure leaves the rings untouched.
++ */
++struct ring_syncs {
++   struct pan_kmod_csf_sync_ref *waits;
++   struct pan_kmod_csf_sync_ref *signals;
++   uint32_t signal_count;
++   struct pan_kmod_csf_sync_ref small[16];
++};
++
++static VkResult
++get_sync_refs(struct panvk_queue_submit *submit,
++              const struct vk_queue_submit *vk_submit,
++              struct ring_syncs *syncs)
++{
++   struct panvk_device *dev = submit->dev;
++   struct panvk_gpu_queue *queue = submit->queue;
++   bool utrace = submit->utrace.queue_mask != 0;
++   uint32_t count = vk_submit->wait_count + vk_submit->signal_count + utrace;
++
++   syncs->waits = count <= ARRAY_SIZE(syncs->small)
++                     ? syncs->small
++                     : malloc(count * sizeof(*syncs->waits));
++   if (!syncs->waits)
++      return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   syncs->signals = syncs->waits + vk_submit->wait_count;
++   syncs->signal_count = 0;
++
++   for (uint32_t i = 0; i < vk_submit->wait_count; i++) {
++      const struct vk_sync_wait *wait = &vk_submit->waits[i];
++      const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(wait->sync);
++      bool timeline = syncobj->base.flags & VK_SYNC_IS_TIMELINE;
++
++      if (pan_kmod_csf_sync_ref(dev->kmod.dev, syncobj->syncobj,
++                                timeline ? wait->wait_value : 0, false,
++                                &syncs->waits[i]))
++         return panvk_errorf(dev, VK_ERROR_UNKNOWN,
++                             "kbase: wait on a sync object nothing signals: %m");
++   }
++
++   /* Waits first: a submit may wait for the binary payload it then
++    * replaces.
++    */
++   for (uint32_t i = 0; i < vk_submit->signal_count; i++) {
++      const struct vk_sync_signal *signal = &vk_submit->signals[i];
++      const struct vk_drm_syncobj *syncobj =
++         vk_sync_as_drm_syncobj(signal->sync);
++      bool timeline = syncobj->base.flags & VK_SYNC_IS_TIMELINE;
++
++      if (pan_kmod_csf_sync_ref(dev->kmod.dev, syncobj->syncobj,
++                                timeline ? signal->signal_value : 0, true,
++                                &syncs->signals[syncs->signal_count++]))
++         return panvk_errorf(dev, VK_ERROR_UNKNOWN,
++                             "kbase: no sync object to signal: %m");
++   }
++
++   if (utrace) {
++      const struct vk_drm_syncobj *syncobj =
++         vk_sync_as_drm_syncobj(queue->utrace.sync);
++
++      if (pan_kmod_csf_sync_ref(dev->kmod.dev, syncobj->syncobj,
++                                queue->utrace.next_value, true,
++                                &syncs->signals[syncs->signal_count++]))
++         return panvk_errorf(dev, VK_ERROR_UNKNOWN,
++                             "kbase: no utrace sync object: %m");
++   }
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++ring_submit(struct panvk_queue_submit *submit,
++            const struct vk_queue_submit *vk_submit, uint32_t *entry_mask)
++{
++   struct panvk_device *dev = submit->dev;
++   struct panvk_gpu_queue *queue = submit->queue;
++   struct ring_syncs syncs = {0};
++   struct ring_entry entries[PANVK_SUBQUEUE_COUNT];
++   uint64_t *instrs = NULL;
++   VkResult result;
++
++   *entry_mask = 0;
++
++   result = get_sync_refs(submit, vk_submit, &syncs);
++   if (result != VK_SUCCESS)
++      goto out;
++
++   /* Every entry can hold all the work of the submission. */
++   uint32_t stream_count = 0;
++   for (uint32_t i = 0; i < submit->qsubmit_count; i++)
++      stream_count += submit->qsubmits[i].stream_size != 0;
++
++   uint32_t capacity =
++      RING_ENTRY_FIXED_INSTRS +
++      RING_INSTRS_PER_SYNC * (vk_submit->wait_count + syncs.signal_count +
++                              PANVK_SUBQUEUE_COUNT) +
++      RING_INSTRS_PER_STREAM * stream_count;
++   uint32_t stride = ALIGN_POT(capacity + 8, 8);
++
++   instrs = malloc(stride * PANVK_SUBQUEUE_COUNT * sizeof(uint64_t));
++   if (!instrs) {
++      result = panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto out;
++   }
++
++   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
++      entry_begin(queue, &entries[i], i, instrs + i * stride, capacity);
++
++   /* Waits, then streams, in the order the plan has them. */
++   for (uint32_t i = 0; i < submit->qsubmit_count; i++) {
++      const struct pan_kmod_queue_submit *qs = &submit->qsubmits[i];
++      struct ring_entry *e = &entries[qs->queue_index];
++
++      if (qs->stream_size) {
++         entry_emit_stream(queue, e, qs->queue_index, qs->stream_addr,
++                           qs->stream_size, qs->latest_flush);
++      } else if (qs->sync_count &&
++                 !(qs->syncs[0].flags & PAN_KMOD_CSF_SYNC_OP_SIGNAL)) {
++         for (uint32_t j = 0; j < qs->sync_count; j++)
++            entry_emit_wait(dev, e, &syncs.waits[j]);
++      }
++   }
++
++   /* The signals depend on every subqueue in signal_queue_mask. The last of
++    * them waits for the others, then writes them.
++    */
++   uint64_t next_seqno[PANVK_SUBQUEUE_COUNT];
++   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
++      if (syncs.signal_count && (submit->signal_queue_mask & BITFIELD_BIT(i)))
++         entries[i].used = true;
++      next_seqno[i] = queue->subqueues[i].uring.seqno + entries[i].used;
++   }
++
++   if (submit->signal_queue_mask && syncs.signal_count) {
++      uint32_t last = util_last_bit(submit->signal_queue_mask) - 1;
++      struct ring_entry *e = &entries[last];
++
++      u_foreach_bit(i, submit->signal_queue_mask & ~BITFIELD_BIT(last)) {
++         struct pan_kmod_csf_sync_ref ref = {
++            .gpu_va = queue->subqueues[i].uring.progress_va,
++            .value = next_seqno[i],
++         };
++
++         entry_emit_wait(dev, e, &ref);
++      }
++
++      cs_wait_slots(&e->b, dev->csf.sb.all_mask);
++      for (uint32_t i = 0; i < syncs.signal_count; i++)
++         entry_emit_set(dev, e, &syncs.signals[i]);
++   }
++
++   uint32_t sizes[PANVK_SUBQUEUE_COUNT] = {0};
++   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
++      if (!entries[i].used) {
++         cs_builder_fini(&entries[i].b);
++         continue;
++      }
++
++      sizes[i] = entry_end(queue, &entries[i], i);
++      if (!sizes[i] || sizes[i] > queue->subqueues[i].uring.ring.size / 2) {
++         for (uint32_t j = i + 1; j < PANVK_SUBQUEUE_COUNT; j++)
++            cs_builder_fini(&entries[j].b);
++         result = panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                               "kbase: submission too large for the ring");
++         goto out;
++      }
++   }
++
++   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
++      if (!sizes[i])
++         continue;
++
++      result = reserve_ring(queue, i, sizes[i]);
++      if (result != VK_SUCCESS)
++         goto out;
++   }
++
++   /* Nothing can fail between here and the publish: the progress refs record
++    * the entries as submitted.
++    */
++   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
++      struct panvk_subqueue *subq = &queue->subqueues[i];
++      struct pan_kmod_csf_sync_ref ref;
++
++      if (!sizes[i])
++         continue;
++
++      ASSERTED int ret = pan_kmod_csf_sync_ref(
++         dev->kmod.dev, subq->uring.progress, next_seqno[i], true, &ref);
++      assert(!ret && ref.gpu_va == subq->uring.progress_va);
++
++      write_ring(subq, entries[i].instrs, sizes[i]);
++      subq->uring.seqno = next_seqno[i];
++      *entry_mask |= BITFIELD_BIT(i);
++   }
++
++   /* CPU writes to cached BOs the streams read. */
++   pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
++
++   result = publish_rings(queue, *entry_mask);
++
++out:
++   free(instrs);
++   if (syncs.waits != syncs.small)
++      free(syncs.waits);
++   return result;
++}
++
++VkResult
++panvk_per_arch(queue_ring_submit)(struct vk_queue *vk_queue,
++                                  struct vk_queue_submit *vk_submit)
++{
++   PAN_TRACE_FUNC(PAN_TRACE_VK_CSF);
++   struct panvk_gpu_queue *queue =
++      container_of(vk_queue, struct panvk_gpu_queue, vk);
++   struct panvk_queue_submit_stack_storage stack_storage;
++   struct panvk_queue_submit submit;
++   uint32_t entry_mask = 0;
++   VkResult result;
++
++   if (vk_queue_is_lost(vk_queue))
++      return VK_ERROR_DEVICE_LOST;
++
++   if (vk_queue_submit_has_bind(vk_submit))
++      return panvk_queue_vm_bind(vk_queue, vk_submit, queue->syncobj_handle);
++
++   result = panvk_per_arch(queue_submit_prepare)(&submit, vk_queue, vk_submit,
++                                                 &stack_storage);
++   if (result != VK_SUCCESS)
++      goto out;
++
++   result = ring_submit(&submit, vk_submit, &entry_mask);
++   if (result != VK_SUCCESS)
++      goto out;
++
++   if (submit.force_sync) {
++      u_foreach_bit(i, entry_mask) {
++         result = wait_subqueue(queue, i, queue->subqueues[i].uring.seqno);
++         if (result != VK_SUCCESS)
++            goto out;
++      }
++   }
++
++   if (submit.utrace.queue_mask) {
++      queue->utrace.next_value++;
++
++      /* process flushed events after the syncobj is set up */
++      u_trace_context_process(&submit.dev->utrace.utctx, false);
++   }
++
++   panvk_per_arch(queue_submit_process_debug)(&submit, vk_submit);
++
++out:
++   panvk_per_arch(queue_submit_cleanup)(&submit, &stack_storage);
++   return result;
++}
++
++VkResult
++panvk_per_arch(queue_ring_init)(struct panvk_gpu_queue *queue)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++
++   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
++      struct panvk_subqueue *subq = &queue->subqueues[i];
++      struct pan_kmod_csf_sync_ref ref;
++
++      if (pan_kmod_csf_queue_ring_info(dev->kmod.dev, queue->group_handle, i,
++                                       &subq->uring.ring))
++         return panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
++                             "kbase: no ring for subqueue %u: %m", i);
++
++      subq->uring.insert = subq->uring.ring.input->insert;
++
++      if (pan_kmod_sync_create(dev->kmod.dev, 0, &subq->uring.progress))
++         return panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
++                             "kbase: no progress object: %m");
++      subq->uring.has_progress = true;
++
++      /* A wait ref of a timeline point gives the address without promising
++       * anything.
++       */
++      if (pan_kmod_csf_sync_ref(dev->kmod.dev, subq->uring.progress, 1, false,
++                                &ref))
++         return panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
++                             "kbase: progress object has no address: %m");
++
++      subq->uring.progress_va = ref.gpu_va;
++      subq->uring.seqno = 0;
++   }
++
++   return VK_SUCCESS;
++}
++
++/* After the group is gone, so nothing writes the progress objects any more. */
++void
++panvk_per_arch(queue_ring_finish)(struct panvk_gpu_queue *queue)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++
++   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
++      struct panvk_subqueue *subq = &queue->subqueues[i];
++
++      if (subq->uring.has_progress)
++         pan_kmod_sync_destroy(dev->kmod.dev, subq->uring.progress);
++
++      subq->uring.has_progress = false;
++   }
++}
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index e55af28a989..3445401e462 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -115,6 +115,7 @@ csf_files = [
+   'csf/panvk_vX_instr.c',
+   'csf/panvk_vX_queue_submit.c',
+   'csf/panvk_vX_queue_submit_kernel.c',
++  'csf/panvk_vX_queue_submit_ring.c',
+   'csf/panvk_vX_utrace.c',
+ ]
+ 
