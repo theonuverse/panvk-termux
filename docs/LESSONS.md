@@ -73,3 +73,10 @@ Found 2026-12-13 while writing D-0004. These matter before `vkCreateDevice` can 
 - Unmapping a region's mapping frees its GPU memory, so PanVK unmaps through `pan_kmod_bo_munmap()`.
 - `init_render_desc_ringbuf()` maps one BO twice, back to back, at an address PanVK picks. kbase cannot; it needs `KBASE_IOCTL_MEM_ALIAS`. The `TRACE` buffers pick their address too.
 - `VK_EXT_map_memory_placed` (and unmap with reserve) cannot work on private kbase memory: allocate such memory from the dma-heap, or do not expose the extension.
+
+## kbase memory on the Xiaomi 17T Pro (D-0004, 2026-12-13)
+- `RAW_COHERENCY_MODE 0` is `COHERENCY_ACE_LITE`: the kernel accepts `COHERENT_SYSTEM` and `COHERENT_SYSTEM_REQUIRED`. It refuses `COHERENT_SYSTEM | COHERENT_LOCAL` with ENOMEM (`MEM_ALLOC` turns every bad-flags error into ENOMEM). zenithblue always adds `COHERENT_LOCAL`, which is probably why it treats the device as non-coherent. GPU-side coherency is still unproven until a job runs (D-0009; `PANVK_DEBUG=no_wb_mmap` is the check).
+- `MEM_IMPORT` answers ENOTTY to Arm's 24-byte request: MediaTek's kbase (`CONFIG_MALI_MTK_SLC_DYNAMIC_POLICY_V2`) takes 40 bytes (PBHA hint fields after both halves; zeroed means no hint). Same ioctl number. Found in zenithblue's `csf-v11/186`, confirmed here. `MEM_ALLOC_EX` has a larger MediaTek layout too (72 bytes); D-0004 does not use it.
+- Imports come back `NEED_MMAP` (not `SAME_VA`). The mmap through the mali fd at the cookie gives the GPU VA, but touching it raises SIGBUS: the CPU maps the dma-buf fd itself.
+- kbase mappings are not inherited by `fork()` (child gets SIGSEGV): probe with a signal handler, not a child process.
+- The "GPU_UNCACHED reads back wrong" failure of the first D-0004 run was a probe bug (a 32-bit word compared with a 64-bit product), not the driver.

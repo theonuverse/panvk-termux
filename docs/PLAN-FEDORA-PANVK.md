@@ -577,7 +577,7 @@ nohup ninja -C ~/build/cts -j3 deqp-vk > ~/logs/cts-build.log 2>&1 &
 - Use the Linux default target, so `dEQP-VK.wsi.wayland.*` and `wsi.xcb.*` are built (`wayland-devel` and `libxcb-devel` are in P0.4). Check `targets/` in the CTS tree if CMake picks another one.
 - Expect several hours. Record the time.
 - **Runner:** give `tools/cts/run.sh` a `--guest` mode. It keeps the same sampler and adds the glibc binary, `VK_DRIVER_FILES`, `--deqp-log-images=disable` and a per-test `timeout`.
-- **Done when:** `deqp-vk --deqp-case=dEQP-VK.api.info.instance.extensions` passes against Fedora's lavapipe (`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.aarch64.json`). That proves the CTS binary works before our driver exists.
+- **Done when:** `deqp-vk --deqp-case=dEQP-VK.api.info.instance.extensions` passes (that case does not exist in 1.4.7.2; used instead on 2026-12-13: `api.device_init.create_instance_unsupported_extensions.basic`, `api.info.vulkan1p2.feature_extensions_consistency`, `api.smoke.*`) against Fedora's lavapipe (`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.aarch64.json`). That proves the CTS binary works before our driver exists.
 
 ---
 
@@ -794,13 +794,13 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
     - `EXECUTABLE`: add `PROT_GPU_EX`, remove `PROT_GPU_WR` (the kernel enforces W^X) and remove `SAME_VA`, because executable memory comes from the EXEC_VA zone.
     - `WB_MMAP`: add `CACHED_CPU`.
     - `GPU_UNCACHED`: add `UNCACHED_GPU`.
-    - `IO_COHERENT`: add `COHERENT_SYSTEM`.
+    - `IO_COHERENT`: add `COHERENT_SYSTEM` (with `_REQUIRED`) **instead of** `COHERENT_LOCAL`: kbase refuses the two together (found 2026-12-13, `docs/LESSONS.md`).
     - `ALLOC_ON_FAULT`: add `GROW_ON_GPF`, with `commit_pages = 0` and `extension = 512 pages`, through `KBASE_IOCTL_MEM_ALLOC_EX` when uAPI ≥ 1.20 (check the exact minor in the headers), otherwise `MEM_ALLOC`.
     - Then `mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_SHARED, fd, out.gpu_va)`. For SAME_VA, `out.gpu_va` is a *cookie*, and this mmap assigns the VA: GPU VA = CPU pointer. For EXEC_VA, `out.gpu_va` is the real VA and doubles as the mmap offset.
     - The mapping lives as long as the BO, so `bo_mmap` returns it. BOs flagged `NO_MMAP` still need this mmap on SAME_VA; map them `PROT_NONE` if that works (test it), otherwise RW.
   - **`exclusive_vm == NULL`** (shareable): allocate from the dma-heap exactly as Turnip's KGSL back-end does.
     - `DMA_HEAP_IOCTL_ALLOC {len = align(size, 4096), fd_flags = O_RDWR|O_CLOEXEC}` on `/dev/dma_heap/system`.
-    - Then `KBASE_IOCTL_MEM_IMPORT {type = BASE_MEM_IMPORT_TYPE_UMM, phandle = &fd, flags = PROT_CPU_RD|PROT_CPU_WR|PROT_GPU_RD|PROT_GPU_WR|SAME_VA}`, then mmap through the mali fd at the returned cookie. That gives the GPU VA and a CPU view.
+    - Then `KBASE_IOCTL_MEM_IMPORT {type = BASE_MEM_IMPORT_TYPE_UMM, phandle = &fd, flags = PROT_CPU_RD|PROT_CPU_WR|PROT_GPU_RD|PROT_GPU_WR|SAME_VA}`, then mmap through the mali fd at the returned cookie. That gives the GPU VA only: the CPU view is a mapping of the dma-buf fd (the kbase mapping raises SIGBUS). On ENOTTY retry with MediaTek's 40-byte request (found 2026-12-13, `docs/LESSONS.md`).
     - Keep the dma-buf fd for export.
     - **Coherency:** if `is_io_coherent`, the system heap's cached pages are coherent for GPU reads. Otherwise use `/dev/dma_heap/system-uncached` when it exists, or bracket CPU access with `DMA_BUF_IOCTL_SYNC` in `flush_bo_map_syncs`.
     - Write the decision table into the code comment.
@@ -1667,14 +1667,14 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [ ] P0.3 guest user, runtime directory, time zone, locale
 - [x] P0.4 packages (owner's yes)
 - [ ] P0.5 baselines
-- [ ] P0.6 development loop (guest.sh, sync, dev build, dev ICD)
-- [ ] P0.7 CTS for the guest
+- [x] P0.6 development loop (guest.sh, sync, dev build, dev ICD)
+- [x] P0.7 CTS for the guest
 
 **Phase 1**
 - [x] D-0001 meson option
 - [x] D-0002 uAPI headers
 - [x] D-0003 kbase device
-- [ ] D-0004 kbase memory
+- [x] D-0004 kbase memory
 - [ ] D-0005 sync provider
 - [ ] D-0006 kmod CSF primitives (panthor)
 - [ ] D-0007 PanVK uses them
