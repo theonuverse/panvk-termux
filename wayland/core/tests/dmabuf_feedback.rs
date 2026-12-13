@@ -1,6 +1,13 @@
 //! zwp_linux_dmabuf_v1 version 4: the feedback object (format table, main device, one tranche) that Chromium, Mesa and Xwayland use.
 mod common;
 
+use std::os::unix::fs::MetadataExt;
+
+/// The `main_device` the server announces: the dma-heap's device number, 0 on a host without one.
+fn main_device() -> u64 {
+    std::fs::metadata("/dev/dma_heap/system").map(|m| m.rdev()).unwrap_or(0)
+}
+
 fn entries(table: &[u8]) -> Vec<(u32, u64)> {
     table.chunks(16).map(|e| (u32::from_le_bytes(e[0..4].try_into().unwrap()), u64::from_le_bytes(e[8..16].try_into().unwrap()))).collect()
 }
@@ -11,7 +18,9 @@ fn default_feedback_announces_the_render_device_and_every_format() {
     let mut c = common::Client::connect(&server, false);
     let _fb = c.dmabuf_feedback(None);
     c.wait("done", |a| a.has("fb.done"));
-    common::assert_order(&c.app.log, &["fb.table 128", "fb.main e280", "fb.target e280", "fb.flags", "fb.formats 8", "fb.tranche_done", "fb.done"]);
+    let dev = main_device();
+    let (main, target) = (format!("fb.main {dev:x}"), format!("fb.target {dev:x}"));
+    common::assert_order(&c.app.log, &["fb.table 128", &main, &target, "fb.flags", "fb.formats 8", "fb.tranche_done", "fb.done"]);
     let t = entries(&c.app.format_table);
     assert_eq!(t.len(), 8, "4 formats x (LINEAR, INVALID)");
     assert!(t.contains(&(0x3432_5258, 0)) && t.contains(&(0x3432_5241, 0x00ff_ffff_ffff_ffff)), "{t:x?}");
@@ -31,7 +40,7 @@ fn surface_feedback_is_the_same_and_can_be_asked_for_repeatedly() {
     c.wait("surface feedback", |x| x.has("fb.done"));
     let b = c.dmabuf_feedback(None);
     c.wait("a second one", |x| x.count("fb.done") == 2);
-    assert_eq!(c.count("fb.main e280"), 2);
+    assert_eq!(c.count(&format!("fb.main {:x}", main_device())), 2);
     a.destroy();
     b.destroy();
     c.pump();

@@ -1201,7 +1201,7 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
 ### Compositor (`wayland/core`)
 
 #### 7.1 linux-dmabuf `main_device` is the dma-heap
-- **Open conflict (found 2026-12-13):** the Termux-native shim (`wayland/shim/drm.c`) fakes a node with exactly 226:128 so that it matches Pave's `main_device`. Changing the value breaks Termux-native Plasma and the browser sessions until Phase 9. Settle this with the owner before changing it.
+- **Decided (owner, 2026-12-13):** breaking the Termux-native shim sessions (they assume 226:128) until Phase 9 is fine. The goal is a clean driver and app.
 - **What:** replace the fake render node `RENDER_DEV = (226 << 8) | 128` (`core/src/dmabuf.rs:22`) with the real `st_rdev` of `/dev/dma_heap/system`. Read it with `stat()` once at start-up; on this phone it is 248,0.
   - Use the same value for `main_device` and for every tranche's `target_device` (`dmabuf.rs:43–45`).
   - If the stat fails, fall back to `0` and log a warning.
