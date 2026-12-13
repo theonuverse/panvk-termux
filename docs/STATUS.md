@@ -7,6 +7,7 @@
 - P0.4 done 2026-12-13: all three groups installed (owner's yes), 1257 RPMs. `vulkaninfo` shows llvmpipe only; `wayland-info` reaches Pave (`zwp_linux_dmabuf_v1` v4, main device 0xE280 = 226:128). rustc 1.100.0, bindgen 0.72.1, gcc 16.2.1, meson 1.12.1, KWin 6.8.4, Mesa 26.2.8.
 - P0.5 partly 2026-12-13: 1000x `stat /` from `sh`: guest 14.4 s, Termux 10.2 s (mostly process start). Guest `free -m`: 11236 MB total, 5237 available (5544 after the installs). `ls -R /usr/share/icons`: 0.8 s. Open: memory with Plasma running and its start time (Phase 4).
 - 7.1 partly 2026-12-13: `main_device` is the dma-heap; host tests 237 pass; on the phone `wayland-info` in Fedora shows main device 0xF800 (248:0). Open: `vkcube` presenting through dma-buf with our driver (needs D-0010..D-0012). Termux-native shim sessions no longer match (owner: fine).
+- 7.2 code 2026-12-13: a dma-buf commit waits for its implicit fence (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`), later commits queue behind it; host tests `tests/dmabuf_fence.rs`. Open: the phone check (needs our driver as the dma-buf producer). `TWL_GL_FLUSH_SYNC` stays for Termux-native sessions until 7.9 / Phase 9. Subsurface sync mode is still treated as desync, as before.
 - PC build tools reinstalled 2026-12-13 in `~/android` only (`wayland/setup.sh`); the APK builds and installs.
 - P0.6 partly 2026-12-13: `scripts/phone/guest.sh` runs commands (stdin passes, `-d` for long jobs). Meson setup of upstream Mesa e925789d72 works in the guest (crate wraps downloaded once); first full build running.
 - P0.7 open.

@@ -18,10 +18,15 @@ impl ClientData for Client {
     }
 }
 
+/// The fence of a dma-buf (`State::fence_source`).
+pub type FenceSource = Box<dyn FnMut(std::os::fd::BorrowedFd<'_>) -> Option<std::os::fd::OwnedFd>>;
+
 /// Counters logged once per second while the compositor is busy (`logcat -s twl`).
 #[derive(Default)]
 pub struct Stats {
     pub commits: u32,
+    /// commits that waited for the GPU work on their dma-buf
+    pub blocked: u32,
     pub frames: u32,
     pub busy: u32,
     pub skipped: u32,
@@ -147,6 +152,11 @@ pub struct State {
     pub dirty: bool,
     /// client dma-bufs waiting for the GPU frame (serial) that may still sample them
     pub releases: Vec<(u64, WlBuffer)>,
+    /// fences of blocked commits that the event loop has yet to watch (see compositor.rs)
+    pub(crate) new_fences: Vec<(std::os::fd::OwnedFd, wayland_server::protocol::wl_surface::WlSurface)>,
+    /// tests: the fence of a committed dma-buf, in place of asking the kernel
+    #[doc(hidden)]
+    pub fence_source: Option<FenceSource>,
     pub start: Instant,
     /// tests: pixels of the last frame (offscreen renderer only)
     pub snapshot: Option<Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>>,
@@ -272,6 +282,8 @@ impl State {
             last_recover: None,
             dirty: false,
             releases: Vec::new(),
+            new_fences: Vec::new(),
+            fence_source: None,
             start: Instant::now(),
             snapshot: None,
         }

@@ -378,9 +378,6 @@ impl Dispatch<XdgPopup, PopupData> for State {
 
 /// Called from wl_surface.commit with the surface locked.
 pub fn on_commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
-    if let Some(g) = s.xdg.pending_geometry.take() {
-        s.xdg.geometry = Some(g);
-    }
     if matches!(s.xdg.role, Role::None) {
         return;
     }
