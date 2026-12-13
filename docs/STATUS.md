@@ -5,7 +5,7 @@
 
 D-0010's code is in (patch 0016) and its box stays open: its Done-when (`vulkaninfo --summary`) creates a `VkDevice`, so it needs D-0011. D-0009 (patches 0011–0015) stays open too: rungs 1–4 pass; rungs 5–7 and D-0005's CTS check come after D-0011. Read the D-0009 section of `docs/LESSONS.md`: ACE-Lite is not coherent for GPU writes (BOs are non-coherent, patch 0011), and a completely full ring faults.
 
-**Ask the owner:** upstream PanVK refuses arch 14 unless `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`, so without it our driver shows no device on this phone. The plan does not say when the gate goes. Until decided, tests set the variable.
+**The owner wants, when D-0011 is done (asked 2026-12-13):** typing plain `vulkaninfo --summary` in Fedora shows their GPU, with no environment variables. Besides D-0011 that means: (1) drop upstream's v14 gate (`PAN_I_WANT_A_BROKEN_VULKAN_DRIVER`, `case 14` in `panvk_physical_device.c`), as its own patch; (2) make the loader find the dev driver, e.g. the ICD file in `~/.local/share/vulkan/icd.d/` (only the `pave` user has the dev build; check which user the owner logs in as, `proot-distro login` defaults to root). Show the owner the output of the plain command.
 
 Build trees in the guest: `~/build/mesa-dev` (`panthor,kbase`, the one to install), `~/build/mesa-panthor` (`panthor` only) and `~/build/mesa-kbase` (`kbase` only, made for D-0006). After `phone-sync.sh`, `ninja -C` each one that the change touches (about 5 minutes each when a meson file changed).
 
