@@ -1,7 +1,8 @@
 #!/bin/sh
 # Dev build of the driver in the Fedora guest (plan P0.6): configure once, build libvulkan_panfrost.so
 # from ~/src/mesa and, for the default build directory, write the dev ICD file
-# ~/.local/share/pave-dev/icd.json. Dev builds are never installed system-wide.
+# ~/.local/share/pave-dev/icd.json and register a copy in /etc/vulkan/icd.d, so that every Vulkan
+# program in the guest finds the driver. The library itself is never installed system-wide.
 # Usage: sh mesa-dev.sh [build-dir [meson options]]   (default ~/build/mesa-dev)
 # Meson options also reconfigure an existing build directory.
 # JOBS (default 3: the phone is short of RAM).
@@ -36,4 +37,7 @@ if [ "$bld" = "$HOME/build/mesa-dev" ]; then
     mkdir -p "$HOME/.local/share/pave-dev"
     printf '{ "file_format_version": "1.0.1",\n  "ICD": { "library_path": "%s", "api_version": "%s" } }\n' \
         "$bld/$lib" "$api" >"$HOME/.local/share/pave-dev/icd.json"
+    # For all users (the owner may log in as root). Delete the file to go back.
+    sudo -n install -Dm644 "$HOME/.local/share/pave-dev/icd.json" /etc/vulkan/icd.d/pave_dev_icd.json ||
+        echo "mesa-dev.sh: no sudo: set VK_DRIVER_FILES to use the dev driver" >&2
 fi

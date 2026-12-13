@@ -1030,6 +1030,13 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
 
 - **Also, for the owner (2026-12-13):** a plain `vulkaninfo --summary` in Fedora shows the GPU once this step is done: drop the v14 gate (its own patch) and register the dev ICD where the loader finds it without variables.
 
+- **Written 2026-12-13 (patches for `pan_kmod` and PanVK, then the v14 gate).** Differences from the above:
+  - The descriptor ring needs more than AUTO_VA: a new VM op flag, `PAN_KMOD_VM_OP_MAP_REPEAT`, maps the whole BO back to back over the VA range. kbase does it with `MEM_ALIAS`; the CPU cannot read the alias (`SIGBUS`), the GPU reads and writes both copies.
+  - `VK_EXT_device_address_binding_report` stays exposed: it only reports addresses, it needs none chosen (43/43 pass).
+  - `VK_EXT_map_memory_placed` is not exposed either (a kbase BO's CPU address is its GPU address).
+  - `descriptorBufferCaptureReplay` was already false. The only `util_vma_heap` users left on the path are `panvk_as_alloc()` for the ring and the trace buffer.
+  - The Done-when is **open**: `dEQP-VK.memory.*` (1/4) has 12 crashes in `pipeline_barrier.graphics`, which are the tiler heap, not VAs (`docs/LESSONS.md`, "Heavy frames lose the device").
+
 #### D-0012: external memory and SYNC_FD
 - **Memory types:**
   - Type 0: device-local, host-visible, host-coherent. Non-exportable allocations go to native kbase memory.
@@ -1727,7 +1734,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] D-0007 PanVK uses them
 - [x] D-0008 kbase CSF primitives
 - [ ] D-0009 user-ring submit
-- [ ] D-0010 enumeration, DRM-less devices
+- [x] D-0010 enumeration, DRM-less devices
 - [ ] D-0011 AUTO_VA on v10+
 - [ ] D-0012 external memory, SYNC_FD
 - [ ] D-0013 heaps and budget

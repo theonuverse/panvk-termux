@@ -113,3 +113,14 @@ Found 2026-12-13 while writing D-0004. These matter before `vkCreateDevice` can 
 - `vulkaninfo`, also with `--summary`, creates a `VkDevice` and prints nothing when that fails. To check enumeration alone, use a program that stops at `vkEnumeratePhysicalDevices`.
 - Upstream PanVK does not reopen the DRM node for a `VkDevice`, it duplicates the fd. kbase needs a new `open()`: a dup is the same context.
 - The Vulkan loader returns `VK_ERROR_INITIALIZATION_FAILED` (-3) when no driver finds a device. On this phone that is also what the v14 gate looks like from an application.
+
+## Kernel-assigned VAs on kbase (D-0011, 2026-12-13)
+- `KBASE_IOCTL_MEM_ALIAS` maps one region back to back and the `mmap()` of its cookie picks the address. Both copies work from the GPU. **The CPU cannot read an alias region:** a load raises `SIGBUS`.
+- A mapping that crosses 4 GiB must be held while asking for the next one, or the kernel picks the same address again.
+- `tools/cts/build-guest.sh` linked a fraction mandatory list that does not exist, so every sampled run (`CTS_FRACTION`) in the guest died with `SIGKILL` before the first case. Fixed.
+
+## Heavy frames lose the device (found 2026-12-13, open)
+- `dEQP-VK.memory.pipeline_barrier.graphics.*` with 64 KiB and 1 MiB buffers ends in `VK_ERROR_DEVICE_LOST` within a second, also when run alone: "ran out of tiler heap memory", translation faults (0xc0, 0xc1 at address 0, 0xc2 inside the heap), or a wait that never returns.
+- It is not the heap size: `max_chunks` 1024 instead of 64 changes nothing for the first case that runs out.
+- Likely cause, not proven here: the vertex/tiler and fragment subqueues are in separate kbase groups (D-0008). The kernel's OOM handler (`handle_oom_event()`) kills the group when the heap counters of the CS that ran out look wrong to it, and it only asks for incremental rendering when the group has `BASE_CSF_TILER_OOM_EXCEPTION_FLAG` (we pass no `csi_handlers`); PanVK's handler is registered on the fragment CS, which a split layout never reaches. zenithblue (`patches/jm-v7-wip/README.md`, "tiler heap OOM") puts all three subqueues in one group with the flag (0161). D-0008 found that the IO pages of queues in one group alias on this kernel, so that needs another look.
+- Tried: removing `FINISH_TILING`, `FINISH_FRAGMENT` and `FRAGMENT_END` changes the failure into a device loss with no kernel message. Inconclusive.

@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:15:08 +0100
+Subject: [PATCH 19/19] panvk: enumerate v14 without
+ PAN_I_WANT_A_BROKEN_VULKAN_DRIVER
+
+What: v14 moves from the architectures that need the environment
+variable to the ones that do not.
+Why: the owner of this driver wants the GPU of their v14 phone to show
+up in any Vulkan program, without variables. The conformance warning
+stays, and conformanceVersion stays 0.0.0.0.
+How: move case 14 in the architecture switch of init_common().
+Reference: none.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, the ICD file in /etc/vulkan/icd.d and no environment variables:
+vulkaninfo --summary lists Mali-G1-Ultra MC12, API 1.4.370, as root
+and as a user. Not conformant: the CTS has not been run in full.
+No functional change on: v6 to v13
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_physical_device.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 77eb515cbed..affdc3dbd9b 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -392,7 +392,6 @@ init_common(struct panvk_physical_device *device,
+    case 6:
+    case 7:
+    case 11:
+-   case 14:
+       if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
+          result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                                "WARNING: panvk is not well-tested on v%d, "
+@@ -405,6 +404,7 @@ init_common(struct panvk_physical_device *device,
+    case 10:
+    case 12:
+    case 13:
++   case 14:
+       break;
+ 
+    default:

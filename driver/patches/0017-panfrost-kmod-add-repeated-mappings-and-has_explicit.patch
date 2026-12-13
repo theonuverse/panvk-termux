@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:13:41 +0100
+Subject: [PATCH 17/19] panfrost/kmod: add repeated mappings and
+ has_explicit_va
+
+What: two additions to pan_kmod for back-ends that pick GPU VAs
+themselves. pan_kmod_dev_props::has_explicit_va says whether the UMD
+can choose the address (panthor). The new VM op flag
+PAN_KMOD_VM_OP_MAP_REPEAT maps a whole BO back to back over the VA
+range, and the kbase back-end implements it.
+Why: kbase cannot map at a chosen address, and PanVK maps its render
+descriptor ring twice in a row, so that it can wrap with 32-bit
+arithmetic. PAN_KMOD_VM_FLAG_AUTO_VA alone cannot express that.
+How:
+- kbase_vm_map_repeat() aliases the BO's region with
+  KBASE_IOCTL_MEM_ALIAS and mmaps the cookie; that address is the GPU
+  VA. A mapping that crosses a 4 GiB boundary is held while the next
+  one is asked for, so the kernel cannot return it again.
+- The alias is a region of its own: the VM keeps a list, an UNMAP of
+  the whole range removes one, and vm_destroy() removes the rest.
+  Other unmaps stay no-ops, as before.
+Reference: kbase_mem_alias() in the Arm kernel driver; zenithblue
+kbase_kmod_alias_create(), read for the flags the kernel takes.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, a throwaway program: through a command stream, each copy reads
+what the BO holds and writes what the CPU then reads from the BO; a
+partial unmap is refused; 1000 map and unmap cycles leave the number
+of mappings unchanged; vm_destroy() removes a mapping left behind. The
+CPU gets SIGBUS when it reads the alias, which nothing does.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c   | 178 ++++++++++++++++++++++++++-
+ src/panfrost/lib/kmod/pan_kmod.h     |  12 ++
+ src/panfrost/lib/kmod/panthor_kmod.c |   1 +
+ 3 files changed, 185 insertions(+), 6 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 0b39882f5e1..a7037f7c435 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -100,6 +100,22 @@ struct kbase_kmod_dev {
+ static void kbase_csf_init(struct kbase_kmod_dev *kbase_dev);
+ static void kbase_csf_fini(struct kbase_kmod_dev *kbase_dev);
+ 
++/* A mapping made for PAN_KMOD_VM_OP_MAP_REPEAT. It is a region of its own, so
++ * freeing the BO does not remove it.
++ */
++struct kbase_repeat_map {
++   void *map;
++   uint64_t size;
++};
++
++struct kbase_kmod_vm {
++   struct pan_kmod_vm base;
++
++   /* Protects repeat_maps, an array of struct kbase_repeat_map. */
++   simple_mtx_t lock;
++   struct util_dynarray repeat_maps;
++};
++
+ struct kbase_kmod_bo {
+    struct pan_kmod_bo base;
+ 
+@@ -229,6 +245,9 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
+                             PAN_KMOD_BO_FLAG_GPU_UNCACHED |
+                             PAN_KMOD_BO_FLAG_WB_MMAP,
+ 
++      /* See kbase_vm_map_repeat(). */
++      .supported_vm_op_flags = PAN_KMOD_VM_OP_MAP_REPEAT,
++
+       /* kbase maps with its own choice of page size; 4k is what it promises. */
+       .pgsize_bitmap = PAN_PGSIZE_4K,
+ 
+@@ -1073,15 +1092,17 @@ kbase_kmod_vm_create(struct pan_kmod_dev *dev, uint32_t flags,
+       return NULL;
+    }
+ 
+-   struct pan_kmod_vm *vm = pan_kmod_dev_alloc(dev, sizeof(*vm));
++   struct kbase_kmod_vm *vm = pan_kmod_dev_alloc(dev, sizeof(*vm));
+    if (!vm) {
+-      mesa_loge("failed to allocate a pan_kmod_vm object");
++      mesa_loge("failed to allocate a kbase_kmod_vm object");
+       p_atomic_set(&kbase_dev->vm_in_use, 0);
+       return NULL;
+    }
+ 
+-   pan_kmod_vm_init(vm, dev, 0, flags | PAN_KMOD_VM_FLAG_AUTO_VA);
+-   return vm;
++   pan_kmod_vm_init(&vm->base, dev, 0, flags | PAN_KMOD_VM_FLAG_AUTO_VA);
++   simple_mtx_init(&vm->lock, mtx_plain);
++   util_dynarray_init(&vm->repeat_maps, NULL);
++   return &vm->base;
+ }
+ 
+ static void
+@@ -1089,14 +1110,146 @@ kbase_kmod_vm_destroy(struct pan_kmod_vm *vm)
+ {
+    struct kbase_kmod_dev *kbase_dev =
+       container_of(vm->dev, struct kbase_kmod_dev, base);
++   struct kbase_kmod_vm *kbase_vm =
++      container_of(vm, struct kbase_kmod_vm, base);
++
++   util_dynarray_foreach(&kbase_vm->repeat_maps, struct kbase_repeat_map, m)
++      os_munmap(m->map, m->size);
++   util_dynarray_fini(&kbase_vm->repeat_maps);
++   simple_mtx_destroy(&kbase_vm->lock);
+ 
+    simple_mtx_destroy(&vm->sparse_dummy.lock);
+    p_atomic_set(&kbase_dev->vm_in_use, 0);
+-   pan_kmod_dev_free(vm->dev, vm);
++   pan_kmod_dev_free(vm->dev, kbase_vm);
++}
++
++/* Mappings of an alias region that cross a 4 GiB boundary, held while asking
++ * for another so that the kernel cannot pick the same address again.
++ */
++#define KBASE_REPEAT_ATTEMPTS 8
++
++/* Most copies of a BO one repeated mapping can hold. */
++#define KBASE_REPEAT_MAX 4
++
++/* One BO cannot be mapped at two chosen addresses, but MEM_ALIAS makes a new
++ * region that shows it several times, one copy after the other. The region is
++ * SAME_VA: the address mmap() returns is the GPU VA.
++ */
++static int
++kbase_vm_map_repeat(struct kbase_kmod_vm *vm, struct pan_kmod_vm_op *op)
++{
++   struct kbase_kmod_bo *bo =
++      container_of(op->map.bo, struct kbase_kmod_bo, base);
++   const uint64_t size = bo->base.size;
++   const uint64_t nents = op->va.size / size;
++   int fd = bo->base.dev->fd;
++
++   /* Imported memory cannot be aliased. */
++   if (op->va.start != PAN_KMOD_VM_MAP_AUTO_VA || op->map.bo_offset ||
++       op->va.size % size || !nents || nents > KBASE_REPEAT_MAX ||
++       bo->dmabuf_fd >= 0) {
++      mesa_loge("kbase: unsupported repeated mapping");
++      errno = EINVAL;
++      return -1;
++   }
++
++   struct base_mem_aliasing_info info[KBASE_REPEAT_MAX];
++   for (unsigned i = 0; i < nents; i++) {
++      info[i] = (struct base_mem_aliasing_info){
++         .handle.basep.handle = bo->gpu_va,
++         .length = size / 4096,
++      };
++   }
++
++   /* The alias must have the coherency of the memory behind it, and the CPU
++    * cannot get write access to it.
++    */
++   uint64_t mem_flags = kbase_base_mem_flags(bo->base.dev, bo->base.flags);
++   mem_flags &= ~BASE_MEM_PROT_CPU_WR;
++   if (!(mem_flags & BASE_MEM_COHERENT_SYSTEM))
++      mem_flags |= BASE_MEM_COHERENT_LOCAL;
++
++   void *held[KBASE_REPEAT_ATTEMPTS];
++   unsigned held_count = 0;
++   void *map = MAP_FAILED;
++
++   while (held_count < KBASE_REPEAT_ATTEMPTS) {
++      union kbase_ioctl_mem_alias req = {
++         .in = {
++            .flags = mem_flags,
++            .stride = size / 4096,
++            .nents = nents,
++            .aliasing_info = (uintptr_t)info,
++         },
++      };
++      if (pan_kmod_ioctl(fd, KBASE_IOCTL_MEM_ALIAS, &req)) {
++         mesa_loge("kbase: MEM_ALIAS failed (err=%d)", errno);
++         break;
++      }
++
++      void *ptr = os_mmap(NULL, op->va.size, PROT_READ, MAP_SHARED, fd,
++                          req.out.gpu_va);
++      if (ptr == MAP_FAILED) {
++         mesa_loge("kbase: mapping an alias region failed (err=%d)", errno);
++         struct kbase_ioctl_mem_free free_req = {.gpu_addr = req.out.gpu_va};
++         pan_kmod_ioctl(fd, KBASE_IOCTL_MEM_FREE, &free_req);
++         break;
++      }
++
++      uint64_t va = (uintptr_t)ptr;
++      if (va >> 32 == (va + op->va.size - 1) >> 32) {
++         map = ptr;
++         break;
++      }
++
++      held[held_count++] = ptr;
++   }
++
++   while (held_count)
++      os_munmap(held[--held_count], op->va.size);
++
++   if (map == MAP_FAILED) {
++      errno = ENOMEM;
++      return -1;
++   }
++
++   struct kbase_repeat_map repeat = {.map = map, .size = op->va.size};
++   simple_mtx_lock(&vm->lock);
++   util_dynarray_append(&vm->repeat_maps, repeat);
++   simple_mtx_unlock(&vm->lock);
++
++   op->va.start = (uintptr_t)map;
++   return 0;
++}
++
++/* Removes the repeated mapping at op->va.start, if there is one. */
++static int
++kbase_vm_unmap_repeat(struct kbase_kmod_vm *vm,
++                      const struct pan_kmod_vm_op *op)
++{
++   int ret = 0;
++
++   simple_mtx_lock(&vm->lock);
++   util_dynarray_foreach(&vm->repeat_maps, struct kbase_repeat_map, m) {
++      if ((uintptr_t)m->map != op->va.start)
++         continue;
++
++      if (m->size != op->va.size) {
++         errno = EINVAL;
++         ret = -1;
++      } else {
++         os_munmap(m->map, m->size);
++         *m = util_dynarray_pop(&vm->repeat_maps, struct kbase_repeat_map);
++      }
++      break;
++   }
++   simple_mtx_unlock(&vm->lock);
++
++   return ret;
+ }
+ 
+ /* Binding only reports the address a BO already has; unbinding happens when
+- * the BO is freed.
++ * the BO is freed. Repeated mappings are the exception, in both directions.
+  */
+ static int
+ kbase_kmod_vm_bind(struct pan_kmod_vm *vm, enum pan_kmod_vm_op_mode mode,
+@@ -1107,9 +1260,16 @@ kbase_kmod_vm_bind(struct pan_kmod_vm *vm, enum pan_kmod_vm_op_mode mode,
+       return -1;
+    }
+ 
++   struct kbase_kmod_vm *kbase_vm =
++      container_of(vm, struct kbase_kmod_vm, base);
++
+    for (uint32_t i = 0; i < op_count; i++) {
+       struct pan_kmod_vm_op *op = &ops[i];
+ 
++      if (op->type == PAN_KMOD_VM_OP_TYPE_UNMAP &&
++          kbase_vm_unmap_repeat(kbase_vm, op))
++         return -1;
++
+       if (op->type != PAN_KMOD_VM_OP_TYPE_MAP)
+          continue;
+ 
+@@ -1118,6 +1278,12 @@ kbase_kmod_vm_bind(struct pan_kmod_vm *vm, enum pan_kmod_vm_op_mode mode,
+          return -1;
+       }
+ 
++      if (op->flags & PAN_KMOD_VM_OP_MAP_REPEAT) {
++         if (kbase_vm_map_repeat(kbase_vm, op))
++            return -1;
++         continue;
++      }
++
+       struct kbase_kmod_bo *bo =
+          container_of(op->map.bo, struct kbase_kmod_bo, base);
+       uint64_t va = bo->gpu_va + op->map.bo_offset;
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index e68cce7fdb4..280e6d6c875 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -151,6 +151,13 @@ enum pan_kmod_group_allow_priority_flags {
+ enum supported_vm_op_flags {
+    /* Flag the operation as sparse, so that it doesn't need a backing BO */
+    PAN_KMOD_VM_OP_OP_MAP_SPARSE = BITFIELD_BIT(0),
++
++   /* Map the whole BO back to back until the VA range is full: va.size is a
++    * multiple of the BO size, and bo_offset is zero. The range does not cross
++    * a 4 GiB boundary. This is how to get repeated mappings out of a VM that
++    * chooses the addresses itself (PAN_KMOD_VM_FLAG_AUTO_VA).
++    */
++   PAN_KMOD_VM_OP_MAP_REPEAT = BITFIELD_BIT(1),
+ };
+ 
+ /* Buffer object. */
+@@ -278,6 +285,11 @@ struct pan_kmod_dev_props {
+ 
+    /* Bitmask encoding the available GPU page sizes */
+    uint64_t pgsize_bitmap;
++
++   /* The UMD can choose the GPU VA of a mapping. If false, VMs only work with
++    * PAN_KMOD_VM_FLAG_AUTO_VA.
++    */
++   bool has_explicit_va;
+ };
+ 
+ /* Memory allocator for kmod internal allocations. */
+diff --git a/src/panfrost/lib/kmod/panthor_kmod.c b/src/panfrost/lib/kmod/panthor_kmod.c
+index ef373114221..337f6f7e499 100644
+--- a/src/panfrost/lib/kmod/panthor_kmod.c
++++ b/src/panfrost/lib/kmod/panthor_kmod.c
+@@ -188,6 +188,7 @@ panthor_dev_query_props(struct panthor_kmod_dev *panthor_dev)
+ 
+       /* Access to timstamp from the GPU is always supported on Panthor. */
+       .gpu_can_query_timestamp = true,
++      .has_explicit_va = true,
+ 
+       .timestamp_frequency = panthor_dev->props.timestamp.timestamp_frequency,
+ 
