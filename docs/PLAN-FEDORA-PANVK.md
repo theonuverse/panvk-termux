@@ -933,6 +933,16 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
   - **If renewal is needed**, copy zenithblue's safety rule exactly (`007:1630–1700`). Every ring entry re-issues `HEAP_SET` before its `CALL`. A retired heap context may be destroyed only after **both** the vertex/tiler and the fragment subqueue have executed a ring entry emitted after the retirement. Destroying it earlier lets kbase reuse the chunk VAs while the firmware still walks them; on this phone that showed up as a CSG fatal with exception 0xc0 at a wild address.
 - **Reference:** zenithblue `kbase_kmod.c:510–1045`; Linux `drivers/gpu/arm/midgard/csf/mali_kbase_csf.c` (Arm's kbase source, which matches the headers); panthor `panthor_sched.c` for the meaning of each field.
 - **Done when:** a group with 3 queues is created and destroyed 1000 times without leaking (`/proc/<pid>/maps` stays the same size), and a tiler heap is created.
+- **Done 2026-12-13 (patches 0009, 0010), with these differences:**
+  - **One kernel group per queue.** A pan_kmod group of N queues is N kbase groups (`cs_min = 1`, each queue at stream 0). On this kernel the IO-page mappings of all queues of one kbase group show the last-mapped queue's pages (`docs/LESSONS.md`). For D-0009: sync between subqueues must use system scope, and a fatal error kills one subqueue's kernel group, not all three (the group state still reports it, with that queue's bit).
+  - **Destruction order:** the kernel group first, then the queue, then the IO pages and the ring. Terminating a bound queue first waits for it to drain; terminating the group cancels its work, which is what `group_destroy` promises.
+  - The ring size comes from PanVK (`pan_kmod_group_queue_info.ring_size`, 64 KiB), so the drirc option belongs to D-0009.
+  - No `BASE_CSF_TILER_OOM_EXCEPTION_FLAG`: the kernel grows the heap itself (zenithblue found the flag had no effect here).
+  - Ops: `queue_ring_info` returns the ring BO, its CPU mapping (write-combined) and GPU VA, and pointers to `pan_kmod_csf_ring_input {insert, extract_init}` and `pan_kmod_csf_ring_output {extract, active}`. `queue_kick` issues `dsb sy` first, so the caller's stores need no barrier of their own before it (the ring must still be written before `insert`).
+  - Every blocking wait of the sync provider also polls the kbase fd (drains notifications) and an eventfd that is readable while a group is dead; then the wait fails with EIO. D-0009 maps that to device loss.
+  - Ring entries must be padded to 64 bytes (found here, needed by D-0009).
+  - Patch 0009 fixes a D-0005 bug the new wakeups exposed: a negative `ppoll` timeout from a double clock read.
+  - Open: tiler heap recycling on kbase (needs a draw, so D-0009/D-0010).
 
 #### D-0009: the user-ring submission back-end in PanVK
 - **Where:** `csf/panvk_vX_queue_submit_ring.c`, a per-arch file so it can use `cs_builder.h` and genxml for the instruction encodings.
@@ -1693,7 +1703,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [ ] D-0005 sync provider
 - [x] D-0006 kmod CSF primitives (panthor)
 - [x] D-0007 PanVK uses them
-- [ ] D-0008 kbase CSF primitives
+- [x] D-0008 kbase CSF primitives
 - [ ] D-0009 user-ring submit
 - [ ] D-0010 enumeration, DRM-less devices
 - [ ] D-0011 AUTO_VA on v10+

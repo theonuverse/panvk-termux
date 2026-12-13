@@ -28,4 +28,6 @@ PW_SSH=... scripts/driver/phone-sync.sh   # copy the tree's state to the phone
 | [0006](patches/0006-panfrost-kmod-add-the-kbase-sync-provider.patch) | panfrost/kmod: add the kbase sync provider |
 | [0007](patches/0007-panfrost-kmod-add-generic-CSF-primitives-implemented.patch) | panfrost/kmod: add generic CSF primitives, implemented by panthor |
 | [0008](patches/0008-panvk-csf-move-kernel-ring-submission-into-its-own-f.patch) | panvk/csf: move kernel-ring submission into its own file |
+| [0009](patches/0009-panfrost-kmod-kbase-sync-read-the-clock-once-for-a-p.patch) | panfrost/kmod: kbase sync: read the clock once for a poll timeout |
+| [0010](patches/0010-panfrost-kmod-add-the-kbase-CSF-primitives.patch) | panfrost/kmod: add the kbase CSF primitives |
 <!-- /patches -->

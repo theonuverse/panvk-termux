@@ -89,3 +89,14 @@ Found 2026-12-13 while writing D-0004. These matter before `vkCreateDevice` can 
 - Deleting a KCPU queue that is blocked returns at once and signals its pending fences as success (status 1), not as an error. So only delete queues whose fences nobody else holds.
 - 256 KCPU queues per context. `FENCE_WAIT` keeps its own reference: the caller can close the sync_file right after enqueueing.
 - Costs measured through proot: host signal 48 µs, export of a signalled object 38 µs, a full export/import/write/wait round 0.25 ms.
+
+## CSF queues on the Xiaomi 17T Pro (D-0008, 2026-12-13)
+- **One queue per kernel group.** With several queues bound to one kbase group, the CPU mappings of their input and output pages all show the pages of the queue mapped last (two queues: write 0x1111 to queue 0's `CS_INSERT`, read 0x1111 through queue 1's mapping). Distinct cookies, distinct VMAs and file offsets (`/mali csf db`), and bind order do not change it; queues in separate groups are fine. So queues 1 and 2 of a 3-queue group never started (or showed queue 0's extract). Arm's r52 source maps per-queue pages, so this is MediaTek's kernel (uAPI 1.38). The back-end makes one kernel group per queue, as zenithblue does; sync between the queues of a pan_kmod group needs system scope.
+- **A ring entry must start on a 64-byte line the firmware has not fetched yet.** Two entries at 0..23 and 24..47: the firmware consumed the second (extract 48) but ran stale NOPs, nothing happened. Padding each entry to 64 bytes with NOPs works (panthor aligns its ring entries the same way). D-0009 must pad every entry.
+- A hand-written entry (MOVE48, MOVE48, `SYNC_ADD64` system scope) runs in 0.6 to 2.9 ms through the kick ioctl, 0.35 to 1 ms through the doorbell when `CS_ACTIVE` is set. The kernel scheduler keeps the group on its slot (`CS_ACTIVE` 1) after the entry.
+- A `SYNC_ADD64` to an unmapped address: `GPU_QUEUE_GROUP_ERROR` notification with exception 0xc1 (translation fault) and the fault address in the sideband, reported twice, within 20 ms; the group is dead, a new one works.
+- CSF `read()` on the mali fd never blocks: with nothing pending it returns an empty `EVENT` notification. Drain with `poll(fd, 0)` before each `read()`. An `EVENT` pending hides errors behind it: one notification per `read()`.
+- `CONTEXT_PRIORITY_CHECK` returns every priority unchanged (no priority control manager): HIGH and REALTIME groups are allowed.
+- A failed `mmap` of the IO-page cookie (wrong size) unbinds the queue in the kernel.
+- `MAX2(deadline - os_time_get_nano(), 0)` reads the clock twice and can give a negative timeout; `ppoll` then fails with EINVAL. It made timed-out waits in the D-0005 sync provider fail with EINVAL instead of ETIME, rarely, and often once waits woke for CSF notifications.
+- Not checked yet: whether tiler heap chunks are recycled on kbase (needs a draw; the plan's D-0008 asks for it with a long `vkcube`, which needs D-0009 and D-0010).
