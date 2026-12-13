@@ -40,3 +40,27 @@ Distilled from the archived prototype (Rust compositor + Kotlin app, not in this
 - Elsewhere in Mesa, AI-written commits need the trailer `Generated-by: LLM` (`Assisted-by: LLM` when a person wrote it with help).
 - The plan did not account for this. Its driver phases assume an AI implementer writes the panfrost patches.
 - Decision (owner, 2026-12-13): the patches are written by AI anyway. They live in this repository only and are never submitted to Mesa; each is labelled `Generated-by: LLM`.
+
+## Carried over from the earlier Termux-native work (2026-12-01 to 12-06)
+
+For the driver:
+- Nested KWin with our old driver could die with a CSF group fatal error (status `0x044e0488`, `0x008f0488`) and DEVICE_LOST, intermittently, often on the first GPU run after a session start. The fault can freeze other GPU users too (SurfaceFlinger, the app). Relevant to D-0014 and to any such error in the new driver.
+- Passing `--fullscreen` together with `--width/--height` to nested KWin killed the GPU context (status `0x88`).
+
+For Fedora in proot:
+- A trapped path syscall costs about 190 us under proot (about 40x native), and every guest process queues behind the one tracer.
+- With `TZ` unset, glibc stats `/etc/localtime` on every time formatting; `TZ=:/etc/localtime` stops that.
+- One launcher tap in Plasma made about 2,200 path lookups, half of them icon-theme probes.
+- Cores sat at 300-1400 MHz when sampled idle; frequency ramp-up after input may be a large part of the latency (untested).
+- A session started in the background lands on the little cores (cpuset). Check `grep cpuset /proc/self/cgroup` before benchmarking.
+
+For Plasma:
+- KWin offers OpenGL only when a render device matches the compositor's linux-dmabuf `main_device`.
+- `startplasma-wayland` starts KWin without `--wayland-display`, so it never nests: start the parts with our own script.
+- KWin has no text-input relay to the outer compositor: the soft keyboard needed an input method inside KWin (`ime-bridge`).
+- Settings that helped: animations x0.3, no blur or contrast, no screen locker, no baloo, no GNOME indexer.
+
+For Pave:
+- Termux clears its `tmp` directory on start, where the Wayland socket lives: the compositor binds the socket again (inotify).
+- Never overwrite in place a library that programs may have loaded: copy to a new name and rename.
+

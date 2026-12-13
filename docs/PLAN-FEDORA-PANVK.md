@@ -1539,10 +1539,10 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
   - Android has no `/dev/dri` either, so the same code paths apply.
   - Retire the old zenithblue-derived patches.
 - **Termux sessions drop the shim:**
-  - With Pave's real `main_device` (7.1), implicit-fence latching (7.2), and Termux's KWin (`docs/PLASMA-PLAN.md`) rebuilt with the dma-heap allocator, the render-node shim (`wayland/shim`: `drm.c`, `gbm.c`, `udev.c`, `egl_vendor.c`, `glvnd`) is no longer needed.
+  - With Pave's real `main_device` (7.1), implicit-fence latching (7.2), and Termux's KWin (`scripts/build-plasma.sh`) rebuilt with the dma-heap allocator, the render-node shim (`wayland/shim`: `drm.c`, `gbm.c`, `udev.c`, `egl_vendor.c`, `glvnd`) is no longer needed.
   - Termux KWin still needs `libudev` (linked, not used for devices). `libudev-zero` is a real library, not a shim.
   - Delete `wayland/shim` once nothing uses it, and update `docs/STATUS.md` and `README.md`.
-- **Docs:** `docs/DRIVER.md` (the new series), `docs/USER-GUIDE.md` (Fedora flow), `docs/STATUS.md`, and `docs/LESSONS.md` (everything learned).
+- **Docs:** `driver/README.md` (the new series), `docs/USER-GUIDE.md` (Fedora flow), `docs/STATUS.md`, and `docs/LESSONS.md` (everything learned).
 
 ---
 

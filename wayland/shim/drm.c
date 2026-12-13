@@ -7,7 +7,7 @@
 // Which processes see the node: LD_PRELOAD is inherited by everything a browser starts, so the shim only acts inside programs
 // that need it: an executable name that looks like a Chromium/Firefox/Electron based program (list below, extend it with
 // TWL_DRM_APPS=name1:name2), or any program when TWL_DRM_FORCE=1; TWL_DRM=0 turns it off everywhere.
-// Built for bionic (Termux) and, for the host tests, glibc; see scripts/build-shim.sh and wayland/shim/README.md.
+// Built for bionic (Termux) and, for the host tests, glibc; see scripts/build-shim.sh.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>

@@ -34,7 +34,7 @@ jobs:
           path: release/*.deb
           if-no-files-found: error
   plasma:
-    # KWin with its Wayland session and what it links (Termux has only kwin-x11); `pave install plasma` installs these. See docs/PLASMA-PLAN.md.
+    # KWin with its Wayland session and what it links (Termux has only kwin-x11); `pave install plasma` installs these.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
