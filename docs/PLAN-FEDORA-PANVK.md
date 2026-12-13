@@ -1028,6 +1028,8 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
   - This replaces this repo's commit `11219fe`, which turned off `bufferDeviceAddressCaptureReplay` on kbase.
 - **Done when:** `dEQP-VK.memory.*` (sample 1/4) passes, and `dEQP-VK.binding_model.buffer_device_address.*` passes or is not supported.
 
+- **Also, for the owner (2026-12-13):** a plain `vulkaninfo --summary` in Fedora shows the GPU once this step is done: drop the v14 gate (its own patch) and register the dev ICD where the loader finds it without variables.
+
 #### D-0012: external memory and SYNC_FD
 - **Memory types:**
   - Type 0: device-local, host-visible, host-coherent. Non-exportable allocations go to native kbase memory.
