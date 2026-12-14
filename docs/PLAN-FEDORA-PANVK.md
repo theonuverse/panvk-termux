@@ -1082,6 +1082,12 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
 - In every wait (sync provider, ring back-pressure, `vkQueueWaitIdle`) and on every submit, check the group state that D-0008 collects. A fatal queue error or a timeout calls `vk_device_set_lost(&dev->vk, "kbase: group %u queue %u fatal error 0x%x")`.
 - Report `VK_EXT_device_fault` data if PanVK supports it upstream: the fault address and error type from the notification.
 - **Done when:** a deliberately faulting shader (a throwaway test that reads an unmapped address) gives `VK_ERROR_DEVICE_LOST`, and the process exits cleanly. The phone does not reset the GPU for other apps; check that Pave keeps drawing.
+- **Done 2026-12-15 (patches 0033–0036).** Differences from the above:
+  - Blocking waits on submitted work, `vkQueueWaitIdle` and the ring back-pressure already reported the loss (D-0008, D-0009). What did not: `vkGetFenceStatus` (a wait with no timeout), `vkGetSemaphoreCounterValue`, `vkGetQueryPoolResults` without WAIT, a wait-for-submit wait, and `vkQueueSubmit`. They looped until the application's own timeout.
+  - The sync provider (0033) asks the device whether a group is dead whenever a wait finds its objects unsignalled, or a query finds an object below its promised value, and then fails with EIO; waits that only a submission can end look every 100 ms. The runtime (0034) turns EIO from a provider into device loss, asking the driver's `check_status` first. PanVK checks the group state before each ring submit (0035) and the device status when a query is unavailable (0036).
+  - `VK_EXT_device_fault` is not in PanVK upstream, so there is nothing to fill; the kmod logs the exception, status and fault address (sideband) of each notification.
+  - Results on the phone: the throwaway `build/handoff/fault_probe.c` (a compute shader reading 0x10000, exception 0xc1 on all three subqueues) gets `VK_ERROR_DEVICE_LOST` within 0.1 s in all seven modes, `vkDeviceWaitIdle` repeats it, teardown takes about 10 ms; the same shader with a valid address writes 42. `vkcube` from Fedora kept drawing on Pave (screenshots a second apart differ) through five faulting runs. CTS 1.4.7.2: `api.smoke` 8/8, `synchronization.basic` 24, `synchronization2.basic` 18, `synchronization.timeline_semaphore` 363, `api.external.{semaphore,fence}.sync_fd` 14/14 each, `api.info` 10108, sampled `synchronization` (1/8) 681 pass, all 0 fail.
+  - Found, not caused by this step: `query_pool.*` 456 pass, 17 fail, all `occlusion_query.copy_reset_results_*size_64*with_availability*`, the same 17 without these patches. Run alone, only `copy_reset_results_size_64_stride_8192_with_availability_dstoffset` fails (3 of 3 runs), so the other 16 depend on earlier cases in the process.
 
 ### 6.7 Group B in detail: features
 
@@ -1756,7 +1762,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] D-0011 AUTO_VA on v10+
 - [x] D-0012 external memory, SYNC_FD
 - [x] D-0013 heaps and budget
-- [ ] D-0014 device loss
+- [x] D-0014 device loss
 
 **Phase 2**
 - [ ] D-BUILD CI

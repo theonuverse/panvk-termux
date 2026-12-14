@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:59:11 +0100
+Subject: [PATCH 35/36] panvk/csf: check the group state before a ring submit
+
+What: queue_ring_submit() reads the queue's group state first and loses
+the queue if the group timed out or faulted.
+Why: a dead group runs nothing, so work written to its ring never
+signals; vkQueueSubmit kept returning VK_SUCCESS after a GPU fault.
+How: pan_kmod_csf_group_get_state(), which on kbase reads the pending
+notifications (one poll() when there are none).
+Reference: panthor reports a dead group from GROUP_SUBMIT itself.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, with the other D-0014 patches: a throwaway program whose compute
+shader reads 0x10000 (exception 0xc1 on all three subqueues) gets
+VK_ERROR_DEVICE_LOST within 0.1 s from vkWaitForFences,
+vkQueueWaitIdle, vkGetFenceStatus, vkGetSemaphoreCounterValue,
+vkGetQueryPoolResults, a later vkQueueSubmit and a wait-for-submit
+vkWaitSemaphores on another thread (each looped or timed out after 10
+to 20 s before), then vkDeviceWaitIdle gives it again and teardown takes
+about 10 ms. The same program with a valid address passes. vkcube from
+Fedora kept drawing on Pave while it ran. CTS 1.4.7.2: api.smoke.* 8/8;
+synchronization.basic.* 24 pass, synchronization2.basic.* 18 pass,
+synchronization.timeline_semaphore.* 363 pass,
+api.external.{semaphore,fence}.sync_fd.* 14/14 each, api.info.* 10108
+pass, synchronization.* (1/8) 681 pass, all 0 fail; query_pool.* 456
+pass and 17 fail, the same 17 cases (copy_reset_results, size 64, with
+availability) as without these patches.
+Built with -Dpanfrost-kmds=panthor,kbase, panthor alone and kbase alone,
+without compiler warnings.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ .../vulkan/csf/panvk_vX_queue_submit_ring.c       | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+index 86cd4176230..605c3b05d44 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+@@ -730,6 +730,21 @@ panvk_per_arch(queue_ring_submit)(struct vk_queue *vk_queue,
+    if (vk_queue_is_lost(vk_queue))
+       return VK_ERROR_DEVICE_LOST;
+ 
++   /* A dead group runs nothing: work written to its ring would never signal.
++    * The kmod reads the pending notifications first.
++    */
++   struct panvk_device *dev = to_panvk_device(vk_queue->base.device);
++   struct pan_kmod_group_state state = {0};
++   int ret = pan_kmod_csf_group_get_state(dev->kmod.dev, queue->group_handle,
++                                          &state);
++   if (ret || state.flags) {
++      return vk_queue_set_lost(vk_queue,
++                               "kbase: group %u: err=%d, state 0x%x, fatal "
++                               "queues 0x%x",
++                               queue->group_handle, ret, state.flags,
++                               state.fatal_queues);
++   }
++
+    if (vk_queue_submit_has_bind(vk_submit))
+       return panvk_queue_vm_bind(vk_queue, vk_submit, queue->syncobj_handle);
+ 

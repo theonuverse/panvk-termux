@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:59:11 +0100
+Subject: [PATCH 34/36] vulkan: device loss when a sync provider fails with EIO
+
+What: vk_drm_syncobj turns an EIO from the provider's wait or query
+into device loss: it asks the driver's check_status first, for its
+details, and otherwise calls vk_device_set_lost().
+Why: a provider whose objects live in user space (PanVK's kbase one)
+fails a wait with EIO when the work it waits for can no longer signal.
+The runtime made that VK_ERROR_UNKNOWN; vkWaitForFences hid it behind
+its own status check, vkGetFenceStatus and vkGetSemaphoreCounterValue
+did not.
+How: vk_drm_syncobj_error() for the wait and the query paths. Other
+errors stay VK_ERROR_UNKNOWN, now with strerror() of the saved errno.
+Reference: u_sync_provider.h; vk_device_check_status().
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, with the other D-0014 patches: a throwaway program whose compute
+shader reads 0x10000 (exception 0xc1 on all three subqueues) gets
+VK_ERROR_DEVICE_LOST within 0.1 s from vkWaitForFences,
+vkQueueWaitIdle, vkGetFenceStatus, vkGetSemaphoreCounterValue,
+vkGetQueryPoolResults, a later vkQueueSubmit and a wait-for-submit
+vkWaitSemaphores on another thread (each looped or timed out after 10
+to 20 s before), then vkDeviceWaitIdle gives it again and teardown takes
+about 10 ms. The same program with a valid address passes. vkcube from
+Fedora kept drawing on Pave while it ran. CTS 1.4.7.2: api.smoke.* 8/8;
+synchronization.basic.* 24 pass, synchronization2.basic.* 18 pass,
+synchronization.timeline_semaphore.* 363 pass,
+api.external.{semaphore,fence}.sync_fd.* 14/14 each, api.info.* 10108
+pass, synchronization.* (1/8) 681 pass, all 0 fail; query_pool.* 456
+pass and 17 fail, the same 17 cases (copy_reset_results, size 64, with
+availability) as without these patches.
+Built with -Dpanfrost-kmds=panthor,kbase, panthor alone and kbase alone,
+without compiler warnings.
+No functional change on: drivers whose provider is
+util_sync_provider_drm() or the vpipe one, as long as their syncobj
+ioctls do not fail with EIO
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/vulkan/runtime/vk_drm_syncobj.c | 33 +++++++++++++++++++++++------
+ 1 file changed, 27 insertions(+), 6 deletions(-)
+
+diff --git a/src/vulkan/runtime/vk_drm_syncobj.c b/src/vulkan/runtime/vk_drm_syncobj.c
+index affb66c369b..9afe18cf763 100644
+--- a/src/vulkan/runtime/vk_drm_syncobj.c
++++ b/src/vulkan/runtime/vk_drm_syncobj.c
+@@ -23,7 +23,9 @@
+ 
+ #include "vk_drm_syncobj.h"
+ 
++#include <errno.h>
+ #include <sched.h>
++#include <string.h>
+ #include <xf86drm.h>
+ 
+ #include "drm-uapi/drm.h"
+@@ -152,6 +154,28 @@ vk_drm_syncobj_signal_many(struct vk_device *device,
+    return VK_SUCCESS;
+ }
+ 
++/* The result for a failed wait or query, with errno set by the provider.
++ * A provider whose objects live in user space fails them with EIO when the
++ * work they wait for can no longer signal: the device is lost. The driver's
++ * check_status has the details, so it is asked first.
++ */
++static VkResult
++vk_drm_syncobj_error(struct vk_device *device, const char *what)
++{
++   int err = errno;
++
++   if (err == EIO) {
++      VkResult result = vk_device_check_status(device);
++      if (result != VK_SUCCESS)
++         return result;
++
++      return vk_device_set_lost(device, "%s failed: %s", what, strerror(err));
++   }
++
++   return vk_errorf(device, VK_ERROR_UNKNOWN, "%s failed: %s", what,
++                    strerror(err));
++}
++
+ static VkResult
+ vk_drm_syncobj_get_value(struct vk_device *device,
+                          struct vk_sync *sync,
+@@ -160,10 +184,8 @@ vk_drm_syncobj_get_value(struct vk_device *device,
+    struct vk_drm_syncobj *sobj = to_drm_syncobj(sync);
+ 
+    int err = device->sync->query(device->sync, &sobj->syncobj, value, 1, 0);
+-   if (err) {
+-      return vk_errorf(device, VK_ERROR_UNKNOWN,
+-                       "DRM_IOCTL_SYNCOBJ_QUERY failed: %m");
+-   }
++   if (err)
++      return vk_drm_syncobj_error(device, "DRM_IOCTL_SYNCOBJ_QUERY");
+ 
+    return VK_SUCCESS;
+ }
+@@ -356,8 +378,7 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
+    if (err && errno == ETIME) {
+       return VK_TIMEOUT;
+    } else if (err) {
+-      return vk_errorf(device, VK_ERROR_UNKNOWN,
+-                       "DRM_IOCTL_SYNCOBJ_WAIT failed: %m");
++      return vk_drm_syncobj_error(device, "DRM_IOCTL_SYNCOBJ_WAIT");
+    }
+ 
+    return VK_SUCCESS;

@@ -52,4 +52,8 @@ PW_SSH=... scripts/driver/phone-sync.sh   # copy the tree's state to the phone
 | [0030](patches/0030-panvk-only-LINEAR-for-images-shared-through-DRM-form.patch) | panvk: only LINEAR for images shared through DRM format modifiers on kbase |
 | [0031](patches/0031-panfrost-kmod-report-the-process-s-memory-usage-on-k.patch) | panfrost/kmod: report the process's memory usage on kbase |
 | [0032](patches/0032-panvk-bound-the-heap-by-the-VA-range-and-budget-from.patch) | panvk: bound the heap by the VA range and budget from kbase's usage |
+| [0033](patches/0033-panfrost-kmod-kbase-sync-fail-waits-and-queries-on-a.patch) | panfrost/kmod: kbase sync: fail waits and queries on a dead group |
+| [0034](patches/0034-vulkan-device-loss-when-a-sync-provider-fails-with-E.patch) | vulkan: device loss when a sync provider fails with EIO |
+| [0035](patches/0035-panvk-csf-check-the-group-state-before-a-ring-submit.patch) | panvk/csf: check the group state before a ring submit |
+| [0036](patches/0036-panvk-check-the-device-status-when-a-query-result-is.patch) | panvk: check the device status when a query result is not available |
 <!-- /patches -->
