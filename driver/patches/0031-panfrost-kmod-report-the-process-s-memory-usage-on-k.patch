@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:26:01 +0100
+Subject: [PATCH 31/32] panfrost/kmod: report the process's memory usage on
+ kbase
+
+What: a new optional pan_kmod op, query_process_mem_usage, and the
+helper pan_kmod_dev_query_process_mem_usage(). The kbase back-end
+implements it as the sum of the sizes of the live BOs of all its devices
+in the process.
+Why: VK_EXT_memory_budget's heapUsage is what the process is using. That
+includes what the driver allocates for itself, which counting
+VkDeviceMemory misses. kbase has no per-context query that works under
+Android's SELinux policy.
+How: one atomic counter, added to where a BO gets its handle and
+subtracted from in bo_free. It is per process, not per device, so a
+second VkInstance sees the first one's allocations. An imported dma-buf
+counts once per import, each being a region of its own. Not counted:
+the sync provider's 4 KiB event memory chunks and the tiler heap chunks
+the kernel allocates, neither being a BO.
+Reference: VK_EXT_memory_budget; the porting project's earlier patch
+"panvk: memory budget heapUsage is per process".
+Tested: with the next patch.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 15 +++++++++++++++
+ src/panfrost/lib/kmod/pan_kmod.h   | 19 +++++++++++++++++++
+ 2 files changed, 34 insertions(+)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 2f041deb8c0..7494881300c 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -43,6 +43,12 @@
+ /* kbase's queue group handles are 8-bit. */
+ #define KBASE_MAX_GROUPS 256
+ 
++/* Bytes of the live BOs of all the kbase devices of this process. The kernel
++ * has no per-context query that works under Android's SELinux policy. An
++ * imported dma-buf counts once per import, each being a region of its own.
++ */
++static alignas(8) uint64_t kbase_process_bo_bytes;
++
+ struct kbase_group;
+ 
+ const struct pan_kmod_ops kbase_kmod_ops;
+@@ -558,6 +564,12 @@ kbase_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
+    };
+ }
+ 
++static uint64_t
++kbase_kmod_query_process_mem_usage(const struct pan_kmod_dev *dev)
++{
++   return p_atomic_read(&kbase_process_bo_bytes);
++}
++
+ /* Maps a region through the kbase fd. `offset` is the cookie MEM_ALLOC or
+  * MEM_IMPORT returned for a SAME_VA region, or else the region's GPU VA.
+  */
+@@ -612,6 +624,7 @@ kbase_bo_init(struct kbase_kmod_bo *bo, struct pan_kmod_dev *dev,
+    simple_mtx_unlock(&kbase_dev->handles_lock);
+ 
+    pan_kmod_bo_init(&bo->base, dev, exclusive_vm, size, flags, handle);
++   p_atomic_add(&kbase_process_bo_bytes, size);
+ }
+ 
+ /* The kbase flags that private and shareable memory have in common.
+@@ -940,6 +953,7 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
+       container_of(bo->dev, struct kbase_kmod_dev, base);
+ 
+    pan_kmod_bo_cleanup(bo);
++   p_atomic_add(&kbase_process_bo_bytes, -(int64_t)bo->size);
+ 
+    kbase_free_region(bo->dev->fd, kbase_bo->gpu_va, kbase_bo->region_map,
+                      bo->size, kbase_bo->same_va);
+@@ -2294,6 +2308,7 @@ const struct pan_kmod_ops kbase_kmod_ops = {
+    .dev_create = kbase_kmod_dev_create,
+    .dev_destroy = kbase_kmod_dev_destroy,
+    .dev_query_user_va_range = kbase_kmod_dev_query_user_va_range,
++   .query_process_mem_usage = kbase_kmod_query_process_mem_usage,
+    .bo_alloc = kbase_kmod_bo_alloc,
+    .bo_free = kbase_kmod_bo_free,
+    .bo_import = kbase_kmod_bo_import,
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 57ea46fcc2d..d1c0c8f935a 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -806,6 +806,13 @@ struct pan_kmod_ops {
+    struct pan_kmod_va_range (*dev_query_user_va_range)(
+       const struct pan_kmod_dev *dev);
+ 
++   /* Query the memory this process holds through this back-end: the sum of
++    * the sizes of its live BOs, over all devices.
++    * This method is optional, when not specified, the caller has to do its
++    * own accounting.
++    */
++   uint64_t (*query_process_mem_usage)(const struct pan_kmod_dev *dev);
++
+    /* Allocate a buffer object.
+     * Return NULL if the creation fails for any reason.
+     */
+@@ -990,6 +997,18 @@ pan_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
+    };
+ }
+ 
++/* Returns false if the back-end does not keep count. */
++static inline bool
++pan_kmod_dev_query_process_mem_usage(const struct pan_kmod_dev *dev,
++                                     uint64_t *usage)
++{
++   if (!dev->ops->query_process_mem_usage)
++      return false;
++
++   *usage = dev->ops->query_process_mem_usage(dev);
++   return true;
++}
++
+ static inline void
+ pan_kmod_dev_set_user_priv(struct pan_kmod_dev *dev, void *data)
+ {

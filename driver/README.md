@@ -50,4 +50,6 @@ PW_SSH=... scripts/driver/phone-sync.sh   # copy the tree's state to the phone
 | [0028](patches/0028-panfrost-kmod-tell-whether-BOs-can-be-exported.patch) | panfrost/kmod: tell whether BOs can be exported |
 | [0029](patches/0029-panvk-only-report-fd-memory-handle-types-the-kmod-ca.patch) | panvk: only report fd memory handle types the kmod can export |
 | [0030](patches/0030-panvk-only-LINEAR-for-images-shared-through-DRM-form.patch) | panvk: only LINEAR for images shared through DRM format modifiers on kbase |
+| [0031](patches/0031-panfrost-kmod-report-the-process-s-memory-usage-on-k.patch) | panfrost/kmod: report the process's memory usage on kbase |
+| [0032](patches/0032-panvk-bound-the-heap-by-the-VA-range-and-budget-from.patch) | panvk: bound the heap by the VA range and budget from kbase's usage |
 <!-- /patches -->

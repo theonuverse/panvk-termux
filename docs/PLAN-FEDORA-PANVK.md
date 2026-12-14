@@ -1072,6 +1072,11 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
   - `heapBudget = min(heap size, MemAvailable from /proc/meminfo + heapUsage)`.
   - This replaces this repo's commit `8853530`.
 - **Done when:** `dEQP-VK.info.device_memory_budget*` passes.
+- **Done 2026-12-15 (patches 0031, 0032).** Differences from the above:
+  - Upstream Mesa now counts `VkDeviceMemory` per process (`vk_memory_budget`), which already did what `8853530` did: both CTS cases passed before these patches. New is that `heapUsage` on kbase is the sum of all live BOs (new optional kmod op `query_process_mem_usage`), so it includes what the driver allocates for itself. panthor keeps the upstream count and its 90% budget.
+  - RAM is read with `sysconf()` (`os_get_gpu_heap_size()`), and the drirc option `heap_memory_percent` still replaces the 3/4.
+  - Not counted in `heapUsage`, because they are not BOs: the sync provider's 4 KiB event memory chunks and the tiler heap chunks the kernel allocates (2 MiB each, up to 512 per heap, so up to 1 GiB per device).
+  - Results on the phone (CTS 1.4.7.2): `info.device_memory_budget{,_multi_instance}` 2/2, `api.info.*` 10108 pass, 382 not supported, `api.device_init.*` 244 pass, 8 not supported, `memory.allocation.*` 202/202, 0 fail. Heap 8427 MiB of 11236 MiB RAM; the VA bound (128 GiB) is not reached on this phone and so was not tested.
 
 #### D-0014: device loss
 - In every wait (sync provider, ring back-pressure, `vkQueueWaitIdle`) and on every submit, check the group state that D-0008 collects. A fatal queue error or a timeout calls `vk_device_set_lost(&dev->vk, "kbase: group %u queue %u fatal error 0x%x")`.
@@ -1750,7 +1755,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] D-0010 enumeration, DRM-less devices
 - [x] D-0011 AUTO_VA on v10+
 - [x] D-0012 external memory, SYNC_FD
-- [ ] D-0013 heaps and budget
+- [x] D-0013 heaps and budget
 - [ ] D-0014 device loss
 
 **Phase 2**
