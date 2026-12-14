@@ -1,0 +1,332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 01:03:02 +0100
+Subject: [PATCH 24/30] panfrost/kmod: let user-ring submitters hold sync
+ objects
+
+What: a new CSF op, sync_hold(), for PAN_KMOD_CSF_SUBMIT_USER_RING. It
+says that the stream which uses some sync objects through sync_ref()
+retires once another object reaches a point. Until then, the kbase
+provider keeps the memory of a destroyed object instead of giving it
+to a new object.
+Why: the GPU reads a kbase sync object by address. The Vulkan runtime
+destroys a temporary semaphore payload right after the submit that
+waits on it. The next object created got the same slot, reset to 0,
+and the wait still in the ring waited for the new object, which the
+same queue was to signal later: dEQP-VK.api.external.semaphore.sync_fd.*
+hung in 12 of 14 cases. The provider already counted the KCPU
+commands that use an object, but not GPU streams.
+How:
+- kbase_sync_gpu_hold() records (handle, retire handle, retire point)
+  and counts holds per object; the retire object is held too, so its
+  slot cannot change under the record.
+- A destroyed object's handle is freed once it is not live and has
+  neither KCPU references nor holds (obj_release()).
+- Holds end when the retire object reaches the point or is destroyed
+  (its queue is gone). They are reaped before every create and every
+  new hold, so a slot comes back as soon as anyone needs one.
+- kbase_kmod_sync_hold() passes the op through.
+Reference: drm_syncobj, where a job keeps references to the fences it
+waits for; the existing kcpu_refs of the provider.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, CTS 1.4.7.2, with the next patch, which makes the hold:
+api.external.semaphore.sync_fd.* 14/14 (12 hung before),
+api.external.fence.sync_fd.* 14/14, api.external.* 164 pass, 386 not
+supported, 0 fail. Built with -Dpanfrost-kmds=panthor,kbase, panthor
+alone and kbase alone, without compiler warnings.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c |  10 +++
+ src/panfrost/lib/kmod/kbase_sync.c | 116 ++++++++++++++++++++++++++++-
+ src/panfrost/lib/kmod/kbase_sync.h |  10 +++
+ src/panfrost/lib/kmod/pan_kmod.h   |  21 ++++++
+ 4 files changed, 153 insertions(+), 4 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 165ab6797d6..a19bc907aa2 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -2199,6 +2199,15 @@ kbase_kmod_sync_ref(struct pan_kmod_dev *dev, uint32_t handle, uint64_t point,
+    return ret;
+ }
+ 
++static int
++kbase_kmod_sync_hold(struct pan_kmod_dev *dev, const uint32_t *handles,
++                     uint32_t handle_count, uint32_t retire_handle,
++                     uint64_t retire_point)
++{
++   return kbase_sync_gpu_hold(dev->sync_ops, handles, handle_count,
++                              retire_handle, retire_point);
++}
++
+ static void
+ kbase_csf_init(struct kbase_kmod_dev *kbase_dev)
+ {
+@@ -2276,6 +2285,7 @@ static const struct pan_kmod_csf_ops kbase_kmod_csf_ops = {
+    .queue_ring_info = kbase_kmod_queue_ring_info,
+    .queue_kick = kbase_kmod_queue_kick,
+    .sync_ref = kbase_kmod_sync_ref,
++   .sync_hold = kbase_kmod_sync_hold,
+    .cpu_sync_update = kbase_kmod_cpu_sync_update,
+ };
+ 
+diff --git a/src/panfrost/lib/kmod/kbase_sync.c b/src/panfrost/lib/kmod/kbase_sync.c
+index 0202e73b2bc..44b4292fbfa 100644
+--- a/src/panfrost/lib/kmod/kbase_sync.c
++++ b/src/panfrost/lib/kmod/kbase_sync.c
+@@ -34,6 +34,12 @@
+  *    also gives the timeline rule of drm_syncobj, where a point is signalled
+  *    only once the points before it are.
+  *
++ * KCPU commands and GPU jobs use objects by address, so a destroyed object
++ * keeps its memory until the last of them retires: a new object there would
++ * be reset, and a wait still queued for the old one would wait for the new
++ * one instead. KCPU commands are counted per object; GPU jobs are held by
++ * their submitter, see kbase_sync_gpu_hold().
++ *
+  * Opaque syncobj fds cannot exist for objects in our own memory, so
+  * handle_to_fd and fd_to_handle are left NULL: Vulkan gets SYNC_FD only.
+  */
+@@ -91,6 +97,9 @@ struct kbase_sync_obj {
+    /* Commands on queues that use the object and have not retired. */
+    uint32_t kcpu_refs;
+ 
++   /* Holds of GPU jobs that use the object, or retire through it. */
++   uint32_t gpu_holds;
++
+    bool live;
+ };
+ 
+@@ -122,6 +131,8 @@ struct kbase_sync {
+    struct util_dynarray objs;
+    /* uint8_t *, one per KBASE_SYNC_OBJS_PER_CHUNK handles. */
+    struct util_dynarray chunks;
++   /* struct kbase_sync_hold, of GPU jobs not known to have retired. */
++   struct util_dynarray holds;
+ 
+    struct kbase_kcpu_queue queues[KBASE_SYNC_MAX_QUEUES];
+    unsigned next_queue;
+@@ -139,6 +150,13 @@ struct kbase_sync_wait_obj {
+    uint64_t want;
+ };
+ 
++/* A GPU job uses `handle` until `retire` reaches `point`. */
++struct kbase_sync_hold {
++   uint32_t handle;
++   uint32_t retire;
++   uint64_t point;
++};
++
+ /* A provider and its clones share one kbase_sync: handles must be valid in
+  * all of them.
+  */
+@@ -218,6 +236,17 @@ obj_retarget(struct kbase_sync *s, uint32_t handle)
+    return obj->target;
+ }
+ 
++/* Frees the handle, and the memory, of a destroyed object nothing uses. */
++static void
++obj_release(struct kbase_sync *s, uint32_t handle)
++{
++   struct kbase_sync_obj *obj =
++      util_dynarray_element(&s->objs, struct kbase_sync_obj, handle);
++
++   if (!obj->live && !obj->kcpu_refs && !obj->gpu_holds)
++      util_idalloc_free(&s->handles, handle);
++}
++
+ static void
+ obj_unref(struct kbase_sync *s, uint32_t handle)
+ {
+@@ -225,8 +254,45 @@ obj_unref(struct kbase_sync *s, uint32_t handle)
+       util_dynarray_element(&s->objs, struct kbase_sync_obj, handle);
+ 
+    assert(obj->kcpu_refs);
+-   if (--obj->kcpu_refs == 0 && !obj->live)
+-      util_idalloc_free(&s->handles, handle);
++   obj->kcpu_refs--;
++   obj_release(s, handle);
++}
++
++static void
++obj_hold_drop(struct kbase_sync *s, uint32_t handle)
++{
++   struct kbase_sync_obj *obj =
++      util_dynarray_element(&s->objs, struct kbase_sync_obj, handle);
++
++   assert(obj->gpu_holds);
++   obj->gpu_holds--;
++   obj_release(s, handle);
++}
++
++/* Ends the holds of the jobs that retired. A destroyed retire object belonged
++ * to a queue that is gone, and its jobs with it.
++ */
++static void
++holds_reap(struct kbase_sync *s)
++{
++   struct kbase_sync_hold *holds = s->holds.data;
++   unsigned count =
++      util_dynarray_num_elements(&s->holds, struct kbase_sync_hold);
++   unsigned kept = 0;
++
++   for (unsigned i = 0; i < count; i++) {
++      struct kbase_sync_hold h = holds[i];
++
++      if (obj_get(s, h.retire) && obj_read(s, h.retire) < h.point) {
++         holds[kept++] = h;
++         continue;
++      }
++
++      obj_hold_drop(s, h.handle);
++      obj_hold_drop(s, h.retire);
++   }
++
++   s->holds.size = kept * sizeof(struct kbase_sync_hold);
+ }
+ 
+ static int
+@@ -658,6 +724,8 @@ kbase_sync_create(struct util_sync_provider *p, uint32_t flags,
+ 
+    mtx_lock(&s->lock);
+ 
++   holds_reap(s);
++
+    uint32_t h = util_idalloc_alloc(&s->handles);
+    while (h / KBASE_SYNC_OBJS_PER_CHUNK >=
+           util_dynarray_num_elements(&s->chunks, uint8_t *)) {
+@@ -706,8 +774,7 @@ kbase_sync_destroy(struct util_sync_provider *p, uint32_t handle)
+        * they retire.
+        */
+       obj->live = false;
+-      if (!obj->kcpu_refs)
+-         util_idalloc_free(&s->handles, handle);
++      obj_release(s, handle);
+    } else {
+       errno = EINVAL;
+       ret = -1;
+@@ -1324,6 +1391,45 @@ kbase_sync_gpu_signal_ref(struct util_sync_provider *p, uint32_t handle,
+    return ret;
+ }
+ 
++int
++kbase_sync_gpu_hold(struct util_sync_provider *p, const uint32_t *handles,
++                    unsigned count, uint32_t retire_handle,
++                    uint64_t retire_point)
++{
++   struct kbase_sync *s = to_sync(p);
++   int ret = -1;
++
++   mtx_lock(&s->lock);
++
++   holds_reap(s);
++
++   if (!handles_live(s, handles, count) ||
++       !handles_live(s, &retire_handle, 1))
++      goto out;
++
++   struct kbase_sync_hold *holds =
++      util_dynarray_grow(&s->holds, struct kbase_sync_hold, count);
++   if (!holds) {
++      errno = ENOMEM;
++      goto out;
++   }
++
++   for (unsigned i = 0; i < count; i++) {
++      holds[i] = (struct kbase_sync_hold){
++         .handle = handles[i],
++         .retire = retire_handle,
++         .point = retire_point,
++      };
++      obj_get(s, handles[i])->gpu_holds++;
++      obj_get(s, retire_handle)->gpu_holds++;
++   }
++   ret = 0;
++
++out:
++   mtx_unlock(&s->lock);
++   return ret;
++}
++
+ void
+ kbase_sync_set_event_handler(struct util_sync_provider *p,
+                              kbase_sync_event_handler handler, void *data,
+@@ -1400,6 +1506,7 @@ kbase_sync_finalize(struct util_sync_provider *p)
+       os_munmap(*chunk, KBASE_SYNC_CHUNK_SIZE);
+ 
+    util_dynarray_fini(&s->chunks);
++   util_dynarray_fini(&s->holds);
+    util_dynarray_fini(&s->objs);
+    util_idalloc_fini(&s->handles);
+    u_cnd_monotonic_destroy(&s->submitted);
+@@ -1429,6 +1536,7 @@ kbase_sync_provider_create(int fd)
+    util_idalloc_init(&s->handles, 64);
+    util_dynarray_init(&s->objs, NULL);
+    util_dynarray_init(&s->chunks, NULL);
++   util_dynarray_init(&s->holds, NULL);
+ 
+    /* Handle 0 is never an object. */
+    util_idalloc_alloc(&s->handles);
+diff --git a/src/panfrost/lib/kmod/kbase_sync.h b/src/panfrost/lib/kmod/kbase_sync.h
+index ca643a44644..4ae91d6587d 100644
+--- a/src/panfrost/lib/kmod/kbase_sync.h
++++ b/src/panfrost/lib/kmod/kbase_sync.h
+@@ -42,6 +42,16 @@ int kbase_sync_gpu_wait_ref(struct util_sync_provider *p, uint32_t handle,
+ int kbase_sync_gpu_signal_ref(struct util_sync_provider *p, uint32_t handle,
+                               uint64_t point, struct kbase_sync_ref *ref);
+ 
++/* The GPU job that uses the objects `handles` through their refs retires once
++ * `retire_handle` reaches `retire_point`. Until then, destroying one of them
++ * keeps its memory, which a new object would reuse and the job would then
++ * wait for or write. Call it before the objects can be destroyed, so while
++ * submitting the job. Holding past the retirement is harmless.
++ */
++int kbase_sync_gpu_hold(struct util_sync_provider *p, const uint32_t *handles,
++                        unsigned count, uint32_t retire_handle,
++                        uint64_t retire_point);
++
+ /* Called, without any lock of the provider held, whenever a blocking wait sees
+  * CSF notifications pending on the kbase fd, or `dead_fd` readable. It reads
+  * the notifications; it returns true if a queue group of the device is dead,
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 7f361d7b125..851b50c8f45 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -760,6 +760,17 @@ struct pan_kmod_csf_ops {
+    int (*sync_ref)(struct pan_kmod_dev *dev, uint32_t handle, uint64_t point,
+                    bool signal, struct pan_kmod_csf_sync_ref *ref);
+ 
++   /* The stream that uses the sync objects `handles` through sync_ref()
++    * retires once the object `retire_handle` reaches `retire_point`. Until
++    * then, destroying one of them does not hand its memory to a new object,
++    * which the stream would then wait for or write. Call it before the
++    * objects can be destroyed, so while submitting the stream; holding past
++    * the retirement is harmless. Only for PAN_KMOD_CSF_SUBMIT_USER_RING.
++    */
++   int (*sync_hold)(struct pan_kmod_dev *dev, const uint32_t *handles,
++                    uint32_t handle_count, uint32_t retire_handle,
++                    uint64_t retire_point);
++
+    /* Tell the kernel that the CPU wrote sync objects in
+     * PAN_KMOD_BO_FLAG_CS_SYNC memory, so that it looks again at the groups
+     * suspended on them. Optional: NULL when the kernel needs no notice.
+@@ -1464,6 +1475,16 @@ pan_kmod_csf_sync_ref(struct pan_kmod_dev *dev, uint32_t handle,
+    return dev->ops->csf->sync_ref(dev, handle, point, signal, ref);
+ }
+ 
++static inline int
++pan_kmod_csf_sync_hold(struct pan_kmod_dev *dev, const uint32_t *handles,
++                       uint32_t handle_count, uint32_t retire_handle,
++                       uint64_t retire_point)
++{
++   assert(dev->ops->csf->submit_model == PAN_KMOD_CSF_SUBMIT_USER_RING);
++   return dev->ops->csf->sync_hold(dev, handles, handle_count, retire_handle,
++                                   retire_point);
++}
++
+ static inline int
+ pan_kmod_csf_cpu_sync_update(struct pan_kmod_dev *dev)
+ {

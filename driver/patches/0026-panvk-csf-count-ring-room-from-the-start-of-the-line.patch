@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 01:03:02 +0100
+Subject: [PATCH 26/30] panvk/csf: count ring room from the start of the line
+ at CS_EXTRACT
+
+What: ring_has_room() measures the used part of a ring from CS_EXTRACT
+rounded down to 64 bytes.
+Why: dEQP-VK.synchronization.basic.binary_semaphore.chain lost the
+device with CS_CONFIG_FAULT (exception 0x40) on the subqueue that
+signals, every run, always with about 341 entries of 192 bytes in
+flight: a full 64 KiB ring. CS_EXTRACT follows the instruction being
+run. It was 4296, in the middle of a line, when the last entry took
+insert to 69824: 8 bytes short of a full ring counted from extract,
+exactly full counted from the line (4288). A full ring faults
+(docs/LESSONS.md), and the firmware counts whole lines.
+How: one ROUND_DOWN_TO(). With insert and sizes multiples of 64, at
+least one whole line stays free beyond the line being run.
+Reference: the ring probe of D-0009: a ring filled to insert - extract
+== size faults, one line less runs.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, CTS 1.4.7.2: binary_semaphore.chain 5/5 with about 3100
+submissions per run at a nearly full ring (failed every run before);
+synchronization.basic.* 24 pass, 5 not supported;
+synchronization2.basic.* 18 pass, 8 not supported. Built with
+-Dpanfrost-kmds=panthor,kbase, panthor alone and kbase alone, without
+compiler warnings.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+index 7ea19217a02..0974f7dfd7f 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+@@ -163,14 +163,18 @@ wait_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue,
+ 
+ /* Whether `size` more bytes fit in the ring. A full ring is not allowed:
+  * with insert - extract == size the firmware raises CS_CONFIG_FAULT, so one
+- * line always stays free.
++ * line always stays free. CS_EXTRACT follows the instruction being run, but
++ * the firmware counts from the start of its 64-byte line: with extract in
++ * the middle of a line, filling the ring up to the line before it faults
++ * too.
+  */
+ static bool
+ ring_has_room(const struct panvk_subqueue *subq, uint32_t size)
+ {
+    const struct pan_kmod_user_ring *ring = &subq->uring.ring;
++   uint64_t line = ROUND_DOWN_TO(ring->output->extract, 64);
+ 
+-   return subq->uring.insert - ring->output->extract + size < ring->size;
++   return subq->uring.insert - line + size < ring->size;
+ }
+ 
+ /* Make room for `size` bytes in the ring of `subqueue`. */

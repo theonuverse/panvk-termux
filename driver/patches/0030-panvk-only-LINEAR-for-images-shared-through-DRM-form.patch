@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 01:03:02 +0100
+Subject: [PATCH 30/30] panvk: only LINEAR for images shared through DRM format
+ modifiers on kbase
+
+What: on kbase, the DRM format modifier lists and the image format
+query for VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT offer LINEAR only.
+Internal images keep AFBC and U-interleaved.
+Why: a kbase device is Android's. What it shares goes to Android's
+graphics stack, whose Vulkan driver is only known to import LINEAR
+dma-bufs; Android's EGL imports none. A swapchain or an EGL image
+whose modifier list contained AFBC could otherwise get it.
+How: panvk_physical_device::linear_shared_images, set by
+panvk_physical_device_init_kbase(). panvk_get_mod_format_caps(), which
+both queries use, reports nothing for other modifiers then, as it does
+for AFBC with PANVK_DEBUG=wsi_no_afbc.
+VK_EXT_queue_family_foreign, already exposed, needs nothing more on
+kbase: every command buffer stream ends with a FLUSH_CACHE2 that cleans L2 and
+the load/store caches and waits for it, before the ring entry signals,
+and every ring entry cleans and invalidates before it calls a stream,
+so a release to a foreign queue reaches memory and an acquire from it
+drops stale lines.
+Reference: docs/LESSONS.md of the porting project (Android's Vulkan
+imports LINEAR dma-bufs); finish_cs() in panvk_vX_cmd_buffer.c and
+entry_emit_stream() in panvk_vX_queue_submit_ring.c.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, CTS 1.4.7.2: drm_format_modifiers.* 969 pass, 603 not
+supported, 0 fail; api.external.memory.dma_buf.* 44 pass, 6 not
+supported. Zink on the EGL software device (Fedora's Mesa 26.2.8,
+MESA_LOADER_DRIVER_OVERRIDE=zink) runs on PanVK and reports
+EGL_EXT_image_dma_buf_import, its _modifiers and
+EGL_MESA_image_dma_buf_export. Built with -Dpanfrost-kmds=panthor,kbase,
+panthor alone and kbase alone, without compiler warnings.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_physical_device.c | 4 ++++
+ src/panfrost/vulkan/panvk_physical_device.h | 7 +++++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 42b71570c02..c8c43734a2c 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -526,6 +526,7 @@ panvk_physical_device_init_kbase(struct panvk_physical_device *device,
+ 
+    /* No DRM node: drm.primary_rdev and drm.render_rdev stay 0. */
+    device->kmod.path = path;
++   device->linear_shared_images = true;
+ 
+    return init_common(device, instance);
+ }
+@@ -1115,6 +1116,9 @@ panvk_get_mod_format_caps(const struct panvk_physical_device *pdev,
+    if (drm_is_afbc(mod) && PANVK_DEBUG(WSI_NO_AFBC))
+       return 0;
+ 
++   if (mod != DRM_FORMAT_MOD_LINEAR && pdev->linear_shared_images)
++      return 0;
++
+    return mod_handler->get_format_caps(&pdev->kmod.dev->props, pfmt, mod);
+ }
+ 
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index f9a920e64f0..402268a26cf 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -56,6 +56,13 @@ struct panvk_physical_device {
+       dev_t render_rdev;
+    } drm;
+ 
++   /* Only LINEAR describes images shared through a DRM format modifier.
++    * kbase devices are Android's: what they share goes to Android's graphics
++    * stack, which is only known to import LINEAR dma-bufs. Internal images
++    * keep AFBC and U-interleaved.
++    */
++   bool linear_shared_images;
++
+    struct {
+       const struct pan_blendable_format *blendable;
+       const struct pan_format *all;

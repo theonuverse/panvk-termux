@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 01:03:02 +0100
+Subject: [PATCH 25/30] panvk/csf: hold the sync objects of ring entries until
+ they retire
+
+What: ring_submit() holds the sync objects a submission waits for or
+writes until each subqueue that got an entry reaches the entry's
+seqno.
+Why: the entries use the objects by address, and the runtime destroys a
+temporary payload as soon as the submit returns. Without the hold, a
+new object could get the same memory before the GPU ran the wait,
+which then waited for the new object (see the previous patch).
+How:
+- get_sync_refs() also collects the handles, waits then signals, next
+  to the refs.
+- After the entries are built and before any ring is reserved,
+  pan_kmod_csf_sync_hold() runs once per used subqueue with its
+  progress object and next seqno. Holding every object on every used
+  subqueue is coarser than needed, and simple.
+- A submission that fails after the hold keeps its objects until the
+  next one reaches the same seqno; that is only later, never unsafe.
+Reference: the previous patch; vk_queue_submit_cleanup() destroys the
+temporary payloads after driver_submit.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, CTS 1.4.7.2: api.external.semaphore.sync_fd.* 14/14 (12 hung
+before); synchronization.basic.* 24 pass, 5 not supported;
+synchronization.timeline_semaphore.* 363 pass, 2517 not supported;
+synchronization (1/8 sample) 693 pass, 0 fail. Built with
+-Dpanfrost-kmds=panthor,kbase, panthor alone and kbase alone, without
+compiler warnings.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ .../vulkan/csf/panvk_vX_queue_submit_ring.c   | 33 ++++++++++++++++++-
+ 1 file changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+index 6e1d5bf84b6..7ea19217a02 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+@@ -462,7 +462,11 @@ struct ring_syncs {
+    struct pan_kmod_csf_sync_ref *waits;
+    struct pan_kmod_csf_sync_ref *signals;
+    uint32_t signal_count;
++   /* The objects of the refs, waits then signals. */
++   uint32_t *handles;
++   uint32_t handle_count;
+    struct pan_kmod_csf_sync_ref small[16];
++   uint32_t small_handles[16];
+ };
+ 
+ static VkResult
+@@ -478,7 +482,10 @@ get_sync_refs(struct panvk_queue_submit *submit,
+    syncs->waits = count <= ARRAY_SIZE(syncs->small)
+                      ? syncs->small
+                      : malloc(count * sizeof(*syncs->waits));
+-   if (!syncs->waits)
++   syncs->handles = count <= ARRAY_SIZE(syncs->small_handles)
++                       ? syncs->small_handles
++                       : malloc(count * sizeof(*syncs->handles));
++   if (!syncs->waits || !syncs->handles)
+       return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    syncs->signals = syncs->waits + vk_submit->wait_count;
+@@ -494,6 +501,7 @@ get_sync_refs(struct panvk_queue_submit *submit,
+                                 &syncs->waits[i]))
+          return panvk_errorf(dev, VK_ERROR_UNKNOWN,
+                              "kbase: wait on a sync object nothing signals: %m");
++      syncs->handles[syncs->handle_count++] = syncobj->syncobj;
+    }
+ 
+    /* Waits first: a submit may wait for the binary payload it then
+@@ -510,6 +518,7 @@ get_sync_refs(struct panvk_queue_submit *submit,
+                                 &syncs->signals[syncs->signal_count++]))
+          return panvk_errorf(dev, VK_ERROR_UNKNOWN,
+                              "kbase: no sync object to signal: %m");
++      syncs->handles[syncs->handle_count++] = syncobj->syncobj;
+    }
+ 
+    if (utrace) {
+@@ -521,6 +530,7 @@ get_sync_refs(struct panvk_queue_submit *submit,
+                                 &syncs->signals[syncs->signal_count++]))
+          return panvk_errorf(dev, VK_ERROR_UNKNOWN,
+                              "kbase: no utrace sync object: %m");
++      syncs->handles[syncs->handle_count++] = syncobj->syncobj;
+    }
+ 
+    return VK_SUCCESS;
+@@ -624,6 +634,25 @@ ring_submit(struct panvk_queue_submit *submit,
+       }
+    }
+ 
++   /* The entries read the objects by address: the runtime destroys a
++    * temporary payload right after the submit, and a new object must not get
++    * its memory before the entries retire. A hold of a submission that fails
++    * from here on ends with the next one that reaches the same seqno.
++    */
++   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT && syncs.handle_count; i++) {
++      if (!sizes[i])
++         continue;
++
++      if (pan_kmod_csf_sync_hold(dev->kmod.dev, syncs.handles,
++                                 syncs.handle_count,
++                                 queue->subqueues[i].uring.progress,
++                                 next_seqno[i])) {
++         result = panvk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
++                               "kbase: cannot hold the sync objects: %m");
++         goto out;
++      }
++   }
++
+    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+       if (!sizes[i])
+          continue;
+@@ -661,6 +690,8 @@ out:
+    free(instrs);
+    if (syncs.waits != syncs.small)
+       free(syncs.waits);
++   if (syncs.handles != syncs.small_handles)
++      free(syncs.handles);
+    return result;
+ }
+ 

@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 01:03:02 +0100
+Subject: [PATCH 27/30] panvk/csf: move 48-bit and larger sync values into ring
+ registers
+
+What: ring entries load sync addresses and values with ring_move64()
+instead of cs_move64_to().
+Why: dEQP-VK.synchronization.timeline_semaphore.device_host.misc.
+max_difference_value aborted with "overflowed register file". A
+timeline point of 2^48 or more takes two 32-bit moves, and
+cs_move64_to() gets their registers from cs_extract32(), which refuses
+the top four: the builder keeps them for the kernel, and they are
+exactly the registers ring entries use.
+How: ring_move64() emits MOVE48 below 2^48, else two MOVE32 on
+ring_reg32(), as cs_move64_to() does on other registers. The other
+cs_move64_to() calls of the file move GPU addresses and 1.
+Reference: cs_move64_to() and cs_extract_tuple() in cs_builder.h.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, CTS 1.4.7.2: synchronization.timeline_semaphore.* 363 pass,
+2517 not supported, 0 fail (aborted before);
+synchronization2.timeline_semaphore.* 361 pass, 2512 not supported.
+Built with -Dpanfrost-kmds=panthor,kbase, panthor alone and kbase
+alone, without compiler warnings.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ .../vulkan/csf/panvk_vX_queue_submit_ring.c   | 24 +++++++++++++++----
+ 1 file changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+index 0974f7dfd7f..86cd4176230 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+@@ -104,6 +104,22 @@ ring_reg32(const struct pan_kmod_csif_info *csif, unsigned idx)
+    };
+ }
+ 
++/* cs_move64_to() for ring registers. A value of 48 bits or more takes two
++ * 32-bit moves, which cs_move64_to() only makes on registers the builder may
++ * allocate, and it keeps these for the kernel.
++ */
++static void
++ring_move64(const struct pan_kmod_csif_info *csif, struct cs_builder *b,
++            unsigned idx, uint64_t imm)
++{
++   if (imm < (1ull << 48)) {
++      cs_move48_to(b, ring_reg64(csif, idx), imm);
++   } else {
++      cs_move32_to(b, ring_reg32(csif, idx), (uint32_t)imm);
++      cs_move32_to(b, ring_reg32(csif, idx + 1), imm >> 32);
++   }
++}
++
+ static void
+ log_subqueue_state(struct panvk_gpu_queue *queue,
+                    enum panvk_subqueue_id subqueue)
+@@ -327,8 +343,8 @@ entry_emit_wait(struct panvk_device *dev, struct ring_entry *e,
+    struct cs_index val = ring_reg64(csif, 2);
+ 
+    e->used = true;
+-   cs_move64_to(&e->b, addr, ref->gpu_va);
+-   cs_move64_to(&e->b, val, ref->value - 1);
++   ring_move64(csif, &e->b, 0, ref->gpu_va);
++   ring_move64(csif, &e->b, 2, ref->value - 1);
+    cs_sync64_wait(&e->b, false, MALI_CS_CONDITION_GREATER, val, addr);
+ }
+ 
+@@ -344,8 +360,8 @@ entry_emit_set(struct panvk_device *dev, struct ring_entry *e,
+    struct cs_index addr = ring_reg64(csif, 0);
+    struct cs_index val = ring_reg64(csif, 2);
+ 
+-   cs_move64_to(&e->b, addr, ref->gpu_va);
+-   cs_move64_to(&e->b, val, ref->value);
++   ring_move64(csif, &e->b, 0, ref->gpu_va);
++   ring_move64(csif, &e->b, 2, ref->value);
+    cs_sync64_set(&e->b, true, MALI_CS_SYNC_SCOPE_SYSTEM, val, addr, cs_now());
+ }
+ 
