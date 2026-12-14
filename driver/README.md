@@ -42,4 +42,12 @@ PW_SSH=... scripts/driver/phone-sync.sh   # copy the tree's state to the phone
 | [0020](patches/0020-panfrost-kmod-add-sync-object-memory-and-CPU-sync-up.patch) | panfrost/kmod: add sync object memory and CPU sync updates for kbase |
 | [0021](patches/0021-panvk-csf-keep-the-sync-objects-streams-wait-on-in-C.patch) | panvk/csf: keep the sync objects streams wait on in CS_SYNC memory |
 | [0022](patches/0022-panvk-csf-only-the-vertex-tiler-group-uses-the-tiler.patch) | panvk/csf: only the vertex/tiler group uses the tiler heap on kbase |
+| [0023](patches/0023-vulkan-no-opaque-fds-for-sync-providers-that-cannot-.patch) | vulkan: no opaque fds for sync providers that cannot make them |
+| [0024](patches/0024-panfrost-kmod-let-user-ring-submitters-hold-sync-obj.patch) | panfrost/kmod: let user-ring submitters hold sync objects |
+| [0025](patches/0025-panvk-csf-hold-the-sync-objects-of-ring-entries-unti.patch) | panvk/csf: hold the sync objects of ring entries until they retire |
+| [0026](patches/0026-panvk-csf-count-ring-room-from-the-start-of-the-line.patch) | panvk/csf: count ring room from the start of the line at CS_EXTRACT |
+| [0027](patches/0027-panvk-csf-move-48-bit-and-larger-sync-values-into-ri.patch) | panvk/csf: move 48-bit and larger sync values into ring registers |
+| [0028](patches/0028-panfrost-kmod-tell-whether-BOs-can-be-exported.patch) | panfrost/kmod: tell whether BOs can be exported |
+| [0029](patches/0029-panvk-only-report-fd-memory-handle-types-the-kmod-ca.patch) | panvk: only report fd memory handle types the kmod can export |
+| [0030](patches/0030-panvk-only-LINEAR-for-images-shared-through-DRM-form.patch) | panvk: only LINEAR for images shared through DRM format modifiers on kbase |
 <!-- /patches -->

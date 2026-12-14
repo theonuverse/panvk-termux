@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 01:03:02 +0100
+Subject: [PATCH 29/30] panvk: only report fd memory handle types the kmod can
+ export
+
+What: OPAQUE_FD and DMA_BUF are reported as external memory handle
+types, for buffers and images, only when the kmod can export BOs, and
+an allocation that asks to export anything else fails with
+VK_ERROR_INVALID_EXTERNAL_HANDLE.
+Why: on kbase without the dma-heap every exportable allocation fails;
+reporting the handle types anyway sends applications into
+VK_ERROR_OUT_OF_DEVICE_MEMORY.
+How: panvk_get_external_memory_handle_types() returns the two types or
+none, and the external buffer and image format queries and
+panvk_AllocateMemory() use it.
+Reference: the previous patch.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, CTS 1.4.7.2: api.external.memory.dma_buf.* 44 pass, 6 not
+supported (OPTIMAL tiling, as before); api.external.memory.opaque_fd.*
+46/46; drm_format_modifiers.* 969 pass, 603 not supported. Not run: a
+device without the dma-heap. Built with -Dpanfrost-kmds=panthor,kbase,
+panthor alone and kbase alone, without compiler warnings.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_device_memory.c   |  3 +--
+ src/panfrost/vulkan/panvk_physical_device.c |  8 ++++----
+ src/panfrost/vulkan/panvk_physical_device.h | 14 ++++++++++++++
+ 3 files changed, 19 insertions(+), 6 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+index 60fc5fb5dba..4afce762fce 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -78,8 +78,7 @@ panvk_AllocateMemory(VkDevice _device,
+ 
+    if (export_info) {
+       if (export_info->handleTypes &
+-          ~(VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
+-            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT))
++          ~panvk_get_external_memory_handle_types(physical_device))
+          return panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+       else if (export_info->handleTypes)
+          can_be_exported = true;
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index affdc3dbd9b..42b71570c02 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -1511,8 +1511,7 @@ panvk_get_external_image_format_properties(
+    VkExternalMemoryProperties *external_properties)
+ {
+    const VkExternalMemoryHandleTypeFlags supported_handle_types =
+-      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+-      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      panvk_get_external_memory_handle_types(physical_device);
+ 
+    if (!(handleType & supported_handle_types)) {
+       return panvk_errorf(physical_device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+@@ -1861,6 +1860,8 @@ panvk_GetPhysicalDeviceExternalBufferProperties(
+    const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo,
+    VkExternalBufferProperties *pExternalBufferProperties)
+ {
++   VK_FROM_HANDLE(panvk_physical_device, physical_device, physicalDevice);
++
+    if (pExternalBufferInfo->handleType ==
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
+       vk_android_get_ahb_buffer_properties(physicalDevice, pExternalBufferInfo,
+@@ -1869,8 +1870,7 @@ panvk_GetPhysicalDeviceExternalBufferProperties(
+    }
+ 
+    const VkExternalMemoryHandleTypeFlags supported_handle_types =
+-      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+-      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      panvk_get_external_memory_handle_types(physical_device);
+ 
+    /* From the Vulkan 1.3.298 spec:
+     *
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index 1f547193edc..f9a920e64f0 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -95,6 +95,20 @@ to_panvk_physical_device(struct vk_physical_device *phys_dev)
+    return container_of(phys_dev, struct panvk_physical_device, vk);
+ }
+ 
++/* The fd handle types of exportable memory, none if the kernel driver cannot
++ * export it.
++ */
++static inline VkExternalMemoryHandleTypeFlags
++panvk_get_external_memory_handle_types(
++   const struct panvk_physical_device *device)
++{
++   if (!device->kmod.dev->props.can_export_bos)
++      return 0;
++
++   return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
++          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++}
++
+ float panvk_get_gpu_system_timestamp_period(
+    const struct panvk_physical_device *device);
+ 

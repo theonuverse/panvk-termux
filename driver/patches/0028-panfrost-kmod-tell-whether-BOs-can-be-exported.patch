@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 01:03:02 +0100
+Subject: [PATCH 28/30] panfrost/kmod: tell whether BOs can be exported
+
+What: a device property, can_export_bos: BOs allocated without an
+exclusive VM can be exported.
+Why: kbase cannot export its own memory. Shareable BOs come from
+/dev/dma_heap/system, and where that cannot be opened (an SELinux
+policy, another Android build) every such allocation fails. PanVK
+must not promise exportable memory then.
+How: panfrost and panthor set it. kbase sets it when it opened the
+dma-heap.
+Reference: kbase_kmod_bo_alloc(), the dma-heap path.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, CTS 1.4.7.2, with the next patch, which uses it:
+api.external.memory.dma_buf.* 44 pass, 6 not supported;
+api.external.memory.opaque_fd.* 46/46. Not run: a device without the
+dma-heap. Built with -Dpanfrost-kmds=panthor,kbase, panthor alone and
+kbase alone, without compiler warnings.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c    | 1 +
+ src/panfrost/lib/kmod/pan_kmod.h      | 5 +++++
+ src/panfrost/lib/kmod/panfrost_kmod.c | 1 +
+ src/panfrost/lib/kmod/panthor_kmod.c  | 1 +
+ 4 files changed, 8 insertions(+)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index a19bc907aa2..2f041deb8c0 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -477,6 +477,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+    kbase_dev->dma_heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    if (kbase_dev->dma_heap_fd < 0)
+       mesa_logw("kbase: no dma-heap (err=%d), memory cannot be shared", errno);
++   props->can_export_bos = kbase_dev->dma_heap_fd >= 0;
+ 
+    kbase_log_device(kbase_dev);
+    return &kbase_dev->base;
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 851b50c8f45..57ea46fcc2d 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -299,6 +299,11 @@ struct pan_kmod_dev_props {
+     * PAN_KMOD_VM_FLAG_AUTO_VA.
+     */
+    bool has_explicit_va;
++
++   /* BOs allocated without an exclusive VM can be exported. If false, their
++    * allocation fails, and only imports can be shared.
++    */
++   bool can_export_bos;
+ };
+ 
+ /* Memory allocator for kmod internal allocations. */
+diff --git a/src/panfrost/lib/kmod/panfrost_kmod.c b/src/panfrost/lib/kmod/panfrost_kmod.c
+index 4091bf3dace..0b878e178fb 100644
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -335,6 +335,7 @@ panfrost_dev_query_props(struct pan_kmod_dev *dev)
+ 
+    props->pgsize_bitmap = PAN_PGSIZE_4K | PAN_PGSIZE_2M;
+    props->supports_madvise = true;
++   props->can_export_bos = true;
+ }
+ 
+ static int
+diff --git a/src/panfrost/lib/kmod/panthor_kmod.c b/src/panfrost/lib/kmod/panthor_kmod.c
+index 337f6f7e499..48f6ba45c76 100644
+--- a/src/panfrost/lib/kmod/panthor_kmod.c
++++ b/src/panfrost/lib/kmod/panthor_kmod.c
+@@ -189,6 +189,7 @@ panthor_dev_query_props(struct panthor_kmod_dev *panthor_dev)
+       /* Access to timstamp from the GPU is always supported on Panthor. */
+       .gpu_can_query_timestamp = true,
+       .has_explicit_va = true,
++      .can_export_bos = true,
+ 
+       .timestamp_frequency = panthor_dev->props.timestamp.timestamp_frequency,
+ 

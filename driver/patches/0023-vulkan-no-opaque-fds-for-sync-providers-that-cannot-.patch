@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 01:03:02 +0100
+Subject: [PATCH 23/30] vulkan: no opaque fds for sync providers that cannot
+ make them
+
+What: vk_drm_syncobj_get_type_from_provider() sets import_opaque_fd
+and export_opaque_fd only when the provider has handle_to_fd and
+fd_to_handle.
+Why: the kbase provider of PanVK has neither, because its objects are
+not DRM syncobjs. The runtime still advertised OPAQUE_FD for
+semaphores and fences and called the NULL function on export:
+dEQP-VK.api.external.semaphore.opaque_fd.dup2_permanent crashed.
+How: the two entries move out of the initializer into a check of the
+provider. vk_sync_semaphore_import_types() and the fence counterpart
+then leave OPAQUE_FD out, and SYNC_FD stays.
+Reference: u_sync_provider.h; vn_renderer_sim_syncobj.c is another
+provider without these functions.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, CTS 1.4.7.2: api.external.semaphore.opaque_fd.* 2 pass, 28 not
+supported (crashed before); api.external.fence.opaque_fd.* 1 pass, 30
+not supported. Built with -Dpanfrost-kmds=panthor,kbase, panthor alone
+and kbase alone, without compiler warnings.
+No functional change on: every driver whose provider is
+util_sync_provider_drm() or the vpipe one (anv, panvk on panthor);
+both have the functions
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/vulkan/runtime/vk_drm_syncobj.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/vulkan/runtime/vk_drm_syncobj.c b/src/vulkan/runtime/vk_drm_syncobj.c
+index 57de98eaffb..affb66c369b 100644
+--- a/src/vulkan/runtime/vk_drm_syncobj.c
++++ b/src/vulkan/runtime/vk_drm_syncobj.c
+@@ -678,12 +678,16 @@ vk_drm_syncobj_get_type_from_provider(struct util_sync_provider *sync)
+       .reset = vk_drm_syncobj_reset,
+       .reset_many = vk_drm_syncobj_reset_many,
+       .move = vk_drm_syncobj_move,
+-      .import_opaque_fd = vk_drm_syncobj_import_opaque_fd,
+-      .export_opaque_fd = vk_drm_syncobj_export_opaque_fd,
+       .import_sync_file = vk_drm_syncobj_import_sync_file,
+       .export_sync_file = vk_drm_syncobj_export_sync_file,
+    };
+ 
++   /* Providers whose objects are not DRM syncobjs may have no fd for one. */
++   if (sync->handle_to_fd && sync->fd_to_handle) {
++      type.import_opaque_fd = vk_drm_syncobj_import_opaque_fd;
++      type.export_opaque_fd = vk_drm_syncobj_export_opaque_fd;
++   }
++
+    err = sync->wait(sync, &syncobj, 1, 0,
+                     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+                     NULL /* first_signaled */);

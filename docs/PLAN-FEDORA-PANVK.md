@@ -859,6 +859,7 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
 - **Done when:**
   - The CTS groups pass: `dEQP-VK.synchronization.basic.*`, `dEQP-VK.synchronization.timeline_semaphore.*`, `dEQP-VK.api.external.semaphore.sync_fd.*`, `dEQP-VK.api.external.fence.sync_fd.*`, `dEQP-VK.synchronization2.*` (sample 1/4).
   - This needs D-0009 and D-0010 for submissions. Develop D-0005 to D-0010 together, but commit them as separate patches.
+- **Done 2026-12-14** (after D-0012's patches 0023–0027): `synchronization.basic.*` 24 pass, `synchronization.timeline_semaphore.*` 363 pass, `api.external.semaphore.sync_fd.*` and `fence.sync_fd.*` 14/14 each, `synchronization2.*` (1/4) 1825 pass, 18292 not supported, 0 fail.
 
 #### D-0006: generic CSF primitives in `pan_kmod`, with panthor implementing them
 - **Why:** PanVK's CSF code calls panthor ioctls and panthor-only helpers directly. kbase needs the same operations behind one interface. The kernel-ring and user-ring models really differ, though, so submission is **not** forced into one op (see D-0009).
@@ -957,7 +958,7 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
   2. Clean the written cache lines to the point of coherency: `dc cvac` on each 64-byte line, then **`dsb sy`**. A `dmb`, or the inner-shareable barrier that `__sync_synchronize()` emits, is **not enough**. The GPU sits in the outer shareable domain, and without `dsb sy` the firmware read zeros (NOPs) from the ring and went idle (zenithblue `007:151–211`, `kbase_gpu_wmb` and `kbase_cache_clean_range`). Use the same clean for any other CPU-written memory the firmware reads directly: the sync object pages and the IO pages.
   3. Store the new 64-bit `CS_INSERT` in the input page, then `dsb sy`.
   4. `queue_kick` (D-0008: the doorbell fast path, else the kick ioctl).
-- **Back-pressure:** `space = size - (insert - *CS_EXTRACT)`. If a submit does not fit, wait on the progress object until there is room. That is a CPU wait through D-0005, with a bounded timeout, after which report device loss.
+- **Back-pressure:** `space = size - (insert - *CS_EXTRACT)`, with `CS_EXTRACT` rounded down to 64 bytes (D-0012 found that the firmware counts whole lines). If a submit does not fit, wait on the progress object until there is room. That is a CPU wait through D-0005, with a bounded timeout, after which report device loss.
 - **Profiling:** if timestamp queries need per-job begin and end stamps (`VK_KHR_performance_query`, or PanVK's internal job timestamps), add `STORE_STATE` timestamp instructions around the `CALL`, the way panthor does.
 - **Reference:**
   - `panthor_sched.c` `queue_run_job`, the sequence to mirror.
@@ -981,7 +982,7 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
   - 10 000 empty submits run without a hang.
 - **Written 2026-12-13 (patches 0011–0015); rungs 1–4 pass, rungs 5–7 and the Done-when list are open.** Differences from the above, and what the rungs found (facts in `docs/LESSONS.md`):
   - **Rung 3 failed first: a coherency bug from D-0004.** With ACE-Lite, a value a stream stores into a GPU-cached BO reaches memory, but the CPU keeps reading its stale cached line (kbase maps `COHERENT_SYSTEM` memory CPU-cached). Patch 0011: kbase counts as IO coherent only with full ACE, so BOs are `COHERENT_LOCAL` and write-combined, as on any non-coherent Mali. CQS objects in event memory were never affected.
-  - **A full ring is a `CS_CONFIG_FAULT`** (exception 0x40) once `insert - extract == size`. The back-end keeps at least one line free. 10 000 entries on one queue, one or 100 per publish, run without a fault (about 6 µs each back to back).
+  - **A full ring is a `CS_CONFIG_FAULT`** (exception 0x40) once `insert - extract == size`. The back-end keeps at least one line free. 10 000 entries on one queue, one or 100 per publish, run without a fault (about 6 µs each back to back). **Corrected 2026-12-14 (patch 0026):** extract can stop in the middle of a line (a stream blocked in a `SYNC_WAIT64`), and the firmware counts from the start of that line, so the room is measured from extract rounded down to 64 bytes.
   - **One entry per subqueue and submit**, not one per stream: waits (`SYNC_WAIT64 GREATER value - 1`), then for each stream `FLUSH_CACHE2` with its flush ID and `CALL`, then the progress `SYNC_ADD64`, `ERROR_BARRIER` and NOP padding. Entries wrap around the ring end; the copy splits.
   - **Signals:** the last subqueue in `signal_queue_mask` waits (`SYNC_WAIT64`) for the progress of the other signalling subqueues, then `SYNC_SET64`s every semaphore. No KCPU on the submit path.
   - **Sync object addresses** come from a new op, `pan_kmod_csf_sync_ref()` (patch 0012). A timeline wait ref no longer needs its signal submitted (WAIT_PENDING), and a binary signal replaces a payload already promised or reached, as `drm_syncobj_replace_fence` does.
@@ -993,6 +994,7 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
   - **Through Vulkan (2026-12-13, patches 0020–0022):** rungs 5–7 pass; `api.smoke` 8/8, `draw.renderpass.simple_draw` 4/4; 10 000 submits of an empty command buffer on one queue in 0.39 s without a hang (throwaway program). Open: `vkcube` (needs §7.1 and D-0012).
   - **Only the vertex/tiler group may use the tiler heap** (patch 0022). The firmware keeps a copy of a heap context per group and writes it back over the other's (`docs/LESSONS.md`, "Heavy frames lost the device"). The fragment stream passes the chunk ranges of finished passes through a FIFO; the vertex/tiler stream releases them and counts the passes at its next render pass. No incremental rendering on this layout; the heap may grow to 512 chunks.
   - **Every sync object a stream waits on is CSF event memory** (patches 0020, 0021: `PAN_KMOD_BO_FLAG_CS_SYNC`), and `vkSetEvent()` signals the kernel, or a group the kernel suspended while it waited is never resumed.
+  - **Found under D-0012 (2026-12-14):** ring entries read sync objects by address, so the submit holds them until the entry's progress seqno (patches 0024, 0025; the runtime destroys temporary payloads right after the submit), and sync values of 2^48 or more are loaded with two `MOVE32` on the ring registers (patch 0027; `cs_move64_to()` refuses those registers). With these, `synchronization.basic.*` 24 pass, `synchronization2.basic.*` 18 pass, `synchronization{,2}.timeline_semaphore.*` 363 and 361 pass, 0 fail.
   - Not done: per-job timestamps (profiling), and the cross-subqueue syncobjs still live in ordinary memory, not CSF event memory. zenithblue (`csf-v11/082`, `085`) found kbase needs event memory to resume a group that was evicted while waiting; it matters once more than 8 groups compete for the CSG slots.
 
 #### D-0010: enumeration and DRM-less physical devices
@@ -1055,6 +1057,13 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
 - **Done when:**
   - `dEQP-VK.api.external.memory.dma_buf.*` and `dEQP-VK.api.external.memory.opaque_fd.*` pass (or are not supported where expected), and `dEQP-VK.drm_format_modifiers.*` passes.
   - Zink reports `EGL_EXT_image_dma_buf_import` in `eglinfo` on the software device.
+- **Done 2026-12-14 (patches 0023–0030).** Differences from the above:
+  - Exportable allocations already came from the dma-heap (D-0004). New: `pan_kmod_dev_props::can_export_bos`, false on kbase without the dma-heap, and PanVK then reports neither `OPAQUE_FD` nor `DMA_BUF` (patches 0028, 0029). `DMA_BUF` images still need LINEAR or DRM-modifier tiling, as upstream: the 6 `dma_buf.*.image.*` cases with OPTIMAL tiling are not supported.
+  - LINEAR only is done by offering only LINEAR in the DRM-modifier lists and queries on kbase (patch 0030, `linear_shared_images`); OPTIMAL images keep AFBC and U-interleaved.
+  - `SYNC_FD` worked already (D-0005). Two bugs blocked it: the runtime advertised `OPAQUE_FD` for every provider and crashed on export (patch 0023), and a destroyed temporary payload's memory went to a new object while a GPU wait was still queued on it, a deadlock (patches 0024, 0025, `sync_hold`).
+  - `VK_EXT_queue_family_foreign` was already exposed. The reasoning is in patch 0030's message, corrected: every command buffer stream ends with a `FLUSH_CACHE2` that cleans L2 and the LSC (`finish_cs()`), and every ring entry cleans and invalidates before it calls a stream.
+  - Two ring bugs of D-0009 showed up in the sync groups and are fixed here (patches 0026, 0027; see D-0009).
+  - Results on the phone (CTS 1.4.7.2): `api.external.memory.dma_buf.*` 44 pass, 6 not supported; `api.external.memory.opaque_fd.*` 46/46; `drm_format_modifiers.*` 969 pass, 603 not supported, 0 fail; `api.external.*` 164 pass, 386 not supported, 0 fail (semaphore and fence `sync_fd` 14/14 each; `opaque_fd` not supported). Zink on the EGL software device runs on PanVK (`zink Vulkan 1.4(Mali-G1-Ultra MC12 (MESA_PANVK))`) and reports `EGL_EXT_image_dma_buf_import`, checked with a throwaway program making `eglinfo -p device`'s calls because `egl-utils` is not installed. Sampled `synchronization` (1/8) 693 pass and `memory` (1/8) 726 pass, 0 fail.
 
 #### D-0013: memory heaps and budget
 - **Heap size:** `min(RAM * 3 / 4, user VA range / 2)`. RAM comes from `sysinfo()`. The VA bound matters because of the 39-bit VA with SAME_VA.
@@ -1733,14 +1742,14 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] D-0002 uAPI headers
 - [x] D-0003 kbase device
 - [x] D-0004 kbase memory
-- [ ] D-0005 sync provider
+- [x] D-0005 sync provider
 - [x] D-0006 kmod CSF primitives (panthor)
 - [x] D-0007 PanVK uses them
 - [x] D-0008 kbase CSF primitives
 - [ ] D-0009 user-ring submit
 - [x] D-0010 enumeration, DRM-less devices
 - [x] D-0011 AUTO_VA on v10+
-- [ ] D-0012 external memory, SYNC_FD
+- [x] D-0012 external memory, SYNC_FD
 - [ ] D-0013 heaps and budget
 - [ ] D-0014 device loss
 
