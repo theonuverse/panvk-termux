@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:59:11 +0100
+Subject: [PATCH 36/36] panvk: check the device status when a query result is
+ not available
+
+What: vkGetQueryPoolResults calls vk_device_check_status() when one of
+the queries is not available, and returns its error.
+Why: an application that polls a query the GPU will never finish got
+VK_NOT_READY forever after device loss.
+How: once per call, after the results are written, only when a query
+was unavailable.
+Reference: Vulkan spec, vkGetQueryPoolResults return codes.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, with the other D-0014 patches: a throwaway program whose compute
+shader reads 0x10000 (exception 0xc1 on all three subqueues) gets
+VK_ERROR_DEVICE_LOST within 0.1 s from vkWaitForFences,
+vkQueueWaitIdle, vkGetFenceStatus, vkGetSemaphoreCounterValue,
+vkGetQueryPoolResults, a later vkQueueSubmit and a wait-for-submit
+vkWaitSemaphores on another thread (each looped or timed out after 10
+to 20 s before), then vkDeviceWaitIdle gives it again and teardown takes
+about 10 ms. The same program with a valid address passes. vkcube from
+Fedora kept drawing on Pave while it ran. CTS 1.4.7.2: api.smoke.* 8/8;
+synchronization.basic.* 24 pass, synchronization2.basic.* 18 pass,
+synchronization.timeline_semaphore.* 363 pass,
+api.external.{semaphore,fence}.sync_fd.* 14/14 each, api.info.* 10108
+pass, synchronization.* (1/8) 681 pass, all 0 fail; query_pool.* 456
+pass and 17 fail, the same 17 cases (copy_reset_results, size 64, with
+availability) as without these patches.
+Built with -Dpanfrost-kmds=panthor,kbase, panthor alone and kbase alone,
+without compiler warnings.
+No functional change on: panfrost; on panthor a call with an
+unavailable query now also issues GROUP_GET_STATE and can return
+VK_ERROR_DEVICE_LOST
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_vX_query_pool.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_query_pool.c b/src/panfrost/vulkan/panvk_vX_query_pool.c
+index 65db1d4ef1a..a09ee5b3f82 100644
+--- a/src/panfrost/vulkan/panvk_vX_query_pool.c
++++ b/src/panfrost/vulkan/panvk_vX_query_pool.c
+@@ -244,6 +244,7 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
+       return VK_ERROR_DEVICE_LOST;
+ 
+    VkResult status = VK_SUCCESS;
++   bool all_available = true;
+    for (uint32_t i = 0; i < queryCount; i++) {
+       const uint32_t query = firstQuery + i;
+ 
+@@ -294,6 +295,17 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
+ 
+       if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+          cpu_write_query_result(dst, 1, flags, available);
++
++      all_available &= available;
++   }
++
++   /* An application that polls a query the GPU never finishes would never
++    * learn that the device is lost.
++    */
++   if (!all_available) {
++      VkResult device_status = vk_device_check_status(&device->vk);
++      if (device_status != VK_SUCCESS)
++         return device_status;
+    }
+ 
+    return status;

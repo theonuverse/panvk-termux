@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:59:11 +0100
+Subject: [PATCH 33/36] panfrost/kmod: kbase sync: fail waits and queries on a
+ dead group
+
+What: with an event handler set, a wait whose objects are not all
+signalled, and a query of an object below its promised value, ask the
+handler whether a queue group is dead, and fail with EIO if one is.
+Waits that only a submission can end look again every 100 ms.
+Why: work on a dead group never signals. Only blocking waits on
+submitted work polled the kbase fd, so vkGetFenceStatus (a wait with no
+timeout), vkGetSemaphoreCounterValue and wait-for-submit waits never
+learned of the loss, and an application polling them spun until its own
+timeout. Vulkan wants device loss reported in finite time.
+How: device_dead() drops the provider lock around the handler, as
+kbase_sync.h requires. The objects are read first, so what signalled
+before the fault still succeeds. A query of objects with nothing
+outstanding costs no system call.
+Reference: Vulkan spec, "Lost Device"; drm_syncobj wait semantics.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45
+guest, with the other D-0014 patches: a throwaway program whose compute
+shader reads 0x10000 (exception 0xc1 on all three subqueues) gets
+VK_ERROR_DEVICE_LOST within 0.1 s from vkWaitForFences,
+vkQueueWaitIdle, vkGetFenceStatus, vkGetSemaphoreCounterValue,
+vkGetQueryPoolResults, a later vkQueueSubmit and a wait-for-submit
+vkWaitSemaphores on another thread (each looped or timed out after 10
+to 20 s before), then vkDeviceWaitIdle gives it again and teardown takes
+about 10 ms. The same program with a valid address passes. vkcube from
+Fedora kept drawing on Pave while it ran. CTS 1.4.7.2: api.smoke.* 8/8;
+synchronization.basic.* 24 pass, synchronization2.basic.* 18 pass,
+synchronization.timeline_semaphore.* 363 pass,
+api.external.{semaphore,fence}.sync_fd.* 14/14 each, api.info.* 10108
+pass, synchronization.* (1/8) 681 pass, all 0 fail; query_pool.* 456
+pass and 17 fail, the same 17 cases (copy_reset_results, size 64, with
+availability) as without these patches.
+Built with -Dpanfrost-kmds=panthor,kbase, panthor alone and kbase alone,
+without compiler warnings.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_sync.c | 67 ++++++++++++++++++++++++++++--
+ src/panfrost/lib/kmod/kbase_sync.h | 12 +++---
+ 2 files changed, 70 insertions(+), 9 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_sync.c b/src/panfrost/lib/kmod/kbase_sync.c
+index 44b4292fbfa..2997f183f57 100644
+--- a/src/panfrost/lib/kmod/kbase_sync.c
++++ b/src/panfrost/lib/kmod/kbase_sync.c
+@@ -40,6 +40,11 @@
+  * one instead. KCPU commands are counted per object; GPU jobs are held by
+  * their submitter, see kbase_sync_gpu_hold().
+  *
++ * Work on a dead queue group never signals. With an event handler set (see
++ * kbase_sync.h), a wait or query that still depends on outstanding work fails
++ * with EIO once a group of the device is dead, which Vulkan turns into device
++ * loss. What signalled before still counts.
++ *
+  * Opaque syncobj fds cannot exist for objects in our own memory, so
+  * handle_to_fd and fd_to_handle are left NULL: Vulkan gets SYNC_FD only.
+  */
+@@ -87,6 +92,12 @@
+ /* How often a wait that cannot block on everything it waits for looks again. */
+ #define KBASE_SYNC_SLICE_NS (2 * 1000 * 1000)
+ 
++/* How often a wait that only a submission can end looks for a dead group:
++ * with the device lost, that submission may never come, and Vulkan wants the
++ * wait to end in finite time.
++ */
++#define KBASE_SYNC_DEAD_CHECK_NS (100 * 1000 * 1000)
++
+ struct kbase_sync_obj {
+    uint64_t target;
+    uint64_t pending;
+@@ -860,11 +871,32 @@ kbase_sync_reset(struct util_sync_provider *p, const uint32_t *handles,
+    return ret;
+ }
+ 
++/* Whether a queue group of the device is dead, so that work still pending on
++ * the GPU may never signal. Called with the lock held; drops it while the
++ * event handler runs, as the handler wants. Without a handler, false.
++ */
++static bool
++device_dead(struct kbase_sync *s)
++{
++   kbase_sync_event_handler on_events = s->on_events;
++   void *on_events_data = s->on_events_data;
++
++   if (!on_events)
++      return false;
++
++   mtx_unlock(&s->lock);
++   bool dead = on_events(on_events_data);
++   mtx_lock(&s->lock);
++
++   return dead;
++}
++
+ static int
+ kbase_sync_query(struct util_sync_provider *p, uint32_t *handles,
+                  uint64_t *points, uint32_t handle_count, uint32_t flags)
+ {
+    struct kbase_sync *s = to_sync(p);
++   bool outstanding = false;
+    int ret = -1;
+ 
+    mtx_lock(&s->lock);
+@@ -872,12 +904,22 @@ kbase_sync_query(struct util_sync_provider *p, uint32_t *handles,
+    if (handles_live(s, handles, handle_count)) {
+       for (unsigned i = 0; i < handle_count; i++) {
+          uint64_t value = obj_read(s, handles[i]);
++         uint64_t pending = obj_get(s, handles[i])->pending;
+ 
++         outstanding |= pending > value;
+          if (flags & DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED)
+-            value = MAX2(value, obj_get(s, handles[i])->pending);
++            value = MAX2(value, pending);
+          points[i] = value;
+       }
+       ret = 0;
++
++      /* A value that waits for work on a dead group stays where it is: an
++       * application polling it would never learn the device is lost.
++       */
++      if (outstanding && device_dead(s)) {
++         errno = EIO;
++         ret = -1;
++      }
+    }
+ 
+    mtx_unlock(&s->lock);
+@@ -1253,15 +1295,32 @@ wait_objs(struct kbase_sync *s, struct kbase_sync_wait_obj *objs,
+          goto out;
+       }
+ 
++      /* Also when the deadline has passed: a wait with no timeout is how
++       * vkGetFenceStatus() asks, and it would never see the device lost.
++       * The objects were read first, so what signalled before the loss
++       * still counts.
++       */
++      if (device_dead(s)) {
++         errno = EIO;
++         goto out;
++      }
++
+       if ((int64_t)os_time_get_nano() >= deadline) {
+          errno = ETIME;
+          goto out;
+       }
+ 
+       if (available || !submitted || (unsubmitted && !any)) {
+-         /* Only a submission can help. */
+-         struct timespec ts = {deadline / NSEC_PER_SEC, deadline % NSEC_PER_SEC};
+-         if (deadline == INT64_MAX)
++         /* Only a submission can help. With an event handler, look for a
++          * dead group now and then.
++          */
++         int64_t until = deadline;
++         if (s->on_events) {
++            until = MIN2(until, (int64_t)os_time_get_nano() +
++                                   KBASE_SYNC_DEAD_CHECK_NS);
++         }
++         struct timespec ts = {until / NSEC_PER_SEC, until % NSEC_PER_SEC};
++         if (until == INT64_MAX)
+             u_cnd_monotonic_wait(&s->submitted, &s->lock);
+          else
+             u_cnd_monotonic_timedwait(&s->submitted, &s->lock, &ts);
+diff --git a/src/panfrost/lib/kmod/kbase_sync.h b/src/panfrost/lib/kmod/kbase_sync.h
+index 4ae91d6587d..aa19da526ef 100644
+--- a/src/panfrost/lib/kmod/kbase_sync.h
++++ b/src/panfrost/lib/kmod/kbase_sync.h
+@@ -53,11 +53,13 @@ int kbase_sync_gpu_hold(struct util_sync_provider *p, const uint32_t *handles,
+                         uint64_t retire_point);
+ 
+ /* Called, without any lock of the provider held, whenever a blocking wait sees
+- * CSF notifications pending on the kbase fd, or `dead_fd` readable. It reads
+- * the notifications; it returns true if a queue group of the device is dead,
+- * and the wait then fails with EIO, because work on a dead group never
+- * signals. `dead_fd` is readable while a group is dead, whoever read the
+- * notification that said so.
++ * CSF notifications pending on the kbase fd, or `dead_fd` readable; and
++ * whenever a wait finds an object it waits for not yet signalled, or a query
++ * one whose promised value it has not reached. It reads the notifications; it
++ * returns true if a queue group of the device is dead, and the wait or query
++ * then fails with EIO, because work on a dead group never signals. `dead_fd`
++ * is readable while a group is dead, whoever read the notification that said
++ * so.
+  */
+ typedef bool (*kbase_sync_event_handler)(void *data);
+ 
