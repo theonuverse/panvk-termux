@@ -1683,10 +1683,14 @@ fn spawn_inner(name: &'static str, output: (i32, i32), gpu: bool, dmabuf: bool, 
         };
         *ended_in_thread.lock().unwrap() = Some(why);
     });
-    for _ in 0..500 {
-        if socket.exists() {
-            break;
+    // The GPU servers build a software Vulkan renderer first, which took over 5 s on a loaded CI runner:
+    // wait for the socket as long as the thread lives, and say why when it ended without one.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !socket.exists() {
+        if let Some(why) = ended.lock().unwrap().clone() {
+            panic!("the test compositor {name} ended before it listened: {why}");
         }
+        assert!(std::time::Instant::now() < deadline, "the test compositor {name} did not listen within 120 s");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     Server { tx, snapshot, socket, ended }
