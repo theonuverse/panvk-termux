@@ -27,6 +27,8 @@ jobs:
           git config --global --add safe.directory '*'
           dnf builddep -y --define 'pave_version 0' --define 'pave_release 0' driver/rpm/pave-mesa-vulkan-panvk.spec
       - name: Mesa with the patch series
+        env:
+          SHALLOW: 1
         run: |
           scripts/driver/fetch.sh
           scripts/driver/apply.sh
