@@ -606,8 +606,7 @@ nohup ninja -C ~/build/cts -j3 deqp-vk > ~/logs/cts-build.log 2>&1 &
 | `fetch.sh` | Clones `https://gitlab.freedesktop.org/mesa/mesa.git` with `--filter=blob:none` into `build/mesa`, checks out `mesa.lock`'s commit, and creates the branch `pave/<lock-date>`. |
 | `apply.sh` | `git am --3way driver/patches/*.patch` onto that branch. It stops at the first failure and prints which patch failed and why. |
 | `export.sh` | `git format-patch --no-signature --zero-commit -o driver/patches <base>..HEAD`, then regenerates the patch table in `driver/README.md` from the commit subjects. |
-| `build.sh [--prefix …] [--rpm]` | Runs the meson command below. `--rpm` runs `rpm.sh` afterwards. |
-| `rpm.sh` | `rpmbuild -ba driver/rpm/pave-mesa-vulkan-panvk.spec`, with the tarball made by `git archive` of the patched tree. |
+| `rpm.sh` | `rpmbuild -bb driver/rpm/pave-mesa-vulkan-panvk.spec`, with the tarball made by `git archive` of the patched tree's index (`MESA=` picks the tree). |
 | `test.sh` | Smoke tests: `vulkaninfo --summary`, `dEQP-VK.api.smoke.*`, `vkcube --wsi wayland --c 300` (needs Pave), the `tools/cts` sample, `glmark2-wayland` through Zink. |
 
 **Rebasing:**
@@ -661,6 +660,12 @@ meson install -C build/mesa-build --destdir "$DESTDIR"
   - lavapipe, from Fedora's `mesa-vulkan-drivers`, would show up as a CPU device. The session sets `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/pave_panvk.aarch64.json` (§9.3). That is the documented loader mechanism for choosing drivers.
 - **`-Dpanfrost-kmds=panthor,kbase`:** the same binary also works on a Linux machine with panthor. That costs nothing and keeps us honest about the panthor paths.
 - **`-Dpanfrost-rust=true`:** upstream's direction, since Kraid is the default compiler for v9+. If Kraid has a bug on v14, `PAN_USE_KRAID=` (empty) is the upstream switch for comparing against the C backend. Use it for diagnosis only.
+
+**As built (2026-12-15), where it differs from the above and below:**
+- There is no `build.sh`: the meson command lives in the spec (release) and in `scripts/guest/mesa-dev.sh` (dev).
+- `libclc`, not `libclc-devel`. No `rust-*-devel` crates: Meson builds the crates Mesa wraps and never looks at Fedora's, so `%build` needs network (hashes are in `subprojects/*.wrap`).
+- `ExclusiveArch: aarch64`: `kbase_kmod.c` uses arm64 instructions. `-Dpanfrost-rust=true` and the rest of the options are as above.
+- No source RPM and no debuginfo. `N` in `1.pave<N>` is the `# release:` line of `driver/mesa.lock`.
 
 **D-BUILD: CI build** (optional but strongly recommended):
 - A GitHub Actions job runs on `ubuntu-24.04-arm` with `container: fedora:45`. It runs `fetch.sh`, `apply.sh` and `build.sh --rpm`, and uploads `pave-mesa-vulkan-panvk-*.aarch64.rpm` plus a `SHA256SUMS`.
@@ -1766,8 +1771,8 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 
 **Phase 2**
 - [ ] D-BUILD CI
-- [ ] RPM spec
-- [ ] install and remove test
+- [x] RPM spec
+- [x] install and remove test
 
 **Phase 3**
 - [ ] 7.1 main_device

@@ -16,6 +16,19 @@ scripts/driver/export.sh    # write the commits back to patches/ and the table b
 PW_SSH=... scripts/driver/phone-sync.sh   # copy the tree's state to the phone
 ```
 
+## Package
+`pave-mesa-vulkan-panvk` (`rpm/`) is this driver for Fedora aarch64. It installs
+`/usr/lib64/pave-mesa/libvulkan_panfrost.so` and its ICD file
+`/usr/share/vulkan/icd.d/pave_panvk.aarch64.json`, and leaves Fedora's Mesa alone.
+CI builds it (`.github/workflows/driver-rpm.yml`); release tags attach it to the release.
+```
+scripts/driver/rpm.sh                             # on aarch64 Fedora, after fetch.sh and apply.sh
+dnf install ./pave-mesa-vulkan-panvk-*.rpm        # in the guest
+dnf remove pave-mesa-vulkan-panvk
+```
+`rpm.sh` needs the spec's build dependencies (`dnf builddep rpm/pave-mesa-vulkan-panvk.spec`) and
+network. After changing the patches without moving `mesa.lock`, raise `release` in `mesa.lock`.
+
 ## Patches
 <!-- patches -->
 | Patch | Subject |
