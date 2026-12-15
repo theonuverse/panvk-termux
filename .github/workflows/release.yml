@@ -95,8 +95,11 @@ jobs:
           name: app
           path: release/
           if-no-files-found: error
+  driver-rpm:
+    # PanVK for the Fedora guest.
+    uses: ./.github/workflows/driver-rpm.yml
   bundle:
-    needs: [driver, plasma, app]
+    needs: [driver, driver-rpm, plasma, app]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -109,7 +112,7 @@ jobs:
         working-directory: release
         run: |
           sha256sum panvk.deb pave pave.apk libtwl-drm.so libgbm.so.1 libtwl-udev.so libEGL_twl.so >SHA256SUMS
-          sha256sum libudev-zero.deb libinput.deb kwin.deb >>SHA256SUMS
+          sha256sum libudev-zero.deb libinput.deb kwin.deb pave-mesa-vulkan-panvk-*.rpm >>SHA256SUMS
           if [ -e mesa.deb ]; then sha256sum mesa.deb >>SHA256SUMS; fi
           cat SHA256SUMS
       - uses: actions/upload-artifact@v4

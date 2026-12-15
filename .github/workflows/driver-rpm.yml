@@ -1,0 +1,39 @@
+# The Fedora driver package (docs/PLAN-FEDORA-PANVK.md §6.4, D-BUILD): upstream Mesa at
+# driver/mesa.lock plus driver/patches, built on an arm64 runner. release.yml calls this too.
+name: driver-rpm
+on:
+  push:
+    paths: ["driver/**", "scripts/driver/**", ".github/workflows/driver-rpm.yml"]
+  pull_request:
+    paths: ["driver/**", "scripts/driver/**", ".github/workflows/driver-rpm.yml"]
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  rpm:
+    runs-on: ubuntu-24.04-arm
+    container: fedora:45
+    env:
+      # apply.sh makes commits; they stay in the runner.
+      GIT_COMMITTER_NAME: pave CI
+      GIT_COMMITTER_EMAIL: ci@localhost
+    steps:
+      - name: Tools the checkout and the build need
+        run: dnf install -y git tar xz rpm-build 'dnf-command(builddep)'
+      - uses: actions/checkout@v5
+      - name: Build dependencies from the spec
+        run: |
+          git config --global --add safe.directory '*'
+          dnf builddep -y --define 'pave_version 0' --define 'pave_release 0' driver/rpm/pave-mesa-vulkan-panvk.spec
+      - name: Mesa with the patch series
+        run: |
+          scripts/driver/fetch.sh
+          scripts/driver/apply.sh
+      - name: Build the package
+        run: scripts/driver/rpm.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver-rpm
+          path: build/rpm/out/
+          if-no-files-found: error
