@@ -665,6 +665,7 @@ meson install -C build/mesa-build --destdir "$DESTDIR"
 - There is no `build.sh`: the meson command lives in the spec (release) and in `scripts/guest/mesa-dev.sh` (dev).
 - `libclc`, not `libclc-devel`. No `rust-*-devel` crates: Meson builds the crates Mesa wraps and never looks at Fedora's, so `%build` needs network (hashes are in `subprojects/*.wrap`).
 - `ExclusiveArch: aarch64`: `kbase_kmod.c` uses arm64 instructions. `-Dpanfrost-rust=true` and the rest of the options are as above.
+- CI fetches only the locked Mesa commit (`SHALLOW=1 fetch.sh`): the blobless clone with full history took 43 minutes on the runner, the build 3.5.
 - No source RPM and no debuginfo. `N` in `1.pave<N>` is the `# release:` line of `driver/mesa.lock`.
 
 **D-BUILD: CI build** (optional but strongly recommended):
@@ -1635,7 +1636,7 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 |---|---|---|---|
 | 0 | Prepare the phone and Fedora | §5 | C1–C8 recorded. Packages installed (after the owner's yes). `pave` works. The dev loop (P0.6) and the CTS (P0.7) work. |
 | 1 | Driver core (Group A) | §6.1–6.6 | **G1:** `vulkaninfo --summary` shows PanVK 1.4 on kbase. `dEQP-VK.api.smoke.*`, the sync groups from D-0005 and `dEQP-VK.api.external.*sync_fd*` pass. `vkcube --wsi wayland` runs on Pave from Fedora (needs 7.1). |
-| 2 | Driver packaging and CI | §6.4, §10 | **G2 (E3):** `dnf install` and `dnf remove` of the RPM are clean. CI produces the RPM. |
+| 2 | Driver packaging and CI | §6.4, §10 | **G2 (E3):** `dnf install` and `dnf remove` of the RPM are clean. CI produces the RPM. **Met 2026-12-15.** |
 | 3 | Pave: compositor, app, CLI | §7 | **G3 (E12):** the new controls match kvmdroid; `pave` works inside Fedora; no shim in guest sessions. |
 | 4 | KWin patch and the Plasma session | §8, §9 | **G4 (E2, E5, E6, E7):** Plasma on the GPU through Zink, nested in Pave. |
 | 5 | Driver features (Groups B, C) | §6.7, §6.8 | **G5 (E4, E8):** BCn exact; GS, tessellation, non-solid fill, multi-viewport and cull distance exposed and tested; X11 Vulkan works. |
@@ -1770,7 +1771,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] D-0014 device loss
 
 **Phase 2**
-- [ ] D-BUILD CI
+- [x] D-BUILD CI
 - [x] RPM spec
 - [x] install and remove test
 
