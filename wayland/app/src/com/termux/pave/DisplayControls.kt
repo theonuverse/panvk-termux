@@ -42,6 +42,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.ui.unit.Dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -79,11 +82,17 @@ private val PANEL_PADDING = 8.dp
 private val PANEL_WIDTH = TILE_WIDTH * 3 + GAP * 2 + PANEL_PADDING * 2
 private val PANEL_HEIGHT = TILE_HEIGHT * 2 + GAP + PANEL_PADDING * 2
 
+private const val MENU_NONE = 0
+private const val MENU_MAIN = 1
+private const val MENU_KEYS = 2
+
 /**
  * What the app puts on the desktop, ported from kvmdroid's DisplayControls: a small round button that can be dragged
  * anywhere and that opens a panel beside it with what a phone needs during a session: touch or mouse, the soft keyboard,
- * the extra keys, Settings and the way to the terminal. No shadows: under a see-through circle a shadow shows as a shape
- * inside it. A tap beside the open panel closes it; otherwise everything outside the button goes to the desktop.
+ * Settings, the way back to the terminal, and the switch for the extra keys. Switched on, the extra keys get a round
+ * button of their own (draggable too) that opens a grid of keys. No shadows: under a see-through circle a shadow shows as
+ * a shape inside it. A tap beside an open panel closes it; otherwise everything outside the buttons goes to the desktop.
+ * With black sides ([barSize] > 0) the two buttons are pills inside them.
  */
 @Composable
 fun DisplayControls(
@@ -95,31 +104,123 @@ fun DisplayControls(
     onKeys: () -> Unit,
     onSettings: () -> Unit,
     onTerminal: () -> Unit,
+    /** Width of the black sides (the short ones of the phone) while the desktop stays inside the corners; 0 otherwise. */
+    barSize: Dp = 0.dp,
+    lying: Boolean = false,
 ) {
-    var open by rememberSaveable { mutableStateOf(false) }
-    // where the button was dragged to, from the top right corner
+    var openMenu by rememberSaveable { mutableStateOf(MENU_NONE) }
+    // Where the buttons were dragged to, from the top right corner (the keys button: null, under the main one, until moved).
+    // The button starts a little below the top edge: Android's recording dot sits in the top right corner.
+    val density = LocalDensity.current
+    val startY = with(density) { 34.dp.roundToPx() }
     var offX by rememberSaveable { mutableStateOf(0) }
-    var offY by rememberSaveable { mutableStateOf(0) }
-    BackHandler(enabled = open) { open = false }
-    if (open) Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { open = false } })
-    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout).padding(10.dp)) {
-        FloatingMenu(
-            constraints.maxWidth, constraints.maxHeight, Icons.Rounded.MoreVert, "desktop controls", accent, open, { open = it },
-            offX, offY, { x, y -> offX = x; offY = y }, PANEL_WIDTH, PANEL_HEIGHT,
-        ) {
-            Column(Modifier.padding(PANEL_PADDING), verticalArrangement = Arrangement.spacedBy(GAP)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(GAP)) {
-                    Tile(Icons.Outlined.TouchApp, "Touch", "Fingers touch the screen", !trackpad) { open = false; onMode(false) }
-                    Tile(Icons.Outlined.Mouse, "Mouse", "Fingers move a pointer", trackpad) { open = false; onMode(true) }
-                    Tile(Icons.Outlined.Keyboard, "Keyboard", "Keyboard") { open = false; onKeyboard() }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(GAP)) {
-                    Tile(Icons.Outlined.KeyboardCommandKey, "Keys", "Extra keys", keysShown) { open = false; onKeys() }
-                    Tile(Icons.Outlined.Settings, "Settings", "Settings") { open = false; onSettings() }
-                    Tile(Icons.Outlined.Terminal, "Terminal", "Go to the terminal") { open = false; onTerminal() }
-                }
+    var offY by rememberSaveable { mutableStateOf(startY) }
+    var keysOffX by rememberSaveable { mutableStateOf(0) }
+    var keysOffY by rememberSaveable { mutableStateOf<Int?>(null) }
+    BackHandler(enabled = openMenu != MENU_NONE) { openMenu = MENU_NONE }
+    LaunchedEffect(keysShown) { if (!keysShown && openMenu == MENU_KEYS) openMenu = MENU_NONE }
+    val colors = MaterialTheme.colorScheme
+    val keysDefaultY = startY + with(density) { (HANDLE + 12.dp).roundToPx() }
+    val mainPanel: @Composable () -> Unit = {
+        Column(Modifier.padding(PANEL_PADDING), verticalArrangement = Arrangement.spacedBy(GAP)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(GAP)) {
+                Tile(Icons.Outlined.Terminal, "Terminal", "Back to the terminal") { openMenu = MENU_NONE; onTerminal() }
+                Tile(Icons.Outlined.TouchApp, "Touch", "Fingers touch the screen", !trackpad) { openMenu = MENU_NONE; onMode(false) }
+                Tile(Icons.Outlined.Mouse, "Mouse", "Fingers move a pointer", trackpad) { openMenu = MENU_NONE; onMode(true) }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(GAP)) {
+                Tile(Icons.Outlined.Settings, "Settings", "Settings") { openMenu = MENU_NONE; onSettings() }
+                Tile(Icons.Outlined.KeyboardCommandKey, "Keys", "Extra keys button", keysShown) { openMenu = MENU_NONE; onKeys() }
+                Tile(Icons.Outlined.Keyboard, "Keyboard", "Keyboard") { openMenu = MENU_NONE; onKeyboard() }
             }
         }
+    }
+    if (openMenu != MENU_NONE) Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { openMenu = MENU_NONE } })
+    if (barSize > 0.dp) {
+        // Black sides: the two buttons are pills in them, the menu's top right (the extra keys' top left), and the panels open beside them.
+        val thick = (barSize - 16.dp).coerceAtLeast(36.dp)
+        val long = 64.dp
+        val w = if (lying) thick else long
+        val h = if (lying) long else thick
+        val across = (barSize - thick) / 2
+        // Clear of the rounded corner and Android's recording dot.
+        val along = 40.dp
+        val panelShape = RoundedCornerShape(24.dp)
+        Box(Modifier.fillMaxSize()) {
+            val mainPill = if (lying) Modifier.align(Alignment.TopEnd).padding(top = along, end = across)
+                else Modifier.align(Alignment.TopEnd).padding(end = along, top = across)
+            val keysPill = if (lying) Modifier.align(Alignment.TopStart).padding(top = along, start = across)
+                else Modifier.align(Alignment.TopStart).padding(start = along, top = across)
+            val mainPanelAt = if (lying) Modifier.align(Alignment.TopEnd).padding(top = along, end = barSize + 8.dp)
+                else Modifier.align(Alignment.TopEnd).padding(top = barSize + 8.dp, end = 12.dp)
+            val keysPanelAt = if (lying) Modifier.align(Alignment.TopStart).padding(top = along, start = barSize + 8.dp)
+                else Modifier.align(Alignment.TopStart).padding(top = barSize + 8.dp, start = 12.dp)
+            AnimatedVisibility(openMenu == MENU_MAIN, mainPanelAt, enter = fadeIn() + scaleIn(initialScale = 0.9f), exit = fadeOut() + scaleOut(targetScale = 0.9f)) {
+                Surface(color = colors.surfaceContainer, shape = panelShape, border = BorderStroke(1.dp, colors.outlineVariant),
+                    modifier = Modifier.pointerInput(Unit) { detectTapGestures { } }) { mainPanel() }
+            }
+            AnimatedVisibility(openMenu == MENU_KEYS && keysShown, keysPanelAt, enter = fadeIn() + scaleIn(initialScale = 0.9f), exit = fadeOut() + scaleOut(targetScale = 0.9f)) {
+                Surface(color = colors.surfaceContainer, shape = panelShape, border = BorderStroke(1.dp, colors.outlineVariant),
+                    modifier = Modifier.pointerInput(Unit) { detectTapGestures { } }) { DisplayKeys(ImeBridge.sticky) }
+            }
+            Pill(if (openMenu == MENU_MAIN) Icons.Rounded.Close else Icons.Rounded.MoreVert, "desktop controls", accent, openMenu == MENU_MAIN, w, h, mainPill) {
+                openMenu = if (openMenu == MENU_MAIN) MENU_NONE else MENU_MAIN
+            }
+            if (keysShown) Pill(Icons.Outlined.KeyboardCommandKey, "extra keys", accent, openMenu == MENU_KEYS, w, h, keysPill) {
+                openMenu = if (openMenu == MENU_KEYS) MENU_NONE else MENU_KEYS
+            }
+        }
+        return
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout).padding(10.dp)) {
+        val maxW = constraints.maxWidth
+        val maxH = constraints.maxHeight
+        // The open one is drawn last, over the other.
+        val order = if (openMenu == MENU_MAIN) listOf(MENU_KEYS, MENU_MAIN) else listOf(MENU_MAIN, MENU_KEYS)
+        for (menu in order) key(menu) {
+            if (menu == MENU_MAIN) {
+                FloatingMenu(
+                    maxW, maxH, Icons.Rounded.MoreVert, "desktop controls", accent, openMenu == MENU_MAIN, { openMenu = if (it) MENU_MAIN else MENU_NONE },
+                    offX, offY, { x, y -> offX = x; offY = y }, PANEL_WIDTH, PANEL_HEIGHT, mainPanel,
+                )
+            } else if (keysShown) {
+                FloatingMenu(
+                    maxW, maxH, Icons.Outlined.KeyboardCommandKey, "extra keys", accent, openMenu == MENU_KEYS, { openMenu = if (it) MENU_KEYS else MENU_NONE },
+                    keysOffX, keysOffY ?: keysDefaultY, { x, y -> keysOffX = x; keysOffY = y }, KEYS_PANEL_WIDTH, KEYS_PANEL_HEIGHT,
+                ) { DisplayKeys(ImeBridge.sticky) }
+            }
+        }
+    }
+}
+
+/** A button in a black side: a pill, [width] by [height], that opens or closes its panel on a tap. */
+@Composable
+private fun Pill(
+    icon: ImageVector,
+    what: String,
+    accent: Color,
+    open: Boolean,
+    width: androidx.compose.ui.unit.Dp,
+    height: androidx.compose.ui.unit.Dp,
+    modifier: Modifier,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val tint = lerp(colors.surfaceContainerHigh, accent, 0.22f)
+    Box(
+        modifier = modifier
+            .size(width, height)
+            .clip(RoundedCornerShape(50))
+            .background(tint.copy(alpha = if (open) 1f else 0.85f))
+            .semantics {
+                role = Role.Button
+                contentDescription = if (open) "Close $what" else "Open $what"
+                onClick { onClick(); true }
+            }
+            .pointerInput(onClick) { detectTapGestures { onClick() } },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, contentDescription = null, tint = lerp(accent, colors.onSurface, 0.55f), modifier = Modifier.size(22.dp))
     }
 }
 
@@ -169,7 +270,7 @@ private fun FloatingMenu(
             color = colors.surfaceContainer,
             shape = RoundedCornerShape(24.dp),
             border = BorderStroke(1.dp, colors.outlineVariant),
-            modifier = Modifier.pointerInput(Unit) { detectTapGestures { } }, // a tap between the tiles stays here
+            modifier = Modifier.pointerInput(Unit) { detectTapGestures { } }, // a tap between the keys stays here
         ) { content() }
     }
 
@@ -217,7 +318,7 @@ private fun FloatingMenu(
         contentAlignment = Alignment.Center,
     ) {
         Icon(
-            if (open) Icons.Rounded.Close else icon, contentDescription = null,
+            if (open && icon == Icons.Rounded.MoreVert) Icons.Rounded.Close else icon, contentDescription = null,
             tint = lerp(accent, colors.onSurface, 0.55f), modifier = Modifier.size(22.dp),
         )
     }

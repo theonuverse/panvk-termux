@@ -12,15 +12,8 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Surface
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -31,7 +24,9 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var controls: ComposeView
     private var buttons = 0
     private lateinit var view: ImeSurfaceView
-    private lateinit var keys: ComposeView
+    /** the black sides of "inside the rounded corners", in px (0 = off), and whether the phone lies */
+    private var sides by mutableStateOf(0)
+    private var lying by mutableStateOf(false)
     private lateinit var container: FrameLayout
     private var invertScroll = false
     private var imeWithHw = false
@@ -101,27 +96,13 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         window.setDecorFitsSystemWindows(false)
         container = FrameLayout(this)
         container.addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        keys = ComposeView(this)
-        keys.visibility = View.GONE
-        keys.setContent {
-            TwlTheme {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(24.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    ) { DisplayKeys(ImeBridge.sticky) }
-                }
-            }
-        }
-        val keysHeight = ((KEYS_PANEL_HEIGHT.value + 8) * resources.displayMetrics.density).toInt()
-        container.addView(keys, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, keysHeight, android.view.Gravity.BOTTOM))
         keysPinned = getSharedPreferences("settings", MODE_PRIVATE).getBoolean("extra_keys", false)
         container.setOnApplyWindowInsetsListener { _, insets ->
             imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
             // with the system bars shown the desktop keeps out from under them (the keyboard's inset already covers the bottom one)
             val bars = insets.getInsets(WindowInsets.Type.systemBars())
             if (fullscreen) container.setPadding(0, 0, 0, 0) else container.setPadding(bars.left, bars.top, bars.right, if (imeBottom > 0) 0 else bars.bottom)
-            layoutKeys()
+            layoutDesktop()
             insets
         }
         // first-run help: what to do while no program is connected, or why the socket is missing
@@ -143,6 +124,8 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
                     onKeys = { setExtraKeysPinned(!keysPinned) },
                     onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
                     onTerminal = { packageManager.getLaunchIntentForPackage("com.termux")?.let { startActivity(it) } },
+                    barSize = with(LocalDensity.current) { sides.toDp() },
+                    lying = lying,
                 )
             }
         }
@@ -159,31 +142,45 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (intent.action == ACTION_TOGGLE_KEYBOARD) view.toggleKeyboard()
     }
 
-    /** The keys panel, when switched on, sits below the desktop (above the soft keyboard): the compositor's window shrinks above both. */
-    private fun layoutKeys() {
-        val show = keysPinned
-        keys.visibility = if (show) View.VISIBLE else View.GONE
-        val kp = keys.layoutParams as FrameLayout.LayoutParams
-        kp.bottomMargin = imeBottom
-        keys.layoutParams = kp
+    /**
+     * The compositor's window keeps above the soft keyboard and, inside the corners, out of the phone's two short sides
+     * (left and right when it lies, top and bottom when it stands): they are black, as wide as the corners' radius and the
+     * camera's cut-out are deep, as in kvmdroid. The floating buttons stay above the keyboard and may use the sides.
+     */
+    private fun layoutDesktop() {
+        lying = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        sides = blackSides()
         val lp = view.layoutParams as FrameLayout.LayoutParams
-        lp.bottomMargin = imeBottom + if (show) kp.height else 0
+        val across = if (lying) sides else 0
+        val along = if (lying) 0 else sides
+        lp.setMargins(across, along, across, maxOf(imeBottom, along))
         view.layoutParams = lp
+        container.setBackgroundColor(if (sides > 0) android.graphics.Color.BLACK else android.graphics.Color.TRANSPARENT)
         // the first-run hint is centred on what is left of the desktop
         if (::hint.isInitialized) {
-            (hint.layoutParams as? FrameLayout.LayoutParams)?.let { it.bottomMargin = 48 + lp.bottomMargin; hint.layoutParams = it }
+            (hint.layoutParams as? FrameLayout.LayoutParams)?.let { it.bottomMargin = 48 + imeBottom / 2; hint.layoutParams = it }
         }
-        // the floating button and its panel stay above the keyboard too
         if (::controls.isInitialized) {
-            (controls.layoutParams as? FrameLayout.LayoutParams)?.let { it.bottomMargin = lp.bottomMargin; controls.layoutParams = it }
+            (controls.layoutParams as? FrameLayout.LayoutParams)?.let { it.bottomMargin = imeBottom; controls.layoutParams = it }
         }
-        if (!show) ImeBridge.sticky.releaseAll()
+    }
+
+    private fun blackSides(): Int {
+        val on = getSharedPreferences("settings", MODE_PRIVATE).getBoolean("inside_corners", false)
+        if (!on || !fullscreen || android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) return 0
+        val insets = windowManager.currentWindowMetrics.windowInsets
+        val radius = listOf(
+            android.view.RoundedCorner.POSITION_TOP_LEFT, android.view.RoundedCorner.POSITION_TOP_RIGHT,
+            android.view.RoundedCorner.POSITION_BOTTOM_LEFT, android.view.RoundedCorner.POSITION_BOTTOM_RIGHT,
+        ).maxOf { insets.getRoundedCorner(it)?.radius ?: 0 }
+        val cut = insets.getInsets(WindowInsets.Type.displayCutout())
+        return maxOf(radius, if (lying) maxOf(cut.left, cut.right) else maxOf(cut.top, cut.bottom))
     }
 
     fun setExtraKeysPinned(on: Boolean) {
         keysPinned = on
         getSharedPreferences("settings", MODE_PRIVATE).edit().putBoolean("extra_keys", on).apply()
-        layoutKeys()
+        if (!on) ImeBridge.sticky.releaseAll()
     }
 
     /** Says what to do while nothing is connected, or what is wrong when the Wayland socket cannot be created. */
@@ -223,8 +220,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
             else -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
         val a = window.attributes
-        // the picture keeps out of the camera cut-out when asked, else it fills the whole screen
-        a.layoutInDisplayCutoutMode = if (p.getBoolean("hide_cutout", false)) WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        a.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         if (p.getBoolean("high_refresh", true)) {
             val cur = display.mode
             display.supportedModes.filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }.maxByOrNull { it.refreshRate }?.let { a.preferredDisplayModeId = it.modeId }
@@ -234,6 +230,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         imeWithHw = p.getBoolean("ime_hw", false)
         fullscreen = p.getBoolean("fullscreen", true)
         applySystemBars()
+        layoutDesktop()
         ClipboardBridge.sync = p.getBoolean("clip_sync", true)
     }
 
