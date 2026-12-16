@@ -1295,6 +1295,7 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   - The value is honest: buffers really do come from that heap.
 - **Where:** `core/src/dmabuf.rs`, plus the tests that hard-code 226/128.
 - **Done when:** `wayland-info` in Fedora prints `main device: 248:0` (decimal major:minor), and `vkcube --wsi wayland` with our driver presents through dma-buf. Pave's stats show dmabuf commits and no shm pool for vkcube's surface.
+- **Done 2026-12-16** (Android 17, dev build of the driver): `wayland-info` shows main device and target device 0xF800 (248:0). `vkcube --wsi wayland --c 1500` exits 0; its protocol log has 8 `create_immed` and no `wl_shm` pool; Pave's stats show about 120 commits and dma-buf imports a second; a screenshot shows a correct cube. Host tests `dmabuf_feedback` and `main_device_is_the_nodes_device_number` pass.
 
 #### 7.2 Honour implicit fences before latching a dma-buf
 - **What:** when a commit attaches a dma-buf `wl_buffer`, Pave must not show it until the producer's GPU work has finished.
@@ -1776,7 +1777,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] install and remove test
 
 **Phase 3**
-- [ ] 7.1 main_device
+- [x] 7.1 main_device
 - [ ] 7.2 implicit fences
 - [ ] 7.3 formats
 - [ ] 7.4 no DRM assumptions
