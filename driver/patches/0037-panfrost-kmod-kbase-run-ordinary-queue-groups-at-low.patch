@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:57:18 +0100
+Subject: [PATCH 37/37] panfrost/kmod: kbase: run ordinary queue groups at low
+ priority
+
+What: a queue group asked for at medium priority, which is what a queue
+without VkDeviceQueueGlobalPriorityCreateInfoKHR gets, is created at
+kbase's low priority.
+Why: the GPU is a phone's, and Android draws its screen with it. Its apps
+ask for medium or higher, so a Linux program at medium competes with them
+as an equal.
+How: kbase_group_priority() maps MEDIUM to BASE_QUEUE_GROUP_PRIORITY_LOW.
+Reference: kbase uAPI, enum base_queue_group_priority.
+Tested: built on the phone (Mali-G1-Ultra), vulkaninfo lists the device,
+dEQP-VK.api.smoke.* 8/8. What it does for the phone's smoothness under
+load was not measured.
+No functional change on: panthor, panfrost
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 7494881300c..b19220c5357 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -1478,9 +1478,11 @@ kbase_group_priority(enum pan_kmod_group_priority priority)
+ {
+    switch (priority) {
+    case PAN_KMOD_GROUP_PRIORITY_LOW:
+-      return BASE_QUEUE_GROUP_PRIORITY_LOW;
+    case PAN_KMOD_GROUP_PRIORITY_MEDIUM:
+-      return BASE_QUEUE_GROUP_PRIORITY_MEDIUM;
++      /* Android draws the phone's screen with the same GPU, and its apps ask
++       * for medium or higher. Everything here runs below them, so that a busy
++       * program does not hold up the phone. */
++      return BASE_QUEUE_GROUP_PRIORITY_LOW;
+    case PAN_KMOD_GROUP_PRIORITY_HIGH:
+       return BASE_QUEUE_GROUP_PRIORITY_HIGH;
+    case PAN_KMOD_GROUP_PRIORITY_REALTIME:
