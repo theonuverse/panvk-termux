@@ -1506,10 +1506,9 @@ dnf install ~/rpmbuild/RPMS/aarch64/kwin-*.pave1*.rpm
   - `scripts/guest/kwin-rebuild.sh` repeats the steps for a new Fedora KWin version. Run it when Fedora updates KWin, then lift the exclusion for that update.
 - **CI option:** the same job as D-BUILD can build the KWin RPMs in a `fedora:45` container on an arm64 runner. A KWin build takes about 30 minutes there, against many hours under proot.
 - **Done when:** in a nested session, `qdbus6 org.kde.KWin /KWin org.kde.KWin.supportInformation | grep -iE 'renderer|platform|dma'` shows the OpenGL renderer as Zink on PanVK and the platform as the Wayland backend, and the KWin log has the dma-heap line.
+- **2026-12-16:** `scripts/guest/kwin-rebuild.sh` does these steps; its `--prep` ran on the phone (patch applies to `kwin-6.8.4-2.fc45`, no fuzz). The build waits for the owner's yes to `dnf builddep`: 197 packages to install, 13 to upgrade (Fedora's Mesa 26.2.8 to 26.3.2 among them), 106 MiB download. The spec has no test switch (`--without tests` does nothing); the script turns off LTO and debuginfo.
 
 ---
-
-- **2026-12-16:** `scripts/guest/kwin-rebuild.sh` does these steps; its `--prep` ran on the phone (patch applies to `kwin-6.8.4-2.fc45`, no fuzz). The build waits for the owner's yes to `dnf builddep`: 197 packages to install, 13 to upgrade (Fedora's Mesa 26.2.8 to 26.3.2 among them), 106 MiB download. The spec has no test switch (`--without tests` does nothing); the script turns off LTO and debuginfo.
 
 ## 9. Phase 4b: the Plasma session, GL through Zink, and Xwayland
 
