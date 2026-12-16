@@ -33,7 +33,7 @@ starts a whole XFCE desktop (`pkg install xfce4` first); `pave run <program>` ru
 | **Windows** | Floating windows like on any desktop: title bars, resize, minimize, maximize, four workspaces, Alt+Tab. |
 | **XFCE** | The real XFCE panel, taskbar, desktop and settings; nothing of its own on top. |
 | **GPU** | Programs draw with PanVK (Vulkan) or Zink (OpenGL) on the Mali GPU and hand their frames over as dma-bufs, without a copy. |
-| **Input** | Touch as a finger or as a trackpad, mouse, stylus with pressure, hardware keyboards, the Android keyboard with an F-key menu. |
+| **Input** | Touch as a finger or as a trackpad, mouse, stylus with pressure, hardware keyboards, the Android keyboard with a bar of extra keys, F1-F12 included. |
 | **Clipboard** | Text, HTML and images, both ways between Android and Linux programs. |
 | **X11 programs** | Through Xwayland, as ordinary windows. |
 | **Tools** | `pave` for sessions, a text menu, `doctor` for checking the setup, screenshots and recording with the usual Wayland tools. |

@@ -12,10 +12,15 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.ComposeView
 
 /** Full-screen SurfaceView that shows the compositor (Rust) and forwards input to it; the soft keyboard is toggled with a three-finger tap. */
 class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
-    private lateinit var menu: FloatingMenu
+    private lateinit var controls: ComposeView
     private var buttons = 0
     private lateinit var view: ImeSurfaceView
     private lateinit var extra: ExtraKeys
@@ -24,7 +29,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var imeWithHw = false
     private var fullscreen = true
     private var imeBottom = 0
-    private var keysPinned = false
+    private var keysPinned by mutableStateOf(false)
 
     // three-finger tap = toggle the soft keyboard
     private var tapStart = 0L
@@ -44,7 +49,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var fourArmed = false
 
     // trackpad mode: fingers move a drawn pointer; the mode is remembered (4-finger tap switches)
-    private var trackpadMode = false
+    private var trackpadMode by mutableStateOf(false)
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private val trackpad = Trackpad(object : Trackpad.Sink {
         override fun motion(x: Float, y: Float) = Native.pointerMotion(x, y)
@@ -108,14 +113,22 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
             background = android.graphics.drawable.GradientDrawable().apply { setColor(0xCC1C1C1C.toInt()); cornerRadius = 36f }
         }
         container.addView(hint, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, android.view.Gravity.CENTER).apply { setMargins(48, 48, 48, 48) })
-        menu = FloatingMenu(this, onMode = { toggleTouchMode() }, onKeyboard = { view.toggleKeyboard() }, onExtraKeys = { setExtraKeysPinned(!keysPinned) },
-            onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
-            onMouseButton = { button, pressed -> Native.pointerButton(button, pressed) },
-            // armed modifiers of the keys bar apply (Alt + F4)
-            onFKey = { n -> ImeBridge.sticky.pressKey(android.view.KeyEvent.KEYCODE_F1 + n - 1); extra.refresh() })
-        menu.setTrackpad(trackpadMode)
-        menu.setExtraKeysShown(keysPinned)
-        container.addView(menu, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        controls = ComposeView(this)
+        controls.setContent {
+            ControlsTheme {
+                DisplayControls(
+                    trackpad = trackpadMode,
+                    keysShown = keysPinned,
+                    accent = MaterialTheme.colorScheme.primary,
+                    onKeyboard = { view.toggleKeyboard() },
+                    onMode = { if (it != trackpadMode) setTouchMode(it) },
+                    onKeys = { setExtraKeysPinned(!keysPinned) },
+                    onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
+                    onTerminal = { packageManager.getLaunchIntentForPackage("com.termux")?.let { startActivity(it) } },
+                )
+            }
+        }
+        container.addView(controls, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         setContentView(container)
         // the saved display and pointer settings hold from the start, not only after a visit to the settings screen
         applyDisplaySettings()
@@ -138,15 +151,14 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         lp.bottomMargin = imeBottom + if (show) extra.barHeight else 0
         view.layoutParams = lp
         // the floating button and its panel stay above the keyboard too
-        if (::menu.isInitialized) {
-            (menu.layoutParams as? FrameLayout.LayoutParams)?.let { it.bottomMargin = lp.bottomMargin; menu.layoutParams = it }
+        if (::controls.isInitialized) {
+            (controls.layoutParams as? FrameLayout.LayoutParams)?.let { it.bottomMargin = lp.bottomMargin; controls.layoutParams = it }
         }
         if (!show) { ImeBridge.sticky.releaseAll(); extra.refresh() }
     }
 
     fun setExtraKeysPinned(on: Boolean) {
         keysPinned = on
-        if (::menu.isInitialized) menu.setExtraKeysShown(on)
         getSharedPreferences("settings", MODE_PRIVATE).edit().putBoolean("extra_keys", on).apply()
         layoutKeys()
     }
@@ -200,10 +212,6 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         fullscreen = p.getBoolean("fullscreen", true)
         applySystemBars()
         ClipboardBridge.sync = p.getBoolean("clip_sync", true)
-        if (::menu.isInitialized) {
-            menu.showMouseButtons(p.getBoolean("mouse_buttons", false))
-            menu.showItems(p.getString("panel_items", null)?.split(',')?.toSet() ?: FloatingMenu.DEFAULT_ITEMS)
-        }
     }
 
     /** Home / recents: a small floating picture of the desktop keeps running over other apps (the setting "Picture-in-picture"). */
@@ -246,7 +254,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
-        menu.visibility = if (TwlConfig.load()["menu"] == "off") View.GONE else View.VISIBLE
+        controls.visibility = if (TwlConfig.load()["menu"] == "off") View.GONE else View.VISIBLE
         hint.post(hintTick)
     }
 
@@ -430,7 +438,10 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     /** Direct touch <-> trackpad (a four-finger tap); remembered. */
-    private fun toggleTouchMode() = setTouchMode(!trackpadMode)
+    private fun toggleTouchMode() {
+        setTouchMode(!trackpadMode)
+        android.widget.Toast.makeText(this, if (trackpadMode) "Trackpad mode" else "Touch mode", android.widget.Toast.LENGTH_SHORT).show()
+    }
 
     fun setTouchMode(on: Boolean) {
         trackpad.cancel()
@@ -438,8 +449,6 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         getSharedPreferences("settings", MODE_PRIVATE).edit().putString("touch_mode", if (trackpadMode) "trackpad" else "direct").apply()
         if (TwlConfig.load()["touch"] != "auto") TwlConfig.set("touch", if (trackpadMode) "trackpad" else "direct")
         showCursor(trackpadMode)
-        if (::menu.isInitialized) menu.setTrackpad(trackpadMode)
-        android.widget.Toast.makeText(this, if (trackpadMode) "Trackpad mode" else "Touch mode", android.widget.Toast.LENGTH_SHORT).show()
     }
 
     private fun touch(action: Int, e: MotionEvent, i: Int) = Native.touch(action, e.getPointerId(i), e.getX(i), e.getY(i))
