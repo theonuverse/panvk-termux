@@ -6,14 +6,14 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | Protocol | Status |
 |---|---|
 | wl_display, wl_registry, wl_compositor, wl_surface, wl_region, wl_callback | done |
-| wl_subcompositor | done; `set_position` and commits apply immediately, sync mode is treated as desync |
+| wl_subcompositor | done; order and position change with the parent's commit; a synchronised subsurface caches its commits until then and is applied with the parent, after the GPU work on every buffer involved |
 | wl_shm, wl_shm_pool, wl_buffer | done |
 | wl_output | one output, follows the Android window size and its real refresh rate (also reported in presentation feedback); scale = display density / 1.5 in steps of 1/8 (`wl_output.scale` is its ceiling), windows smaller than the output are centred |
 | wp_fractional_scale_v1 | `preferred_scale` in 120ths on creation and on every change; clients render at the exact scale and show it through wp_viewport |
 | wl_seat: wl_pointer, wl_keyboard, wl_touch | done; touch falls back to pointer emulation for clients without wl_touch |
 | xdg-shell: wm_base, positioner, surface, toplevel, popup (with grab) | done; newest toplevel fills the output |
 | xdg-decoration | always server-side (no frame drawn yet) |
-| linux-dmabuf v4 | single-plane LINEAR ARGB/XRGB/ABGR/XBGR8888; a commit waits for the GPU work on its buffer (implicit fence); feedback with a format table and main device = `/dev/dma_heap/system`, where shareable buffers come from; advertised only when the device can import dma-bufs |
+| linux-dmabuf v4 | single-plane LINEAR ARGB/XRGB/ABGR/XBGR8888; a commit waits for the GPU work on its buffer (implicit fence); feedback with a format table and main device = `/dev/dma_heap/system`, where shareable buffers come from; advertised only when the device can import dma-bufs; Pave draws with a high-priority GPU queue where the driver grants one |
 | wp_tearing_control_v1 | accepted and ignored; it is what makes the Vulkan WSI offer `IMMEDIATE` on Wayland |
 | wp_viewporter | done (crop + scale, validated at commit) |
 | wp_presentation | presented / discarded feedback; the timestamp is the submit time, refresh is reported as unknown |
@@ -132,8 +132,7 @@ Host tests (`core/tests/`, one file per area): `background` (frame pacing withou
 `presentation`, `pointer`, `data`, `render`. The on-device runner is in [smoke/](smoke/README.md).
 
 Known gaps, written as ignored tests (`cargo test -- --ignored` shows them):
-- a buffer attached before the first configure is tolerated instead of being an `unconfigured_buffer` error;
-- sync subsurfaces are treated as desync (not cached until the parent commits).
+- a buffer attached before the first configure is tolerated instead of being an `unconfigured_buffer` error.
 
 ## Performance notes (Mali-G1-Ultra, vkmark cube, 800x600 window, 20 s, one run each, thermal noise about +-10 %)
 
