@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
+use wayland_client::protocol::{wl_subsurface::WlSubsurface, wl_surface::WlSurface};
 
 const ARGB8888: u32 = 0x3432_5241;
 
@@ -91,5 +92,81 @@ fn destroying_the_surface_gives_waiting_buffers_back() {
     win.xdg.destroy();
     win.surface.destroy();
     c.wait("release", released(1));
+    server.alive();
+}
+
+/// A synchronised subsurface (the initial mode) of `parent`.
+fn subsurface(c: &mut common::Client, parent: &WlSurface) -> (WlSurface, WlSubsurface) {
+    let child = c.plain_surface();
+    let rel = c.subcompositor.clone().expect("subcompositor").get_subsurface(&child, parent, &c.qh(), ());
+    (child, rel)
+}
+
+fn commit_dmabuf_on(c: &mut common::Client, surface: &WlSurface) {
+    let buf = c.dmabuf_immed(64, 32, ARGB8888);
+    surface.attach(Some(&buf), 0, 0);
+    surface.commit();
+    c.pump();
+}
+
+/// A shared-memory commit of the parent, with a frame request: `frame_done` tells that it was applied.
+fn commit_parent(c: &mut common::Client, win: &common::Window) {
+    c.app.frame_done = false;
+    win.surface.frame(&c.qh(), ());
+    c.commit_buffer(&win.surface, 10, 10, 0xFF202020);
+    c.pump();
+}
+
+#[test]
+fn a_parent_waits_for_the_buffers_of_its_synchronised_subsurfaces() {
+    let f = fence(false);
+    let (server, mut c, win) = setup("twl-fence-sub", &[&f]);
+    let (child, _rel) = subsurface(&mut c, &win.surface);
+    commit_dmabuf_on(&mut c, &child);
+    commit_parent(&mut c, &win);
+    c.wait_absent("any of the parent's commit", 200, |a| a.frame_done || a.has("buffer.release"));
+    signal(&f);
+    c.wait("both", |a| a.frame_done && released(2)(a));
+    server.alive();
+}
+
+#[test]
+fn destroying_a_subsurface_ends_the_parents_wait_for_it() {
+    let never = fence(false);
+    let (server, mut c, win) = setup("twl-fence-sub-gone", &[&never]);
+    let (child, rel) = subsurface(&mut c, &win.surface);
+    commit_dmabuf_on(&mut c, &child);
+    commit_parent(&mut c, &win);
+    rel.destroy();
+    child.destroy();
+    c.wait("the parent's commit and both buffers", |a| a.frame_done && released(2)(a));
+    server.alive();
+}
+
+#[test]
+fn a_desync_commit_does_not_pass_the_one_waiting_with_the_parent() {
+    let (first, done) = (fence(false), fence(true));
+    let (server, mut c, win) = setup("twl-fence-sub-order", &[&first, &done]);
+    let (child, rel) = subsurface(&mut c, &win.surface);
+    commit_dmabuf_on(&mut c, &child);
+    commit_parent(&mut c, &win);
+    rel.set_desync();
+    commit_dmabuf_on(&mut c, &child); // finished, but newer than the one that waits
+    c.wait_absent("anything", 200, |a| a.has("buffer.release"));
+    signal(&first);
+    c.wait("all three", released(3));
+    server.alive();
+}
+
+#[test]
+fn a_cached_buffer_that_is_replaced_comes_back_at_once() {
+    let never = fence(false);
+    let (server, mut c, win) = setup("twl-fence-sub-replace", &[&never]);
+    let (child, _rel) = subsurface(&mut c, &win.surface);
+    commit_dmabuf_on(&mut c, &child);
+    commit_dmabuf_on(&mut c, &child); // replaces it, with nothing to wait for
+    c.wait("the first buffer", released(1));
+    commit_parent(&mut c, &win); // and its fence went with it
+    c.wait("the parent's commit and the other two buffers", |a| a.frame_done && released(3)(a));
     server.alive();
 }
