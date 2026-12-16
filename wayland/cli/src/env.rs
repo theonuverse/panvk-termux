@@ -14,7 +14,7 @@ pub struct ClientEnv {
 
 /// Variables that change how every program starts (a library preloaded into it) or what OpenGL it uses: never put into a login shell.
 /// (The Vulkan driver manifest is fine there: it is what makes vkmark and other Vulkan programs find the GPU out of the box.)
-const GPU_VARS: &[&str] = &["LD_PRELOAD", "LD_LIBRARY_PATH", "TWL_DRM", "TWL_CPU_NAME", "TWL_GL_RENDERER", "LIBGL_ALWAYS_SOFTWARE", "MESA_LOADER_DRIVER_OVERRIDE", "PANVK_KBASE_DRI3"];
+const GPU_VARS: &[&str] = &["LD_PRELOAD", "LD_LIBRARY_PATH", "TWL_DRM", "TWL_CPU_NAME", "TWL_GL_RENDERER", "LIBGL_ALWAYS_SOFTWARE", "MESA_LOADER_DRIVER_OVERRIDE", "GALLIUM_DRIVER", "PANVK_KBASE_DRI3"];
 
 impl ClientEnv {
     /// The same environment without the GPU variables (for `pave env`, which shell profiles evaluate).
@@ -175,6 +175,8 @@ pub fn guest_env(paths: &Paths, cfg: &Config) -> ClientEnv {
         if let Some(icd) = GUEST_ICDS.iter().find(|p| Path::new(p).exists()) {
             e.put("VK_DRIVER_FILES", *icd);
             e.put("MESA_LOADER_DRIVER_OVERRIDE", "zink");
+            // without this only the device platform is zink: Wayland programs get llvmpipe (measured with eglinfo, plan 9.3)
+            e.put("GALLIUM_DRIVER", "zink");
         }
     }
     if let Some(tz) = android_timezone() {

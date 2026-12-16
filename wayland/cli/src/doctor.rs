@@ -63,12 +63,27 @@ fn heap_allocates() -> std::io::Result<()> {
     Ok(())
 }
 
-/// The standard output of a program run with the session's environment; None when it is not installed or failed.
+/// What a program prints when run with the session's environment; None when it is not installed.
+fn printed(env: &ClientEnv, program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new(program);
+    env.apply(&mut cmd);
+    let out = cmd.args(args).stdin(std::process::Stdio::null()).output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The same, only when the program succeeded.
 fn output(env: &ClientEnv, program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = std::process::Command::new(program);
     env.apply(&mut cmd);
     let out = cmd.args(args).stdin(std::process::Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Whether the platform's part of `eglinfo -B` (up to the next platform) names zink on a Mali.
+fn zink_on(text: &str, platform: &str) -> bool {
+    text.lines().skip_while(|l| l.trim() != platform).skip(1)
+        .take_while(|l| !l.ends_with(" platform:") || l.starts_with("Platform "))
+        .any(|l| l.contains("renderer: zink Vulkan") && l.contains("Mali"))
 }
 
 /// The value of the first `name = value` line.
@@ -95,9 +110,11 @@ fn guest(paths: &Paths, cfg: &Config) -> Vec<Check> {
         "vulkaninfo finds no Mali: dnf install vulkan-tools and Pave's driver package");
     let api = field(&vk, "apiVersion").unwrap_or("");
     check(api.starts_with("1.4"), false, "Vulkan version", api.to_string(), "the driver does not report Vulkan 1.4: update Pave's driver package");
-    let egl = output(&env, "eglinfo", &["-B", "-p", "device"]);
-    let zink = egl.as_deref().is_some_and(|t| t.contains("zink Vulkan") && t.contains("Mali"));
-    check(zink, egl.is_none(), "OpenGL (Zink)", "zink on PanVK".into(), if egl.is_none() { "eglinfo not installed or failed: dnf install egl-utils" } else { "not zink on PanVK: check MESA_LOADER_DRIVER_OVERRIDE and the driver" });
+    // eglinfo fails as a whole when one platform cannot start (GBM and X11 here): its text is what counts
+    let egl = printed(&env, "eglinfo", &["-B"]).unwrap_or_default();
+    let zink = zink_on(&egl, "Wayland platform:") && zink_on(&egl, "Device platform:");
+    check(zink, egl.is_empty(), "OpenGL (Zink)", "zink on PanVK, for programs and the software device".into(),
+        if egl.is_empty() { "eglinfo is not installed: dnf install egl-utils" } else { "not zink on PanVK (see `eglinfo -B`): check MESA_LOADER_DRIVER_OVERRIDE, GALLIUM_DRIVER and the driver" });
 
     let kwin = output(&env, "rpm", &["-q", "kwin"]).unwrap_or_default();
     check(kwin.contains(".pave"), false, "KWin", kwin.clone(), "not Pave's rebuild (it cannot allocate buffers here): install the kwin packages of Pave's release");
@@ -119,4 +136,17 @@ pub fn print(checks: &[Check]) -> bool {
         println!("  {mark}  {:<22} {}", k.what, k.detail);
     }
     all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::zink_on;
+
+    #[test]
+    fn each_platform_of_eglinfo_is_judged_by_its_own_lines() {
+        let t = "Wayland platform:\nOpenGL core profile renderer: llvmpipe\nDevice platform:\nPlatform Device platform:\nOpenGL ES profile renderer: zink Vulkan 1.4(Mali-G1 (MESA_PANVK))\n";
+        assert!(!zink_on(t, "Wayland platform:"));
+        assert!(zink_on(t, "Device platform:"));
+        assert!(!zink_on(t, "X11 platform:"));
+    }
 }

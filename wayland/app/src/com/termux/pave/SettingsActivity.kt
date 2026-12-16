@@ -8,6 +8,16 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.Icon
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -68,12 +78,36 @@ class SettingsActivity : ComponentActivity() {
                 Scaffold(
                     modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
                     containerColor = MaterialTheme.colorScheme.surface,
-                    topBar = { LargeFlexibleTopAppBar(title = { Text("Settings") }, subtitle = { Text("Pave") }, scrollBehavior = scroll) },
+                    topBar = { LargeFlexibleTopAppBar(title = { Text("Settings") }, subtitle = { Text("Pave") }, navigationIcon = { BackPill(::toDisplay) }, scrollBehavior = scroll) },
                 ) { pad ->
                     LazyColumn(contentPadding = PaddingValues(16.dp, pad.calculateTopPadding(), 16.dp, pad.calculateBottomPadding() + 32.dp)) {
                         item { Body(prefs) }
                     }
                 }
+            }
+        }
+    }
+
+    /** Back to the display, wherever Settings was opened from (its own launcher icon and the notification open it without one). */
+    private fun toDisplay() {
+        startActivity(Intent(this, MainActivity::class.java))
+        finish()
+    }
+
+    /** The way back: kvmdroid's `BackDisc` (its colours and light shadow) as a pill, the same upright and sideways. */
+    @Composable
+    private fun BackPill(onBack: () -> Unit) {
+        val scheme = MaterialTheme.colorScheme
+        Surface(
+            onClick = onBack,
+            modifier = Modifier.padding(start = 12.dp).minimumInteractiveComponentSize().semantics { role = Role.Button },
+            shape = RoundedCornerShape(50),
+            color = lerp(scheme.surfaceContainerHighest, scheme.primary, 0.30f),
+            contentColor = lerp(scheme.primary, scheme.onSurface, 0.60f),
+            shadowElevation = 2.dp,
+        ) {
+            Box(Modifier.size(56.dp, 40.dp), contentAlignment = Alignment.Center) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back to the display")
             }
         }
     }
