@@ -1441,6 +1441,8 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   - KWin's nested window has no `app_id` and a translated title (`wayland_output.cpp`, v6.8.1), so `session-window:` also matches the client's program name: the CLI sends `session-window:kwin_wayland`. Tested in `core/tests/ctl.rs`. KWin's backend follows configure sizes.
   - Tried with `dbus-daemon` installed: `startplasma-wayland` starts `kded6` and the portals, KWin crashes and is restarted until the session gives up. Xwayland also needs `/tmp/.X11-unix`, which the guest lacks (9.4).
   - 9.3 measured: `MESA_LOADER_DRIVER_OVERRIDE=zink` alone makes only the device platform zink (Wayland and surfaceless are llvmpipe); with `GALLIUM_DRIVER=zink` all are. The guest environment sets both.
+  - **With the patched KWin (2026-12-17)** the session stays up. Seen on the screen, not investigated: the Welcome Center's window is black inside; no panel or wallpaper is visible; KWin's window is not fullscreen (the `session-window:` match did not take; Pave may not be allowed to read `/proc/<pid>/comm` of a Termux process, not checked). Xwayland has no socket (`/tmp/.X11-unix`, 9.4).
+  - Pave now sets `QT_FORCE_STDERR_LOGGING=1` for this session: Qt logs to the journal when stderr is no terminal, and KWin's and Plasma's messages were lost.
   - Not written yet: the Plasma settings of 9.2 and the services of 9.1.
 
 #### 7.10 `pave doctor` in the guest
@@ -1455,7 +1457,7 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   8. Our driver package version.
   9. Time zone.
   10. `XDG_RUNTIME_DIR` mode.
-- **Done 2026-12-16.** On the phone: checks 1-6, 9 and 10 pass (Fedora's `eglinfo` has no `-p device`: the check reads the Wayland and device parts of `eglinfo -B`); KWin is Fedora's; the driver is the development build.
+- **Done 2026-12-16.** On the phone: checks 1-6, 9 and 10 pass (Fedora's `eglinfo` has no `-p device`: the check reads the Wayland and device parts of `eglinfo -B`); KWin is Fedora's (since 2026-12-17 the patched `.pave1` build, and check 7 passes); the driver is the development build.
 
 
 ---
@@ -1487,7 +1489,8 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   - Why: systems where `/dev/udmabuf` is unavailable to the session, such as Android containers and locked-down devices, still have dma-heaps. The buffers are equivalent: LINEAR, CPU-mappable dma-bufs that any EGL or Vulkan driver can import.
 - **Before writing it:** search invent.kde.org for an existing MR about "dma-heap" or "dma_heap" in KWin. If one exists, use it and help land it instead.
 
-- **Written 2026-12-16, not compiled yet** (`kwin/`, see its README). Against v6.8.4 and, in `kwin/upstream/`, against `master` (940eaddb); no merge request about a dma-heap allocator exists. It differs from the text above in two places: the software `RenderDevice` also takes the node's path (it said `/dev/udmabuf` for every software device), and `map()` counts mappings correctly (`UdmabufGraphicsBuffer::map` in 6.8.4 never counts up). `qCInfo` of `kwin_core` is off by default: `QT_LOGGING_RULES=kwin_core.info=true` shows the line. The guest's EGL device platform has what KWin needs (dma-buf import with modifiers, native fence sync, surfaceless).
+- **Done 2026-12-17** (`kwin/`, see its README). Against v6.8.4 and, in `kwin/upstream/`, against `master` (940eaddb); no merge request about a dma-heap allocator exists. It differs from the text above in two places: the software `RenderDevice` also takes the node's path (it said `/dev/udmabuf` for every software device), and `map()` counts mappings correctly (`UdmabufGraphicsBuffer::map` in 6.8.4 never counts up). `qCInfo` of `kwin_core` is off by default: `QT_LOGGING_RULES=kwin_core.info=true` shows the line. The guest's EGL device platform has what KWin needs (dma-buf import with modifiers, native fence sync, surfaceless).
+- **The allocator was not the only blocker.** KWin 6.8.4 segfaults before it gets there: the app may not open the netlink socket udev listens on, `Udev::createMonitor()` returns null and `GpuManager` calls it unchecked. `kwin/0002-*.patch` checks it (found with `gdb`; `GameControllerManager` already did).
 
 ### 8.2 Building Fedora's KWin with the patch
 ```
@@ -1506,7 +1509,9 @@ dnf install ~/rpmbuild/RPMS/aarch64/kwin-*.pave1*.rpm
   - `scripts/guest/kwin-rebuild.sh` repeats the steps for a new Fedora KWin version. Run it when Fedora updates KWin, then lift the exclusion for that update.
 - **CI option:** the same job as D-BUILD can build the KWin RPMs in a `fedora:45` container on an arm64 runner. A KWin build takes about 30 minutes there, against many hours under proot.
 - **Done when:** in a nested session, `qdbus6 org.kde.KWin /KWin org.kde.KWin.supportInformation | grep -iE 'renderer|platform|dma'` shows the OpenGL renderer as Zink on PanVK and the platform as the Wayland backend, and the KWin log has the dma-heap line.
-- **2026-12-16:** `scripts/guest/kwin-rebuild.sh` does these steps; its `--prep` ran on the phone (patch applies to `kwin-6.8.4-2.fc45`, no fuzz). The build waits for the owner's yes to `dnf builddep`: 197 packages to install, 13 to upgrade (Fedora's Mesa 26.2.8 to 26.3.2 among them), 106 MiB download. The spec has no test switch (`--without tests` does nothing); the script turns off LTO and debuginfo.
+- **Done 2026-12-17.** `scripts/guest/kwin-rebuild.sh` does these steps; `kwin-6.8.4-2.fc45.pave1` is installed and `kwin*` excluded from updates. The owner approved the build packages (197 installed, 13 upgraded, among them Fedora's Mesa 26.2.8 to 26.3.2). The spec has no test switch (`--without tests` does nothing); the script turns off LTO and debuginfo.
+  - **Checked in a `pave start plasma` session:** the log has `Using /dev/dma_heap/system for the software render device`; `supportInformation` shows `zink Vulkan 1.4(Mali-G1-Ultra MC12 (MESA_PANVK))` and `Operation Mode: Wayland`; `kwin_wayland`, `ksmserver`, `kded6` and `plasmashell` were running 45 s later, no KWin restart.
+  - **Build time on the phone:** one proot session traces every file access from one thread, and the other cores wait. `scripts/guest/farm.sh` compiles in one login per core. `scripts/pc/kwin-rebuild.sh` builds on a PC under emulation instead: slower (174 s for one Qt file), not yet run through.
 
 ---
 
