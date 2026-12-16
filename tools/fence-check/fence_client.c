@@ -1,9 +1,12 @@
 /*
- * Device checks for the way Pave takes dma-bufs (plan step 7.2). Runs in the Fedora guest: ./run.sh <mode>
+ * Device checks for the way Pave takes dma-bufs (plan steps 7.2 and 7.3). Runs in the Fedora guest: ./run.sh <mode>
  *
  *   heavy [seconds] [iterations]  Vulkan: every frame is one primary colour drawn by a slow shader, band by band, and
  *                                 is presented as soon as it is submitted. Take screenshots, give them to screens.py.
  *   shm [seconds]                 a light animated window; prints the times between Pave's frame callbacks
+ *   formats                       shows every dma-buf format in turn, filled by the CPU: stripes of red, green, blue and
+ *                                 grey, 4:2:1:1 from the top (the X formats with alpha bits 0). Screenshot each and give
+ *                                 them to `screens.py --formats`.
  *   reattach                      attaches the same dma-buf again and counts the releases
  *   held                          commits a half-written buffer whose fence (a sync_file of our Vulkan driver) stays
  *                                 open for some seconds: the screen must show the old picture until then. The CPU
@@ -53,6 +56,17 @@ static void die(const char *what) {
 static void ping(void *d, struct xdg_wm_base *w, uint32_t serial) { xdg_wm_base_pong(w, serial); }
 static const struct xdg_wm_base_listener wm_listener = {ping};
 
+/* ---- what Pave offers ---- */
+
+static uint32_t offered[64];
+static int n_offered;
+static void dmabuf_format(void *d, struct zwp_linux_dmabuf_v1 *z, uint32_t format) {}
+static void dmabuf_modifier(void *d, struct zwp_linux_dmabuf_v1 *z, uint32_t format, uint32_t hi, uint32_t lo) {
+    if (!hi && !lo && n_offered < 64) /* LINEAR */
+        offered[n_offered++] = format;
+}
+static const struct zwp_linux_dmabuf_v1_listener dmabuf_listener = {dmabuf_format, dmabuf_modifier};
+
 static void global(void *d, struct wl_registry *r, uint32_t name, const char *i, uint32_t version) {
     if (!strcmp(i, wl_compositor_interface.name))
         compositor = wl_registry_bind(r, name, &wl_compositor_interface, 4);
@@ -61,8 +75,10 @@ static void global(void *d, struct wl_registry *r, uint32_t name, const char *i,
     else if (!strcmp(i, xdg_wm_base_interface.name)) {
         wm = wl_registry_bind(r, name, &xdg_wm_base_interface, 1);
         xdg_wm_base_add_listener(wm, &wm_listener, NULL);
-    } else if (!strcmp(i, zwp_linux_dmabuf_v1_interface.name))
+    } else if (!strcmp(i, zwp_linux_dmabuf_v1_interface.name)) {
         dmabuf = wl_registry_bind(r, name, &zwp_linux_dmabuf_v1_interface, 3);
+        zwp_linux_dmabuf_v1_add_listener(dmabuf, &dmabuf_listener, NULL);
+    }
 }
 static void global_remove(void *d, struct wl_registry *r, uint32_t name) {}
 static const struct wl_registry_listener registry_listener = {global, global_remove};
@@ -225,6 +241,82 @@ static int run_reattach(struct wl_display *display) {
     settle(display);
     bad += expect("back to A, twice", 1, 1);
     return bad != 0;
+}
+
+/* ---- formats: every format looks right ---- */
+
+/* One pixel of `format` in memory: colour channels 0, 0.5 or 1. Returns its size. */
+static int encode(uint32_t format, const float c[3], uint8_t *out) {
+    const char *f = (const char *)&format; /* "AR24", "XB30", "AB4H": order, width */
+    int opaque_x = f[0] == 'X', blue_first = f[1] == 'R'; /* AR.. is B,G,R from the low bits */
+    float lo = c[blue_first ? 2 : 0], hi = c[blue_first ? 0 : 2];
+    if (f[3] == 'H') {
+        uint16_t half[4];
+        for (int i = 0; i < 4; i++) {
+            float v = i == 3 ? 1 : c[i];
+            half[i] = v == 1 ? 0x3c00 : v == 0 ? 0 : 0x3800;
+        }
+        memcpy(out, half, 8);
+        return 8;
+    }
+    uint32_t p;
+    if (f[2] == '3') {
+        uint32_t max = 1023, a = opaque_x ? 0 : 3;
+        p = a << 30 | (uint32_t)(hi * max + .5f) << 20 | (uint32_t)(c[1] * max + .5f) << 10 | (uint32_t)(lo * max + .5f);
+    } else {
+        uint32_t max = 255, a = opaque_x ? 0 : 255;
+        p = a << 24 | (uint32_t)(hi * max + .5f) << 16 | (uint32_t)(c[1] * max + .5f) << 8 | (uint32_t)(lo * max + .5f);
+    }
+    memcpy(out, &p, 4);
+    return 4;
+}
+
+static int run_formats(struct wl_display *display) {
+    static const char *const names[] = {"AR24", "XR24", "AB24", "XB24", "AR30", "XR30", "AB30", "XB30", "AB4H"};
+    static const float stripes[4][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {.5f, .5f, .5f}};
+    int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    if (heap < 0)
+        die("open dma-heap");
+    struct wl_surface *s = window(display, "fence-formats");
+    int missing = 0;
+    for (unsigned n = 0; n < sizeof names / sizeof *names && !closed; n++) {
+        uint32_t format;
+        memcpy(&format, names[n], 4);
+        int have = 0;
+        for (int i = 0; i < n_offered; i++)
+            have |= offered[i] == format;
+        if (!have) {
+            printf("formats: not offered %s\n", names[n]);
+            missing++;
+            continue;
+        }
+        int bytes = format == 0x48344241 ? 8 : 4;
+        struct dma_heap_allocation_data a = {.len = SIZE * SIZE * bytes, .fd_flags = O_RDWR | O_CLOEXEC};
+        if (ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &a))
+            die("dma-heap alloc");
+        uint8_t *p = mmap(NULL, a.len, PROT_READ | PROT_WRITE, MAP_SHARED, a.fd, 0);
+        if (p == MAP_FAILED)
+            die("map dma-buf");
+        struct dma_buf_sync sync = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE};
+        ioctl(a.fd, DMA_BUF_IOCTL_SYNC, &sync);
+        for (int y = 0; y < SIZE; y++) {
+            int stripe = y < SIZE / 2 ? 0 : y < SIZE * 3 / 4 ? 1 : y < SIZE * 7 / 8 ? 2 : 3;
+            for (int x = 0; x < SIZE; x++)
+                encode(format, stripes[stripe], p + (size_t)(y * SIZE + x) * bytes);
+        }
+        sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+        ioctl(a.fd, DMA_BUF_IOCTL_SYNC, &sync);
+        struct zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(dmabuf);
+        zwp_linux_buffer_params_v1_add(params, a.fd, 0, 0, SIZE * bytes, 0, 0);
+        struct wl_buffer *b = zwp_linux_buffer_params_v1_create_immed(params, SIZE, SIZE, format, 0);
+        commit_and_wait(display, s, b);
+        printf("formats: shown %s\n", names[n]);
+        for (int i = 0; i < 40; i++) {
+            usleep(100000);
+            wl_display_roundtrip(display);
+        }
+    }
+    return missing != 0;
 }
 
 /* ---- Vulkan ---- */
@@ -549,12 +641,15 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(mode, "heavy"))
         return run_heavy(display, seconds, iterations);
+    wl_display_roundtrip(display); /* the dma-buf formats */
+    if (!strcmp(mode, "formats"))
+        return run_formats(display);
     if (!strcmp(mode, "shm"))
         return run_shm(display, seconds);
     if (!strcmp(mode, "reattach"))
         return run_reattach(display);
     if (!strcmp(mode, "held"))
         return run_held(display);
-    fprintf(stderr, "usage: fence_client heavy [seconds] [iterations] | shm [seconds] | reattach | held\n");
+    fprintf(stderr, "usage: fence_client heavy [seconds] [iterations] | shm [seconds] | formats | reattach | held\n");
     return 2;
 }

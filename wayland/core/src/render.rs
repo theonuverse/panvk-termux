@@ -67,8 +67,44 @@ pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
 pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
 pub const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241;
 pub const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258;
+pub const DRM_FORMAT_ARGB2101010: u32 = 0x3033_5241;
+pub const DRM_FORMAT_XRGB2101010: u32 = 0x3033_5258;
+pub const DRM_FORMAT_ABGR2101010: u32 = 0x3033_4241;
+pub const DRM_FORMAT_XBGR2101010: u32 = 0x3033_4258;
+pub const DRM_FORMAT_ABGR16161616F: u32 = 0x4834_4241;
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+/// Every dma-buf format the renderer knows: fourcc, the Vulkan format with the same memory layout, "alpha is not
+/// used" (the X variants), bytes per pixel. A renderer offers those its device can import ([`Renderer::dmabuf_formats`]).
+pub const DMABUF_FORMATS: [(u32, vk::Format, bool, u32); 9] = [
+    (DRM_FORMAT_ARGB8888, vk::Format::B8G8R8A8_UNORM, false, 4),
+    (DRM_FORMAT_XRGB8888, vk::Format::B8G8R8A8_UNORM, true, 4),
+    (DRM_FORMAT_ABGR8888, vk::Format::R8G8B8A8_UNORM, false, 4),
+    (DRM_FORMAT_XBGR8888, vk::Format::R8G8B8A8_UNORM, true, 4),
+    (DRM_FORMAT_ARGB2101010, vk::Format::A2R10G10B10_UNORM_PACK32, false, 4),
+    (DRM_FORMAT_XRGB2101010, vk::Format::A2R10G10B10_UNORM_PACK32, true, 4),
+    (DRM_FORMAT_ABGR2101010, vk::Format::A2B10G10R10_UNORM_PACK32, false, 4),
+    (DRM_FORMAT_XBGR2101010, vk::Format::A2B10G10R10_UNORM_PACK32, true, 4),
+    (DRM_FORMAT_ABGR16161616F, vk::Format::R16G16B16A16_SFLOAT, false, 8),
+];
+
+/// Can the device sample a LINEAR dma-buf of this format?
+unsafe fn can_import(instance: &Instance, pd: vk::PhysicalDevice, format: vk::Format) -> bool {
+    let mut modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default().drm_format_modifier(DRM_FORMAT_MOD_LINEAR).sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(format)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+        .usage(vk::ImageUsageFlags::SAMPLED)
+        .push_next(&mut external)
+        .push_next(&mut modifier);
+    let mut external_props = vk::ExternalImageFormatProperties::default();
+    let mut props = vk::ImageFormatProperties2::default().push_next(&mut external_props);
+    instance.get_physical_device_image_format_properties2(pd, &info, &mut props).is_ok()
+        && external_props.external_memory_properties.external_memory_features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+}
 
 struct Staging {
     buf: vk::Buffer,
@@ -128,6 +164,7 @@ pub struct Renderer {
     queue: vk::Queue,
     qf: u32,
     fd_d: Option<khr::external_memory_fd::Device>,
+    dmabuf_formats: Vec<u32>,
     submitted: u64,
     completed: u64,
     mem_props: vk::PhysicalDeviceMemoryProperties,
@@ -191,6 +228,11 @@ impl Renderer {
     /// How many times the Vulkan device has been built anew.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// The fourccs of [`DMABUF_FORMATS`] this device imports.
+    pub fn dmabuf_formats(&self) -> &[u32] {
+        &self.dmabuf_formats
     }
 
     /// The driver reported the device as lost (not every driver does: see the stderr watch in android.rs).
@@ -378,6 +420,14 @@ impl Renderer {
         let pipeline = Self::make_pipeline(&dev, layout, FORMAT)?;
 
         let fd_d = dmabuf_ok.then(|| khr::external_memory_fd::Device::new(&instance, &dev));
+        // the 8-bit formats are what every client needs and are taken as given; the rest must be importable
+        let dmabuf_formats: Vec<u32> = DMABUF_FORMATS
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(_, vk_format, _, _))| i < 4 || (dmabuf_ok && can_import(&instance, pd, vk_format)))
+            .map(|(_, f)| f.0)
+            .collect();
+        log::info!("dma-buf formats: {}", dmabuf_formats.iter().map(|f| String::from_utf8_lossy(&f.to_le_bytes()).into_owned()).collect::<Vec<_>>().join(" "));
         Ok(Renderer {
             dr: khr::dynamic_rendering::Device::new(&instance, &dev),
             #[cfg(target_os = "android")]
@@ -397,6 +447,7 @@ impl Renderer {
             queue,
             qf,
             fd_d,
+            dmabuf_formats,
             submitted: 0,
             completed: 0,
             cmd_pool,
@@ -652,13 +703,7 @@ impl Renderer {
     /// A fresh import per committed buffer is deliberate: the Mali driver keeps stale cache lines for a re-sampled image.
     pub fn import_dmabuf(&mut self, fd: BorrowedFd<'_>, w: u32, h: u32, fourcc: u32, offset: u32, stride: u32, modifier: u64) -> R<TexId> {
         let fd_d = self.fd_d.as_ref().ok_or("dma-buf import not supported by this device")?;
-        let (fmt, opaque) = match fourcc {
-            DRM_FORMAT_ARGB8888 => (vk::Format::B8G8R8A8_UNORM, false),
-            DRM_FORMAT_XRGB8888 => (vk::Format::B8G8R8A8_UNORM, true),
-            DRM_FORMAT_ABGR8888 => (vk::Format::R8G8B8A8_UNORM, false),
-            DRM_FORMAT_XBGR8888 => (vk::Format::R8G8B8A8_UNORM, true),
-            _ => return Err(format!("unsupported fourcc {fourcc:#x}")),
-        };
+        let Some(&(_, fmt, opaque, _)) = DMABUF_FORMATS.iter().find(|f| f.0 == fourcc) else { return Err(format!("unsupported fourcc {fourcc:#x}")) };
         let modifier = if modifier == DRM_FORMAT_MOD_INVALID { DRM_FORMAT_MOD_LINEAR } else { modifier };
         let own = fd.try_clone_to_owned().map_err(e("keep dmabuf fd"))?;
         unsafe {

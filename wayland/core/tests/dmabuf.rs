@@ -10,7 +10,7 @@ fn advertises_formats_with_linear_and_invalid_modifiers() {
     let server = common::spawn_dmabuf_server("twl-dma-fmt", (200, 100));
     let c = common::Client::connect(&server, false);
     let n = c.app.log.iter().filter(|l| l.starts_with("dmabuf.modifier")).count();
-    assert_eq!(n, 8, "4 formats x 2 modifiers: {:?}", c.app.log);
+    assert_eq!(n, 18, "9 formats x 2 modifiers: {:?}", c.app.log);
     assert!(c.app.has("dmabuf.modifier 34325241 0"));
     assert!(c.app.has("dmabuf.modifier 34325258 ffffffffffffff"));
     server.alive();
@@ -134,5 +134,19 @@ fn gpu_a_burst_of_dmabuf_commits_releases_every_buffer() {
         win.surface.commit();
     }
     c.wait("all 50 released", |a| a.count("buffer.release") == 50);
+    server.alive();
+}
+
+#[test]
+fn a_64_bit_format_needs_eight_bytes_a_pixel_of_stride() {
+    use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::Flags;
+    const ABGR16161616F: u32 = 0x4834_4241;
+    let server = common::spawn_dmabuf_server("twl-dma-wide", (200, 100));
+    let mut c = common::Client::connect(&server, false);
+    c.fake_dmabuf_params(64 * 32 * 8, 64 * 8, 0).create(64, 32, ABGR16161616F, Flags::empty());
+    c.wait("created", |a| a.has("params.created"));
+    // a stride that would do for 8-bit pixels
+    c.fake_dmabuf_params(64 * 32 * 8, 64 * 4, 0).create(64, 32, ABGR16161616F, Flags::empty());
+    c.wait("failed", |a| a.has("params.failed"));
     server.alive();
 }

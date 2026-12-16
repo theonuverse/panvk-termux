@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds fence_client (in the Fedora guest) and runs it: ./run.sh heavy|shm|reattach|held [seconds] [iterations]
+# Builds fence_client (in the Fedora guest) and runs it: ./run.sh heavy|shm|formats|reattach|held [seconds] [iterations]
 set -e
 cd "$(dirname "$0")"
 if [ ! -x fence_client ] || [ fence_client.c -nt fence_client ]; then

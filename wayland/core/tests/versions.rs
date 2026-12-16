@@ -141,9 +141,9 @@ fn dmabuf_events_per_version() {
         c.2.roundtrip(&mut app).unwrap();
         let (formats, modifiers) = (app.log.iter().filter(|l| l.starts_with("dmabuf.format")).count(), app.log.iter().filter(|l| l.starts_with("dmabuf.modifier")).count());
         if v < 3 {
-            assert_eq!((formats, modifiers), (4, 0), "v{v}: format events only");
+            assert_eq!((formats, modifiers), (9, 0), "v{v}: format events only");
         } else if v == 3 {
-            assert_eq!((formats, modifiers), (0, 8), "v3: modifier events only (4 formats x LINEAR, INVALID)");
+            assert_eq!((formats, modifiers), (0, 18), "v3: modifier events only (9 formats x LINEAR, INVALID)");
         } else {
             assert_eq!((formats, modifiers), (0, 0), "v4: the feedback object replaces both events");
         }
