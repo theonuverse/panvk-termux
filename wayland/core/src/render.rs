@@ -330,28 +330,12 @@ impl Renderer {
                 }
             }
         }
-        let global_priority = c"VK_KHR_global_priority";
-        let can_ask = has(global_priority);
-        if can_ask {
-            dexts.push(global_priority.as_ptr());
-        }
+        let mut dr_feat = vk::PhysicalDeviceDynamicRenderingFeaturesKHR::default().dynamic_rendering(true);
         let prio = [1.0f32];
-        let create = |high: bool| {
-            let mut dr_feat = vk::PhysicalDeviceDynamicRenderingFeaturesKHR::default().dynamic_rendering(true);
-            let mut global = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default().global_priority(vk::QueueGlobalPriorityKHR::HIGH);
-            let mut qci = vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio);
-            if high {
-                qci = qci.push_next(&mut global);
-            }
-            let qci = [qci];
-            instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&dexts).push_next(&mut dr_feat), None)
-        };
-        // a compositor draws small frames that must not wait behind a client's long ones
-        let (dev, high) = match can_ask.then(|| create(true)) {
-            Some(Ok(dev)) => (dev, true),
-            _ => (create(false).map_err(e("vkCreateDevice"))?, false),
-        };
-        log::info!("GPU queue priority: {}", if high { "high" } else { "default" });
+        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+        let dev = instance
+            .create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&dexts).push_next(&mut dr_feat), None)
+            .map_err(e("vkCreateDevice"))?;
         let queue = dev.get_device_queue(qf, 0);
 
         let cmd_pool = dev
