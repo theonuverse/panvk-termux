@@ -1335,6 +1335,7 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
 #### 7.4 Nothing in the compositor assumes a render node
 - Search `wayland/core` for `renderD`, `226`, `drm` and `gbm`, and remove every assumption.
 - `wl_drm` (the legacy Mesa protocol), if Pave implements it, goes. Mesa no longer needs it when linux-dmabuf v4 is present.
+- **Done 2026-12-16, no code change needed:** `wayland/core` has no render node, `226`, libdrm or gbm use (only comments, and the `DRM_FORMAT_*` / Vulkan DRM-modifier names, which need no device); no DRM crate; the only device node it uses for buffers is `/dev/dma_heap/system`. Pave never implemented `wl_drm`: `wayland-info` on the phone lists 45 globals, none of them `wl_drm`, and main device 0xF800. The Termux-native shim (`wayland/shim`, `TWL_DRM_*` in the CLI) is separate and goes with 9.x.
 
 ### App (`wayland/app`)
 
@@ -1788,7 +1789,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] 7.1 main_device
 - [x] 7.2 implicit fences
 - [x] 7.3 formats
-- [ ] 7.4 no DRM assumptions
+- [x] 7.4 no DRM assumptions
 - [ ] 7.5 DisplayControls
 - [ ] 7.6 DisplayKeys
 - [ ] 7.7 theme and trackpad
