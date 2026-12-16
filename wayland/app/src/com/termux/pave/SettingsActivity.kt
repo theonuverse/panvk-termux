@@ -124,12 +124,6 @@ class SettingsActivity : ComponentActivity() {
                 tile { SwitchRow("Invert scrolling", "Natural scrolling: content follows the fingers", p.getBoolean("invert_scroll", false)) { on ->
                     p.edit().putBoolean("invert_scroll", on).apply(); MainActivity.instance?.applyDisplaySettings()
                 } }
-                tile { SwitchRow("Mouse buttons on screen", "Round left and right buttons for dragging and right click in trackpad mode", p.getBoolean("mouse_buttons", false)) { on ->
-                    p.edit().putBoolean("mouse_buttons", on).apply(); MainActivity.instance?.applyDisplaySettings()
-                } }
-            }
-            Section("Floating button") {
-                tile { MenuItemsRow(p) }
             }
             Section("Keyboard") {
                 tile { SwitchRow("Soft keyboard with a hardware keyboard", "Still show the on-screen keyboard when a physical one is connected", p.getBoolean("ime_hw", false)) { on ->
@@ -197,24 +191,6 @@ class SettingsActivity : ComponentActivity() {
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                 options.forEachIndexed { i, label ->
                     SegmentedButton(selected = cur == i, onClick = { cur = i; change(i) }, shape = SegmentedButtonDefaults.itemShape(i, options.size)) { Text(label, maxLines = 1) }
-                }
-            }
-        }
-    }
-
-    /** Which entries the floating button's panel shows (Settings and Close are always there). */
-    @Composable
-    private fun MenuItemsRow(p: SharedPreferences) {
-        var shown by remember { mutableStateOf(p.getString("panel_items", null)?.split(',')?.toSet() ?: FloatingMenu.DEFAULT_ITEMS) }
-        Column(Modifier.padding(20.dp, 14.dp)) {
-            Text("Entries in the button's panel", style = MaterialTheme.typography.titleMedium)
-            FloatingMenu.ALL_ITEMS.forEach { (id, label) ->
-                Row(Modifier.fillMaxWidth().clickable {
-                    shown = if (id in shown) shown - id else shown + id
-                    p.edit().putString("panel_items", shown.joinToString(",")).apply(); MainActivity.instance?.applyDisplaySettings()
-                }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Switch(checked = id in shown, onCheckedChange = null)
-                    Text(label, Modifier.padding(start = 16.dp), style = MaterialTheme.typography.bodyLarge)
                 }
             }
         }

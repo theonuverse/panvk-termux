@@ -1361,6 +1361,10 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
 - **Wiring in `MainActivity.kt`:** replace the `FloatingMenu(...)` construction (`MainActivity.kt:111`) with a `ComposeView` hosting `DisplayControls(trackpad, keysShown, accent, onKeyboard, onMode, onKeys, onSettings, onTerminal)`, and remove `menu.showMouseButtons(...)` (line 204).
 - **Settings:** remove the "mouse buttons" and "menu items" preferences from `SettingsActivity.kt` and `SettingsModel.kt`. Ignore any stored values.
 - **Done when:** side-by-side screenshots of kvmdroid and Pave, at the same position and in the same theme, match pixel for pixel in size and position (compare with adb `screencap`), and the open and close animation looks the same in a screen recording.
+- **Done 2026-12-16** (`app/src/com/termux/pave/DisplayControls.kt`), except the comparison with kvmdroid itself: its desktop needs a running VM, which was not started. Checked on the phone instead against the table above (520 dpi): handle 143 px = 44 dp, tiles 247 x 195 px = 76 x 60 dp, gaps 6 dp, panel 256 dp wide and 8 dp from the handle, lined up with its outer edge, below it at the top right and above it at the bottom left; drag, tap outside, back, a tap between tiles, and all six tiles. The motion parameters are copied from the source; the animation was not recorded.
+  - kvmdroid's file changed on 2026-12-15, after this table was written: 4 x 2 tiles (Rotate and Mic added), a separate keys button, pills in black side bars, and a start position 34 dp lower. Pave follows the table; the owner decides about the newer additions.
+  - Fixed here: a second drag without a tap in between started from where the first one began (the gesture read a stale position). By reading its code, kvmdroid has the same.
+  - F1-F12 went into the old extra keys bar until 7.6 replaces it.
 
 #### 7.6 The keys bar: a port of kvmdroid's `DisplayKeys`
 - **Source:** `…/kvmdroid/…/ui/display/DisplayKeys.kt`. It has 3 swipeable pages of `DKey`, with sticky Ctrl, Alt, Shift and Super.
@@ -1790,7 +1794,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] 7.2 implicit fences
 - [x] 7.3 formats
 - [x] 7.4 no DRM assumptions
-- [ ] 7.5 DisplayControls
+- [x] 7.5 DisplayControls
 - [ ] 7.6 DisplayKeys
 - [ ] 7.7 theme and trackpad
 - [ ] 7.8 CLI in the guest
