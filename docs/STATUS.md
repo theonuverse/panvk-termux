@@ -6,13 +6,13 @@ That CI run spent 43 minutes fetching Mesa (blobless clone, full history). The w
 **Open:** `release.yml` now calls the driver workflow and adds the RPM to the release, but has not run since (it runs on tags; the owner wants no tag before Phases 3 and 4 are done). Still open from Phase 1, skipped because the owner asked for Phase 2: the series reorder (plan §16.2 item 5) and the G1 gate check.
 
 ## Phase 3 (2026-12-16)
-7.1 and 7.2 are done; results in the plan's notes. The phone runs the APK with 7.2's code (not a release). `tools/fence-check/` holds 7.2's device checks: copy it to the guest, `./run.sh held|reattach|shm`; `screens.py` on the PC reads `held`'s screenshots. None of them loads the GPU.
+7.1 and 7.2 are done; results in the plan's notes. The phone runs the APK with 7.2's code (not a release). `tools/fence-check/` holds 7.2's device checks: copy it to the guest, `./run.sh heavy|shm|reattach|held`; `screens.py` on the PC reads the screenshots. `heavy` loads the GPU and makes the phone lag while it runs.
 
-**Rule: no GPU load or fault tests on the owner's phone without their explicit yes.** The phone's screen is drawn by the same GPU.
-On 2026-12-16 the 7.2 runs made the phone lag twice over:
-- While they ran: a test client kept the GPU busy without pause (frames of 140 to 260 ms), and everything else waited behind it.
-- Afterwards: Android's SystemUI logged `MTK_ERROR_BARRIER_DEBUG ... starts with error` on its GPU queue about 25 times a second, and its native heap grew from 386 MB (19:39) to 4.3 GB (20:17) and 8.5 GB (20:46). Notification shade and control center took about 40 ms a frame until the reboot; after it 340 to 390 MB and no such lines. Which run set it off is **not proven**. Most likely the GPU faults of the test build without fence waiting (a fault on a shared GPU can reach other programs' queues); the kernel log of that time is gone.
-Changed for it: the slow-frame test client is removed; Pave's high-priority queue is reverted; the driver runs ordinary queues at kbase's low priority (patch 0037: built, `api.smoke` 8/8, effect on smoothness not measured). None of this can stop a driver bug that faults the GPU. Check after GPU work: `adb shell dumpsys meminfo com.android.systemui` (healthy: a few hundred MB).
+**The owner's phone and GPU load.** The phone's screen is drawn by the same GPU. Run load tests when the owner asks for one, at default (medium) priority, and watch SystemUI's memory while it runs.
+On 2026-12-16, after the 7.2 runs, Android's SystemUI logged `MTK_ERROR_BARRIER_DEBUG ... starts with error` about 25 times a second and its native heap grew from 386 MB (19:39) to 8.5 GB (20:46), until a reboot. **The leak is the problem to explain; its trigger is not proven.** Main suspect: the GPU faults of the test build without fence waiting.
+Same day, a 44 s run of the real build (`fence_client heavy` + `shm`, shade opened and closed): the phone lagged badly while it ran; no leak (SystemUI 439 MB, peak 534; Pave 214 to 225 MB; client flat at 38 MB), no GPU error lines, shade 6 ms a frame afterwards. Not tried since the reboot: the build that faults.
+Pave's high-priority queue is reverted. A driver patch running Linux programs at low priority was made and dropped (the owner wants medium).
+Check after GPU work: `adb shell dumpsys meminfo com.android.systemui` (healthy: a few hundred MB). When searching logcat for the error, leave out `adbd`'s lines: it logs the search command itself.
 
 Open driver problems found by the 7.2 checks, neither looked into further:
 - `vkCmdWaitEvents` with `srcStageMask` = `HOST` only (the case of an event set by `vkSetEvent`) does not wait: the submit's fence signals with the event still unset. Probably `cmd_wait_event` waits per source subqueue and `HOST` names none; adding `COMPUTE_SHADER` to the mask makes it wait (`fence_client held` does that).

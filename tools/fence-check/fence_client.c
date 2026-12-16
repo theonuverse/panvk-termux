@@ -1,16 +1,16 @@
 /*
  * Device checks for the way Pave takes dma-bufs (plan step 7.2). Runs in the Fedora guest: ./run.sh <mode>
  *
+ *   heavy [seconds] [iterations]  Vulkan: every frame is one primary colour drawn by a slow shader, band by band, and
+ *                                 is presented as soon as it is submitted. Take screenshots, give them to screens.py.
  *   shm [seconds]                 a light animated window; prints the times between Pave's frame callbacks
  *   reattach                      attaches the same dma-buf again and counts the releases
  *   held                          commits a half-written buffer whose fence (a sync_file of our Vulkan driver) stays
  *                                 open for some seconds: the screen must show the old picture until then. The CPU
  *                                 plays the GPU, so this does not depend on how the GPU schedules its work.
- *
- * Nothing here loads the GPU, on purpose: the phone's own screen is drawn by the same GPU. A mode with slow frames was
- * removed after it made the phone lag (docs/STATUS.md).
  */
 #define _GNU_SOURCE
+#define VK_USE_PLATFORM_WAYLAND_KHR
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/dma-buf.h>
@@ -30,6 +30,7 @@
 #include "xdg-shell.h"
 
 #define SIZE 512
+#define BANDS 16 /* render passes per heavy frame, as a real frame has several */
 #define DRM_FORMAT_XRGB8888 0x34325258
 
 static struct wl_compositor *compositor;
@@ -238,8 +239,10 @@ static int run_reattach(struct wl_display *display) {
     } while (0)
 
 static VkDevice device(VkInstance *inst, VkQueue *queue, VkPhysicalDevice *gpu_out, const char *extension) {
+    const char *iext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
-    VkInstanceCreateInfo ic = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkInstanceCreateInfo ic = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
+                               .enabledExtensionCount = 2, .ppEnabledExtensionNames = iext};
     CHECK(vkCreateInstance(&ic, NULL, inst));
     VkPhysicalDevice gpus[8], gpu;
     uint32_t n = 8;
@@ -349,10 +352,192 @@ static int run_held(struct wl_display *display) {
     return early;
 }
 
+/* ---- heavy: frames that take long on the GPU ---- */
+
+static VkShaderModule shader(VkDevice dev, const uint32_t *code, size_t size) {
+    VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = size, .pCode = code};
+    VkShaderModule m;
+    CHECK(vkCreateShaderModule(dev, &ci, NULL, &m));
+    return m;
+}
+
+static void to_layout(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to) {
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                              .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .oldLayout = from,
+                              .newLayout = to, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                              .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = image,
+                              .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+#include "frag.spv.h"
+#include "vert.spv.h"
+
+static int run_heavy(struct wl_display *display, int seconds, int iterations) {
+    struct wl_surface *surface = window(display, "fence-heavy");
+
+    VkInstance inst;
+    VkQueue queue;
+    VkPhysicalDevice gpu;
+    VkDevice dev = device(&inst, &queue, &gpu, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+
+    VkWaylandSurfaceCreateInfoKHR wsc = {VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, .display = display,
+                                         .surface = surface};
+    VkSurfaceKHR vs;
+    CHECK(vkCreateWaylandSurfaceKHR(inst, &wsc, NULL, &vs));
+    VkSurfaceCapabilitiesKHR caps;
+    CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, vs, &caps));
+    VkPresentModeKHR modes[8], mode = VK_PRESENT_MODE_FIFO_KHR;
+    uint32_t nm = 8;
+    vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, vs, &nm, modes);
+    for (uint32_t i = 0; i < nm; i++)
+        if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR)
+            mode = modes[i];
+    VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+    VkSwapchainCreateInfoKHR sc = {
+        VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = vs, .minImageCount = caps.minImageCount + 1,
+        .imageFormat = format, .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, .imageExtent = {SIZE, SIZE},
+        .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .preTransform = caps.currentTransform, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        .presentMode = mode, .clipped = VK_TRUE};
+    VkSwapchainKHR chain;
+    CHECK(vkCreateSwapchainKHR(dev, &sc, NULL, &chain));
+    VkImage images[16];
+    uint32_t ni = 16;
+    CHECK(vkGetSwapchainImagesKHR(dev, chain, &ni, images));
+
+    VkAttachmentDescription att = {.format = format, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                   .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                   .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                   .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                   .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                   .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1,
+                                .pColorAttachments = &ref};
+    VkRenderPassCreateInfo rc = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &att,
+                                 .subpassCount = 1, .pSubpasses = &sub};
+    VkRenderPass pass;
+    CHECK(vkCreateRenderPass(dev, &rc, NULL, &pass));
+    VkFramebuffer fbs[16];
+    for (uint32_t i = 0; i < ni; i++) {
+        VkImageViewCreateInfo vc = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = images[i],
+                                    .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
+                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        VkImageView view;
+        CHECK(vkCreateImageView(dev, &vc, NULL, &view));
+        VkFramebufferCreateInfo fc = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass, .attachmentCount = 1,
+                                      .pAttachments = &view, .width = SIZE, .height = SIZE, .layers = 1};
+        CHECK(vkCreateFramebuffer(dev, &fc, NULL, &fbs[i]));
+    }
+
+    struct push {
+        float color[4];
+        int iterations;
+    };
+    VkPushConstantRange range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(struct push)};
+    VkPipelineLayoutCreateInfo lc = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1,
+                                     .pPushConstantRanges = &range};
+    VkPipelineLayout layout;
+    CHECK(vkCreatePipelineLayout(dev, &lc, NULL, &layout));
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = shader(dev, vert_spv, sizeof vert_spv), .pName = "main"},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = shader(dev, frag_spv, sizeof frag_spv), .pName = "main"}};
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                                                 .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkViewport viewport = {0, 0, SIZE, SIZE, 0, 1};
+    VkRect2D scissor = {{0, 0}, {SIZE, SIZE}};
+    VkDynamicState dynamic = VK_DYNAMIC_STATE_SCISSOR;
+    VkPipelineDynamicStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                                           .dynamicStateCount = 1, .pDynamicStates = &dynamic};
+    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1,
+                                            .pViewports = &viewport, .scissorCount = 1, .pScissors = &scissor};
+    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                 .lineWidth = 1};
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                               .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState blend = {.colorWriteMask = 0xf};
+    VkPipelineColorBlendStateCreateInfo cb_state = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                                    .attachmentCount = 1, .pAttachments = &blend};
+    VkGraphicsPipelineCreateInfo pc = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2,
+                                       .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+                                       .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms,
+                                       .pColorBlendState = &cb_state, .pDynamicState = &ds, .layout = layout, .renderPass = pass};
+    VkPipeline pipeline;
+    CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pc, NULL, &pipeline));
+
+    VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                   .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
+    VkCommandPool pool;
+    CHECK(vkCreateCommandPool(dev, &pci, NULL, &pool));
+    VkCommandBuffer cbs[2];
+    VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+                                      .commandBufferCount = 2};
+    CHECK(vkAllocateCommandBuffers(dev, &ai, cbs));
+    VkSemaphoreCreateInfo smc = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkFenceCreateInfo fnc = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
+    VkSemaphore acquired[2], rendered[16];
+    VkFence fences[2];
+    for (int i = 0; i < 2; i++) {
+        CHECK(vkCreateSemaphore(dev, &smc, NULL, &acquired[i]));
+        CHECK(vkCreateFence(dev, &fnc, NULL, &fences[i]));
+    }
+    for (uint32_t i = 0; i < ni; i++)
+        CHECK(vkCreateSemaphore(dev, &smc, NULL, &rendered[i]));
+
+    static const float palette[6][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 0}, {1, 0, 1}, {0, 1, 1}};
+    double start = now_ms(), end = start + seconds * 1e3;
+    int frame = 0;
+    for (; now_ms() < end && !closed; frame++) {
+        int slot = frame & 1;
+        CHECK(vkWaitForFences(dev, 1, &fences[slot], VK_TRUE, 10000000000ull));
+        vkResetFences(dev, 1, &fences[slot]);
+        uint32_t index;
+        CHECK(vkAcquireNextImageKHR(dev, chain, 10000000000ull, acquired[slot], VK_NULL_HANDLE, &index));
+        VkCommandBuffer cb = cbs[slot];
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        CHECK(vkBeginCommandBuffer(cb, &bi));
+        to_layout(cb, images[index], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        struct push push = {{palette[frame % 6][0], palette[frame % 6][1], palette[frame % 6][2], 1}, iterations};
+        for (int band = 0; band < BANDS; band++) {
+            VkRect2D rect = {{0, band * (SIZE / BANDS)}, {SIZE, SIZE / BANDS}};
+            VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass,
+                                        .framebuffer = fbs[index], .renderArea = rect};
+            vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            vkCmdSetScissor(cb, 0, 1, &rect);
+            vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+            vkCmdEndRenderPass(cb);
+        }
+        to_layout(cb, images[index], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        CHECK(vkEndCommandBuffer(cb));
+        VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &acquired[slot],
+                           .pWaitDstStageMask = &stage, .commandBufferCount = 1, .pCommandBuffers = &cb,
+                           .signalSemaphoreCount = 1, .pSignalSemaphores = &rendered[index]};
+        CHECK(vkQueueSubmit(queue, 1, &si, fences[slot]));
+        VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
+                               .pWaitSemaphores = &rendered[index], .swapchainCount = 1, .pSwapchains = &chain,
+                               .pImageIndices = &index};
+        CHECK(vkQueuePresentKHR(queue, &pi)); /* at once: the GPU has hardly started */
+        wl_display_dispatch_pending(display);
+    }
+    vkDeviceWaitIdle(dev);
+    printf("heavy: %d frames, %.0f ms each, %s, %d iterations\n", frame, (now_ms() - start) / (frame ? frame : 1),
+           mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "fifo", iterations);
+    return 0; /* the process ends: no teardown */
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     const char *mode = argc > 1 ? argv[1] : "";
-    int seconds = argc > 2 ? atoi(argv[2]) : 20;
+    int seconds = argc > 2 ? atoi(argv[2]) : 20, iterations = argc > 3 ? atoi(argv[3]) : 2000;
     struct wl_display *display = wl_display_connect(NULL);
     if (!display)
         die("connect");
@@ -362,12 +547,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "fence_client: a global is missing\n");
         return 2;
     }
+    if (!strcmp(mode, "heavy"))
+        return run_heavy(display, seconds, iterations);
     if (!strcmp(mode, "shm"))
         return run_shm(display, seconds);
     if (!strcmp(mode, "reattach"))
         return run_reattach(display);
     if (!strcmp(mode, "held"))
         return run_held(display);
-    fprintf(stderr, "usage: fence_client held | reattach | shm [seconds]\n");
+    fprintf(stderr, "usage: fence_client heavy [seconds] [iterations] | shm [seconds] | reattach | held\n");
     return 2;
 }

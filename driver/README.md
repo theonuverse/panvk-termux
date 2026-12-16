@@ -69,5 +69,4 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0034](patches/0034-vulkan-device-loss-when-a-sync-provider-fails-with-E.patch) | vulkan: device loss when a sync provider fails with EIO |
 | [0035](patches/0035-panvk-csf-check-the-group-state-before-a-ring-submit.patch) | panvk/csf: check the group state before a ring submit |
 | [0036](patches/0036-panvk-check-the-device-status-when-a-query-result-is.patch) | panvk: check the device status when a query result is not available |
-| [0037](patches/0037-panfrost-kmod-kbase-run-ordinary-queue-groups-at-low.patch) | panfrost/kmod: kbase: run ordinary queue groups at low priority |
 <!-- /patches -->

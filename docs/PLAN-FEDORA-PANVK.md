@@ -1318,8 +1318,7 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   - Release: it went out after the GPU frame, as required, but too early when a client attached the same buffer again (the installed build sent 3 releases for a buffer still on screen). Fixed; `fence_client reattach` passes.
   - `vkcube` in mailbox: 12 screenshots intact; in one 1.5 s stretch of Pave's stats, 1518 of 1552 commits had to wait.
   - Shown only when complete: `fence_client held` (a half-written buffer, its fence open for 4 s) keeps the old picture and shows the new one 4 ms after the work finishes. A build without fence waiting shows the half-written buffer.
-  - Frame time: with a fence pending and the GPU idle, Pave's frame callbacks stay at 8.3 ms (median, 120 Hz). A client that fills the GPU slows Pave down (median 50 ms with frames of 140 to 260 ms), the same with and without fence waiting. That is the two sharing one GPU. A high-priority queue for Pave was tried and taken out again: Android's own screen drawing asks for that level. The driver instead runs Linux programs at low priority (patch 0037, effect not measured).
-  - The slow-frame client used for these numbers was removed from `tools/fence-check/`: it made the whole phone lag (docs/STATUS.md). Do not run GPU load tests on the owner's phone without their explicit yes.
+  - Frame time: with a fence pending and the GPU idle, Pave's frame callbacks stay at 8.3 ms (median, 120 Hz). A client that fills the GPU slows Pave down (median 50 ms with frames of 140 to 260 ms), the same with and without fence waiting. That is the two sharing one GPU. A high-priority queue for Pave was tried and taken out again: Android's own screen drawing asks for that level. `fence_client heavy` makes the whole phone lag while it runs (docs/STATUS.md).
   - `TWL_GL_FLUSH_SYNC` stays for Termux-native sessions until 7.9 / Phase 9.
 
 #### 7.3 Formats and modifiers
