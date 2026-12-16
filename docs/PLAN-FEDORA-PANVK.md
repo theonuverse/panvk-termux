@@ -1487,6 +1487,8 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   - Why: systems where `/dev/udmabuf` is unavailable to the session, such as Android containers and locked-down devices, still have dma-heaps. The buffers are equivalent: LINEAR, CPU-mappable dma-bufs that any EGL or Vulkan driver can import.
 - **Before writing it:** search invent.kde.org for an existing MR about "dma-heap" or "dma_heap" in KWin. If one exists, use it and help land it instead.
 
+- **Written 2026-12-16, not compiled yet** (`kwin/`, see its README). Against v6.8.4 and, in `kwin/upstream/`, against `master` (940eaddb); no merge request about a dma-heap allocator exists. It differs from the text above in two places: the software `RenderDevice` also takes the node's path (it said `/dev/udmabuf` for every software device), and `map()` counts mappings correctly (`UdmabufGraphicsBuffer::map` in 6.8.4 never counts up). `qCInfo` of `kwin_core` is off by default: `QT_LOGGING_RULES=kwin_core.info=true` shows the line. The guest's EGL device platform has what KWin needs (dma-buf import with modifiers, native fence sync, surfaceless).
+
 ### 8.2 Building Fedora's KWin with the patch
 ```
 dnf download --source kwin-6.8.1-2.fc45          # or the current F45 version
@@ -1506,6 +1508,8 @@ dnf install ~/rpmbuild/RPMS/aarch64/kwin-*.pave1*.rpm
 - **Done when:** in a nested session, `qdbus6 org.kde.KWin /KWin org.kde.KWin.supportInformation | grep -iE 'renderer|platform|dma'` shows the OpenGL renderer as Zink on PanVK and the platform as the Wayland backend, and the KWin log has the dma-heap line.
 
 ---
+
+- **2026-12-16:** `scripts/guest/kwin-rebuild.sh` does these steps; its `--prep` ran on the phone (patch applies to `kwin-6.8.4-2.fc45`, no fuzz). The build waits for the owner's yes to `dnf builddep`: 197 packages to install, 13 to upgrade (Fedora's Mesa 26.2.8 to 26.3.2 among them), 106 MiB download. The spec has no test switch (`--without tests` does nothing); the script turns off LTO and debuginfo.
 
 ## 9. Phase 4b: the Plasma session, GL through Zink, and Xwayland
 
