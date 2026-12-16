@@ -152,8 +152,10 @@ pub struct State {
     pub dirty: bool,
     /// client dma-bufs waiting for the GPU frame (serial) that may still sample them
     pub releases: Vec<(u64, WlBuffer)>,
-    /// fences of blocked commits that the event loop has yet to watch (see compositor.rs)
-    pub(crate) new_fences: Vec<(std::os::fd::OwnedFd, wayland_server::protocol::wl_surface::WlSurface)>,
+    /// commits that wait for GPU work or for their turn, oldest first; empty almost always (see compositor.rs)
+    pub(crate) commits: std::collections::VecDeque<crate::compositor::Commit>,
+    /// fences of queued commits that the event loop has yet to watch
+    pub(crate) new_fences: Vec<std::os::fd::OwnedFd>,
     /// tests: the fence of a committed dma-buf, in place of asking the kernel
     #[doc(hidden)]
     pub fence_source: Option<FenceSource>,
@@ -282,6 +284,7 @@ impl State {
             last_recover: None,
             dirty: false,
             releases: Vec::new(),
+            commits: Default::default(),
             new_fences: Vec::new(),
             fence_source: None,
             start: Instant::now(),

@@ -59,6 +59,97 @@ pub(crate) struct Pending {
     feedback: Vec<wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::WpPresentationFeedback>,
     geometry: Option<crate::xdg::Rect>,
     layer: Option<crate::layer::Props>,
+    // what the client asked of this surface's subsurfaces since its last commit: their order and their positions
+    stack: Option<Vec<WlSurface>>,
+    positions: Vec<(WlSurface, (i32, i32))>,
+}
+
+impl Pending {
+    /// Lays a later commit of the same surface over this one (the cache of a synchronised subsurface).
+    fn merge(&mut self, new: Pending, s: &Surf) {
+        if let Some(buf) = new.buffer {
+            let old = self.buffer.replace(buf).flatten();
+            if let Some(old) = old.filter(|old| self.buffer.as_ref().and_then(Option::as_ref) != Some(old)) {
+                release_unused(s, old); // never shown
+            }
+            crate::presentation::discard_all(std::mem::replace(&mut self.feedback, new.feedback));
+        } else {
+            crate::presentation::discard_all(new.feedback); // no new content: nothing to present
+        }
+        self.frames.extend(new.frames);
+        self.scale = new.scale.or(self.scale);
+        self.input = new.input.or(self.input.take());
+        self.vp_src = new.vp_src.or(self.vp_src);
+        self.vp_dst = new.vp_dst.or(self.vp_dst);
+        self.alpha = new.alpha.or(self.alpha);
+        self.geometry = new.geometry.or(self.geometry);
+        self.layer = new.layer.or(self.layer.take());
+        self.stack = new.stack.or(self.stack.take());
+        self.positions.extend(new.positions); // applied in order: the later one wins
+    }
+}
+
+/// State on its way to being current: one `wl_surface.commit` together with the cached state of the synchronised
+/// subsurfaces that applies with it. All of it is applied at once, when every buffer in it is finished.
+#[derive(Default)]
+pub(crate) struct Commit {
+    parts: Vec<Part>,
+}
+
+struct Part {
+    surface: WlSurface,
+    state: Pending,
+    /// the GPU work on the part's dma-buf, if it was still running at commit
+    fence: Option<OwnedFd>,
+}
+
+impl Commit {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    fn add(&mut self, new: Part) {
+        match self.parts.iter_mut().find(|p| p.surface == new.surface) {
+            Some(p) => {
+                if new.state.buffer.is_some() {
+                    p.fence = new.fence;
+                }
+                p.state.merge(new.state, &crate::subsurface::surf(&new.surface));
+            }
+            None => self.parts.push(new),
+        }
+    }
+
+    /// Adds a later commit. The caller holds no surface lock.
+    fn absorb(&mut self, later: Commit) {
+        later.parts.into_iter().for_each(|p| self.add(p));
+    }
+
+    fn ready(&self) -> bool {
+        self.parts.iter().all(|p| p.fence.as_ref().is_none_or(|f| crate::dmabuf::signalled(f.as_fd())))
+    }
+
+    /// Forgets what would have changed `surface` (it is being destroyed). The caller holds no surface lock.
+    fn discard(&mut self, surface: &WlSurface) {
+        self.parts.retain_mut(|p| {
+            if p.surface != *surface {
+                return true;
+            }
+            crate::presentation::discard_all(std::mem::take(&mut p.state.feedback));
+            if let Some(Some(b)) = p.state.buffer.take() {
+                release_unused(&crate::subsurface::surf(surface), b);
+            }
+            false
+        });
+    }
+}
+
+/// Gives back a buffer that was replaced before it was used, unless the surface still holds it: a client may attach
+/// the same buffer again, and the release has to wait for the last use.
+fn release_unused(s: &Surf, buf: WlBuffer) {
+    if s.held.as_ref() != Some(&buf) && s.dma_pending.as_ref() != Some(&buf) {
+        buf.release();
+    }
 }
 
 #[derive(Default)]
@@ -69,9 +160,8 @@ pub struct Surf {
     held: Option<WlBuffer>,
     /// newest committed dma-buf that has not been drawn yet: imported lazily when a frame is rendered
     dma_pending: Option<WlBuffer>,
-    /// commits not applied yet, oldest first: the first one waits for the GPU work on its dma-buf (its fence), the
-    /// later ones for their turn. Empty almost always.
-    blocked: VecDeque<(Pending, Option<OwnedFd>)>,
+    /// a synchronised subsurface's committed state, waiting for its parent's commit
+    pub(crate) cached: Commit,
     /// frame callbacks waiting for the next submitted frame
     frames: Vec<WlCallback>,
     pub scale: i32,
@@ -100,6 +190,9 @@ pub struct Surf {
     /// subsurface role (position, parent) and, for a parent, its back-to-front stack including itself
     pub sub: Option<crate::subsurface::SubInfo>,
     pub stack: Vec<WlSurface>,
+    /// the stack as the client last asked for it, which becomes current with a commit (`order_changed`)
+    pub(crate) order: Vec<WlSurface>,
+    pub(crate) order_changed: bool,
     /// presentation feedback: asked since the last commit / committed and waiting for the frame that shows it
     pub fb_requested: Vec<wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::WpPresentationFeedback>,
     pub fb_waiting: Vec<wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::WpPresentationFeedback>,
@@ -188,6 +281,9 @@ impl Dispatch<WlCallback, ()> for State {
 
 impl Dispatch<WlSurface, SurfaceData> for State {
     fn request(state: &mut Self, _: &Client, surface: &WlSurface, req: wl_surface::Request, data: &SurfaceData, _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+        if let wl_surface::Request::Commit = req {
+            return commit(state, surface); // takes the locks it needs: it also looks at the parent and the subsurfaces
+        }
         let mut s = data.0.lock().unwrap();
         match req {
             wl_surface::Request::Attach { buffer, .. } => s.pending.buffer = Some(buffer),
@@ -205,7 +301,6 @@ impl Dispatch<WlSurface, SurfaceData> for State {
                 s.pending.input = Some(region.map(|r| r.data::<RegionData>().unwrap().0.lock().unwrap().clone()));
             }
             // opaque region, damage, transform and offset are not needed: every commit re-uploads the whole buffer
-            wl_surface::Request::Commit => commit(state, surface, &mut s),
             _ => {}
         }
     }
@@ -215,13 +310,17 @@ impl Dispatch<WlSurface, SurfaceData> for State {
             let mut s = data.0.lock().unwrap();
             crate::presentation::discard_all(std::mem::take(&mut s.fb_requested));
             crate::presentation::discard_all(std::mem::take(&mut s.fb_waiting));
-            for (p, _) in std::mem::take(&mut s.blocked) {
-                crate::presentation::discard_all(p.feedback);
-                if let Some(Some(b)) = p.buffer {
-                    b.release(); // never shown
-                }
-            }
         }
+        // nothing that waits may change it any more; `tick` then applies what was only waiting for it
+        for other in &state.surfaces {
+            let mut cached = std::mem::take(&mut crate::subsurface::surf(other).cached);
+            cached.discard(surface);
+            crate::subsurface::surf(other).cached = cached;
+        }
+        for c in &mut state.commits {
+            c.discard(surface);
+        }
+        state.commits.retain(|c| !c.is_empty());
         drop_content(state, &mut data.0.lock().unwrap());
         crate::subsurface::detach(surface);
         state.surfaces.retain(|s| s.id() != surface.id());
@@ -240,50 +339,89 @@ fn drop_content(state: &mut State, s: &mut Surf) {
         }
         _ => 0,
     };
-    if let Some(b) = s.held.take() {
-        state.release_after(busy, b);
-    }
-    // never drawn, so the GPU never saw it
+    let held = s.held.take();
+    // never drawn, so the GPU never saw it (unless it is also the one being shown)
     if let Some(b) = s.dma_pending.take() {
-        b.release();
+        if held.as_ref() != Some(&b) {
+            b.release();
+        }
+    }
+    if let Some(b) = held {
+        state.release_after(busy, b);
     }
 }
 
-fn commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
-    if state.lat_trace {
-        if let Some((t, n)) = state.lat_input.as_mut() {
-            // the first commits after an input event: how long the client takes to react, and at what pace it goes on
-            if *n < 200 && t.elapsed().as_millis() < 1500 {
-                *n += 1;
-                log::info!("lat: client commit #{} +{} ms", n, t.elapsed().as_millis());
+fn commit(state: &mut State, surface: &WlSurface) {
+    let (mut p, subsurfaces) = {
+        let mut s = crate::subsurface::surf(surface);
+        if state.lat_trace {
+            if let Some((t, n)) = state.lat_input.as_mut() {
+                // the first commits after an input event: how long the client takes to react, and at what pace it goes on
+                if *n < 200 && t.elapsed().as_millis() < 1500 {
+                    *n += 1;
+                    log::info!("lat: client commit #{} +{} ms", n, t.elapsed().as_millis());
+                }
             }
         }
+        state.stats.commits += 1;
+        if state.stats.trace > 0 {
+            state.stats.trace -= 1;
+            log::info!("trace: commit buffer={} frames_requested={}", s.pending.buffer.is_some(), s.pending.frames.len());
+        }
+        let mut p = std::mem::take(&mut s.pending);
+        p.feedback = std::mem::take(&mut s.fb_requested);
+        p.geometry = s.xdg.pending_geometry.take();
+        p.layer = s.layer.as_ref().map(|l| l.pending.clone());
+        if std::mem::take(&mut s.order_changed) {
+            p.stack = Some(s.order.clone());
+        }
+        let subsurfaces: Vec<WlSurface> = s.order.iter().filter(|c| *c != surface).cloned().collect();
+        (p, subsurfaces)
+    };
+    for child in &subsurfaces {
+        if let Some(pos) = crate::subsurface::surf(child).sub.as_mut().and_then(|i| i.pending_pos.take()) {
+            p.positions.push((child.clone(), pos));
+        }
     }
-    state.stats.commits += 1;
-    if state.stats.trace > 0 {
-        state.stats.trace -= 1;
-        log::info!("trace: commit buffer={} frames_requested={}", s.pending.buffer.is_some(), s.pending.frames.len());
-    }
-    let mut p = std::mem::take(&mut s.pending);
-    p.feedback = std::mem::take(&mut s.fb_requested);
-    p.geometry = s.xdg.pending_geometry.take();
-    p.layer = s.layer.as_ref().map(|l| l.pending.clone());
     let fence = unsignalled_fence(state, &p);
-    if fence.is_none() && s.blocked.is_empty() {
-        return apply(state, surface, s, p);
+    let mut new = Commit { parts: vec![Part { surface: surface.clone(), state: p, fence }] };
+    for child in &subsurfaces {
+        let cached = std::mem::take(&mut crate::subsurface::surf(child).cached);
+        new.absorb(cached);
     }
-    if let Some(f) = &fence {
+    let synchronised = crate::subsurface::is_sync(surface);
+    // normally empty; not so after the parent was destroyed
+    let mut all = std::mem::take(&mut crate::subsurface::surf(surface).cached);
+    all.absorb(new);
+    if synchronised {
+        crate::subsurface::surf(surface).cached = all;
+    } else {
+        submit(state, all);
+    }
+}
+
+/// Applies a commit now, or queues it: behind its fences, and behind older commits of any surface it changes.
+pub(crate) fn submit(state: &mut State, c: Commit) {
+    let behind = |q: &Commit| q.parts.iter().any(|a| c.parts.iter().any(|b| a.surface == b.surface));
+    if c.ready() && !state.commits.iter().any(behind) {
+        return apply_commit(state, c);
+    }
+    for f in c.parts.iter().filter_map(|p| p.fence.as_ref()) {
         match f.try_clone() {
-            // the event loop watches this copy and calls State::apply_ready
-            Ok(watch) => state.new_fences.push((watch, surface.clone())),
-            Err(e) => {
-                log::warn!("cannot watch a dma-buf fence: {e}");
-                return apply(state, surface, s, p);
-            }
+            // the event loop wakes up when this copy signals
+            Ok(watch) => state.new_fences.push(watch),
+            Err(e) => log::warn!("cannot watch a dma-buf fence: {e}"),
         }
     }
     state.stats.blocked += 1;
-    s.blocked.push_back((p, fence));
+    state.commits.push_back(c);
+}
+
+fn apply_commit(state: &mut State, c: Commit) {
+    for part in c.parts {
+        let mut s = crate::subsurface::surf(&part.surface);
+        apply(state, &part.surface, &mut s, part.state);
+    }
 }
 
 /// The fence of the commit's dma-buf, if the GPU work it stands for is still running. None for any other buffer, a
@@ -322,6 +460,20 @@ fn apply(state: &mut State, surface: &WlSurface, s: &mut Surf, p: Pending) {
     }
     if let Some(g) = p.geometry {
         s.xdg.geometry = Some(g);
+    }
+    // a subsurface that lost its role since the commit stays out
+    let is_child = |e: &WlSurface| crate::subsurface::surf(e).sub.as_ref().is_some_and(|i| i.parent == *surface);
+    if let Some(mut order) = p.stack {
+        order.retain(|e| e == surface || is_child(e));
+        if order.len() == 1 {
+            order.clear();
+        }
+        s.stack = order;
+    }
+    for (child, pos) in p.positions {
+        if let Some(i) = crate::subsurface::surf(&child).sub.as_mut().filter(|i| i.parent == *surface) {
+            i.pos = pos;
+        }
     }
     s.frames.extend(p.frames);
     // feedback belongs to this commit's content: content never shown is replaced; no new content = nothing to present
@@ -362,9 +514,11 @@ fn apply(state: &mut State, surface: &WlSurface, s: &mut Surf, p: Pending) {
                 s.size = (dma.width, dma.height);
                 s.dmabuf_content = true;
                 if state.renderer.is_some() {
+                    // attached again before it was given back: it is in use again, so that release is off
+                    state.releases.retain(|(_, b)| *b != buf);
                     // lazy: a frame replaced before it is drawn is never imported (a fresh import costs ~260 us)
-                    if let Some(old) = s.dma_pending.replace(buf.clone()) {
-                        old.release();
+                    if let Some(old) = s.dma_pending.replace(buf.clone()).filter(|old| *old != buf) {
+                        release_unused(s, old);
                         state.stats.released += 1;
                     }
                 } else {
@@ -418,20 +572,30 @@ fn upload_pixels(r: &mut Renderer, s: &mut Surf, w: u32, h: u32, opaque: bool, s
 }
 
 impl State {
-    /// A dma-buf fence signalled: applies every commit of `surface` that no longer has anything to wait for.
-    pub(crate) fn apply_ready(&mut self, surface: &WlSurface) {
-        let Some(d) = surface.data::<SurfaceData>() else { return };
-        let mut s = d.0.lock().unwrap();
-        while s.blocked.front().is_some_and(|(_, f)| f.as_ref().is_none_or(|f| crate::dmabuf::signalled(f.as_fd()))) {
-            let Some((p, _)) = s.blocked.pop_front() else { break };
-            apply(self, surface, &mut s, p);
+    /// Applies every queued commit that has nothing left to wait for, oldest first; a commit never passes an older
+    /// one that changes one of the same surfaces.
+    fn apply_ready(&mut self) {
+        if self.commits.is_empty() {
+            return;
         }
+        let mut waiting: Vec<WlSurface> = vec![];
+        let mut kept = VecDeque::new();
+        for c in std::mem::take(&mut self.commits) {
+            if c.ready() && !c.parts.iter().any(|p| waiting.contains(&p.surface)) {
+                apply_commit(self, c);
+            } else {
+                waiting.extend(c.parts.iter().map(|p| p.surface.clone()));
+                kept.push_back(c);
+            }
+        }
+        self.commits = kept; // applying queues nothing
     }
 
     /// Renders one frame if something changed. Never blocks: when the GPU is still busy the work stays `dirty`
     /// and the event loop polls again in a millisecond.
     pub fn tick(&mut self) {
         self.stats.ticks += 1;
+        self.apply_ready();
         if std::mem::take(&mut self.relayout) {
             self.arrange_layers();
             self.update_layer_focus();
@@ -640,6 +804,8 @@ impl State {
             self.stats.import_us += t0.elapsed().as_micros() as u64;
             match imported {
                 Some(Ok(tex)) => {
+                    // the buffer shown so far was attached again: it stays held
+                    s.held.take_if(|h| *h == buf);
                     drop_content(self, &mut s);
                     s.tex = Some(tex);
                     s.held = Some(buf);
@@ -648,7 +814,7 @@ impl State {
                     if let Some(Err(e)) = &other {
                         log::warn!("dma-buf import failed: {e}");
                     }
-                    buf.release(); // the previous content stays on screen
+                    release_unused(&s, buf); // the previous content stays on screen
                 }
             }
         }

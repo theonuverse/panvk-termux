@@ -1,6 +1,7 @@
 //! wl_subcompositor / wl_subsurface. Every parent keeps a z-ordered `stack` (itself and its subsurfaces, back to front);
-//! the scene expands it recursively. Shortcut: `set_position` and commits take effect immediately and sync mode is
-//! treated as desync (a sync subsurface is not cached until its parent commits).
+//! the scene expands it recursively. Order and position are the parent's state: they change with its commit. A
+//! synchronised subsurface (the default, and inherited by its own subsurfaces) caches its commits until then too;
+//! see `compositor::Commit`.
 
 use crate::compositor::{Surf, SurfaceData};
 use crate::state::State;
@@ -20,9 +21,13 @@ pub struct SubInfo {
     pub parent: WlSurface,
     /// position relative to the parent's origin, logical units
     pub pos: (i32, i32),
+    /// `set_position` since the parent's last commit
+    pub(crate) pending_pos: Option<(i32, i32)>,
+    /// `set_sync` (the initial mode) or `set_desync`
+    pub(crate) sync: bool,
 }
 
-fn surf(s: &WlSurface) -> std::sync::MutexGuard<'_, Surf> {
+pub(crate) fn surf(s: &WlSurface) -> std::sync::MutexGuard<'_, Surf> {
     s.data::<SurfaceData>().expect("wl_surface data").0.lock().unwrap()
 }
 
@@ -33,6 +38,36 @@ pub struct SubData {
 impl GlobalDispatch<WlSubcompositor, ()> for State {
     fn bind(_: &mut Self, _: &DisplayHandle, _: &Client, res: New<WlSubcompositor>, _: &(), init: &mut DataInit<'_, Self>) {
         init.init(res, ());
+    }
+}
+
+/// Does the surface cache its commits for its parent? So it does if it or any subsurface above it is synchronised.
+pub(crate) fn is_sync(surface: &WlSurface) -> bool {
+    let mut cur = surface.clone();
+    for _ in 0..64 {
+        let Some((sync, parent)) = surf(&cur).sub.as_ref().map(|i| (i.sync, i.parent.clone())) else { return false };
+        if !parent.is_alive() {
+            return false; // the subsurface is inert
+        }
+        if sync {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Applies the cached state of `surface` and of the subsurfaces under it, where they are no longer synchronised.
+fn flush(state: &mut State, surface: &WlSurface) {
+    if !is_sync(surface) {
+        let cached = std::mem::take(&mut surf(surface).cached);
+        if !cached.is_empty() {
+            crate::compositor::submit(state, cached);
+        }
+    }
+    let children: Vec<WlSurface> = surf(surface).order.iter().filter(|c| *c != surface).cloned().collect();
+    for c in children {
+        flush(state, &c);
     }
 }
 
@@ -50,7 +85,7 @@ fn is_ancestor_or_self(surface: &WlSurface, maybe_ancestor: &WlSurface) -> bool 
 }
 
 impl Dispatch<WlSubcompositor, ()> for State {
-    fn request(state: &mut Self, _: &Client, comp: &WlSubcompositor, req: wl_subcompositor::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+    fn request(_: &mut Self, _: &Client, comp: &WlSubcompositor, req: wl_subcompositor::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
         if let wl_subcompositor::Request::GetSubsurface { id, surface, parent } = req {
             if is_ancestor_or_self(&parent, &surface) {
                 return comp.post_error(wl_subcompositor::Error::BadSurface, "a surface cannot be its own ancestor");
@@ -62,13 +97,13 @@ impl Dispatch<WlSubcompositor, ()> for State {
                 }
             }
             init.init(id, SubData { surface: surface.clone() });
-            surf(&surface).sub = Some(SubInfo { parent: parent.clone(), pos: (0, 0) });
+            surf(&surface).sub = Some(SubInfo { parent: parent.clone(), pos: (0, 0), pending_pos: None, sync: true });
             let mut p = surf(&parent);
-            if p.stack.is_empty() {
-                p.stack.push(parent.clone());
+            if p.order.is_empty() {
+                p.order.push(parent.clone());
             }
-            p.stack.push(surface);
-            state.dirty = true;
+            p.order.push(surface);
+            p.order_changed = true;
         }
     }
 }
@@ -80,19 +115,29 @@ impl Dispatch<WlSubsurface, SubData> for State {
         match req {
             R::SetPosition { x, y } => {
                 if let Some(i) = surf(surface).sub.as_mut() {
-                    i.pos = (x, y);
+                    i.pending_pos = Some((x, y));
                 }
             }
             R::PlaceAbove { sibling } => restack(sub, surface, &sibling, true),
             R::PlaceBelow { sibling } => restack(sub, surface, &sibling, false),
-            // sync / desync: see the module comment
-            _ => return,
+            R::SetSync => {
+                if let Some(i) = surf(surface).sub.as_mut() {
+                    i.sync = true;
+                }
+            }
+            R::SetDesync => {
+                if let Some(i) = surf(surface).sub.as_mut() {
+                    i.sync = false;
+                }
+                flush(state, surface);
+            }
+            _ => {}
         }
-        state.dirty = true;
     }
 
     fn destroyed(state: &mut Self, _: wayland_server::backend::ClientId, _: &WlSubsurface, data: &SubData) {
         detach(&data.surface);
+        flush(state, &data.surface);
         state.dirty = true;
     }
 }
@@ -101,15 +146,16 @@ impl Dispatch<WlSubsurface, SubData> for State {
 fn restack(sub: &WlSubsurface, surface: &WlSurface, sibling: &WlSurface, above: bool) {
     let Some(parent) = surf(surface).sub.as_ref().map(|i| i.parent.clone()) else { return };
     let mut p = surf(&parent);
-    let Some(at) = p.stack.iter().position(|s| s == sibling) else {
+    let Some(at) = p.order.iter().position(|s| s == sibling) else {
         return sub.post_error(wl_subsurface::Error::BadSurface, "sibling is not a sibling or the parent");
     };
     if sibling == surface {
         return sub.post_error(wl_subsurface::Error::BadSurface, "a subsurface cannot be placed relative to itself");
     }
-    p.stack.retain(|s| s != surface);
-    let at = p.stack.iter().position(|s| s == sibling).unwrap_or(at);
-    p.stack.insert(if above { at + 1 } else { at }, surface.clone());
+    p.order.retain(|s| s != surface);
+    let at = p.order.iter().position(|s| s == sibling).unwrap_or(at);
+    p.order.insert(if above { at + 1 } else { at }, surface.clone());
+    p.order_changed = true;
 }
 
 /// The subsurface role goes away: the surface stops being drawn with its parent.
@@ -117,9 +163,13 @@ pub(crate) fn detach(surface: &WlSurface) {
     let Some(info) = surf(surface).sub.take() else { return };
     if let Some(d) = info.parent.data::<SurfaceData>() {
         if let Ok(mut p) = d.0.try_lock() {
-            p.stack.retain(|s| s != surface);
-            if p.stack.len() == 1 {
-                p.stack.clear();
+            // removal does not wait for a commit
+            let p = &mut *p;
+            for stack in [&mut p.stack, &mut p.order] {
+                stack.retain(|s| s != surface);
+                if stack.len() == 1 {
+                    stack.clear();
+                }
             }
         }
     }
