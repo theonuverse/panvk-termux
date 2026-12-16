@@ -426,7 +426,7 @@ mod tests {
     }
 
     fn app() -> App {
-        let paths = Paths { native: false, runtime: "/nonexistent".into(), state: "/nonexistent".into() };
+        let paths = Paths { native: false, guest: false, runtime: "/nonexistent".into(), state: "/nonexistent".into() };
         App::new(paths, Config::default())
     }
 

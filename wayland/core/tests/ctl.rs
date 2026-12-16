@@ -46,3 +46,23 @@ fn wm_commands_and_bad_requests() {
     assert_eq!(ask(&path, "this is not json")["ok"], false);
     server.alive();
 }
+
+#[test]
+fn the_sessions_window_is_fullscreen() {
+    let server = common::spawn_server("twl-ctl-session-window", (320, 200), false);
+    let path = server.socket.with_file_name("twl-ctl-session-window.ctl");
+    twl_core::ctl::serve(path.clone(), server.tx.clone());
+    let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+    let arg = serde_json::json!({"cmd": "wm", "arg": format!("session-window:{}", comm.trim_end())});
+
+    // a window that is there already, and one that comes later
+    let mut c = common::Client::connect(&server, false);
+    let old = c.toplevel(100, 80, 0xFF00FF00);
+    assert_eq!(ask(&path, &arg.to_string())["ok"], true);
+    c.wait("the old window is told the whole output", |a| a.count("tl.configure 320 200") > 0);
+    let mut other = common::Client::connect(&server, false);
+    let new = other.bare_toplevel();
+    other.wait("the new window starts with the whole output", |a| a.count("tl.configure 320 200") > 0);
+    drop((old, new));
+    server.alive();
+}

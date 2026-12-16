@@ -3,7 +3,7 @@
 //! in Termux.
 
 use crate::config::Config;
-use crate::env::{browser_args, client_env, helper_dirs};
+use crate::env::{browser_args, client_env, guest_env, helper_dirs};
 use crate::paths::Paths;
 use std::fs;
 use std::os::unix::process::CommandExt;
@@ -61,6 +61,22 @@ pub const DESKTOPS: &[Desktop] = &[
     },
 ];
 
+/// The real Plasma session, where `startplasma-wayland` exists (a distribution; Termux has none): nothing is replaced or preloaded.
+/// KWin runs nested in Pave, which keeps its window fullscreen.
+const PLASMA_SESSION: Desktop = Desktop {
+    name: "plasma",
+    title: "KDE Plasma",
+    needs: &["startplasma-wayland", "dbus-run-session", "kwin_wayland"],
+    command: "exec dbus-run-session -- startplasma-wayland",
+    install_hint: "dnf install plasma-workspace dbus-daemon",
+};
+
+/// The entry that stands for `d` on a search path: the real Plasma where it can be started.
+fn here(path: &str, d: &'static Desktop) -> &'static Desktop {
+    static REAL: Desktop = PLASMA_SESSION;
+    if d.name == "plasma" && which_in(path, "startplasma-wayland").is_some() { &REAL } else { d }
+}
+
 pub fn which_in(path: &str, bin: &str) -> Option<std::path::PathBuf> {
     path.split(':').map(|d| Path::new(d).join(bin)).find(|p| p.is_file())
 }
@@ -77,9 +93,15 @@ pub fn find(name: &str) -> Option<&'static Desktop> {
     DESKTOPS.iter().find(|d| d.name == name)
 }
 
+/// Every session this system knows, installed or not.
+pub fn offered() -> Vec<&'static Desktop> {
+    let path = std::env::var("PATH").unwrap_or_default();
+    DESKTOPS.iter().map(|d| here(&path, d)).collect()
+}
+
 /// The sessions that can be started here, in the order of DESKTOPS.
 pub fn installed() -> Vec<&'static Desktop> {
-    DESKTOPS.iter().filter(|d| available(d)).collect()
+    offered().into_iter().filter(|d| available(d)).collect()
 }
 
 /// What `start` runs for a session name: a table entry or `custom:<command>`. Err says what is missing.
@@ -91,7 +113,7 @@ pub fn command_for_in(path: &str, name: &str) -> Result<(String, Option<&'static
     if let Some(c) = name.strip_prefix("custom:") {
         return Ok((format!("exec {c}"), None));
     }
-    let d = find(name).ok_or_else(|| format!("unknown session {name:?} (known: {})", DESKTOPS.iter().map(|d| d.name).collect::<Vec<_>>().join(", ")))?;
+    let d = find(name).map(|d| here(path, d)).ok_or_else(|| format!("unknown session {name:?} (known: {})", DESKTOPS.iter().map(|d| d.name).collect::<Vec<_>>().join(", ")))?;
     if let Some(missing) = d.needs.iter().find(|n| which_in(path, n).is_none()) {
         return Err(format!("{} is not installed here ({missing} not found); install: {}", d.name, d.install_hint));
     }
@@ -128,8 +150,15 @@ pub fn start(paths: &Paths, cfg: &Config, name: &str) -> Result<State, String> {
     let log = fs::File::create(paths.session_log()).map_err(|e| e.to_string())?;
     let mut c = Command::new("sh");
     c.arg("-c").arg(cmd).stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
-    client_env(paths, cfg, &helper_dirs(), None).apply(&mut c);
-    if name == "plasma" {
+    if paths.guest && name == "plasma" {
+        guest_env(paths, cfg).apply(&mut c);
+        // KWin would otherwise take lavapipe for its software device (plan §9.3)
+        c.env("KWIN_DISABLE_VULKAN", "1");
+        crate::ctl::wm(&paths.ctl_socket(), "session-window:kwin_wayland")?;
+    } else {
+        client_env(paths, cfg, &helper_dirs(), None).apply(&mut c);
+    }
+    if name == "plasma" && !paths.guest {
         let st = crate::ctl::Status::fetch(&paths.ctl_socket());
         for (k, v) in plasma_env(&helper_dirs(), &paths.state, &st) {
             c.env(k, v);
@@ -245,6 +274,18 @@ mod tests {
     }
 
     #[test]
+    fn where_plasmas_own_start_script_exists_it_is_the_session() {
+        let d = std::env::temp_dir().join(format!("twl-startplasma-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["startplasma-wayland", "dbus-run-session", "kwin_wayland"] {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        let (cmd, _) = command_for_in(d.to_str().unwrap(), "plasma").unwrap();
+        assert_eq!(cmd, "exec dbus-run-session -- startplasma-wayland");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
     fn custom_sessions_are_always_allowed() {
         let (cmd, d) = command_for("custom:foot -e htop").unwrap();
         assert_eq!(cmd, "exec foot -e htop");
@@ -254,7 +295,7 @@ mod tests {
     #[test]
     fn a_session_starts_is_found_and_stops_with_its_children() {
         let dir = std::env::temp_dir().join(format!("twl-sess-test-{}", std::process::id()));
-        let paths = Paths { native: false, runtime: dir.clone(), state: dir.join("state") };
+        let paths = Paths { native: false, guest: false, runtime: dir.clone(), state: dir.join("state") };
         let st = start(&paths, &Config::default(), "custom:sh -c 'sleep 30 & wait'").unwrap();
         assert!(running(&paths).is_some());
         assert!(start(&paths, &Config::default(), "custom:sleep 1").unwrap_err().contains("already running"));

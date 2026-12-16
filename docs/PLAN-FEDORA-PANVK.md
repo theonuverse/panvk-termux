@@ -1410,6 +1410,8 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   - Add a `aarch64-unknown-linux-gnu` target in `scripts/` (the CLI is pure Rust). Today there is a static musl build "for any distribution"; prefer it in the guest, since it needs no glibc version match.
   - The RPM `pave-guest` (§10) installs it as `/usr/bin/pave`.
 - **Done when:** in Fedora, `pave status`, `pave start plasma`, `pave stop`, `pave run vkcube` and the TUI all work. With Pave closed, `pave start` opens it.
+- **Done 2026-12-16**, except `pave start plasma` (7.9). In Fedora, with Pave closed and Termux in front, `pave start --no-session` opened it; `status`, `run vkcube`, `stop`, `sessions` and the TUI work. The static musl build is `out/pave-guest`, installed by hand as `/usr/local/bin/pave` until the RPM.
+  - A session started from an interactive `proot-distro login` dies when that shell exits (`--kill-on-exit`).
 
 #### 7.9 Sessions in the guest: real Plasma, no shim
 - **`session.rs`:** a new desktop entry for guests.
@@ -1435,6 +1437,9 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   - Guard with `paths.guest`.
 - **Tests:** rewrite `plasma_needs_the_shim_and_sizes_the_output` so it asserts that **no** `LD_PRELOAD` and **no** shim variables appear for guest sessions. Keep a native-path test until Phase 9.
 - **Done when:** in Fedora, `pave start plasma` gives a working Plasma, and `cat /proc/$(pidof kwin_wayland)/environ | tr '\0' '\n' | grep -E 'PRELOAD|TWL_'` prints nothing.
+- **Code done 2026-12-16, not run.** It waits for two things: `dbus-run-session` (package `dbus-daemon`) is not installed, and stock KWin 6.8.4 segfaults nested in Pave, before 8.1's allocator.
+  - KWin's nested window has no `app_id` and a translated title (`wayland_output.cpp`, v6.8.1), so `session-window:` also matches the client's program name: the CLI sends `session-window:kwin_wayland`. Tested in `core/tests/ctl.rs`. KWin's backend follows configure sizes.
+  - Not written yet: the Plasma settings of 9.2 and the services of 9.1.
 
 #### 7.10 `pave doctor` in the guest
 - **Checks**, each with a one-line fix hint:
@@ -1448,6 +1453,8 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   8. Our driver package version.
   9. Time zone.
   10. `XDG_RUNTIME_DIR` mode.
+- **Done 2026-12-16.** On the phone: checks 1-5, 9 and 10 pass; `eglinfo` is not installed (`egl-utils`); KWin is Fedora's; the driver is the development build.
+
 
 ---
 
@@ -1802,9 +1809,9 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] 7.5 DisplayControls
 - [x] 7.6 DisplayKeys
 - [x] 7.7 theme and trackpad
-- [ ] 7.8 CLI in the guest
+- [x] 7.8 CLI in the guest
 - [ ] 7.9 guest Plasma session without shims
-- [ ] 7.10 doctor
+- [x] 7.10 doctor
 
 **Phase 4**
 - [ ] 8.1 KWin patch
