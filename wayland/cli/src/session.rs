@@ -154,6 +154,8 @@ pub fn start(paths: &Paths, cfg: &Config, name: &str) -> Result<State, String> {
         guest_env(paths, cfg).apply(&mut c);
         // KWin would otherwise take lavapipe for its software device (plan §9.3)
         c.env("KWIN_DISABLE_VULKAN", "1");
+        // Qt logs to the journal when stderr is no terminal, and there is no journal here: keep the messages in session.log
+        c.env("QT_FORCE_STDERR_LOGGING", "1");
         crate::ctl::wm(&paths.ctl_socket(), "session-window:kwin_wayland")?;
     } else {
         client_env(paths, cfg, &helper_dirs(), None).apply(&mut c);
