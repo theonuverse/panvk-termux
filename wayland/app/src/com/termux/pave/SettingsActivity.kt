@@ -99,8 +99,8 @@ class SettingsActivity : ComponentActivity() {
                 tile { SwitchRow("Fullscreen", "Hide the status and navigation bars", p.getBoolean("fullscreen", true)) { on ->
                     p.edit().putBoolean("fullscreen", on).apply(); MainActivity.instance?.applyDisplaySettings()
                 } }
-                tile { SwitchRow("Avoid the camera cut-out", "Keep the picture out of the notch instead of filling the whole screen", p.getBoolean("hide_cutout", false)) { on ->
-                    p.edit().putBoolean("hide_cutout", on).apply(); MainActivity.instance?.applyDisplaySettings()
+                tile { SwitchRow("Stay inside the rounded corners", "The desktop is drawn inside the part of the screen the rounded corners and the camera hole do not cut, with black around it (in fullscreen)", p.getBoolean("inside_corners", false)) { on ->
+                    p.edit().putBoolean("inside_corners", on).apply(); MainActivity.instance?.applyDisplaySettings()
                 } }
                 tile { SwitchRow("Highest refresh rate", "Ask the display for its fastest mode", p.getBoolean("high_refresh", true)) { on ->
                     p.edit().putBoolean("high_refresh", on).apply(); MainActivity.instance?.applyDisplaySettings()
@@ -131,7 +131,7 @@ class SettingsActivity : ComponentActivity() {
                 } }
 
                 tile { LayoutRow(p) }
-                tile { SwitchRow("Extra keys", "A panel of the keys a touch screen lacks, below the desktop", p.getBoolean("extra_keys", false)) { on ->
+                tile { SwitchRow("Extra keys", "A second floating button with the keys a touch screen lacks", p.getBoolean("extra_keys", false)) { on ->
                     p.edit().putBoolean("extra_keys", on).apply(); MainActivity.instance?.setExtraKeysPinned(on)
                 } }
                 tile { InfoRow("Shortcut capture", "Super, Alt+Tab and friends go to Wayland. Enable “Pave key capture” in Accessibility.") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } }
