@@ -1,0 +1,1 @@
+{"VP_ANDROID_baseline_2021": "SUPPORTED","VP_ANDROID_baseline_2021_cpu_only": "SUPPORTED","VP_ANDROID_baseline_2022": "SUPPORTED","VP_ANDROID_15_minimums": "SUPPORTED","VP_ANDROID_16_minimums": "SUPPORTED"}

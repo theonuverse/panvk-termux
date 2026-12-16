@@ -1,0 +1,52 @@
+== com.google.android.gms
+    versionCode=264832035 minSdk=35 targetSdk=37
+    versionName=26.48.32 (260400-1038320082)
+    lastUpdateTime=2026-12-09 01:43:45
+    versionCode=253830035 minSdk=35 targetSdk=36
+    versionName=25.38.30 (260400-807569344)
+    lastUpdateTime=1970-01-01 00:59:59
+== com.android.vending
+    versionCode=85501940 minSdk=34 targetSdk=37
+    versionName=55.0.19-34 [0] [PR] 1042324153
+    lastUpdateTime=2026-12-15 02:00:29
+    versionCode=84893030 minSdk=31 targetSdk=36
+    versionName=48.9.30-31 [0] [PR] 834517506
+    lastUpdateTime=1970-01-01 00:59:59
+== com.google.android.modulemetadata
+    versionCode=373588000 minSdk=31 targetSdk=37
+    versionName=2026-11-01S+
+    lastUpdateTime=2026-12-12 02:29:44
+    versionCode=371088000 minSdk=31 targetSdk=37
+    versionName=2026-06-01S+
+    lastUpdateTime=1970-01-01 00:59:59
+== com.google.android.webview
+    versionCode=815405803 minSdk=32 targetSdk=37
+    versionName=159.0.8154.58
+    lastUpdateTime=2026-12-15 02:22:30
+    versionCode=733920733 minSdk=29 targetSdk=36
+    versionName=140.0.7339.207
+    lastUpdateTime=1970-01-01 00:59:59
+== com.android.angle
+    versionCode=100 minSdk=35 targetSdk=35
+    versionName=100
+    lastUpdateTime=2026-05-11 15:15:31
+== com.android.virtualization.terminal
+    versionCode=36 minSdk=36 targetSdk=36
+    versionName=16
+    lastUpdateTime=2026-05-11 15:15:32
+== com.termux
+    versionCode=1022 minSdk=24 targetSdk=28
+    versionName=0.119.0-beta.3
+    lastUpdateTime=2026-11-14 18:36:35
+== com.termux.pave
+    versionCode=1 minSdk=29 targetSdk=34
+    versionName=0.1
+    lastUpdateTime=2026-12-14 23:18:32
+== com.theonuverse.kvmdroid
+    versionCode=2 minSdk=34 targetSdk=36
+    versionName=0.2
+    lastUpdateTime=2026-12-15 23:57:01
+== com.termux.x11
+    versionCode=15 minSdk=24 targetSdk=34
+    versionName=1.03.01-488dbbd-12.11.26
+    lastUpdateTime=2026-11-14 18:39:10

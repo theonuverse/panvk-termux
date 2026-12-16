@@ -1,0 +1,9 @@
+/vendor/lib64/egl:
+lrwxr-xr-x 1 root shell      22 2009-01-01 01:00 libGLES_mali.so -> mt6993/libGLES_mali.so
+-rw-r--r-- 1 root root  52432 2009-01-01 01:00 gralloc.default.so
+lrwxr-xr-x 1 root shell    21 2009-01-01 01:00 vulkan.mali.so -> mt6993/vulkan.mali.so
+-rw-r--r-- 1 root root   713064 2009-01-01 01:00 libEGL_angle.so
+-rw-r--r-- 1 root root    52808 2009-01-01 01:00 libGLESv1_CM_angle.so
+-rw-r--r-- 1 root root  6446632 2009-01-01 01:00 libGLESv2_angle.so
+-rw-r--r-- 1 root root  6013656 2009-01-01 01:00 libgfxstream_backend.so
+-rw-r--r-- 1 root root   269600 2009-01-01 01:00 libvulkan.so

@@ -1,0 +1,19 @@
+add_prioritized_process       misc
+core_mask                     mmu_dbg_config
+csg_scheduling_period         modalias
+debug_command                 mtk_fwlog_enable_mask
+driver                        of_node
+driver_override               pm_poweroff
+dvfs_hint_26m_perf_cnting     power
+dvfs_period                   power_policy
+firmware_config               progress_timeout
+force_cache_sync              remove_prioritized_process
+force_reclaim                 reset_timeout
+fw_timeout                    scheduling
+gov_core_mask_disable         sleep_on_idle_enable
+gpuinfo                       subsystem
+idle_hysteresis_time          supplier:platform:ged
+idle_hysteresis_time_ns       timeout_value_table
+ipa_enable                    uevent
+mcu_shader_pwroff_timeout     upf_counter
+mcu_shader_pwroff_timeout_ns

@@ -1,0 +1,15 @@
+
+-rw-r--r-- 1 root root  1658192 2009-01-01 01:00 /system/lib64/libcrypto.so
+-rw-r--r-- 1 root root   522104 2009-01-01 01:00 /system/lib64/libssl.so
+
+/apex/com.android.conscrypt/lib64:
+total 3804
+-rw-r--r-- 1 system system 1154016 1970-01-01 01:00 libc++.so
+-rw-r--r-- 1 system system 1952552 1970-01-01 01:00 libcrypto.so
+-rw-r--r-- 1 system system  280040 1970-01-01 01:00 libjavacrypto.so
+-rw-r--r-- 1 system system  540040 1970-01-01 01:00 libssl.so
+cd734d77cddf136926c7bdbfe4178185a5d446542098fef8dfeb68506761e0aa  /system/lib64/libssl.so
+f20c9fb04c5293a299ddaf614f3c9a2a5fb21f09d68c03ec5efa5cd8556b09fb  /system/lib64/libcrypto.so
+BORINGSSL_keccak
+BORINGSSL_keccak_init
+BORINGSSL_keccak_absorb

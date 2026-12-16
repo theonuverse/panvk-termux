@@ -1,0 +1,7 @@
+toybox: toybox 0.8.12-android
+page_size: 4096
+selinux: Enforcing
+uptime: 51966.86 321274.44
+nproc: 8
+art: ART version 2.1.0 arm64
+mksh: @(#)MIRBSD KSH R59 2020/10/31 Android

@@ -1,0 +1,141 @@
+<?xml version="1.0" encoding="utf-8"?>
+<apex-info-list>
+<apex-info moduleName="com.google.android.gmssystem" modulePath="/product/apex/com.google.android.gmssystem.prodvic.apex" preinstalledModulePath="/product/apex/com.google.android.gmssystem.prodvic.apex" versionCode="2632320" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="PRODUCT">
+</apex-info>
+<apex-info moduleName="com.android.wifi" modulePath="/data/apex/active/com.android.wifi@373042040.apex" preinstalledModulePath="/system/apex/com.google.android.wifi_compressed.apex" versionCode="373042040" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1796955305" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.tethering" modulePath="/data/apex/active/com.android.tethering@373511120.apex" preinstalledModulePath="/system/apex/com.google.android.tethering_compressed.apex" versionCode="373511120" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1796955306" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.sdkext" modulePath="/data/apex/active/com.android.sdkext@373040040.apex" preinstalledModulePath="/system/apex/com.google.android.sdkext_compressed.apex" versionCode="373040040" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1795221788" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.scheduling" modulePath="/data/apex/active/com.android.scheduling@373040040.apex" preinstalledModulePath="/system/apex/com.google.android.scheduling_compressed.apex" versionCode="373040040" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1795221799" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.resolv" modulePath="/data/apex/active/com.android.resolv@373511100.apex" preinstalledModulePath="/system/apex/com.google.android.resolv_compressed.apex" versionCode="373511100" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1796955301" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.compos" modulePath="/system_ext/apex/com.android.compos.apex" preinstalledModulePath="/system_ext/apex/com.android.compos.apex" versionCode="370399999" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM_EXT">
+</apex-info>
+<apex-info moduleName="com.android.permission" modulePath="/data/apex/active/com.android.permission@373510400.apex" preinstalledModulePath="/system/apex/com.google.android.permission_compressed.apex" versionCode="373510400" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1796955303" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.ondevicepersonalization" modulePath="/data/apex/active/com.android.ondevicepersonalization@373040040.apex" preinstalledModulePath="/system/apex/com.google.android.ondevicepersonalization_compressed.apex" versionCode="373040040" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1793234529" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.mediaprovider" modulePath="/data/apex/active/com.android.mediaprovider@373512220.apex" preinstalledModulePath="/system/apex/com.google.android.mediaprovider_compressed.apex" versionCode="373512220" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1796955309" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.google.android.widevine" modulePath="/vendor/apex/com.google.android.widevine.nonupdatable.apex" preinstalledModulePath="/vendor/apex/com.google.android.widevine.nonupdatable.apex" versionCode="190251019" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="VENDOR">
+</apex-info>
+<apex-info moduleName="com.android.vndk.v33" modulePath="/system_ext/apex/com.android.vndk.v33.apex" preinstalledModulePath="/system_ext/apex/com.android.vndk.v33.apex" versionCode="1" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM_EXT">
+</apex-info>
+<apex-info moduleName="com.android.rkpd" modulePath="/data/apex/active/com.android.rkpd@373040040.apex" preinstalledModulePath="/system/apex/com.google.android.rkpd_compressed.apex" versionCode="373040040" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1795221798" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.os.statsd" modulePath="/data/apex/active/com.android.os.statsd@373508040.apex" preinstalledModulePath="/system/apex/com.google.android.os.statsd_compressed.apex" versionCode="373508040" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1796955311" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.media" modulePath="/data/apex/active/com.android.media@373513040.apex" preinstalledModulePath="/system/apex/com.google.android.media_compressed.apex" versionCode="373513040" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1796955302" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.uprobestats" modulePath="/data/apex/decompressed/com.android.uprobestats@370549240.decompressed.apex" preinstalledModulePath="/system/apex/com.google.android.uprobestats_compressed.apex" versionCode="370549240" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1797426951" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.adbd" modulePath="/data/apex/active/com.android.adbd@373041560.apex" preinstalledModulePath="/system/apex/com.google.android.adbd_compressed.apex" versionCode="373041560" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1796955301" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.media.swcodec" modulePath="/data/apex/active/com.android.media.swcodec@373513000.apex" preinstalledModulePath="/system/apex/com.google.android.media.swcodec_compressed.apex" versionCode="373513000" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1796955308" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.ipsec" modulePath="/data/apex/active/com.android.ipsec@373040040.apex" preinstalledModulePath="/system/apex/com.google.android.ipsec_compressed.apex" versionCode="373040040" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1795221787" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.vndk.v31" modulePath="/system_ext/apex/com.android.vndk.v31.apex" preinstalledModulePath="/system_ext/apex/com.android.vndk.v31.apex" versionCode="1" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM_EXT">
+</apex-info>
+<apex-info moduleName="com.android.adservices" modulePath="/data/apex/active/com.android.adservices@373040040.apex" preinstalledModulePath="/system/apex/com.google.android.adservices_compressed.apex" versionCode="373040040" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1793234531" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.devicelock" modulePath="/system/apex/com.google.android.devicelock.apex" preinstalledModulePath="/system/apex/com.google.android.devicelock.apex" versionCode="344503000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.hardware.cas" modulePath="/vendor/apex/com.android.hardware.cas.apex" preinstalledModulePath="/vendor/apex/com.android.hardware.cas.apex" versionCode="1" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="VENDOR">
+</apex-info>
+<apex-info moduleName="com.android.configinfrastructure" modulePath="/data/apex/active/com.android.configinfrastructure@373041040.apex" preinstalledModulePath="/system/apex/com.google.android.configinfrastructure_compressed.apex" versionCode="373041040" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1795221781" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.uwb" modulePath="/data/apex/active/com.android.uwb@373041200.apex" preinstalledModulePath="/system/apex/com.google.android.uwb_compressed.apex" versionCode="373041200" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1795221780" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.telephonycore" modulePath="/data/apex/decompressed/com.android.telephonycore@370399999.decompressed.apex" preinstalledModulePath="/system/apex/com.android.telephonycore.capex" versionCode="370399999" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1797426951" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.extservices" modulePath="/data/apex/active/com.android.extservices@373040043.apex" preinstalledModulePath="/system/apex/com.google.android.extservices_tplus_compressed.apex" versionCode="373040043" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1795221793" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.art" modulePath="/data/apex/active/com.android.art@373041800.apex" preinstalledModulePath="/system/apex/com.google.android.art_compressed.apex" versionCode="373041800" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1795221797" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.neuralnetworks" modulePath="/data/apex/active/com.android.neuralnetworks@373040040.apex" preinstalledModulePath="/system/apex/com.google.android.neuralnetworks_compressed.apex" versionCode="373040040" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1795221784" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.cellbroadcast" modulePath="/data/apex/active/com.android.cellbroadcast@373510180.apex" preinstalledModulePath="/system/apex/com.google.android.cellbroadcast_compressed.apex" versionCode="373510180" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1796955308" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.bt" modulePath="/data/apex/decompressed/com.android.bt@370399999.decompressed.apex" preinstalledModulePath="/system/apex/com.android.bt.capex" versionCode="370399999" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1797426951" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.webapp" modulePath="/data/apex/decompressed/com.android.webapp@370399999.decompressed.apex" preinstalledModulePath="/system/apex/com.android.webapp.capex" versionCode="370399999" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1797426952" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.tzdata" modulePath="/data/apex/active/com.android.tzdata@373041780.apex" preinstalledModulePath="/system/apex/com.google.android.tzdata6.apex" versionCode="373041780" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1796955310" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.conscrypt" modulePath="/data/apex/active/com.android.conscrypt@373041480.apex" preinstalledModulePath="/system/apex/com.google.android.conscrypt_compressed.apex" versionCode="373041480" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1796955301" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.virt" modulePath="/system/apex/com.android.virt.apex" preinstalledModulePath="/system/apex/com.android.virt.apex" versionCode="370399999" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.runtime" modulePath="/system/apex/com.android.runtime.apex" preinstalledModulePath="/system/apex/com.android.runtime.apex" versionCode="1" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.i18n" modulePath="/system/apex/com.android.i18n.apex" preinstalledModulePath="/system/apex/com.android.i18n.apex" versionCode="1" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.healthfitness" modulePath="/data/apex/active/com.android.healthfitness@373041460.apex" preinstalledModulePath="/system/apex/com.google.android.healthfitness_compressed.apex" versionCode="373041460" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1796955304" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.crashrecovery" modulePath="/data/apex/decompressed/com.android.crashrecovery@370547060.decompressed.apex" preinstalledModulePath="/system/apex/com.google.android.crashrecovery_compressed.apex" versionCode="370547060" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1797426952" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.npumanager" modulePath="/data/apex/decompressed/com.android.npumanager@370399999.decompressed.apex" preinstalledModulePath="/system/apex/com.android.npumanager.capex" versionCode="370399999" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1797426952" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.vndk.v34" modulePath="/system_ext/apex/com.android.vndk.v34.apex" preinstalledModulePath="/system_ext/apex/com.android.vndk.v34.apex" versionCode="1" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM_EXT">
+</apex-info>
+<apex-info moduleName="com.android.appsearch" modulePath="/data/apex/active/com.android.appsearch@373510340.apex" preinstalledModulePath="/system/apex/com.google.android.appsearch_compressed.apex" versionCode="373510340" versionName="" isFactory="false" isActive="true" lastUpdateMillis="1796955307" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.profiling" modulePath="/data/apex/decompressed/com.android.profiling@371020260.decompressed.apex" preinstalledModulePath="/system/apex/com.google.android.profiling_compressed.apex" versionCode="371020260" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1797426952" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.apex.cts.shim" modulePath="/system/apex/com.android.apex.cts.shim.apex" preinstalledModulePath="/system/apex/com.android.apex.cts.shim.apex" versionCode="1" versionName="" isFactory="true" isActive="true" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.wifi" modulePath="/system/apex/com.google.android.wifi_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.wifi_compressed.apex" versionCode="371020400" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.tethering" modulePath="/system/apex/com.google.android.tethering_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.tethering_compressed.apex" versionCode="371021120" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.sdkext" modulePath="/system/apex/com.google.android.sdkext_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.sdkext_compressed.apex" versionCode="370547060" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.scheduling" modulePath="/system/apex/com.google.android.scheduling_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.scheduling_compressed.apex" versionCode="370549100" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.resolv" modulePath="/system/apex/com.google.android.resolv_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.resolv_compressed.apex" versionCode="371020260" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.permission" modulePath="/system/apex/com.google.android.permission_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.permission_compressed.apex" versionCode="371017160" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.ondevicepersonalization" modulePath="/system/apex/com.google.android.ondevicepersonalization_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.ondevicepersonalization_compressed.apex" versionCode="370547060" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.mediaprovider" modulePath="/system/apex/com.google.android.mediaprovider_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.mediaprovider_compressed.apex" versionCode="371020440" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.rkpd" modulePath="/system/apex/com.google.android.rkpd_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.rkpd_compressed.apex" versionCode="370549040" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.os.statsd" modulePath="/system/apex/com.google.android.os.statsd_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.os.statsd_compressed.apex" versionCode="371020260" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.media" modulePath="/system/apex/com.google.android.media_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.media_compressed.apex" versionCode="371018040" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.adbd" modulePath="/system/apex/com.google.android.adbd_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.adbd_compressed.apex" versionCode="370547060" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.media.swcodec" modulePath="/system/apex/com.google.android.media.swcodec_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.media.swcodec_compressed.apex" versionCode="371018040" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.ipsec" modulePath="/system/apex/com.google.android.ipsec_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.ipsec_compressed.apex" versionCode="370547060" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.adservices" modulePath="/system/apex/com.google.android.adservices_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.adservices_compressed.apex" versionCode="370547060" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.configinfrastructure" modulePath="/system/apex/com.google.android.configinfrastructure_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.configinfrastructure_compressed.apex" versionCode="371017160" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.uwb" modulePath="/system/apex/com.google.android.uwb_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.uwb_compressed.apex" versionCode="371020500" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.extservices" modulePath="/system/apex/com.google.android.extservices_tplus_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.extservices_tplus_compressed.apex" versionCode="370549343" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.art" modulePath="/system/apex/com.google.android.art_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.art_compressed.apex" versionCode="371000140" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.neuralnetworks" modulePath="/system/apex/com.google.android.neuralnetworks_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.neuralnetworks_compressed.apex" versionCode="370547060" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.cellbroadcast" modulePath="/system/apex/com.google.android.cellbroadcast_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.cellbroadcast_compressed.apex" versionCode="371017160" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.tzdata" modulePath="/system/apex/com.google.android.tzdata6.apex" preinstalledModulePath="/system/apex/com.google.android.tzdata6.apex" versionCode="371020540" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.conscrypt" modulePath="/system/apex/com.google.android.conscrypt_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.conscrypt_compressed.apex" versionCode="370549380" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.healthfitness" modulePath="/system/apex/com.google.android.healthfitness_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.healthfitness_compressed.apex" versionCode="370547060" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+<apex-info moduleName="com.android.appsearch" modulePath="/system/apex/com.google.android.appsearch_compressed.apex" preinstalledModulePath="/system/apex/com.google.android.appsearch_compressed.apex" versionCode="370549320" versionName="" isFactory="true" isActive="false" lastUpdateMillis="1230768000" provideSharedApexLibs="false" partition="SYSTEM">
+</apex-info>
+</apex-info-list>
