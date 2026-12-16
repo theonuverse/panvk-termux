@@ -1,0 +1,458 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:32:22 +0100
+Subject: [PATCH] core: support dma-heap as the software render device's
+ allocator
+
+Some systems don't let the session use /dev/udmabuf, Android containers and
+locked-down devices among them, but they still have dma-heaps. Without udmabuf
+there is no software render device there, and the nested Wayland backend finds
+no render device at all.
+
+Add a DmaHeapAllocator that allocates from /dev/dma_heap/system with the same
+layout as UDmabufAllocator. The buffers are equivalent: LINEAR, CPU-mappable
+dma-bufs that any EGL or Vulkan driver can import. udmabuf stays the first
+choice; the dma-heap is only used when it can't be opened.
+
+Generated-by: LLM
+---
+ src/CMakeLists.txt            |   1 +
+ src/core/dmaheapallocator.cpp | 204 ++++++++++++++++++++++++++++++++++
+ src/core/dmaheapallocator.h   |  42 +++++++
+ src/core/gpumanager.cpp       |  16 ++-
+ src/core/gpumanager.h         |   2 +-
+ src/core/renderdevice.cpp     |  14 +--
+ src/core/renderdevice.h       |  12 +-
+ 7 files changed, 274 insertions(+), 17 deletions(-)
+ create mode 100644 src/core/dmaheapallocator.cpp
+ create mode 100644 src/core/dmaheapallocator.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index e9f76831..63688cc9 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -50,6 +50,7 @@ target_sources(kwin PRIVATE
+     core/colorpipelinestage.cpp
+     core/colorspace.cpp
+     core/colortransformation.cpp
++    core/dmaheapallocator.cpp
+     core/drm_formats.cpp
+     core/drmdevice.cpp
+     core/gbmgraphicsbufferallocator.cpp
+diff --git a/src/core/dmaheapallocator.cpp b/src/core/dmaheapallocator.cpp
+new file mode 100644
+index 00000000..31c00852
+--- /dev/null
++++ b/src/core/dmaheapallocator.cpp
+@@ -0,0 +1,204 @@
++/*
++    SPDX-FileCopyrightText: 2026 theonuverse
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "dmaheapallocator.h"
++#include "core/drm_formats.h"
++#include "core/graphicsbuffer.h"
++#include "utils/common.h"
++#include "utils/memorymap.h"
++
++#include <drm_fourcc.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#if defined(Q_OS_LINUX)
++#include <linux/dma-buf.h>
++#include <linux/dma-heap.h>
++#include <sys/ioctl.h>
++#endif
++
++namespace KWin
++{
++
++class DmaHeapGraphicsBuffer : public GraphicsBuffer
++{
++    Q_OBJECT
++
++public:
++    explicit DmaHeapGraphicsBuffer(DmaBufAttributes &&attributes);
++
++    Map map(MapFlags flags) override;
++    void unmap() override;
++
++    QSize size() const override;
++    bool hasAlphaChannel() const override;
++    const DmaBufAttributes *dmabufAttributes() const override;
++    uint32_t format() const override;
++    uint64_t modifier() const override;
++    uint32_t pitch() const override;
++
++private:
++    void sync(uint64_t flags);
++
++    const DmaBufAttributes m_attributes;
++    const bool m_hasAlphaChannel;
++    MemoryMap m_memoryMap;
++    uint32_t m_mapCount = 0;
++};
++
++DmaHeapGraphicsBuffer::DmaHeapGraphicsBuffer(DmaBufAttributes &&attributes)
++    : m_attributes(std::move(attributes))
++    , m_hasAlphaChannel(alphaChannelFromDrmFormat(m_attributes.format))
++{
++}
++
++GraphicsBuffer::Map DmaHeapGraphicsBuffer::map(MapFlags flags)
++{
++    // most buffers are only ever used by the GPU, so map on first use
++    if (!m_memoryMap.isValid()) {
++        m_memoryMap = MemoryMap(m_attributes.pitch[0] * m_attributes.height, PROT_READ | PROT_WRITE, MAP_SHARED, m_attributes.fd[0].get(), 0);
++        if (!m_memoryMap.isValid()) {
++            qCWarning(KWIN_CORE, "Mapping a dma-heap buffer failed: %s", strerror(errno));
++            return Map{};
++        }
++    }
++    if (m_mapCount++ == 0) {
++#if defined(Q_OS_LINUX)
++        sync(DMA_BUF_SYNC_START);
++#endif
++    }
++    return Map{
++        .data = m_memoryMap.data(),
++        .stride = uint32_t(m_attributes.pitch[0]),
++    };
++}
++
++void DmaHeapGraphicsBuffer::unmap()
++{
++    if (m_mapCount == 0 || --m_mapCount > 0) {
++        return;
++    }
++#if defined(Q_OS_LINUX)
++    sync(DMA_BUF_SYNC_END);
++#endif
++}
++
++void DmaHeapGraphicsBuffer::sync(uint64_t flags)
++{
++#if defined(Q_OS_LINUX)
++    struct dma_buf_sync sync = {
++        .flags = flags | DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE,
++    };
++    ioctl(m_attributes.fd[0].get(), DMA_BUF_IOCTL_SYNC, &sync);
++#endif
++}
++
++QSize DmaHeapGraphicsBuffer::size() const
++{
++    return QSize(m_attributes.width, m_attributes.height);
++}
++
++bool DmaHeapGraphicsBuffer::hasAlphaChannel() const
++{
++    return m_hasAlphaChannel;
++}
++
++const DmaBufAttributes *DmaHeapGraphicsBuffer::dmabufAttributes() const
++{
++    return &m_attributes;
++}
++
++uint32_t DmaHeapGraphicsBuffer::format() const
++{
++    return m_attributes.format;
++}
++
++uint64_t DmaHeapGraphicsBuffer::modifier() const
++{
++    return DRM_FORMAT_MOD_LINEAR;
++}
++
++uint32_t DmaHeapGraphicsBuffer::pitch() const
++{
++    return m_attributes.pitch[0];
++}
++
++std::unique_ptr<DmaHeapAllocator> DmaHeapAllocator::open()
++{
++#if defined(Q_OS_LINUX)
++    FileDescriptor heap(::open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC));
++    if (!heap.isValid()) {
++        qCDebug(KWIN_CORE, "Could not open /dev/dma_heap/system: %s", strerror(errno));
++        return nullptr;
++    }
++    struct stat buf;
++    if (fstat(heap.get(), &buf) == -1) {
++        qCWarning(KWIN_CORE, "Failed to fstat /dev/dma_heap/system: %s", strerror(errno));
++        return nullptr;
++    }
++    return std::make_unique<DmaHeapAllocator>(std::move(heap), buf.st_rdev);
++#else
++    return nullptr;
++#endif
++}
++
++DmaHeapAllocator::DmaHeapAllocator(FileDescriptor &&heap, dev_t deviceId)
++    : m_heap(std::move(heap))
++    , m_deviceId(deviceId)
++{
++}
++
++dev_t DmaHeapAllocator::deviceId() const
++{
++    return m_deviceId;
++}
++
++GraphicsBuffer *DmaHeapAllocator::allocate(const GraphicsBufferOptions &options)
++{
++#if defined(Q_OS_LINUX)
++    if (!options.modifiers.contains(DRM_FORMAT_MOD_LINEAR)) {
++        return nullptr;
++    }
++    const auto info = FormatInfo::get(options.format);
++    if (!info) {
++        return nullptr;
++    }
++    // the same layout as UDmabufAllocator, including its padding to 64 pixels
++    const int paddedWidth = align(options.size.width(), 64);
++    const int paddedHeight = align(options.size.height(), 64);
++    const int stride = align(paddedWidth * info->bitsPerPixel / 8, 256);
++    const int bufferSize = align(paddedHeight * stride, getpagesize());
++
++    struct dma_heap_allocation_data allocation = {
++        .len = uint64_t(bufferSize),
++        .fd_flags = O_RDWR | O_CLOEXEC,
++    };
++    if (ioctl(m_heap.get(), DMA_HEAP_IOCTL_ALLOC, &allocation) != 0) {
++        qCWarning(KWIN_CORE, "Allocating from the dma-heap failed: %s", strerror(errno));
++        return nullptr;
++    }
++
++    DmaBufAttributes attributes;
++    attributes.planeCount = 1;
++    attributes.width = options.size.width();
++    attributes.height = options.size.height();
++    attributes.format = options.format;
++    attributes.modifier = DRM_FORMAT_MOD_LINEAR;
++    attributes.device = m_deviceId;
++    attributes.fd[0] = FileDescriptor(int(allocation.fd));
++    attributes.offset[0] = 0;
++    attributes.pitch[0] = stride;
++    return new DmaHeapGraphicsBuffer(std::move(attributes));
++#else
++    return nullptr;
++#endif
++}
++
++}
++#include "dmaheapallocator.moc"
+diff --git a/src/core/dmaheapallocator.h b/src/core/dmaheapallocator.h
+new file mode 100644
+index 00000000..606d0c85
+--- /dev/null
++++ b/src/core/dmaheapallocator.h
+@@ -0,0 +1,42 @@
++/*
++    SPDX-FileCopyrightText: 2026 theonuverse
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++#include "core/graphicsbufferallocator.h"
++#include "utils/filedescriptor.h"
++
++#include <memory>
++#include <sys/types.h>
++
++namespace KWin
++{
++
++/**
++ * Allocates LINEAR, CPU-mappable dma-bufs from the system dma-heap. It's the software
++ * render device's allocator where /dev/udmabuf can't be used.
++ */
++class KWIN_EXPORT DmaHeapAllocator : public GraphicsBufferAllocator
++{
++public:
++    /**
++     * @returns nullptr if /dev/dma_heap/system can't be opened
++     */
++    static std::unique_ptr<DmaHeapAllocator> open();
++
++    DmaHeapAllocator(FileDescriptor &&heap, dev_t deviceId);
++
++    GraphicsBuffer *allocate(const GraphicsBufferOptions &options) override;
++
++    /**
++     * @returns the device number of the heap's device node
++     */
++    dev_t deviceId() const;
++
++private:
++    const FileDescriptor m_heap;
++    const dev_t m_deviceId;
++};
++
++}
+diff --git a/src/core/gpumanager.cpp b/src/core/gpumanager.cpp
+index d70a3a24..e4533b82 100644
+--- a/src/core/gpumanager.cpp
++++ b/src/core/gpumanager.cpp
+@@ -7,8 +7,10 @@
+     SPDX-License-Identifier: GPL-2.0-or-later
+ */
+ #include "gpumanager.h"
++#include "dmaheapallocator.h"
+ #include "drmdevice.h"
+ #include "opengl/egldisplay.h"
++#include "udmabufallocator.h"
+ #include "utils/common.h"
+ #include "utils/envvar.h"
+ #include "utils/udev.h"
+@@ -85,7 +87,15 @@ GpuManager::GpuManager()
+     , m_explicitRenderNodes(qEnvironmentVariableIsSet("KWIN_RENDER_NODES") ? splitPathList(qEnvironmentVariable("KWIN_RENDER_NODES")) : std::optional<QStringList>())
+ {
+     if (m_udmabuf.isValid()) {
+-        if (auto device = RenderDevice::createSoftwareDevice(*m_udmabufDevId)) {
++        if (auto device = RenderDevice::createSoftwareDevice(std::make_unique<UDmabufAllocator>(), QStringLiteral("/dev/udmabuf"), *m_udmabufDevId)) {
++            m_softwareDevice = device.get();
++            addDevice(std::move(device));
++        }
++    } else if (auto dmaHeap = DmaHeapAllocator::open()) {
++        // for example in containers, where udmabuf may not be accessible
++        const dev_t deviceId = dmaHeap->deviceId();
++        if (auto device = RenderDevice::createSoftwareDevice(std::move(dmaHeap), QStringLiteral("/dev/dma_heap/system"), deviceId)) {
++            qCInfo(KWIN_CORE) << "Using /dev/dma_heap/system for the software render device";
+             m_softwareDevice = device.get();
+             addDevice(std::move(device));
+         }
+@@ -132,8 +142,8 @@ void GpuManager::updateCompatibilityMap()
+ {
+     m_compatibleDeviceMap.clear();
+ 
+-    if (m_udmabufDevId) {
+-        m_compatibleDeviceMap[*m_udmabufDevId] = m_softwareDevice;
++    if (m_softwareDevice) {
++        m_compatibleDeviceMap[m_softwareDevice->deviceId()] = m_softwareDevice;
+     }
+ 
+     int numberOfDevices = drmGetDevices2(0, nullptr, 0);
+diff --git a/src/core/gpumanager.h b/src/core/gpumanager.h
+index 2146fd26..7b61e963 100644
+--- a/src/core/gpumanager.h
++++ b/src/core/gpumanager.h
+@@ -40,7 +40,7 @@ public:
+     RenderDevice *compatibleRenderDevice(dev_t id) const;
+     RenderDevice *findDevice(dev_t id) const;
+     /**
+-     * @returns a software renderdevice backed by udmabuf (and no drm device)
++     * @returns a software renderdevice backed by udmabuf or a dma-heap (and no drm device)
+      */
+     RenderDevice *softwareDevice() const;
+ 
+diff --git a/src/core/renderdevice.cpp b/src/core/renderdevice.cpp
+index 7daf7e88..e57fed9e 100644
+--- a/src/core/renderdevice.cpp
++++ b/src/core/renderdevice.cpp
+@@ -11,10 +11,10 @@
+ #include "drmdevice.h"
+ #include "gpumanager.h"
+ #include "graphicsbuffer.h"
++#include "graphicsbufferallocator.h"
+ #include "opengl/eglcontext.h"
+ #include "opengl/egldisplay.h"
+ #include "opengl/glplatform.h"
+-#include "udmabufallocator.h"
+ #include "utils/common.h"
+ #include "utils/envvar.h"
+ #include "vulkan/vulkan_device.h"
+@@ -93,11 +93,11 @@ RenderDevice::RenderDevice(std::unique_ptr<DrmDevice> &&device, std::unique_ptr<
+     m_allImportableFormats = getImportFormats(m_display.get(), m_vulkanDevice.get());
+ }
+ 
+-RenderDevice::RenderDevice(std::unique_ptr<UDmabufAllocator> &&allocator, std::unique_ptr<EglDisplay> &&display, dev_t deviceId)
+-    : m_udmabufAllocator(std::move(allocator))
++RenderDevice::RenderDevice(std::unique_ptr<GraphicsBufferAllocator> &&allocator, std::unique_ptr<EglDisplay> &&display, const QString &path, dev_t deviceId)
++    : m_softwareAllocator(std::move(allocator))
+     , m_display(std::move(display))
+     , m_vulkanInstance(createVulkanInstance(m_vulkanContext))
+-    , m_path(QStringLiteral("/dev/udmabuf"))
++    , m_path(path)
+     , m_deviceId(deviceId)
+ {
+     createVulkanDevice();
+@@ -131,7 +131,7 @@ dev_t RenderDevice::deviceId() const
+ 
+ GraphicsBufferAllocator *RenderDevice::allocator() const
+ {
+-    return m_udmabufAllocator ? m_udmabufAllocator.get() : m_device->allocator();
++    return m_softwareAllocator ? m_softwareAllocator.get() : m_device->allocator();
+ }
+ 
+ EglDisplay *RenderDevice::eglDisplay() const
+@@ -374,7 +374,7 @@ std::unique_ptr<RenderDevice> RenderDevice::open(const QString &path, int authen
+     return std::make_unique<RenderDevice>(std::move(drmDevice), std::move(eglDisplay));
+ }
+ 
+-std::unique_ptr<RenderDevice> RenderDevice::createSoftwareDevice(dev_t deviceId)
++std::unique_ptr<RenderDevice> RenderDevice::createSoftwareDevice(std::unique_ptr<GraphicsBufferAllocator> &&allocator, const QString &path, dev_t deviceId)
+ {
+     EGLint numDevices = 0;
+     if (eglQueryDevicesEXT(0, nullptr, &numDevices) != EGL_TRUE) {
+@@ -396,7 +396,7 @@ std::unique_ptr<RenderDevice> RenderDevice::createSoftwareDevice(dev_t deviceId)
+     if (!eglDisplay) {
+         return nullptr;
+     }
+-    return std::make_unique<RenderDevice>(std::make_unique<UDmabufAllocator>(), std::move(eglDisplay), deviceId);
++    return std::make_unique<RenderDevice>(std::move(allocator), std::move(eglDisplay), path, deviceId);
+ }
+ 
+ bool RenderDevice::isSoftwareDevice() const
+diff --git a/src/core/renderdevice.h b/src/core/renderdevice.h
+index 866466af..72e1c7f7 100644
+--- a/src/core/renderdevice.h
++++ b/src/core/renderdevice.h
+@@ -26,7 +26,6 @@ class EglContext;
+ class GraphicsBuffer;
+ class VulkanDevice;
+ class GraphicsBufferAllocator;
+-class UDmabufAllocator;
+ 
+ class KWIN_EXPORT RenderDevice : public QObject
+ {
+@@ -34,7 +33,7 @@ class KWIN_EXPORT RenderDevice : public QObject
+ 
+ public:
+     explicit RenderDevice(std::unique_ptr<DrmDevice> &&device, std::unique_ptr<EglDisplay> &&display);
+-    explicit RenderDevice(std::unique_ptr<UDmabufAllocator> &&allocator, std::unique_ptr<EglDisplay> &&display, dev_t deviceId);
++    explicit RenderDevice(std::unique_ptr<GraphicsBufferAllocator> &&allocator, std::unique_ptr<EglDisplay> &&display, const QString &path, dev_t deviceId);
+     ~RenderDevice();
+ 
+     /**
+@@ -95,10 +94,11 @@ public:
+ 
+     static std::unique_ptr<RenderDevice> open(const QString &path, int authenticatedFd = -1);
+     /**
+-     * @returns a RenderDevice without a drm device, using udmabuf for allocations
+-     *          and a software renderer for OpenGL and Vulkan
++     * @returns a RenderDevice without a drm device, using @p allocator for allocations
++     *          and a software renderer for OpenGL and Vulkan. @p path and @p deviceId
++     *          are those of the device node the allocator works with
+      */
+-    static std::unique_ptr<RenderDevice> createSoftwareDevice(dev_t deviceId);
++    static std::unique_ptr<RenderDevice> createSoftwareDevice(std::unique_ptr<GraphicsBufferAllocator> &&allocator, const QString &path, dev_t deviceId);
+ 
+ Q_SIGNALS:
+     /**
+@@ -113,7 +113,7 @@ private:
+     void fetchName();
+ 
+     const std::unique_ptr<DrmDevice> m_device;
+-    const std::unique_ptr<UDmabufAllocator> m_udmabufAllocator;
++    const std::unique_ptr<GraphicsBufferAllocator> m_softwareAllocator;
+     const std::unique_ptr<EglDisplay> m_display;
+     const vk::raii::Context m_vulkanContext;
+     const vk::raii::Instance m_vulkanInstance;
