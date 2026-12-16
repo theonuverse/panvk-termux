@@ -1591,6 +1591,21 @@ QT_QPA_PLATFORM=wayland                     # Plasma sets this itself; listed fo
    - Each step prints what it does. Nothing runs without the user's yes when it is large (the desktop group).
 3. **In Termux:** `pave start plasma`, or inside Fedora `pave start plasma`. Pave opens with Plasma.
 
+**The flow the owner wants (2026-12-17), which the steps above must end up as:**
+1. Install Fedora with `proot-distro` and log in.
+2. Install the Pave PanVK driver.
+3. Install Plasma the normal way (`dnf install`): nothing is compiled on the phone.
+4. Install Pave as an app.
+5. Type `pave`: a text menu that starts the display and a desktop such as KDE Plasma.
+
+Where it stood on 2026-12-17, and what is missing:
+- The driver RPM is built and tested; no release has it. The APK has no published release either.
+- The text menu exists in the guest (`pave` without arguments). In Termux, `pave` opens a Fedora shell; opening the same menu there was offered, not decided.
+- **KWin must arrive prebuilt.** Proposed: a small `dnf` repository of ours (driver, KWin, `pave-guest`) with a higher priority than Fedora's, so that a normal `dnf install plasma-desktop` takes our KWin. It replaces the `excludepkgs` line. Each Fedora KWin update then needs a build in CI (arm64 runner). Publishing it needs the owner's yes.
+- `pave-guest` is not packaged yet (the CLI was copied in by hand).
+- The flow logs in as root; everything so far ran as the user `pave`. Test Plasma as root.
+- First of all, Plasma has to show properly (7.9's note).
+
 ### 10.3 Uninstall
 - `proot-distro login fedora -- dnf remove pave-mesa-vulkan-panvk pave-guest`, then `dnf distro-sync kwin` (after removing the `excludepkgs` line) to return to Fedora's KWin.
 - The guest then has stock Fedora again.
