@@ -13,7 +13,7 @@ Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan 
 | wl_seat: wl_pointer, wl_keyboard, wl_touch | done; touch falls back to pointer emulation for clients without wl_touch |
 | xdg-shell: wm_base, positioner, surface, toplevel, popup (with grab) | done; newest toplevel fills the output |
 | xdg-decoration | always server-side (no frame drawn yet) |
-| linux-dmabuf v4 | single-plane LINEAR ARGB/XRGB/ABGR/XBGR8888; a commit waits for the GPU work on its buffer (implicit fence); feedback with a format table and main device = `/dev/dma_heap/system`, where shareable buffers come from; advertised only when the device can import dma-bufs |
+| linux-dmabuf v4 | single-plane LINEAR ARGB/XRGB/ABGR/XBGR8888, plus 2101010 and ABGR16161616F where the device can import them; a commit waits for the GPU work on its buffer (implicit fence); feedback with a format table and main device = `/dev/dma_heap/system`, where shareable buffers come from; advertised only when the device can import dma-bufs |
 | wp_tearing_control_v1 | accepted and ignored; it is what makes the Vulkan WSI offer `IMMEDIATE` on Wayland |
 | wp_viewporter | done (crop + scale, validated at commit) |
 | wp_presentation | presented / discarded feedback; the timestamp is the submit time, refresh is reported as unknown |
