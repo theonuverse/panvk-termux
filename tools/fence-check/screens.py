@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Looks at screenshots taken while `fence_client held` runs: `screens.py unfinished.png finished.png`.
+"""Looks at screenshots taken while `fence_client heavy` runs: `screens.py shot*.png`.
 
-The old picture is all red, the finished new one all green; a half-written buffer shows green and blue.
-Prints the primary colours of each screenshot.
+Every frame of that client is one primary colour all over, so a screenshot with two of them shows a half-drawn frame.
+Exit 1 if one does, or if none shows the window at all.
 """
 import io
 import sys
 from PIL import Image, ImageCms
 
-PRIMARIES = {(255, 0, 0): "red", (0, 255, 0): "green", (0, 0, 255): "blue"}
+PRIMARIES = {(255, 0, 0): "red", (0, 255, 0): "green", (0, 0, 255): "blue",
+             (255, 255, 0): "yellow", (255, 0, 255): "magenta", (0, 255, 255): "cyan"}
 
 
 def srgb(path):
@@ -29,6 +30,19 @@ def colours(path):
     return {n: c for n, c in found.items() if c > 2000}  # less than that is icons and the like
 
 
+def main(paths):
+    shown = torn = 0
+    seen = set()
+    for path in paths:
+        c = colours(path)
+        shown += bool(c)
+        torn += len(c) > 1
+        seen |= set(c)
+        if len(c) > 1:
+            print(f"half-drawn: {path}: {c}")
+    print(f"{len(paths)} screenshots, {shown} with the window, {torn} half-drawn, colours seen: {sorted(seen)}")
+    return 1 if torn or not shown else 0
+
+
 if __name__ == "__main__":
-    for path in sys.argv[1:]:
-        print(f"{path}: {colours(path)}")
+    sys.exit(main(sys.argv[1:]))
