@@ -1,7 +1,7 @@
-//! zwp_linux_dmabuf_v1 (version 4): single-plane LINEAR ARGB/XRGB/ABGR/XBGR8888 buffers, with feedback (format table, main device).
+//! zwp_linux_dmabuf_v1 (version 4): single-plane LINEAR buffers in the renderer's formats, with feedback (format table, main device).
 //! The import into Vulkan happens at commit (see compositor.rs); here only the protocol is validated.
 
-use crate::render::{DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888};
+use crate::render::{DMABUF_FORMATS, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR};
 use crate::state::State;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Mutex, OnceLock};
@@ -14,7 +14,6 @@ use wayland_protocols::wp::linux_dmabuf::zv1::server::{
 use wayland_server::protocol::wl_buffer::{self, WlBuffer};
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum};
 
-pub const FORMATS: [u32; 4] = [DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888];
 const MODIFIERS: [u64; 2] = [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID];
 
 /// The device clients are told buffers come from (`main_device` of the feedback). The phone has no DRM node; shareable
@@ -66,10 +65,15 @@ pub(crate) fn signalled(fence: BorrowedFd<'_>) -> bool {
     unsafe { libc::poll(&mut p, 1, 0) != 0 }
 }
 
+/// What clients are offered: the renderer's formats; every known one without a renderer (protocol tests).
+fn formats(state: &State) -> Vec<u32> {
+    state.renderer.as_ref().map_or_else(|| DMABUF_FORMATS.iter().map(|f| f.0).collect(), |r| r.dmabuf_formats().to_vec())
+}
+
 /// The format table of the feedback: one 16-byte entry (format, padding, modifier) per format and modifier.
-fn format_table() -> Vec<u8> {
-    let mut t = Vec::with_capacity(FORMATS.len() * MODIFIERS.len() * 16);
-    for f in FORMATS {
+fn format_table(formats: &[u32]) -> Vec<u8> {
+    let mut t = Vec::with_capacity(formats.len() * MODIFIERS.len() * 16);
+    for &f in formats {
         for m in MODIFIERS {
             t.extend_from_slice(&f.to_le_bytes());
             t.extend_from_slice(&0u32.to_le_bytes());
@@ -80,8 +84,8 @@ fn format_table() -> Vec<u8> {
 }
 
 /// Sends the whole feedback: the table, the main device and one tranche with every entry.
-fn send_feedback(fb: &ZwpLinuxDmabufFeedbackV1) {
-    let table = format_table();
+fn send_feedback(fb: &ZwpLinuxDmabufFeedbackV1, formats: &[u32]) {
+    let table = format_table(formats);
     if let Ok(fd) = crate::memfd::sealed(c"twl-dmabuf-formats", &table) {
         fb.format_table(fd.as_fd(), table.len() as u32);
     }
@@ -89,7 +93,7 @@ fn send_feedback(fb: &ZwpLinuxDmabufFeedbackV1) {
     fb.main_device(dev.clone());
     fb.tranche_target_device(dev);
     fb.tranche_flags(zwp_linux_dmabuf_feedback_v1::TrancheFlags::empty());
-    let indices: Vec<u8> = (0..(FORMATS.len() * MODIFIERS.len()) as u16).flat_map(|i| i.to_ne_bytes()).collect();
+    let indices: Vec<u8> = (0..(formats.len() * MODIFIERS.len()) as u16).flat_map(|i| i.to_ne_bytes()).collect();
     fb.tranche_formats(indices);
     fb.tranche_done();
     fb.done();
@@ -125,11 +129,11 @@ pub struct Params {
 pub struct ParamsData(Mutex<Params>);
 
 impl GlobalDispatch<ZwpLinuxDmabufV1, ()> for State {
-    fn bind(_: &mut Self, _: &DisplayHandle, _: &Client, res: New<ZwpLinuxDmabufV1>, _: &(), init: &mut DataInit<'_, Self>) {
+    fn bind(state: &mut Self, _: &DisplayHandle, _: &Client, res: New<ZwpLinuxDmabufV1>, _: &(), init: &mut DataInit<'_, Self>) {
         let d = init.init(res, ());
         // version 4 clients use the feedback object instead of these events
         if d.version() < 4 {
-            for f in FORMATS {
+            for f in formats(state) {
                 if d.version() >= 3 {
                     for m in MODIFIERS {
                         d.modifier(f, (m >> 32) as u32, m as u32);
@@ -143,14 +147,14 @@ impl GlobalDispatch<ZwpLinuxDmabufV1, ()> for State {
 }
 
 impl Dispatch<ZwpLinuxDmabufV1, ()> for State {
-    fn request(_: &mut Self, _: &Client, _: &ZwpLinuxDmabufV1, req: zwp_linux_dmabuf_v1::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+    fn request(state: &mut Self, _: &Client, _: &ZwpLinuxDmabufV1, req: zwp_linux_dmabuf_v1::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
         match req {
             zwp_linux_dmabuf_v1::Request::CreateParams { params_id } => {
                 init.init(params_id, ParamsData(Mutex::new(Params::default())));
             }
             // there is no scanout path, so every surface gets the default feedback
             zwp_linux_dmabuf_v1::Request::GetDefaultFeedback { id } | zwp_linux_dmabuf_v1::Request::GetSurfaceFeedback { id, .. } => {
-                send_feedback(&init.init(id, ()));
+                send_feedback(&init.init(id, ()), &formats(state));
             }
             _ => {}
         }
@@ -158,7 +162,7 @@ impl Dispatch<ZwpLinuxDmabufV1, ()> for State {
 }
 
 /// Checks a finished params object. `Err(None)` = the buffer cannot be created (failed event), `Err(Some(..))` = protocol error.
-fn validate(p: &mut Params, w: i32, h: i32, format: u32, flags: WEnum<zwp_linux_buffer_params_v1::Flags>) -> Result<DmabufBuffer, Option<(ParamsError, &'static str)>> {
+fn validate(offered: &[u32], p: &mut Params, w: i32, h: i32, format: u32, flags: WEnum<zwp_linux_buffer_params_v1::Flags>) -> Result<DmabufBuffer, Option<(ParamsError, &'static str)>> {
     if p.used {
         return Err(Some((ParamsError::AlreadyUsed, "params already used")));
     }
@@ -167,11 +171,12 @@ fn validate(p: &mut Params, w: i32, h: i32, format: u32, flags: WEnum<zwp_linux_
     if w <= 0 || h <= 0 {
         return Err(Some((ParamsError::InvalidDimensions, "width and height must be positive")));
     }
-    if !FORMATS.contains(&format) {
+    let known = DMABUF_FORMATS.iter().find(|f| f.0 == format).filter(|_| offered.contains(&format));
+    let Some(&(_, _, _, bytes)) = known else {
         return Err(Some((ParamsError::InvalidFormat, "format not advertised")));
-    }
+    };
     let no_flags = matches!(flags, WEnum::Value(f) if f.is_empty()) || matches!(flags, WEnum::Unknown(0));
-    if !no_flags || !MODIFIERS.contains(&plane.modifier) || (plane.stride as i64) < w as i64 * 4 {
+    if !no_flags || !MODIFIERS.contains(&plane.modifier) || (plane.stride as i64) < w as i64 * bytes as i64 {
         return Err(None);
     }
     // dma-buf fds support lseek(SEEK_END) for their size
@@ -187,7 +192,7 @@ impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for State {
 }
 
 impl Dispatch<ZwpLinuxBufferParamsV1, ParamsData> for State {
-    fn request(_: &mut Self, client: &Client, params: &ZwpLinuxBufferParamsV1, req: zwp_linux_buffer_params_v1::Request, data: &ParamsData, dh: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+    fn request(state: &mut Self, client: &Client, params: &ZwpLinuxBufferParamsV1, req: zwp_linux_buffer_params_v1::Request, data: &ParamsData, dh: &DisplayHandle, init: &mut DataInit<'_, Self>) {
         use zwp_linux_buffer_params_v1::Request as R;
         let mut p = data.0.lock().unwrap();
         match req {
@@ -204,7 +209,7 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ParamsData> for State {
                 }
                 p.plane = Some(Plane { fd, offset, stride, modifier: ((modifier_hi as u64) << 32) | modifier_lo as u64 });
             }
-            R::Create { width, height, format, flags } => match validate(&mut p, width, height, format, flags) {
+            R::Create { width, height, format, flags } => match validate(&formats(state), &mut p, width, height, format, flags) {
                 Ok(buf) => match client.create_resource::<WlBuffer, DmabufBuffer, State>(dh, 1, buf) {
                     Ok(b) => params.created(&b),
                     Err(_) => params.failed(),
@@ -212,7 +217,7 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ParamsData> for State {
                 Err(None) => params.failed(),
                 Err(Some((code, msg))) => params.post_error(code, msg),
             },
-            R::CreateImmed { buffer_id, width, height, format, flags } => match validate(&mut p, width, height, format, flags) {
+            R::CreateImmed { buffer_id, width, height, format, flags } => match validate(&formats(state), &mut p, width, height, format, flags) {
                 Ok(buf) => {
                     init.init(buffer_id, buf);
                 }

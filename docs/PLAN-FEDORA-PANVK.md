@@ -1330,6 +1330,7 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   - If it does, advertise the AFBC modifiers that both PanVK and Arm support: `DRM_FORMAT_MOD_ARM_AFBC(16x16 | YTR | SPARSE)` and similar.
   - That roughly halves memory bandwidth for every client and KWin buffer. It is the single biggest performance lever in the display path.
 - **Done when:** each new format has a client test (a shell script plus a `weston-simple-dmabuf-*`-like client, or `vkcube` with a forced surface format) and looks right.
+- **Done 2026-12-16** (the five new formats; AFBC waits for Phase 7). Pave offers a new format only if the device says it can import it as a LINEAR dma-buf (`render::DMABUF_FORMATS`); this phone's driver takes all five. `fence_client formats` shows each format from a CPU-filled buffer (stripes of red, green, blue, grey), and `screens.py --formats` passes for all nine screenshots. Not checked: partial alpha, values above 1.0 in ABGR16161616F, and a real 10-bit client.
 
 #### 7.4 Nothing in the compositor assumes a render node
 - Search `wayland/core` for `renderD`, `226`, `drm` and `gbm`, and remove every assumption.
@@ -1786,7 +1787,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 **Phase 3**
 - [x] 7.1 main_device
 - [x] 7.2 implicit fences
-- [ ] 7.3 formats
+- [x] 7.3 formats
 - [ ] 7.4 no DRM assumptions
 - [ ] 7.5 DisplayControls
 - [ ] 7.6 DisplayKeys

@@ -20,14 +20,14 @@ fn default_feedback_announces_the_render_device_and_every_format() {
     c.wait("done", |a| a.has("fb.done"));
     let dev = main_device();
     let (main, target) = (format!("fb.main {dev:x}"), format!("fb.target {dev:x}"));
-    common::assert_order(&c.app.log, &["fb.table 128", &main, &target, "fb.flags", "fb.formats 8", "fb.tranche_done", "fb.done"]);
+    common::assert_order(&c.app.log, &["fb.table 288", &main, &target, "fb.flags", "fb.formats 18", "fb.tranche_done", "fb.done"]);
     let t = entries(&c.app.format_table);
-    assert_eq!(t.len(), 8, "4 formats x (LINEAR, INVALID)");
+    assert_eq!(t.len(), 18, "9 formats x (LINEAR, INVALID)");
     assert!(t.contains(&(0x3432_5258, 0)) && t.contains(&(0x3432_5241, 0x00ff_ffff_ffff_ffff)), "{t:x?}");
     // the tranche lists every table entry once
     let mut idx = c.app.tranche_indices.clone();
     idx.sort();
-    assert_eq!(idx, (0..8).collect::<Vec<u16>>());
+    assert_eq!(idx, (0..18).collect::<Vec<u16>>());
     server.alive();
 }
 
