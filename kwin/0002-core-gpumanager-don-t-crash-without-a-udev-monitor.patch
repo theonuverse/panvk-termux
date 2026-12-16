@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:54:49 +0100
+Subject: [PATCH] core/gpumanager: don't crash without a udev monitor
+
+Udev::createMonitor() returns nullptr when the netlink socket can't be opened,
+as in Android apps and other sandboxes. GpuManager used the result without
+checking it, so KWin segfaulted on startup. Without the monitor, only render
+devices that appear later are missed.
+
+Generated-by: LLM
+---
+ src/core/gpumanager.cpp | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/src/core/gpumanager.cpp b/src/core/gpumanager.cpp
+index e4533b82..68356789 100644
+--- a/src/core/gpumanager.cpp
++++ b/src/core/gpumanager.cpp
+@@ -83,7 +83,7 @@ GpuManager::GpuManager()
+     , m_udmabufDevId(getDevId(m_udmabuf))
+     , m_udev(std::make_unique<Udev>())
+     , m_udevMonitor(m_udev->createMonitor())
+-    , m_udevNotifier(std::make_unique<QSocketNotifier>(m_udevMonitor->fd(), QSocketNotifier::Read))
++    , m_udevNotifier(m_udevMonitor ? std::make_unique<QSocketNotifier>(m_udevMonitor->fd(), QSocketNotifier::Read) : nullptr)
+     , m_explicitRenderNodes(qEnvironmentVariableIsSet("KWIN_RENDER_NODES") ? splitPathList(qEnvironmentVariable("KWIN_RENDER_NODES")) : std::optional<QStringList>())
+ {
+     if (m_udmabuf.isValid()) {
+@@ -100,9 +100,13 @@ GpuManager::GpuManager()
+             addDevice(std::move(device));
+         }
+     }
+-    m_udevMonitor->filterSubsystemDevType("drm");
+-    connect(m_udevNotifier.get(), &QSocketNotifier::activated, this, &GpuManager::handleUdevEvent);
+-    m_udevMonitor->enable();
++    if (m_udevMonitor) {
++        m_udevMonitor->filterSubsystemDevType("drm");
++        connect(m_udevNotifier.get(), &QSocketNotifier::activated, this, &GpuManager::handleUdevEvent);
++        m_udevMonitor->enable();
++    } else {
++        qCWarning(KWIN_CORE) << "Failed to set up the udev monitor, render devices added later will be missed";
++    }
+     scanForRenderDevices();
+ }
+ 
