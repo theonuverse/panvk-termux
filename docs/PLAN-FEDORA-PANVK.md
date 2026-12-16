@@ -1439,6 +1439,8 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
 - **Done when:** in Fedora, `pave start plasma` gives a working Plasma, and `cat /proc/$(pidof kwin_wayland)/environ | tr '\0' '\n' | grep -E 'PRELOAD|TWL_'` prints nothing.
 - **Code done 2026-12-16, not run.** It waits for two things: `dbus-run-session` (package `dbus-daemon`) is not installed, and stock KWin 6.8.4 segfaults nested in Pave, before 8.1's allocator.
   - KWin's nested window has no `app_id` and a translated title (`wayland_output.cpp`, v6.8.1), so `session-window:` also matches the client's program name: the CLI sends `session-window:kwin_wayland`. Tested in `core/tests/ctl.rs`. KWin's backend follows configure sizes.
+  - Tried with `dbus-daemon` installed: `startplasma-wayland` starts `kded6` and the portals, KWin crashes and is restarted until the session gives up. Xwayland also needs `/tmp/.X11-unix`, which the guest lacks (9.4).
+  - 9.3 measured: `MESA_LOADER_DRIVER_OVERRIDE=zink` alone makes only the device platform zink (Wayland and surfaceless are llvmpipe); with `GALLIUM_DRIVER=zink` all are. The guest environment sets both.
   - Not written yet: the Plasma settings of 9.2 and the services of 9.1.
 
 #### 7.10 `pave doctor` in the guest
@@ -1453,7 +1455,7 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   8. Our driver package version.
   9. Time zone.
   10. `XDG_RUNTIME_DIR` mode.
-- **Done 2026-12-16.** On the phone: checks 1-5, 9 and 10 pass; `eglinfo` is not installed (`egl-utils`); KWin is Fedora's; the driver is the development build.
+- **Done 2026-12-16.** On the phone: checks 1-6, 9 and 10 pass (Fedora's `eglinfo` has no `-p device`: the check reads the Wayland and device parts of `eglinfo -B`); KWin is Fedora's; the driver is the development build.
 
 
 ---
