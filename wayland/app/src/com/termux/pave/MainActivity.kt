@@ -12,6 +12,14 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -23,7 +31,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var controls: ComposeView
     private var buttons = 0
     private lateinit var view: ImeSurfaceView
-    private lateinit var extra: ExtraKeys
+    private lateinit var keys: ComposeView
     private lateinit var container: FrameLayout
     private var invertScroll = false
     private var imeWithHw = false
@@ -93,10 +101,20 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         window.setDecorFitsSystemWindows(false)
         container = FrameLayout(this)
         container.addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        extra = ExtraKeys(this, ImeBridge.sticky)
-        ImeBridge.extraKeys = extra
-        extra.visibility = View.GONE
-        container.addView(extra, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, extra.barHeight, android.view.Gravity.BOTTOM))
+        keys = ComposeView(this)
+        keys.visibility = View.GONE
+        keys.setContent {
+            TwlTheme {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(24.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) { DisplayKeys(ImeBridge.sticky) }
+                }
+            }
+        }
+        val keysHeight = ((KEYS_PANEL_HEIGHT.value + 8) * resources.displayMetrics.density).toInt()
+        container.addView(keys, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, keysHeight, android.view.Gravity.BOTTOM))
         keysPinned = getSharedPreferences("settings", MODE_PRIVATE).getBoolean("extra_keys", false)
         container.setOnApplyWindowInsetsListener { _, insets ->
             imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
@@ -115,7 +133,7 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         container.addView(hint, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, android.view.Gravity.CENTER).apply { setMargins(48, 48, 48, 48) })
         controls = ComposeView(this)
         controls.setContent {
-            ControlsTheme {
+            TwlTheme {
                 DisplayControls(
                     trackpad = trackpadMode,
                     keysShown = keysPinned,
@@ -141,20 +159,25 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (intent.action == ACTION_TOGGLE_KEYBOARD) view.toggleKeyboard()
     }
 
-    /** The extra-keys bar shows above the soft keyboard (or always when pinned); the compositor's window shrinks above both. */
+    /** The keys panel, when switched on, sits below the desktop (above the soft keyboard): the compositor's window shrinks above both. */
     private fun layoutKeys() {
-        val show = keysPinned || imeBottom > 0
-        extra.visibility = if (show) View.VISIBLE else View.GONE
-        (extra.layoutParams as FrameLayout.LayoutParams).bottomMargin = imeBottom
-        extra.requestLayout()
+        val show = keysPinned
+        keys.visibility = if (show) View.VISIBLE else View.GONE
+        val kp = keys.layoutParams as FrameLayout.LayoutParams
+        kp.bottomMargin = imeBottom
+        keys.layoutParams = kp
         val lp = view.layoutParams as FrameLayout.LayoutParams
-        lp.bottomMargin = imeBottom + if (show) extra.barHeight else 0
+        lp.bottomMargin = imeBottom + if (show) kp.height else 0
         view.layoutParams = lp
+        // the first-run hint is centred on what is left of the desktop
+        if (::hint.isInitialized) {
+            (hint.layoutParams as? FrameLayout.LayoutParams)?.let { it.bottomMargin = 48 + lp.bottomMargin; hint.layoutParams = it }
+        }
         // the floating button and its panel stay above the keyboard too
         if (::controls.isInitialized) {
             (controls.layoutParams as? FrameLayout.LayoutParams)?.let { it.bottomMargin = lp.bottomMargin; controls.layoutParams = it }
         }
-        if (!show) { ImeBridge.sticky.releaseAll(); extra.refresh() }
+        if (!show) ImeBridge.sticky.releaseAll()
     }
 
     fun setExtraKeysPinned(on: Boolean) {
@@ -267,7 +290,6 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (DisplayBridge.activity === this) DisplayBridge.activity = null
         if (instance === this) instance = null
         ImeBridge.sticky.releaseAll()
-        ImeBridge.extraKeys = null
         if (ImeBridge.view === view) ImeBridge.view = null
         super.onDestroy()
     }
@@ -309,10 +331,9 @@ class MainActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
         if (e.action == KeyEvent.ACTION_DOWN || e.action == KeyEvent.ACTION_UP) {
             Native.key(e.keyCode, e.action == KeyEvent.ACTION_DOWN)
-            // a key from a hardware keyboard uses up the modifiers armed in the extra-keys bar
+            // a key from a hardware keyboard uses up the modifiers armed in the keys panel
             if (e.action == KeyEvent.ACTION_UP && !StickyKeys.isModifier(e.keyCode) && ImeBridge.sticky.active) {
                 ImeBridge.sticky.afterKey()
-                extra.refresh()
             }
         }
         return true

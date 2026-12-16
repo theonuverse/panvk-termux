@@ -2,6 +2,9 @@ package com.termux.pave
 
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 
 /** What the active Wayland text input wants (zwp_text_input_v3), as reported by the compositor. cursor/anchor are UTF-8 byte offsets. */
 data class ImeState(val enabled: Boolean, val purpose: Int, val hint: Int, val text: String, val cursor: Int, val anchor: Int)
@@ -14,12 +17,14 @@ object ImeBridge {
     @Volatile var enabledAtMs = 0L
         private set
     @Volatile var view: ImeSurfaceView? = null
-    @Volatile var extraKeys: ExtraKeys? = null
+    /** counts the changes of [sticky], for the keys panel to redraw */
+    var stickyVersion by mutableIntStateOf(0)
+        private set
     /** a pointer lock/confine is active: the view captures the pointer (unbounded relative motion) */
     @Volatile var wantCapture = false
         private set
-    /** modifiers armed in the extra-keys bar; typed text and hardware keys use them up */
-    val sticky = StickyKeys { code, down -> Native.key(code, down) }
+    /** modifiers armed in the keys panel; typed text and hardware keys use them up */
+    val sticky = StickyKeys { code, down -> Native.key(code, down) }.also { it.onChange = { stickyVersion++ } }
     private val main = Handler(Looper.getMainLooper())
 
     @JvmStatic

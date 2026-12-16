@@ -1,13 +1,13 @@
 //! Input test client for the phone tests. Maps a window as big as the screen and prints what arrives:
 //!   `input_client tablet`  binds zwp_tablet_v2 and prints "tablet: tool_added", "proximity_in", "down", "motion <x> <y>", "pressure <n>", "up", "proximity_out"
 //!   `input_client dnd`     a touch that starts on the left half starts a drag (text/plain "dnd-payload"); the right half is the drop target.
-//!   `input_client touch`   prints "touch: down <id>", "touch: motion <id>", "touch: up <id>", "gesture: pinch begin|update <scale>|end", "gesture: swipe begin <fingers>|end", "pointer: axis <v>"
+//!   `input_client touch`   prints "touch: down <id>", "touch: motion <id>", "touch: up <id>", "gesture: pinch begin|update <scale>|end", "gesture: swipe begin <fingers>|end", "pointer: axis <v>", "key <evdev code> down|up", "mods <depressed>"
 //!                          (dnd) prints "dnd: started", "enter <x> <y>", "drop", "got <text>", "finished"
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_data_device::{self, WlDataDevice}, wl_data_device_manager::{DndAction, WlDataDeviceManager},
-    wl_data_offer::{self, WlDataOffer}, wl_data_source::{self, WlDataSource}, wl_registry::WlRegistry, wl_pointer::{self, WlPointer}, wl_seat::{self, WlSeat}, wl_shm::{Format, WlShm},
+    wl_data_offer::{self, WlDataOffer}, wl_data_source::{self, WlDataSource}, wl_keyboard::{self, WlKeyboard}, wl_registry::WlRegistry, wl_pointer::{self, WlPointer}, wl_seat::{self, WlSeat}, wl_shm::{Format, WlShm},
     wl_shm_pool::WlShmPool, wl_surface::WlSurface, wl_touch::{self, WlTouch},
 };
 use wayland_client::{delegate_noop, globals::{registry_queue_init, GlobalListContents}, Connection, Dispatch, QueueHandle};
@@ -162,6 +162,15 @@ impl Dispatch<ZwpPointerGestureSwipeV1, ()> for App {
         }
     }
 }
+impl Dispatch<WlKeyboard, ()> for App {
+    fn event(_: &mut Self, _: &WlKeyboard, e: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            wl_keyboard::Event::Key { key, state, .. } => println!("key {key} {}", if matches!(state, wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed)) { "down" } else { "up" }),
+            wl_keyboard::Event::Modifiers { mods_depressed, .. } => println!("mods {mods_depressed}"),
+            _ => {}
+        }
+    }
+}
 delegate_noop!(App: ZwpPointerGesturesV1);
 impl Dispatch<ZwpTabletSeatV2, ()> for App {
     fn event(_: &mut Self, _: &ZwpTabletSeatV2, e: zwp_tablet_seat_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
@@ -251,7 +260,8 @@ fn main() {
         let gestures: ZwpPointerGesturesV1 = globals.bind(&qh, 1..=3, ()).expect("zwp_pointer_gestures_v1");
         let pinch = gestures.get_pinch_gesture(&pointer, &qh, ());
         let swipe = gestures.get_swipe_gesture(&pointer, &qh, ());
-        std::mem::forget((touch, pointer, pinch, swipe));
+        let keyboard = seat.get_keyboard(&qh, ());
+        std::mem::forget((touch, pointer, keyboard, pinch, swipe));
     } else {
         let mgr: WlDataDeviceManager = globals.bind(&qh, 1..=3, ()).unwrap();
         app.device = Some(mgr.get_data_device(&seat, &qh, ()));

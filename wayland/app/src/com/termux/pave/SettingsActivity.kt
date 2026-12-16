@@ -131,7 +131,7 @@ class SettingsActivity : ComponentActivity() {
                 } }
 
                 tile { LayoutRow(p) }
-                tile { SwitchRow("Extra keys bar", "Always show Esc, Tab, Ctrl, Alt and arrows above the soft keyboard", p.getBoolean("extra_keys", false)) { on ->
+                tile { SwitchRow("Extra keys", "A panel of the keys a touch screen lacks, below the desktop", p.getBoolean("extra_keys", false)) { on ->
                     p.edit().putBoolean("extra_keys", on).apply(); MainActivity.instance?.setExtraKeysPinned(on)
                 } }
                 tile { InfoRow("Shortcut capture", "Super, Alt+Tab and friends go to Wayland. Enable “Pave key capture” in Accessibility.") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } }
