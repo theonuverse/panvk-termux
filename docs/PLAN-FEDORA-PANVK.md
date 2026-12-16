@@ -1313,6 +1313,13 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   - `vkcube` with `MESA_VK_WSI_PRESENT_MODE=mailbox` shows no tearing or half-drawn frames.
   - A test client that renders a heavy frame and commits immediately is shown only when complete.
   - Pave's frame time does not spike while a client's GPU work is pending.
+- **Done 2026-12-16** (checks: `tools/fence-check/`, driver dev build, Android 17).
+  - Synchronised subsurfaces now cache their commits and apply with the parent, behind the fences of every buffer involved; order and position change with the parent's commit. A surface's commits never pass an older one that changes it (`compositor::Commit`; host tests in `dmabuf_fence.rs` and `subsurface.rs`).
+  - Release: it went out after the GPU frame, as required, but too early when a client attached the same buffer again (the installed build sent 3 releases for a buffer still on screen). Fixed; `fence_client reattach` passes.
+  - `vkcube` in mailbox: 12 screenshots intact; in one 1.5 s stretch of Pave's stats, 1518 of 1552 commits had to wait.
+  - Shown only when complete: `fence_client held` (a half-written buffer, its fence open for 4 s) keeps the old picture and shows the new one 4 ms after the work finishes. A build without fence waiting shows the half-written buffer. `fence_client heavy` (about 140–200 ms a frame): 20 screenshots, none half-drawn; this one did not fail on the build without fence waiting either, so `held` is the check that counts.
+  - Frame time: with a fence pending and the GPU idle, Pave's frame callbacks stay at 8.3 ms (median, 120 Hz). With the heavy client filling the GPU they did not: median 50 ms, p95 150 ms, the same without fence waiting. Pave now asks for a high-priority GPU queue (`VK_KHR_global_priority`, granted on this phone): p95 53 ms, max 60 ms. The wait left is the client's current GPU jobs: 50 ms with the 16 render passes a frame of the test, 12.7 ms with 64.
+  - `TWL_GL_FLUSH_SYNC` stays for Termux-native sessions until 7.9 / Phase 9.
 
 #### 7.3 Formats and modifiers
 - **Keep:** ARGB8888, XRGB8888, ABGR8888 and XBGR8888, each with LINEAR and INVALID.
@@ -1778,7 +1785,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 
 **Phase 3**
 - [x] 7.1 main_device
-- [ ] 7.2 implicit fences
+- [x] 7.2 implicit fences
 - [ ] 7.3 formats
 - [ ] 7.4 no DRM assumptions
 - [ ] 7.5 DisplayControls
