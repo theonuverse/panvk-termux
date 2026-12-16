@@ -4,7 +4,7 @@ package com.termux.pave
  * Trackpad mode: finger gestures on the screen move a drawn pointer instead of touching directly (Termux:X11's "trackpad" behaviour).
  * Pure Kotlin (no Android types) so `app/test/TrackpadTest.kt` can run it on the host.
  *
- *  - one finger moves the pointer (speed-dependent acceleration), tap = left click
+ *  - one finger moves the pointer (no acceleration: only the speed setting scales it), tap = left click
  *  - tap then touch again within 300 ms = button held while that finger moves (drag); a still second touch is a double click
  *  - a finger held still for 450 ms holds the left button too (drag by holding: moves a window by its title bar)
  *  - two fingers: moving together scrolls (content follows the fingers, with fling), spreading or pinching is a pinch gesture
@@ -145,10 +145,8 @@ class Trackpad(private val sink: Sink, var density: Float = 1f) {
             1 -> {
                 travelled += Math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
                 if (travelled < slop && !dragging) return // still a tap
-                val dt = (time - lastMove).coerceIn(1, 100)
-                lastMove = time
-                val v = Math.hypot(dx.toDouble(), dy.toDouble()).toFloat() / dt / density // dp per ms
-                val gain = speed * (1f + minOf(v / 1.2f, 2f))
+                // no acceleration (the owner's choice): the same way on the screen is the same way of the pointer, slow or fast
+                val gain = speed
                 place(x + dx * gain, y + dy * gain)
             }
             2 -> {

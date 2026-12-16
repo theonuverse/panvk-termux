@@ -1,6 +1,5 @@
 package com.termux.pave
 
-import android.os.Build
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -39,15 +38,10 @@ import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.TouchApp
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,7 +59,6 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
@@ -85,19 +78,6 @@ private val GAP = 6.dp
 private val PANEL_PADDING = 8.dp
 private val PANEL_WIDTH = TILE_WIDTH * 3 + GAP * 2 + PANEL_PADDING * 2
 private val PANEL_HEIGHT = TILE_HEIGHT * 2 + GAP + PANEL_PADDING * 2
-
-/**
- * The controls in the colours of the phone (Material 3 Expressive, dynamic colours), with the dynamic primary colour as
- * the handle's accent. Android before 12 has no dynamic colours: the app's own theme there.
- */
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-fun ControlsTheme(content: @Composable () -> Unit) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return TwlTheme(content)
-    val context = LocalContext.current
-    val colors = if (themeIsDark()) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-    MaterialExpressiveTheme(colorScheme = colors, motionScheme = MotionScheme.expressive(), content = content)
-}
 
 /**
  * What the app puts on the desktop, ported from kvmdroid's DisplayControls: a small round button that can be dragged

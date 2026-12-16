@@ -37,6 +37,9 @@ fun main() {
         check("two fingers that scrolled are not a right click", buttons(r).isEmpty()) }
     run { val (t, r) = mk(); t.down(1, 100f, 100f, 0); t.move(1, 150f, 100f, 16); t.up(1, 40)
         check("moved finger moves pointer, no click", buttons(r).isEmpty() && t.x > 500f && t.y == 1000f) }
+    run { val (slow, _) = mk(); slow.down(1, 100f, 100f, 0); for (i in 1..10) slow.move(1, 100f + i * 30, 100f, i * 100L)
+        val (fast, _) = mk(); fast.down(1, 100f, 100f, 0); fast.move(1, 400f, 100f, 8)
+        check("no acceleration: slow and fast move the pointer the same way", Math.abs(slow.x - fast.x) <= 30f && fast.x == 500f + 300f) }
     run { val (t, r) = mk(); t.down(1, 0f, 0f, 0); t.move(1, 2000f, 5000f, 16)
         check("pointer clamped to the output", t.x == 999f && t.y == 1999f) }
     run { val (t, r) = mk(); t.down(1, 100f, 100f, 0); t.up(1, 50); r.log.clear()

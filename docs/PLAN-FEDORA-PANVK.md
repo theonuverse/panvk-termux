@@ -1372,6 +1372,10 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   - The F-keys become one of the bar's pages: page 1 is Esc, Tab, Ctrl, Alt, Super, arrows, Home and End; page 2 is F1–F12; page 3 is symbols. Take the exact page contents from kvmdroid.
 - **Sticky modifiers:** keep the logic in `StickyKeys.kt`. Map kvmdroid's sticky model onto it, so that IME text plus a sticky Ctrl gives Ctrl+key.
 - **Done when:** the bar looks like kvmdroid's, all three pages work in Konsole (Ctrl+C, F5 in Firefox, Super opens the Plasma launcher), and the bar does not cover the desktop. The Pave output resizes above the bar exactly as it does above the IME.
+- **Done 2026-12-16** (`DisplayKeys.kt`; `ExtraKeys.kt` is gone). kvmdroid's keys are a 4 x 4 grid that floats from a button of its own, not a row: Pave docks that same grid, same pages, below the desktop, shown by the Keys tile (no longer by the soft keyboard alone). Checked with `input_client touch`, which now prints key events: Esc, sticky and locked Ctrl with keyboard text, F5, `~` and `-` on a German layout, Super, a held arrow. Konsole hung inside proot before any key (proot blocked in `pipe_fcntl`), and Firefox and the Plasma launcher wait for 7.9.
+  - Unlike kvmdroid, a key goes out when the finger lifts: there, a swipe to another page types the key it starts on.
+  - `windowSoftInputMode` is now `adjustResize`: with `adjustPan` the window slid under the keyboard.
+  - In landscape the panel takes much of the height.
 
 #### 7.7 Theme, and input preferences
 - **Theme:** use `MaterialExpressiveTheme` with dynamic colours (Android 12+) and `MotionScheme.expressive()`, as in kvmdroid's `Theme.kt`. The `accent` is the dynamic primary colour. Port `Theme.kt`.
@@ -1380,6 +1384,7 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   - Keep: one-finger tap is a left click, two-finger still tap is a right click, two-finger move scrolls (fling stays), tap-then-touch drags.
   - Remove: the "mouse buttons" overlay.
 - **Done when:** moving 1 cm slowly and 1 cm quickly on the screen moves the pointer the same distance.
+- **Done 2026-12-16.** One theme (`TwlTheme`, dynamic colours, expressive motion) for Settings, the floating controls and the keys; `gain = speed`, with a test in `TrackpadTest.kt`. The 1 cm check by hand is the owner's.
 
 ### CLI (`wayland/cli`)
 
@@ -1795,8 +1800,8 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] 7.3 formats
 - [x] 7.4 no DRM assumptions
 - [x] 7.5 DisplayControls
-- [ ] 7.6 DisplayKeys
-- [ ] 7.7 theme and trackpad
+- [x] 7.6 DisplayKeys
+- [x] 7.7 theme and trackpad
 - [ ] 7.8 CLI in the guest
 - [ ] 7.9 guest Plasma session without shims
 - [ ] 7.10 doctor

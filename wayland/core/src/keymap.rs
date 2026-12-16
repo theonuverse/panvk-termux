@@ -160,6 +160,9 @@ pub fn android_to_evdev(code: i32) -> u32 {
         117 => 125,
         118 => 126,
         115 => 58,
+        120 => 99,  // SysRq (Print screen)
+        121 => 119, // Break (Pause)
+        82 => 127,  // Menu (Compose)
         143 => 69,
         69 => 12,
         70 => 13,
