@@ -1824,8 +1824,8 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] 7.10 doctor
 
 **Phase 4**
-- [ ] 8.1 KWin patch
-- [ ] 8.2 KWin RPM
+- [x] 8.1 KWin patch
+- [x] 8.2 KWin RPM
 - [ ] 9.1 services
 - [ ] 9.2 configuration
 - [ ] 9.3 environment (decide `GALLIUM_DRIVER` and `KWIN_DISABLE_VULKAN`)
