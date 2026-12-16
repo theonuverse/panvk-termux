@@ -91,7 +91,8 @@ private const val MENU_KEYS = 2
  * anywhere and that opens a panel beside it with what a phone needs during a session: touch or mouse, the soft keyboard,
  * Settings, the way back to the terminal, and the switch for the extra keys. Switched on, the extra keys get a round
  * button of their own (draggable too) that opens a grid of keys. No shadows: under a see-through circle a shadow shows as
- * a shape inside it. A tap beside an open panel closes it; otherwise everything outside the buttons goes to the desktop.
+ * a shape inside it. Choosing keeps the panel open (the owner's wish; kvmdroid closes it); a tap beside an open panel
+ * closes it; otherwise everything outside the buttons goes to the desktop.
  * With black sides ([barSize] > 0) the two buttons are pills inside them.
  */
 @Composable
@@ -121,17 +122,18 @@ fun DisplayControls(
     LaunchedEffect(keysShown) { if (!keysShown && openMenu == MENU_KEYS) openMenu = MENU_NONE }
     val colors = MaterialTheme.colorScheme
     val keysDefaultY = startY + with(density) { (HANDLE + 12.dp).roundToPx() }
+    // the choices leave the panel open; Settings and Terminal leave the screen and close it
     val mainPanel: @Composable () -> Unit = {
         Column(Modifier.padding(PANEL_PADDING), verticalArrangement = Arrangement.spacedBy(GAP)) {
             Row(horizontalArrangement = Arrangement.spacedBy(GAP)) {
                 Tile(Icons.Outlined.Terminal, "Terminal", "Back to the terminal") { openMenu = MENU_NONE; onTerminal() }
-                Tile(Icons.Outlined.TouchApp, "Touch", "Fingers touch the screen", !trackpad) { openMenu = MENU_NONE; onMode(false) }
-                Tile(Icons.Outlined.Mouse, "Mouse", "Fingers move a pointer", trackpad) { openMenu = MENU_NONE; onMode(true) }
+                Tile(Icons.Outlined.TouchApp, "Touch", "Fingers touch the screen", !trackpad) { onMode(false) }
+                Tile(Icons.Outlined.Mouse, "Mouse", "Fingers move a pointer", trackpad) { onMode(true) }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(GAP)) {
                 Tile(Icons.Outlined.Settings, "Settings", "Settings") { openMenu = MENU_NONE; onSettings() }
-                Tile(Icons.Outlined.KeyboardCommandKey, "Keys", "Extra keys button", keysShown) { openMenu = MENU_NONE; onKeys() }
-                Tile(Icons.Outlined.Keyboard, "Keyboard", "Keyboard") { openMenu = MENU_NONE; onKeyboard() }
+                Tile(Icons.Outlined.KeyboardCommandKey, "Keys", "Extra keys button", keysShown) { onKeys() }
+                Tile(Icons.Outlined.Keyboard, "Keyboard", "Keyboard") { onKeyboard() }
             }
         }
     }
