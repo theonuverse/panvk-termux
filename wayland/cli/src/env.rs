@@ -80,25 +80,15 @@ fn needs_shim(program: &str) -> bool {
 
 /// `program` is the one program being run, None for a session or a shell.
 pub fn client_env(paths: &Paths, cfg: &Config, helper: &[PathBuf], program: Option<&str>) -> ClientEnv {
+    if paths.guest {
+        let mut e = guest_env(paths, cfg);
+        toolkit_env(paths, &mut e);
+        return e;
+    }
     let mut e = ClientEnv::default();
     e.put("XDG_RUNTIME_DIR", paths.runtime.to_string_lossy());
     e.put("WAYLAND_DISPLAY", "wayland-0");
-    // Wayland first; X11 only for programs that cannot do Wayland
-    e.put("GDK_BACKEND", "wayland,x11");
-    e.put("QT_QPA_PLATFORM", "wayland;xcb");
-    e.put("SDL_VIDEODRIVER", "wayland,x11");
-    e.put("CLUTTER_BACKEND", "wayland");
-    e.put("MOZ_ENABLE_WAYLAND", "1");
-    e.put("ELECTRON_OZONE_PLATFORM_HINT", "auto");
-    e.put("XDG_SESSION_TYPE", "wayland");
-    // the soft keyboard: GTK and Qt only talk to the compositor's text-input protocol when asked to; without this tapping a text field
-    // would not bring the keyboard up
-    e.put("GTK_IM_MODULE", "wayland");
-    e.put("QT_IM_MODULE", "wayland");
-    match rootless_display(paths) {
-        Some(d) => e.put("DISPLAY", d),
-        None => e.unset.push("DISPLAY".into()),
-    }
+    toolkit_env(paths, &mut e);
     e.unset.push("MESA_VK_WSI_PRESENT_MODE".into());
     if cfg.gpu {
         // point the Vulkan loader at the installed driver, not at the software one that is listed beside it
@@ -130,6 +120,72 @@ pub fn client_env(paths: &Paths, cfg: &Config, helper: &[PathBuf], program: Opti
         }
     }
     e
+}
+
+/// Wayland first, X11 only for programs that cannot do Wayland.
+fn toolkit_env(paths: &Paths, e: &mut ClientEnv) {
+    e.put("GDK_BACKEND", "wayland,x11");
+    e.put("QT_QPA_PLATFORM", "wayland;xcb");
+    e.put("SDL_VIDEODRIVER", "wayland,x11");
+    e.put("CLUTTER_BACKEND", "wayland");
+    e.put("MOZ_ENABLE_WAYLAND", "1");
+    e.put("ELECTRON_OZONE_PLATFORM_HINT", "auto");
+    e.put("XDG_SESSION_TYPE", "wayland");
+    // the soft keyboard: GTK and Qt only talk to the compositor's text-input protocol when asked to; without this tapping a text field
+    // would not bring the keyboard up
+    e.put("GTK_IM_MODULE", "wayland");
+    e.put("QT_IM_MODULE", "wayland");
+    match rootless_display(paths) {
+        Some(d) => e.put("DISPLAY", d),
+        None => e.unset.push("DISPLAY".into()),
+    }
+}
+
+/// Our driver's manifest in a guest: the package's, else a hand-installed development build's.
+pub const GUEST_ICDS: &[&str] = &["/usr/share/vulkan/icd.d/pave_panvk.aarch64.json", "/etc/vulkan/icd.d/pave_dev_icd.json"];
+
+/// The private runtime directory of a guest's session.
+pub fn guest_runtime_dir() -> PathBuf {
+    format!("/tmp/pave-runtime-{}", unsafe { libc::getuid() }).into()
+}
+
+/// Pave's socket as a guest names it: the short `/tmp` path when `/tmp` is Termux's (`--shared-tmp`).
+fn guest_wayland_display(paths: &Paths) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let real = paths.wayland_socket();
+    let short = PathBuf::from("/tmp/wayland-0");
+    match (std::fs::metadata(&short), std::fs::metadata(&real)) {
+        (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()) => short,
+        _ => real,
+    }
+}
+
+/// What a guest's desktop session gets (plan §9.3): the real programs, told where the display and our driver are. No preloads.
+pub fn guest_env(paths: &Paths, cfg: &Config) -> ClientEnv {
+    use std::os::unix::fs::PermissionsExt;
+    let mut e = ClientEnv::default();
+    let run = guest_runtime_dir();
+    if std::fs::create_dir_all(&run).is_ok() {
+        let _ = std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700));
+    }
+    e.put("XDG_RUNTIME_DIR", run.to_string_lossy());
+    e.put("WAYLAND_DISPLAY", guest_wayland_display(paths).to_string_lossy());
+    e.put("XDG_SESSION_TYPE", "wayland");
+    if cfg.gpu {
+        if let Some(icd) = GUEST_ICDS.iter().find(|p| Path::new(p).exists()) {
+            e.put("VK_DRIVER_FILES", *icd);
+            e.put("MESA_LOADER_DRIVER_OVERRIDE", "zink");
+        }
+    }
+    if let Some(tz) = android_timezone() {
+        e.put("TZ", tz);
+    }
+    e
+}
+
+pub fn android_timezone() -> Option<String> {
+    let out = crate::compositor::android_command("/system/bin/getprop").arg("persist.sys.timezone").output().ok()?;
+    Some(String::from_utf8(out.stdout).ok()?.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// The Vulkan manifest of the Wayland-capable driver installed in the Termux prefix: the `zenithblue-vulkan-icd-panfrost` package
@@ -175,7 +231,7 @@ mod tests {
     }
 
     fn paths() -> Paths {
-        Paths { native: false, runtime: "/nonexistent-rt".into(), state: "/s".into() }
+        Paths { native: false, guest: false, runtime: "/nonexistent-rt".into(), state: "/s".into() }
     }
 
     #[test]
@@ -236,6 +292,15 @@ mod tests {
         assert_eq!(safe.get("WAYLAND_DISPLAY"), Some("wayland-0"), "the Wayland basics stay");
         assert!(safe.get("VK_DRIVER_FILES").is_some(), "Vulkan programs find the driver from any shell");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_guest_gets_its_own_runtime_dir_and_nothing_preloaded() {
+        let p = Paths { native: false, guest: true, runtime: "/nonexistent-rt".into(), state: "/s".into() };
+        let e = client_env(&p, &Config::default(), &[], Some("firefox"));
+        assert_eq!(e.get("WAYLAND_DISPLAY"), Some("/nonexistent-rt/wayland-0"), "an absolute path: the runtime dir is another");
+        assert!(e.get("XDG_RUNTIME_DIR").unwrap().starts_with("/tmp/pave-runtime-"));
+        assert!(e.set.iter().all(|(k, _)| k != "LD_PRELOAD" && !k.starts_with("TWL_")), "{e:?}");
     }
 
     #[test]

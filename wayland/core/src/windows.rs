@@ -111,6 +111,8 @@ pub struct Wm {
     /// 1x1 textures for solid rectangles, by colour
     pub solid: HashMap<[u8; 4], crate::render::TexId>,
     pub last_click: Option<(Instant, WlSurface)>,
+    /// whose windows are the desktop of the session and always fullscreen: an app_id or a program name ("" = none)
+    pub session_window: String,
 }
 
 fn surf(s: &WlSurface) -> std::sync::MutexGuard<'_, Surf> {
@@ -164,6 +166,9 @@ pub fn init_window(state: &mut State, s: &mut Surf) {
 /// The first configure of a toplevel (its first commit, with the surface locked): a floating window is free to choose its size, one that
 /// asked to start fullscreen or maximized is told the size it gets.
 pub fn initial_configure(state: &mut State, surface: &WlSurface, s: &mut Surf) {
+    if state.is_session_window(surface, &s.xdg.app_id) {
+        s.xdg.fullscreen = true;
+    }
     let serial = state.next_serial();
     let size = if s.xdg.fullscreen {
         state.logical_output()
@@ -603,6 +608,29 @@ impl State {
         self.dirty = true;
     }
 
+    /// Whether the window belongs to the session's desktop (`pave wm session-window:<name>`): its app_id is the name, or the program
+    /// that owns it is called so (KWin's nested window sets no app_id, and its title is translated).
+    fn is_session_window(&self, surface: &WlSurface, app_id: &str) -> bool {
+        let name = self.wm.session_window.as_str();
+        if name.is_empty() {
+            return false;
+        }
+        app_id == name
+            || surface.client().and_then(|c| c.get_credentials(&self.dh).ok())
+                .and_then(|c| std::fs::read_to_string(format!("/proc/{}/comm", c.pid)).ok())
+                .is_some_and(|comm| comm.trim_end() == name)
+    }
+
+    fn set_session_window(&mut self, name: &str) {
+        self.wm.session_window = name.to_string();
+        for s in self.toplevels.clone() {
+            let app_id = surf(&s).xdg.app_id.clone();
+            if self.is_session_window(&s, &app_id) && !surf(&s).xdg.fullscreen {
+                self.toggle_fullscreen(&s);
+            }
+        }
+    }
+
     pub fn toggle_fullscreen(&mut self, surface: &WlSurface) {
         {
             let mut s = surf(surface);
@@ -806,6 +834,7 @@ impl State {
         match (name, arg) {
             ("trace", "latency") => { self.lat_trace = true; self.lat_input = None; log::info!("lat: tracing on"); }
             ("trace", "off") => { self.lat_trace = false; }
+            ("session-window", name) => self.set_session_window(name),
             // what a GPU fault does, without one (the device test of the recovery)
             ("gpu", "fault") => self.recover_gpu(),
             ("window", "next") => self.cycle_focus(true),

@@ -1,13 +1,17 @@
-//! Where things live. `native` is false outside Termux (tests, a plain Linux), where the Android app cannot be started.
+//! Where things live. `native` is Termux itself, `guest` a Linux distribution inside it (proot-distro); elsewhere (tests, a plain
+//! Linux) the Android app cannot be started.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-const TERMUX_PREFIX: &str = "/data/data/com.termux/files/usr";
+pub const TERMUX_PREFIX: &str = "/data/data/com.termux/files/usr";
 
 #[derive(Clone, Debug)]
 pub struct Paths {
     /// true in Termux itself (the Android app can be started from here), false elsewhere
     pub native: bool,
+    /// true in a distribution inside Termux, which sees Termux's `$PREFIX`: the app can be started from there too
+    pub guest: bool,
     /// directory with the Wayland socket and the control socket
     pub runtime: PathBuf,
     /// our own files: session state, logs
@@ -20,7 +24,8 @@ impl Paths {
         let runtime = Self::find_runtime(native);
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
         let state = std::env::var("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join(".local/state")).join("termux-wayland");
-        Paths { native, runtime, state }
+        let am = std::fs::metadata(format!("{TERMUX_PREFIX}/bin/am")).is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
+        Paths { native, guest: !native && am, runtime, state }
     }
 
     fn find_runtime(native: bool) -> PathBuf {
@@ -36,6 +41,11 @@ impl Paths {
         cands.push("/tmp".into());
         // the first directory that really has the compositor's socket; else Termux's own (native) or the first guess
         cands.iter().find(|d| d.join("wayland-0").exists()).cloned().unwrap_or_else(|| if native { format!("{TERMUX_PREFIX}/tmp").into() } else { cands.remove(0) })
+    }
+
+    /// Whether the Pave app can be started and stopped from here.
+    pub fn starts_app(&self) -> bool {
+        self.native || self.guest
     }
 
     pub fn wayland_socket(&self) -> PathBuf {
@@ -58,7 +68,7 @@ mod tests {
 
     #[test]
     fn socket_names_follow_the_runtime_dir() {
-        let p = Paths { native: false, runtime: "/x".into(), state: "/s".into() };
+        let p = Paths { native: false, guest: false, runtime: "/x".into(), state: "/s".into() };
         assert_eq!(p.wayland_socket(), Path::new("/x/wayland-0"));
         assert_eq!(p.ctl_socket(), Path::new("/x/termux-wayland.ctl"));
         assert_eq!(p.session_log(), Path::new("/s/session.log"));

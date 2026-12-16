@@ -116,7 +116,7 @@ fn start(paths: &Paths, cfg: &Config, name: Option<String>, no_session: bool, fr
     }
     let st = session::start(paths, cfg, &name)?;
     println!("session: {} started (pid {}); log: {}", st.name, st.pid, paths.session_log().display());
-    if paths.native && front {
+    if paths.starts_app() && front {
         let _ = compositor::front(paths);
     }
     Ok(())
@@ -162,7 +162,7 @@ fn main() {
         Some(Cmd::Run { cmd }) => {
             // the display is all a program needs: it is started when it is not running (no desktop required)
             if let Err(e) = compositor::ensure(&paths, Duration::from_secs(25)) {
-                if paths.native {
+                if paths.starts_app() {
                     eprintln!("pave: {e}");
                     std::process::exit(1);
                 }
@@ -204,7 +204,7 @@ fn main() {
             }
         },
         Some(Cmd::Sessions) => {
-            for d in session::DESKTOPS {
+            for d in session::offered() {
                 println!("{} {:<8} {}{}", if session::available(d) { "*" } else { " " }, d.name, d.title, if session::available(d) { String::new() } else { format!("   (install: {})", d.install_hint) });
             }
         }
