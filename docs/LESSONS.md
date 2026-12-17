@@ -143,3 +143,11 @@ Found 2026-12-13 while writing D-0004. These matter before `vkCreateDevice` can 
 - kbase reports a GPU fault only as a notification on the device fd; nothing signals. A blocking wait that polls the fd learns of it, but anything that only reads (fence status, a semaphore's value, query availability) or waits on the host for a submit never does, unless it reads the notifications itself. Each of those now asks the device (one `poll()` when nothing is pending).
 - A compute shader reading 0x10000 faults all three subqueues' kernel groups (exception 0xc1, status 0x001002c1, sideband = the address), not only the compute one: they share the context's address space.
 - The fault does not disturb other processes: `vkcube` on Pave kept drawing through five faulting runs, and SurfaceFlinger logged nothing new (only the known `BLASTBufferQueue ... Can't acquire next buffer` while vkcube runs).
+
+## Rebuilding Fedora's mesa in CI (2026-12-18)
+- Patch 0037 (written against Mesa main) applies to Fedora 45's `mesa` 26.3.2 with offsets only. The SRPM's spec keeps `Release: %autorelease`; appending `.pave1` expands to `2.fc45.pave1` and sorts after `2.fc45` and before `3.fc45`.
+- `rpmbuild -bp --nodeps` fails in `%cargo_prep`: the spec needs Rust's packaging macros, so run `dnf builddep` first. The spec also asks for Rust crates only when built (`%generate_buildrequires`: `paste`, `syn`, `rustc-hash`): `rpmbuild -br`, then `dnf builddep` on the `buildreqs.nosrc.rpm`. A `fedora:45` container on the PC reproduces both in minutes (x86 is enough for `-bp` and `-br`).
+- The `mesa` SRPM makes 13 binary packages that require each other at the exact release. Install every one that is installed, but not `mesa-demos` or `mesa-libGLU` (other sources): `mesa-install.sh` picks by source package. `excludepkgs=mesa*` also holds those two back.
+- `rpm -q 'mesa*'` does not expand globs; use `rpm -qa`.
+- **The 7.9a watcher does not follow a KWin restart:** it sends one pid and exits. `kill -ABRT` on KWin: `kwin_wayland_wrapper` starts a new one, `watch.log` keeps the old pid, `plasmashell` does not come back, the screen is black. `pave stop` afterwards leaves that new `kwin_wayland` (and `plasma-keyboard`) running; they ignored SIGTERM and needed SIGKILL.
+- `watch.log` is created on every `pave start`; deleting it only removes the last session's copy.

@@ -44,4 +44,4 @@ if ! grep -q '^excludepkgs=.*mesa' "$conf"; then
             'excludepkgs=mesa*' | sudo tee -a "$conf" >/dev/null
     fi
 fi
-rpm -q 'mesa*'
+rpm -qa 'mesa*' | sort
