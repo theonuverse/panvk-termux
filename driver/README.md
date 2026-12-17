@@ -16,6 +16,11 @@ scripts/driver/export.sh    # write the commits back to patches/ and the table b
 PW_SSH=... scripts/driver/phone-sync.sh   # copy the tree's state to the phone
 ```
 
+> **Patch 0037 (`egl/wayland`) is not in the Vulkan driver package.** `pave-mesa-vulkan-panvk` is built with
+> `-Dgallium-drivers= -Degl=disabled`, so it has no EGL code. 0037 fixes Fedora's own `libEGL` and ships in the
+> rebuilt Fedora `mesa*` packages instead: see [`mesa/`](../mesa/README.md). The series stays here because it is
+> written against, and applied to, the same Mesa tree.
+
 ## Package
 `pave-mesa-vulkan-panvk` (`rpm/`) is this driver for Fedora aarch64. It installs
 `/usr/lib64/pave-mesa/libvulkan_panfrost.so` and its ICD file
