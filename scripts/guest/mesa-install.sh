@@ -3,7 +3,8 @@
 # guest, as the guest user, and exclude mesa* from updates. See mesa/README.md.
 #
 # Usage: mesa-install.sh [--dry-run] <directory with the .pave1 RPMs>
-# Installs the packages of the mesa build whose names are installed already, all of them:
+# Installs the packages of the mesa build whose names are installed already (those made from
+# the mesa source package), all of them:
 # they require each other at the exact version-release. --dry-run only lists them.
 set -eu
 
@@ -15,7 +16,8 @@ dir=${1:?usage: mesa-install.sh [--dry-run] <directory with the .pave1 RPMs>}
 lift='--setopt=disable_excludes=*'
 
 files=
-for name in $(rpm -qa 'mesa*' --qf '%{name}\n'); do
+# only the packages of the mesa source package (not mesa-demos, mesa-libGLU: other sources)
+for name in $(rpm -qa --qf '%{name} %{sourcerpm}\n' | awk '$2 ~ /^mesa-[0-9]/ {print $1}'); do
     f=$(ls "$dir"/"$name"-[0-9]*.pave1.*.rpm 2>/dev/null) || {
         echo "mesa-install: no .pave1 package for $name in $dir" >&2
         exit 1
