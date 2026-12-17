@@ -60,6 +60,12 @@ build -bp >"$top/prep.log" 2>&1 || {
 echo "patches applied to $(basename "$srpm" .src.rpm)"
 [ "$mode" != --prep ] || exit 0
 
+# the spec asks for Rust crates only when it is built (%generate_buildrequires): rpm writes
+# them into a buildreqs package, which builddep reads (rpmbuild -br exits 11 until they are in)
+build -br >"$top/buildreqs.log" 2>&1 || true
+for r in "$top"/SRPMS/*.buildreqs.nosrc.rpm; do
+    [ ! -e "$r" ] || dnf builddep -y "$r"
+done
 build -bb >"$top/build.log" 2>&1 || {
     tail -n 40 "$top/build.log" >&2
     die "the build failed: see $top/build.log"
