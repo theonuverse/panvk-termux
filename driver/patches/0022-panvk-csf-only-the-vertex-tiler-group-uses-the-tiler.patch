@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 23:52:36 +0100
-Subject: [PATCH 22/36] panvk/csf: only the vertex/tiler group uses the tiler
+Subject: [PATCH 22/37] panvk/csf: only the vertex/tiler group uses the tiler
  heap on kbase
 
 What: where each subqueue is a kernel group of its own (user-ring
