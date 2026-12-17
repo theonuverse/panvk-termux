@@ -1886,6 +1886,13 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
   - [x] 7.9a KWin's window is fullscreen in Pave (2026-12-17)
   - [ ] 7.9b wallpaper and panel are visible
   - [ ] 7.9c window contents show (Welcome Center)
+    - **Findings 2026-12-17 (Sonnet medium):**
+      - KWin composites a client's window, with its Breeze title bar, through Zink on PanVK inside Pave: `vkcube --wsi wayland` on KWin's socket shows the cube. So 7.9c is not KWin's output path.
+      - With `QT_QUICK_BACKEND=software` the whole Plasma desktop shows (wallpaper, panel, icons, clock): **7.9b is the same cause.** plasmashell and the Welcome Center draw through Qt Quick's OpenGL on Zink and come out black.
+      - **Any Zink GL client on a Wayland EGL surface renders black**, on KWin's socket (the window is transparent there) and straight on Pave (`pave run es2gears_wayland`, `eglgears_wayland`: black, also with `ZINK_DEBUG=flushsync TWL_GL_FLUSH_SYNC=1`). Vulkan WSI clients work. So the fault is in Zink's EGL-Wayland path (kopper) on this driver or in what Pave/KWin do with its buffers: not found yet.
+      - Zink reports only GL 2.1 and ES 2.0: PanVK has no `VK_EXT_transform_feedback`, which Mesa needs for ES 3.0. `panvk_enable_gs_xfb` turns on `geometryShader` only (`~/.drirc`, `<application name="Default">`; `executable=""` does not match). D-0018's text assumes XFB exists; it does not in this tree. `MESA_GLES_VERSION_OVERRIDE=3.2` makes KWin's two `GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT` errors go away, but changes nothing else visible; plasmashell is black with it too.
+      - Stopgap in the guest: `~/.config/plasma-workspace/env/zz-dbg.sh` sets `QT_QUICK_BACKEND=software`. Delete it to go back to the GPU.
+      - Stop rule (§16.1): two tries at the Zink-EGL black frame did not find the cause, so the next try is **Opus high** (Zink/kopper and WSI buffer path). Whether ES 3.0 needs XFB work is a driver step for **Opus xhigh**, like the rest of Group B.
 - [x] 7.10 doctor
 
 **Phase 4**
