@@ -19,6 +19,7 @@ Distilled from the archived prototype (Rust compositor + Kotlin app, not in this
 - Thermal noise is about ±25 %: always A/B back to back.
 - Keep `PANVK_KBASE_DRI3=raw` for X11; it overrides the Wayland env if exported in `~/.bashrc`.
 - Never store credentials in the repo (the old notes held a keystore password, LAN IP and username).
+- **`pave stop` can leave the app unable to start (2026-12-17):** afterwards the Pave app did not come back by itself ("did not come up"). `am force-stop com.termux.pave`, then starting `MainActivity`, fixed it, and also cleared a stale socket error from the first attempt. Not yet understood why the app's process or socket survives `pave stop`; force-stop first when a start fails after a stop.
 
 ## Where the old work is
 `~/panvk-termux-archive/` (outside the repo): `termux-wayland/` (compositor, app, CLI, docs), `panvk-kbase-android/` and `jimvulkan-mali-panvk/` (upstream driver clones), `wl-src/`, `ref/`.

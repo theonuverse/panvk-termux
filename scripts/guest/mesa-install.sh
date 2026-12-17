@@ -10,6 +10,8 @@ set -eu
 dry=
 [ "${1:-}" != --dry-run ] || { dry=1; shift; }
 dir=${1:?usage: mesa-install.sh [--dry-run] <directory with the .pave1 RPMs>}
+# once mesa* is excluded from updates (below), dnf only sees these RPMs with the exclusion lifted;
+# the exclusion is added last, and a later run works the same way
 lift='--setopt=disable_excludes=*'
 
 files=
