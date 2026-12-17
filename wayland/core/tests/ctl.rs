@@ -66,3 +66,22 @@ fn the_sessions_window_is_fullscreen() {
     drop((old, new));
     server.alive();
 }
+
+/// Android hides other users' /proc from the compositor, so the CLI names the window manager by pid.
+#[test]
+fn the_sessions_window_is_found_by_pid() {
+    let server = common::spawn_server("twl-ctl-session-pid", (320, 200), false);
+    let path = server.socket.with_file_name("twl-ctl-session-pid.ctl");
+    twl_core::ctl::serve(path.clone(), server.tx.clone());
+    let arg = serde_json::json!({"cmd": "wm", "arg": format!("session-pid:{}", std::process::id())});
+
+    let mut c = common::Client::connect(&server, false);
+    let old = c.toplevel(100, 80, 0xFF00FF00);
+    assert_eq!(ask(&path, &arg.to_string())["ok"], true);
+    c.wait("the old window is told the whole output", |a| a.count("tl.configure 320 200") > 0);
+    let mut other = common::Client::connect(&server, false);
+    let new = other.bare_toplevel();
+    other.wait("the new window starts with the whole output", |a| a.count("tl.configure 320 200") > 0);
+    drop((old, new));
+    server.alive();
+}
