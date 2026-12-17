@@ -51,11 +51,15 @@ build() {
     rpmbuild -D "_topdir $top" -D 'debug_package %{nil}' "$@" "$spec"
 }
 
-build -bp --nodeps >"$top/prep.log" 2>&1 || die "a patch does not apply: see $top/prep.log"
+# the build dependencies first: %prep uses macros of Rust's packaging (%cargo_prep)
+dnf builddep -y --define "_topdir $top" "$spec"
+build -bp >"$top/prep.log" 2>&1 || {
+    tail -n 30 "$top/prep.log" >&2
+    die "%prep failed (a patch that does not apply, or a macro): see $top/prep.log"
+}
 echo "patches applied to $(basename "$srpm" .src.rpm)"
 [ "$mode" != --prep ] || exit 0
 
-dnf builddep -y "$spec"
 build -bb >"$top/build.log" 2>&1 || {
     tail -n 40 "$top/build.log" >&2
     die "the build failed: see $top/build.log"
