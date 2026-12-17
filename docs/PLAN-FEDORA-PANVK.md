@@ -934,7 +934,7 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
   - Implement `kbase_kmod_drain_events(dev)`, which reads all pending notifications and updates per-group state: fatal queue mask, timed out, guilty. `group_get_state` drains first, then reports.
   - Call the drain from every blocking wait in D-0005, so that errors surface while the app waits.
 - **Tiler heap growth and reuse (a known pitfall on this phone):**
-  - The kernel grows the heap on tiler OOM, and at `max_chunks` the firmware falls back to incremental rendering, which PanVK supports on CSF.
+  - The kernel grows the heap on tiler OOM, and at `max_chunks` the firmware falls back to incremental rendering, which PanVK supports on CSF. **Not true on the split-group layout (patch 0022): there is no incremental rendering on kbase. See D-0027.**
   - On panthor, chunks are recycled when PanVK's command stream issues heap operations (`cs_heap_operation(..., FRAGMENT_COMPLETED)` and the vertex/tiler counterpart). zenithblue had to **disarm** that recycling on kbase, so its heap only grew. It works around this by **renewing** the heap context: after 128 submits, or earlier after a command buffer with a lot of tiler work (`007-gpu-queue-kbase.patch:62–122`).
   - **First** find out whether recycling really fails on kbase. Run a long `vkcube` and a heavy draw test with the heap operations left in, and watch `CS_TILER_HEAP_INIT`'s chunk count with a debug print. If recycling works, nothing more is needed. Write the answer in `docs/LESSONS.md`.
   - **If renewal is needed**, copy zenithblue's safety rule exactly (`007:1630–1700`). Every ring entry re-issues `HEAP_SET` before its `CALL`. A retired heap context may be destroyed only after **both** the vertex/tiler and the fragment subqueue have executed a ring entry emitted after the retirement. Destroying it earlier lets kbase reuse the chunk VAs while the firmware still walks them; on this phone that showed up as a CSG fatal with exception 0xc0 at a wild address.
@@ -1240,6 +1240,15 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
 - **Outcome:** `sparseBinding` + `sparseResidencyBuffer` + `sparseResidencyImage2D` with `sparseResidencyAliased = false`. vkd3d-proton still won't report Tiled Resources Tier 1, because it requires Aliased, but **buffer** sparse helps a few titles and the override still works.
 - Do this only after Phase 8 shows a game that needs it.
 
+#### D-0027: incremental rendering on kbase (amendment 2026-12-17)
+- **Problem.** Only the vertex/tiler group may use the tiler heap (patch 0022), and the tiler OOM exception handler is registered on the fragment stream, so it never runs for the vertex/tiler stream. A render pass that does not fit in the heap (at most 512 chunks, 1 GiB) is fatal. `docs/LESSONS.md`, "Heavy frames lost the device", has the evidence.
+- **D-0027a, the feasibility check (right after gate G4, before Phase 5).** Answer on the phone: can a render pass larger than the heap be finished on kbase, and how?
+  - Reproduce the failure first with one test program that overflows the heap on purpose. This is a fault test: ask the owner before running it.
+  - Candidates: a tiler OOM handler in the vertex/tiler group that does the partial fragment pass itself; or another way to have one heap user across streams. One group with three streams was tried twice and only the first queue ran (`LESSONS.md`); do not repeat it without a new idea.
+  - **Done when:** `docs/LESSONS.md` says which approach works, with a throwaway proof, or that none does. If none does, tell the owner: it puts Phase 8 (games) at risk.
+- **D-0027b, the fix (before Phase 8).**
+  - **Done when:** the test program above renders correctly with no device loss, and `dEQP-VK.memory.pipeline_barrier.graphics.*` still passes.
+
 ### 6.8 Group C in detail: the window system
 
 #### D-0030: X11 without DRI3
@@ -1275,6 +1284,32 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
 | A process will not exit | `kill -9`, then wait 10 s; kbase tears the context down. Never reboot the phone without asking. |
 
 - **Diagnostic output** goes through `mesa_logd`/`mesa_loge`. It stays only behind an existing `PANVK_DEBUG` flag; otherwise remove it before `export.sh`. No new environment variables in the final series (§6.1 rule 4).
+
+---
+
+### 6.11 Field report: kernel crash under sustained Zink rendering (GitHub issue #1)
+
+Issue [#1](https://github.com/theonuverse/panvk-termux/issues/1), opened 2026-12-15 by an outside user, taken seriously by the owner. A driver bug that reboots the device is worse than any missing feature, and Plasma through Zink (§9) is the same workload.
+
+**What was reported (not yet verified by us):**
+- Samsung SM-X230, MT6878, Mali-G615 MC2, Android 16, kernel 6.1.145, kbase CSF uAPI 1.21. Driver: PanVK 26.3.1-2 (Mesa 26.3.0-devel p0175), which looks like the existing Termux-side series, not the new one from §6. Confirm which build it was.
+- glmark2 (windowed, Zink) and even a light XFCE session with xfwm4 compositing rebooted the tablet 3 times. Once the kernel halted on a cyan kernel-panic screen.
+- The last GPU message before the crash: `kbase: received CSF CPU queue dump notification`.
+- MemAvailable never went below about 1.6 GB, so it is not memory pressure.
+- Reproduces with `MESA_LOADER_DRIVER_OVERRIDE=zink WSI_X11_TERMUX=1` on a termux-x11 (Xvfb) display. Presentation works; the crash comes under sustained rendering.
+
+**What we know and do not know:**
+- A user-space driver should never be able to take the kernel down. A reboot or panic means the kernel or firmware path after a GPU fault or timeout is also broken, and what we send starts it. Both halves matter: fix what we send, and report the kernel side to the vendor.
+- Check in the kbase source which path prints that message. I expect a progress timeout or a fatal queue error, but that is a guess.
+- Hypotheses to test first, cheapest first: (a) a render pass larger than the tiler heap, which is fatal on kbase today (D-0027, the open bug in `docs/STATUS.md`); (b) the fatal queue fault 0x88 seen with a slow full-screen client (STATUS: "4 of 4 then, not reproduced since"); (c) a missing or wrong wait between jobs (compare the open `vkCmdWaitEvents` bug); (d) something in the termux-x11 present path (`WSI_X11_TERMUX`) that Pave's path does not have.
+
+**Steps (all on the phone, one at a time; the owner decides when a stress run starts, §16.1):**
+1. **I-1 collect.** With the owner's OK, ask the reporter in the issue for: the exact driver package and version, `dmesg` or `/sys/fs/pstore` (`console-ramoops`) from after a crash, whether a plain `vkcube` run for 30 minutes also crashes, and whether `PANVK_DEBUG=sync` changes anything. Do not reply on the issue without asking the owner.
+2. **I-2 reproduce.** glmark2 under Zink, in a termux-x11 session and in a Pave guest session, with the dev driver. Note the time to crash, `dumpsys meminfo com.android.systemui` before and after (STATUS bug), and keep `dmesg` or the pstore.
+3. **I-3 narrow.** Run glmark2 scene by scene. Record which one fails, the size of its render pass and the tiler-heap state. Compare with D-0027 and the 0x88 fault.
+4. **I-4 fix or contain.** A real fix in the driver (a lowered limit is only acceptable if it is the correct one) and a regression test. If the kernel still dies after a driver fault, write up the kernel side (see the open MediaTek tickets) and make device loss (D-0014) the outcome of every fault the driver can see.
+
+**Done when:** a 30-minute glmark2 Zink run and a 30-minute Plasma session (§9) cause no reboot, no panic and no device loss; the cause is written in `docs/LESSONS.md`; the issue has an answer the owner approved.
 
 ---
 
@@ -1441,7 +1476,7 @@ Phase 3 can run alongside Phase 1. Its tests use the Fedora guest with Fedora's 
   - KWin's nested window has no `app_id` and a translated title (`wayland_output.cpp`, v6.8.1), so `session-window:` also matches the client's program name: the CLI sends `session-window:kwin_wayland`. Tested in `core/tests/ctl.rs`. KWin's backend follows configure sizes.
   - Tried with `dbus-daemon` installed: `startplasma-wayland` starts `kded6` and the portals, KWin crashes and is restarted until the session gives up. Xwayland also needs `/tmp/.X11-unix`, which the guest lacks (9.4).
   - 9.3 measured: `MESA_LOADER_DRIVER_OVERRIDE=zink` alone makes only the device platform zink (Wayland and surfaceless are llvmpipe); with `GALLIUM_DRIVER=zink` all are. The guest environment sets both.
-  - **With the patched KWin (2026-12-17)** the session stays up. Seen on the screen, not investigated: the Welcome Center's window is black inside; no panel or wallpaper is visible; KWin's window is not fullscreen (the `session-window:` match did not take; Pave may not be allowed to read `/proc/<pid>/comm` of a Termux process, not checked). Xwayland has no socket (`/tmp/.X11-unix`, 9.4).
+  - **With the patched KWin (2026-12-17)** the session stays up. Seen on the screen, not investigated: the Welcome Center's window is black inside; no panel or wallpaper is visible; KWin's window is not fullscreen (**cause found 2026-12-17:** `/proc` is mounted `hidepid=invisible` for Android apps, so Pave cannot read the `comm` of a Termux process; fixed by 7.9a, `wm session-pid:<pid>` sent by a watcher the CLI starts, plus a check when the window maps). Xwayland has no socket (`/tmp/.X11-unix`, 9.4).
   - Pave now sets `QT_FORCE_STDERR_LOGGING=1` for this session: Qt logs to the journal when stderr is no terminal, and KWin's and Plasma's messages were lost.
   - Not written yet: the Plasma settings of 9.2 and the services of 9.1.
 
@@ -1561,10 +1596,18 @@ QT_QPA_PLATFORM=wayland                     # Plasma sets this itself; listed fo
 - **X11 GL apps:** Mesa's GLX falls back to DRISW. With Zink and kopper, it presents through Vulkan's X11 WSI, which needs D-0030. Check `glxgears` and `glxinfo -B` after D-0030; it must say zink.
 - **X11 Vulkan apps** (Wine without the Wayland driver, older games): D-0030.
 
+### Order of work (amendment 2026-12-17)
+Take 7.9 and section 9 as separate checks, one at a time, each confirmed on the phone before the next:
+1. **Fullscreen:** KWin's window fills Pave (7.9, `session-window:` did not take).
+2. **Shell:** wallpaper and panel are visible (`plasmashell`, 9.1 services, 9.2 settings).
+3. **Window contents:** the Welcome Center is not black.
+4. **Xwayland** has its socket and an X11 window shows (9.4).
+
 ### 9.5 Done when (Gate G4)
 - E2, E5, E6 and E7 pass.
 - KWin's effects (overview, desktop grid) run smoothly at the display rate.
 - Plasma starts in under 30 s; record the time.
+- Issue #1 is settled (§6.11): 30 minutes of glmark2 under Zink and 30 minutes of Plasma, no reboot, panic or device loss.
 
 ---
 
@@ -1683,18 +1726,20 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 
 ## 14. Roadmap and gates
 
-| Phase | Content | Sections | Gate (all on the phone) |
-|---|---|---|---|
-| 0 | Prepare the phone and Fedora | §5 | C1–C8 recorded. Packages installed (after the owner's yes). `pave` works. The dev loop (P0.6) and the CTS (P0.7) work. |
-| 1 | Driver core (Group A) | §6.1–6.6 | **G1:** `vulkaninfo --summary` shows PanVK 1.4 on kbase. `dEQP-VK.api.smoke.*`, the sync groups from D-0005 and `dEQP-VK.api.external.*sync_fd*` pass. `vkcube --wsi wayland` runs on Pave from Fedora (needs 7.1). |
-| 2 | Driver packaging and CI | §6.4, §10 | **G2 (E3):** `dnf install` and `dnf remove` of the RPM are clean. CI produces the RPM. **Met 2026-12-15.** |
-| 3 | Pave: compositor, app, CLI | §7 | **G3 (E12):** the new controls match kvmdroid; `pave` works inside Fedora; no shim in guest sessions. |
-| 4 | KWin patch and the Plasma session | §8, §9 | **G4 (E2, E5, E6, E7):** Plasma on the GPU through Zink, nested in Pave. |
-| 5 | Driver features (Groups B, C) | §6.7, §6.8 | **G5 (E4, E8):** BCn exact; GS, tessellation, non-solid fill, multi-viewport and cull distance exposed and tested; X11 Vulkan works. |
-| 6 | Conformance | §6.9 | **G6 (E9):** ≥ 99.5 % in the 1/16 sample, with no crashes or device losses. |
-| 7 | Performance | §11 | **G7:** the display rate is held in the reference scenario. Results recorded. |
-| 8 | Games | §12 | **G8 (E10):** one DX11 and one DX12 title; a Steam client runs. |
-| 9 | Termux native in line; cleanup | §13 | **G9 (E11):** no shim anywhere; the old series is retired. |
+| Phase | Content | Sections | Gate (all on the phone) | Model and effort (details in §16.2) |
+|---|---|---|---|---|
+| 0 | Prepare the phone and Fedora | §5 | C1–C8 recorded. Packages installed (after the owner's yes). `pave` works. The dev loop (P0.6) and the CTS (P0.7) work. | Sonnet medium. |
+| 1 | Driver core (Group A) | §6.1–6.6 | **G1:** `vulkaninfo --summary` shows PanVK 1.4 on kbase. `dEQP-VK.api.smoke.*`, the sync groups from D-0005 and `dEQP-VK.api.external.*sync_fd*` pass. `vkcube --wsi wayland` runs on Pave from Fedora (needs 7.1). | Sonnet high for D-0001–D-0004 and D-0010–D-0013; **Opus high to xhigh** for D-0005–D-0009 and D-0014. |
+| 2 | Driver packaging and CI | §6.4, §10 | **G2 (E3):** `dnf install` and `dnf remove` of the RPM are clean. CI produces the RPM. **Met 2026-12-15.** | Sonnet medium. |
+| 3 | Pave: compositor, app, CLI | §7 | **G3 (E12):** the new controls match kvmdroid; `pave` works inside Fedora; no shim in guest sessions. | Sonnet medium; Sonnet high for 7.2 and 7.5. |
+| 4 | KWin patch and the Plasma session | §8, §9 | **G4 (E2, E5, E6, E7):** Plasma on the GPU through Zink, nested in Pave. | Sonnet medium for 7.9 and §9, Sonnet high for 8.x. If a cause stays unconfirmed after two tries, **Opus high**. Issue #1 (§6.11, **Opus xhigh**) must be settled before G4. |
+| 5 | Driver features (Groups B, C) | §6.7, §6.8 | **G5 (E4, E8):** BCn exact; GS, tessellation, non-solid fill, multi-viewport and cull distance exposed and tested; X11 Vulkan works. | **Opus xhigh** for D-0019–D-0024; **Opus high** for D-0015–D-0017; Sonnet high for D-0018 and D-0030. |
+| 6 | Conformance | §6.9 | **G6 (E9):** ≥ 99.5 % in the 1/16 sample, with no crashes or device losses. | Opus high. |
+| 7 | Performance | §11 | **G7:** the display rate is held in the reference scenario. Results recorded. | Opus high. |
+| 8 | Games | §12 | **G8 (E10):** one DX11 and one DX12 title; a Steam client runs. | Opus high. |
+| 9 | Termux native in line; cleanup | §13 | **G9 (E11):** no shim anywhere; the old series is retired. | Sonnet medium. |
+
+**Order from 2026-12-17:** 7.9 and section 9 (Plasma), with issue #1 (§6.11, kernel crash under Zink) worked in parallel and settled before G4, then D-0027a (incremental rendering, feasibility), then Phase 5 onwards. D-0027b comes before Phase 8.
 
 **Development order inside Phase 1:**
 1. D-0001 → D-0005.
@@ -1723,6 +1768,7 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 | R-10 | Fedora updates KWin and the excluded package falls behind | certain over time | `kwin-rebuild.sh` and CI (§8.2). Send the patch upstream so it disappears in time. |
 | R-11 | Kraid (Rust) has a v14 bug | low–medium | Compare with the C backend (`PAN_USE_KRAID=`), report upstream, carry a fix as D-01xx. |
 | R-12 | Upstream Mesa refactors PanVK CSF queue code during the work | medium | Rebase at most monthly (§6.2). Keep D-0006/7 small and mechanical so they rebase easily. Consider sending D-0001/D-0006/D-0007 upstream early, since they are useful to everyone. |
+| R-13 | The driver or kbase takes the whole device down (reboot, kernel panic) under sustained Zink load; reported in issue #1 | **reported** | §6.11: collect, reproduce, narrow, fix. Gate G4 waits for it. Never run fault tests without the owner's yes. |
 
 ---
 
@@ -1790,6 +1836,7 @@ Copy this block into the first message of an implementation session. It is self-
 | D-0005–D-0009, D-0014 | New sync design and the GPU ring. Hangs are hard to debug. | Opus, high to xhigh |
 | D-0015–D-0017 | Bit-exact decoders, image plumbing | Opus, high |
 | D-0019–D-0024 | Compiler and hardware work; D-0021 needs hardware research | Opus, xhigh |
+| D-0027; issue #1 (§6.11) | GPU command streams, firmware and kernel behaviour | Opus, xhigh |
 | Phase 6 triage, Phase 8 | Long investigations with many unknowns | Opus, high |
 
 A weaker model can do the first two rows reliably. The rows from D-0005 down are where a medium-effort run is likely to stall or "pass" with a shortcut. That is why the stop rule above exists.
@@ -1836,6 +1883,9 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] 7.7 theme and trackpad
 - [x] 7.8 CLI in the guest
 - [ ] 7.9 guest Plasma session without shims
+  - [x] 7.9a KWin's window is fullscreen in Pave (2026-12-17)
+  - [ ] 7.9b wallpaper and panel are visible
+  - [ ] 7.9c window contents show (Welcome Center)
 - [x] 7.10 doctor
 
 **Phase 4**
@@ -1846,6 +1896,15 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [ ] 9.3 environment (decide `GALLIUM_DRIVER` and `KWIN_DISABLE_VULKAN`)
 - [ ] 9.4 Xwayland
 - [ ] 9.5 gate
+
+**Issue #1 (§6.11), settled before G4**
+- [ ] I-1 collect from the reporter (owner approves the reply)
+- [ ] I-2 reproduce on the phone (owner starts the stress run)
+- [ ] I-3 narrow
+- [ ] I-4 fix or contain; 30-minute runs clean
+
+**After gate G4**
+- [ ] D-0027a incremental rendering, feasibility
 
 **Phase 5**
 - [ ] D-0015 BC decoder
@@ -1860,6 +1919,9 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [ ] D-0024 VS stores
 - [ ] D-0025 fp64 (optional)
 - [ ] D-0030 X11 without DRI3
+
+**Before Phase 8**
+- [ ] D-0027b incremental rendering on kbase
 
 **Phase 6**
 - [ ] smoke run

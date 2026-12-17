@@ -113,6 +113,8 @@ pub struct Wm {
     pub last_click: Option<(Instant, WlSurface)>,
     /// whose windows are the desktop of the session and always fullscreen: an app_id or a program name ("" = none)
     pub session_window: String,
+    /// the pid of the session's window manager, told by the session shell: Android hides other users' /proc from Pave, so `comm` cannot be read
+    pub session_pid: Option<i32>,
 }
 
 fn surf(s: &WlSurface) -> std::sync::MutexGuard<'_, Surf> {
@@ -610,8 +612,11 @@ impl State {
 
     /// Whether the window belongs to the session's desktop (`pave wm session-window:<name>`): its app_id is the name, or the program
     /// that owns it is called so (KWin's nested window sets no app_id, and its title is translated).
-    fn is_session_window(&self, surface: &WlSurface, app_id: &str) -> bool {
+    pub fn is_session_window(&self, surface: &WlSurface, app_id: &str) -> bool {
         let name = self.wm.session_window.as_str();
+        if self.wm.session_pid.is_some_and(|p| surface.client().and_then(|c| c.get_credentials(&self.dh).ok()).is_some_and(|c| c.pid == p)) {
+            return true;
+        }
         if name.is_empty() {
             return false;
         }
@@ -623,6 +628,16 @@ impl State {
 
     fn set_session_window(&mut self, name: &str) {
         self.wm.session_window = name.to_string();
+        for s in self.toplevels.clone() {
+            let app_id = surf(&s).xdg.app_id.clone();
+            if self.is_session_window(&s, &app_id) && !surf(&s).xdg.fullscreen {
+                self.toggle_fullscreen(&s);
+            }
+        }
+    }
+
+    fn set_session_pid(&mut self, pid: i32) {
+        self.wm.session_pid = Some(pid);
         for s in self.toplevels.clone() {
             let app_id = surf(&s).xdg.app_id.clone();
             if self.is_session_window(&s, &app_id) && !surf(&s).xdg.fullscreen {
@@ -835,6 +850,7 @@ impl State {
             ("trace", "latency") => { self.lat_trace = true; self.lat_input = None; log::info!("lat: tracing on"); }
             ("trace", "off") => { self.lat_trace = false; }
             ("session-window", name) => self.set_session_window(name),
+            ("session-pid", pid) => if let Ok(p) = pid.parse() { self.set_session_pid(p) },
             // what a GPU fault does, without one (the device test of the recovery)
             ("gpu", "fault") => self.recover_gpu(),
             ("window", "next") => self.cycle_focus(true),

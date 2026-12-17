@@ -177,7 +177,35 @@ pub fn start(paths: &Paths, cfg: &Config, name: &str) -> Result<State, String> {
     let st = State { pid: child.id() as i32, name: name.into() };
     fs::write(paths.session_state(), format!("{} {}\n", st.pid, st.name)).map_err(|e| e.to_string())?;
     std::mem::forget(child);
+    if name == "plasma" {
+        watch_session_window(paths, st.pid);
+    }
     Ok(st)
+}
+
+/// Tells the compositor which process is the session's window manager. Android hides other users' /proc from the compositor app, so it
+/// cannot read the program name of the client behind a window; this watcher (its own session, so the shell that ran `pave start` cannot
+/// take it down) finds KWin here and sends its pid. It gives up after a minute.
+fn watch_session_window(paths: &Paths, group: i32) {
+    let Ok(me) = std::env::current_exe() else { return };
+    let script = format!(
+        "i=0; while [ $i -lt 120 ]; do p=$(pgrep -x -g {group} kwin_wayland || pgrep -x kwin_wayland | head -n 1); \
+         if [ -n \"$p\" ]; then echo pid=$p; exec '{}' wm session-pid:$p; fi; sleep 0.5; i=$((i+1)); done",
+        me.display());
+    let log = fs::File::create(paths.state.join("watch.log")).ok();
+    let mut c = Command::new("sh");
+    c.arg("-c").arg(format!("echo watcher started; {script}")).stdin(Stdio::null());
+    match log.and_then(|l| l.try_clone().ok().map(|l2| (l, l2))) {
+        Some((a, b)) => { c.stdout(a).stderr(b); }
+        None => { c.stdout(Stdio::null()).stderr(Stdio::null()); }
+    }
+    unsafe {
+        c.pre_exec(move || {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let _ = c.spawn().map(std::mem::forget);
 }
 
 /// What KWin needs on top of the client environment: our libgbm, the render-node and udev stubs and the EGL vendor wrapper (wayland/shim),

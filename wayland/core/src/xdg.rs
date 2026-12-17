@@ -401,6 +401,10 @@ pub fn on_commit(state: &mut State, surface: &WlSurface, s: &mut Surf) {
         s.xdg.mapped = true;
         match &s.xdg.role {
             Role::Toplevel(_) => {
+                // the session may have been named between this window's first configure and now (it is not in `toplevels` yet)
+                if !s.xdg.fullscreen && state.is_session_window(surface, &s.xdg.app_id) {
+                    s.xdg.fullscreen = true;
+                }
                 state.toplevels.push(surface.clone());
                 crate::windows::init_window(state, s);
                 state.relayout = true;
