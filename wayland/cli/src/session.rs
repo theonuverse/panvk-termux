@@ -185,16 +185,19 @@ pub fn start(paths: &Paths, cfg: &Config, name: &str) -> Result<State, String> {
 
 /// Tells the compositor which process is the session's window manager. Android hides other users' /proc from the compositor app, so it
 /// cannot read the program name of the client behind a window; this watcher (its own session, so the shell that ran `pave start` cannot
-/// take it down) finds KWin here and sends its pid. It gives up after a minute.
+/// take it down) finds KWin here and sends its pid. It keeps watching while the session's process group has members, and sends the pid
+/// again whenever it changes: `kwin_wayland_wrapper` starts a new KWin after a crash, and the new window must be fullscreen too.
+/// `PAVE_DEBUG=1` keeps what it sends in `watch.log` next to the session log.
 fn watch_session_window(paths: &Paths, group: i32) {
     let Ok(me) = std::env::current_exe() else { return };
     let script = format!(
-        "i=0; while [ $i -lt 120 ]; do p=$(pgrep -x -g {group} kwin_wayland || pgrep -x kwin_wayland | head -n 1); \
-         if [ -n \"$p\" ]; then echo pid=$p; exec '{}' wm session-pid:$p; fi; sleep 0.5; i=$((i+1)); done",
+        "last=; while pgrep -g {group} >/dev/null 2>&1; do \
+         p=$(pgrep -x -g {group} kwin_wayland | tail -n 1); [ -n \"$p\" ] || p=$(pgrep -x kwin_wayland | tail -n 1); \
+         if [ -n \"$p\" ] && [ \"$p\" != \"$last\" ]; then echo pid=$p; '{}' wm session-pid:$p && last=$p; fi; sleep 0.5; done",
         me.display());
-    let log = fs::File::create(paths.state.join("watch.log")).ok();
+    let log = std::env::var_os("PAVE_DEBUG").and_then(|_| fs::File::create(paths.state.join("watch.log")).ok());
     let mut c = Command::new("sh");
-    c.arg("-c").arg(format!("echo watcher started; {script}")).stdin(Stdio::null());
+    c.arg("-c").arg(script).stdin(Stdio::null());
     match log.and_then(|l| l.try_clone().ok().map(|l2| (l, l2))) {
         Some((a, b)) => { c.stdout(a).stderr(b); }
         None => { c.stdout(Stdio::null()).stderr(Stdio::null()); }
@@ -246,7 +249,14 @@ pub fn plasma_env(helper: &[std::path::PathBuf], state: &Path, st: &crate::ctl::
     v
 }
 
-/// Stops the session: SIGTERM to its process group, SIGKILL after three seconds. Returns whether one was running.
+/// Whether anything is left in the session's process group. The leader can be gone while others live on: KWin's wrapper starts a new
+/// KWin after a crash, and when the wrapper exits first, that KWin is an orphan of the same group.
+fn group_alive(group: i32) -> bool {
+    (unsafe { libc::kill(-group, 0) }) == 0
+}
+
+/// Stops the session: SIGTERM to its process group, SIGKILL after three seconds to what is still in it (not only the leader).
+/// Returns whether one was running.
 pub fn stop(paths: &Paths) -> bool {
     let Some(s) = running(paths) else {
         let _ = fs::remove_file(paths.session_state());
@@ -254,12 +264,12 @@ pub fn stop(paths: &Paths) -> bool {
     };
     unsafe { libc::kill(-s.pid, libc::SIGTERM) };
     for _ in 0..30 {
-        if !pid_alive(s.pid) {
+        if !group_alive(s.pid) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    if pid_alive(s.pid) {
+    if group_alive(s.pid) {
         unsafe { libc::kill(-s.pid, libc::SIGKILL) };
     }
     let _ = fs::remove_file(paths.session_state());
