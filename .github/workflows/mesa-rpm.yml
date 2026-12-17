@@ -1,0 +1,28 @@
+# Fedora's own `mesa`, rebuilt with Pave's EGL patch (mesa/, plan 7.9c and §10): the same
+# source package Fedora 45 ships, one patch, release `.pave1`. Not the PanVK driver
+# package: that is driver-rpm.yml.
+name: mesa-rpm
+on:
+  push:
+    paths: ["mesa/**", "driver/patches/0037-*", "scripts/ci/mesa-rebuild.sh", ".github/workflows/mesa-rpm.yml"]
+  pull_request:
+    paths: ["mesa/**", "driver/patches/0037-*", "scripts/ci/mesa-rebuild.sh", ".github/workflows/mesa-rpm.yml"]
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  rpm:
+    runs-on: ubuntu-24.04-arm
+    container: fedora:45
+    steps:
+      - name: Tools the checkout and the build need
+        run: dnf install -y git tar xz rpm-build 'dnf-command(builddep)' 'dnf-command(download)'
+      - uses: actions/checkout@v5
+      - name: Fedora's mesa source package, the patch, the build
+        run: scripts/ci/mesa-rebuild.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesa-rpm
+          path: build/mesa-rpm/out/
+          if-no-files-found: error

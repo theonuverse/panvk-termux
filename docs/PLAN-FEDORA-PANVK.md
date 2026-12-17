@@ -82,7 +82,7 @@ Written 2026-12-13 for the implementing model and the owner. It replaces the gue
 | A3 | **A fresh driver series on upstream Mesa main**, pinned (first pin: `e925789d72`, 2026-12-12, 27.0.0-devel; re-pin when work starts). zenithblue's tree is a reference for kbase ioctl behaviour only. Nothing is copied wholesale: its `csf-v11` family is about 150 000 lines marked "Generated-by: LLM". | The owner asked to start fresh, with clean patches. |
 | A4 | **Scope is CSF GPUs, arch v10–v14**, with the phone's v14 as the primary target. JM (v6–v9) is out of scope. The meson option still lets someone add it later. | The phone is CSF. Upstream PanVK supports v10–v14. |
 | A5 | **The target is Fedora 45.** Packages as of 2026-12-13: kwin 6.8.1, plasma-workspace 6.8.1, Mesa 26.3.2, Xwayland 24.1.15, Wine 11.23, vulkan-loader 1.4.363, meson 1.12.1, rust 1.100.1, bindgen-cli 0.72.1, LLVM 23.1.1, box64 0.3.6. | The container already exists. Fedora carries current Plasma and Mesa. |
-| A6 | **The driver lives at its own install path** (`/usr/lib64/pave-mesa/`) with its own ICD file (`/usr/share/vulkan/icd.d/pave_panvk.aarch64.json`). Fedora's `mesa-vulkan-drivers`, `mesa-dri-drivers` and `mesa-libEGL` stay installed and unmodified. They supply EGL, Zink and the GL front ends. | A clean install and removal. Fedora updates never fight with ours. |
+| A6 | **The driver lives at its own install path** (`/usr/lib64/pave-mesa/`) with its own ICD file (`/usr/share/vulkan/icd.d/pave_panvk.aarch64.json`). The driver package never touches Fedora's Mesa. **Revised 2026-12-18:** Fedora's `mesa*` packages are not unmodified any more. They supply EGL, Zink and the GL front ends, but Fedora's Wayland EGL drops Zink when there is no render node (patch 0037, 7.9c). Until upstream Mesa merges 0037, Pave installs Fedora's own `mesa` source package rebuilt in CI with that one patch and release `.pave1`, the same way as KWin (A10): `mesa/`, `.github/workflows/mesa-rpm.yml`, `scripts/ci/mesa-rebuild.sh`. All installed `mesa*` packages are replaced together (they require each other at the exact release) and `excludepkgs=mesa*` goes into the guest's `dnf.conf`; `pave-mesa-vulkan-panvk` does not match it and updates normally. 0037 is **not** in `pave-mesa-vulkan-panvk` (`-Dgallium-drivers= -Degl=disabled` builds no EGL). | The Vulkan driver stays a clean install and removal. The EGL fix is a small, temporary, documented patch to Fedora's package. |
 | A7 | **"Vulkan 1.4 compliant" means** sampled CTS runs show it, and the series fixes the failures it finds. A formal Khronos submission is not a goal. | The owner said "test only if you need to". |
 | A8 | **DX12 realism.** Sparse residency is not possible on kbase without a kernel that can bind ranges. vkd3d-proton therefore reports a lower feature level by default. Most DX12 games start with `VKD3D_FEATURE_LEVEL=12_0`, because vkd3d-proton honours that override. A later, optional patch (D-0026) adds sparse through kbase "fixed-address" memory. | Facts: Arm's own driver has no sparse on any Mali. vkd3d-proton gates TiledResourcesTier on `sparseResidencyAliased`. |
 | A9 | **Games go through Wine/Proton ARM64EC with FEX running inside Wine as its emulator DLLs.** The FEX Linux-syscall layer is not used. Box64 (packaged in Fedora 45) is the fallback for the x86 Linux Steam client. | The phone's kernel has a **39-bit** user VA. Linux-mode FEX running x86-64 Proton currently fails on 39-bit hosts with "Failed to initialize Wine helper buffer". The ARM64EC route is what Android projects such as GameNative ship today. §3.6 and §17 have the sources. |
@@ -1159,6 +1159,7 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
 
 #### D-0018: geometry shaders and transform feedback on by default
 - Flip the drirc default `panvk_enable_gs_xfb` to true for v10+.
+- **Amendment 2026-12-18:** this cannot be a flip. PanVK has no `VK_EXT_transform_feedback` in this tree (7.9c's findings: Zink stays at GL 2.1 and ES 2.0), and Mesa needs it for ES 3.0. The step is a driver feature (the extension, and a way for geometry shaders to write streams), **Opus xhigh**, separate from the Fedora-mesa work. KWin and Plasma run on ES 2.0 meanwhile.
 - First fix the GS imageLoad sync failure listed in `docs/CTS.md`, if it still happens on the fresh series.
 - **Done when:** `dEQP-VK.geometry.*` and `dEQP-VK.transform_feedback.*` pass (sample 1/2).
 
@@ -1619,6 +1620,7 @@ Take 7.9 and section 9 as separate checks, one at a time, each confirmed on the 
 |---|---|
 | `pave-mesa-vulkan-panvk-<ver>.aarch64.rpm` | The driver (§6.4) |
 | `kwin-6.8.1-2.fc45.pave1.aarch64.rpm` (+ `kwin-wayland`, `kwin-common`, `kwin-libs` subpackages as Fedora splits them) | KWin with the dma-heap allocator |
+| `mesa-26.3.2-<n>.fc45.pave1.aarch64.rpm` (every `mesa*` subpackage that is installed: `mesa-libEGL`, `mesa-dri-drivers`, `mesa-libgbm`, `mesa-filesystem`, …) | Fedora's Mesa with EGL patch 0037 (`mesa/`, built by `mesa-rpm.yml`; temporary until upstream has it) |
 | `pave-guest-<ver>.aarch64.rpm` | `/usr/bin/pave` (the static musl CLI), `/usr/share/pave/` (the session defaults from §9.2), a man page, bash completion |
 | `pave-<ver>.apk` | The app (signed; the key password never touches the repo, R3) |
 | `pave` | The Termux launcher script (or part of the Termux `pave` package) |
@@ -1644,13 +1646,13 @@ Take 7.9 and section 9 as separate checks, one at a time, each confirmed on the 
 Where it stood on 2026-12-17, and what is missing:
 - The driver RPM is built and tested; no release has it. The APK has no published release either.
 - The text menu exists in the guest (`pave` without arguments). In Termux, `pave` opens a Fedora shell; opening the same menu there was offered, not decided.
-- **KWin must arrive prebuilt.** Proposed: a small `dnf` repository of ours (driver, KWin, `pave-guest`) with a higher priority than Fedora's, so that a normal `dnf install plasma-desktop` takes our KWin. It replaces the `excludepkgs` line. Each Fedora KWin update then needs a build in CI (arm64 runner). Publishing it needs the owner's yes.
+- **KWin must arrive prebuilt.** Proposed: a small `dnf` repository of ours (driver, KWin, `pave-guest`) with a higher priority than Fedora's, so that a normal `dnf install plasma-desktop` takes our KWin. It replaces the `excludepkgs` line. Each Fedora KWin update then needs a build in CI (arm64 runner). The patched `mesa*` packages (A6) belong in the same repository, for the same reason. Publishing it needs the owner's yes.
 - `pave-guest` is not packaged yet (the CLI was copied in by hand).
 - The flow logs in as root; everything so far ran as the user `pave`. Test Plasma as root.
 - First of all, Plasma has to show properly (7.9's note).
 
 ### 10.3 Uninstall
-- `proot-distro login fedora -- dnf remove pave-mesa-vulkan-panvk pave-guest`, then `dnf distro-sync kwin` (after removing the `excludepkgs` line) to return to Fedora's KWin.
+- `proot-distro login fedora -- dnf remove pave-mesa-vulkan-panvk pave-guest`, then `dnf distro-sync kwin 'mesa*'` (after removing the `excludepkgs` line) to return to Fedora's KWin and Mesa.
 - The guest then has stock Fedora again.
 
 ---
@@ -1896,6 +1898,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
       - Tested with a separate guest build (`~/build/mesa-gl`: `-Dgallium-drivers=zink -Degl=enabled -Dgles2=enabled -Dopengl=true -Dglvnd=enabled -Dllvm=disabled`, 6 min 42 s on the proot farm), picked per process with `__EGL_VENDOR_LIBRARY_FILENAMES=~/build/mesa-gl/egl_vendor.json`: es2gears and a Qt Quick window draw on Pave; plasmashell started that way under KWin shows wallpaper and panel on the GPU.
       - **Not shipped yet.** Our RPM builds only the Vulkan driver; clients load Fedora's `mesa-libEGL` 26.3.2. Ways to ship it are an owner decision (see STATUS). Two facts for that choice: KWin on our 27.0-devel EGL advertises no `zwp_linux_dmabuf_v1` (clients then cannot make a swapchain on it), and `eglinfo` with that build hits `driQueryOptionb: Assertion cache->info[i].name != NULL` after listing the Wayland configs. Neither is investigated.
       - The stopgap file (`QT_QUICK_BACKEND=software`) is back in the guest until then.
+      - **Route chosen 2026-12-18 (owner):** rebuild Fedora's `mesa` 26.3.2 with 0037 in CI (Sonnet medium). 0037 applies to the 26.3.2 tarball and to Fedora's spec (one Fedora patch, a meson one) with line offsets only. Files: `mesa/`, `scripts/ci/mesa-rebuild.sh`, `.github/workflows/mesa-rpm.yml`, `scripts/guest/mesa-install.sh`. To do on the phone after the CI build and the owner's yes: install, check that KWin advertises `zwp_linux_dmabuf_v1` on 26.3.2's EGL (so far only the 27-devel EGL was tried), delete `zz-dbg.sh`, check 7.9b and 7.9c.
       - Zink reports only GL 2.1 and ES 2.0 because PanVK lacks `VK_EXT_transform_feedback`. That is separate driver work for **Opus xhigh**, like the rest of Group B. KWin and Plasma run on ES 2.0.
 - [x] 7.10 doctor
 
