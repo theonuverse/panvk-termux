@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:44:04 +0100
+Subject: [PATCH 37/37] egl/wayland: keep Zink when the compositor names no
+ usable render node
+
+What: when MESA_LOADER_DRIVER_OVERRIDE=zink is set and the DRM setup of
+the Wayland platform fails, start over with the display setup that needs
+no render node, keeping Zink, so kopper presents through the Vulkan
+driver's Wayland WSI. That setup then gets the software EGLDevice, as
+X11 does for Zink without DRM.
+Why: with no render node (Android: the GPU is /dev/mali0, there is no
+/dev/dri), eglInitialize fell back to the swrast loader. With
+GALLIUM_DRIVER=zink that loader runs Zink on a software winsys, but
+Zink's flush_frontbuffer only presents kopper swapchains, so the wl_shm
+buffers stayed empty: every GL client and Qt Quick window was black (or
+transparent under KWin).
+How: dri2_initialize_wayland tries dri2_initialize_wayland_drm first as
+before; if that fails and Options.Zink is set, it destroys and recreates
+the dri2 display and calls dri2_initialize_wayland_swrast, which already
+picks kopper for the "zink" driver. dri2_setup_device there treats a
+missing render fd like X11's force_zink case.
+Reference: platform_x11.c dri2_initialize_x11 (Zink without DRI3 goes to
+kopper, dri2_setup_device(disp, ForceSoftware || force_zink)).
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase), Fedora 45 guest, PanVK
+dev build, this tree built with -Dgallium-drivers=zink -Degl=enabled
+-Dgles2=enabled -Dglvnd=enabled and selected with
+__EGL_VENDOR_LIBRARY_FILENAMES: es2gears_wayland on Pave draws its gears
+(Fedora's 26.3.2 EGL: black window, WAYLAND_DEBUG shows wl_shm buffers
+from the "swrast display queue"; now dma-buf wl_buffers from the Vulkan
+WSI), a Qt Quick window (qml) renders, and plasmashell under KWin shows
+wallpaper and panel on the GPU (black before). Built without warnings.
+No functional change on: any setup where the DRM path initializes, and
+any setup without the Zink override.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/egl/drivers/dri2/platform_wayland.c | 24 +++++++++++++++++++++---
+ 1 file changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/src/egl/drivers/dri2/platform_wayland.c b/src/egl/drivers/dri2/platform_wayland.c
+index ae2b7ec0c18..b7b8b56617b 100644
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -3346,7 +3346,11 @@ dri2_initialize_wayland_swrast(struct _egl_display *disp)
+    if (!dri2_create_screen(disp))
+       goto cleanup;
+ 
+-   if (!dri2_setup_device(disp, disp->Options.ForceSoftware)) {
++   /* Zink without a render node (see dri2_initialize_wayland) has no DRM
++    * device to name: like X11, it gets the software EGLDevice.
++    */
++   if (!dri2_setup_device(disp, disp->Options.ForceSoftware ||
++                                   dri2_dpy->fd_render_gpu < 0)) {
+       _eglError(EGL_NOT_INITIALIZED, "DRI2: failed to setup EGLDevice");
+       goto cleanup;
+    }
+@@ -3383,8 +3387,22 @@ dri2_initialize_wayland(struct _egl_display *disp)
+ {
+    if (disp->Options.ForceSoftware)
+       return dri2_initialize_wayland_swrast(disp);
+-   else
+-      return dri2_initialize_wayland_drm(disp);
++   if (dri2_initialize_wayland_drm(disp))
++      return EGL_TRUE;
++   if (!disp->Options.Zink)
++      return EGL_FALSE;
++
++   /* Zink needs no render node: kopper presents through the Vulkan driver's
++    * Wayland WSI, as on X11. When the compositor names no device that can
++    * be opened, start over with the display setup that does not need one.
++    * Without this, eglInitialize falls back to the swrast driver, which
++    * runs Zink with no way to present (its flush_frontbuffer only knows
++    * kopper swapchains), so every frame is left empty.
++    */
++   dri2_display_destroy(disp);
++   if (!dri2_display_create(disp))
++      return EGL_FALSE;
++   return dri2_initialize_wayland_swrast(disp);
+ }
+ 
+ void
