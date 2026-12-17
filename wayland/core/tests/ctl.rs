@@ -85,3 +85,21 @@ fn the_sessions_window_is_found_by_pid() {
     drop((old, new));
     server.alive();
 }
+
+/// KWin's wrapper starts a new KWin after a crash: the watcher sends the new pid, which replaces the old one.
+#[test]
+fn a_new_session_pid_replaces_the_old_one() {
+    let server = common::spawn_server("twl-ctl-session-pid2", (320, 200), false);
+    let path = server.socket.with_file_name("twl-ctl-session-pid2.ctl");
+    twl_core::ctl::serve(path.clone(), server.tx.clone());
+    let wm = |pid: u32| serde_json::json!({"cmd": "wm", "arg": format!("session-pid:{pid}")}).to_string();
+
+    // the first pid belongs to a KWin that has crashed; this test's process stands for the new one
+    assert_eq!(ask(&path, &wm(u32::MAX >> 1))["ok"], true);
+    let mut c = common::Client::connect(&server, false);
+    let win = c.toplevel(100, 80, 0xFF00FF00);
+    assert_eq!(ask(&path, &wm(std::process::id()))["ok"], true);
+    c.wait("the window of the new pid is told the whole output", |a| a.count("tl.configure 320 200") > 0);
+    drop(win);
+    server.alive();
+}

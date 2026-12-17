@@ -8,7 +8,7 @@ Session notes are in [HISTORY.md](HISTORY.md), the plan in [PLAN-FEDORA-PANVK.md
 **Next, one at a time** (plan "Order of work" in section 9):
 1. ~~7.9a fullscreen~~ done 2026-12-17: Android mounts `/proc` with `hidepid=invisible`, so Pave could not read KWin's `comm`. `pave start` now runs a watcher that sends `wm session-pid:<pid>`; Pave also checks at map time (the window is not in `toplevels` before it maps). Tested in `core/tests/ctl.rs`, seen on the phone. The window is still black inside: that is 7.9c.
 2. ~~7.9b and 7.9c~~ done 2026-12-18: Fedora's `mesa` rebuilt in CI with patch 0037 (`mesa-26.3.2-2.fc45.pave1`, `mesa/`, `.github/workflows/mesa-rpm.yml`), installed in the guest, `mesa*` excluded from updates, stopgap `zz-dbg.sh` gone. On the phone: wallpaper and panel and the Welcome Center draw on the GPU through Zink; KWin keeps `zwp_linux_dmabuf_v1` on the 26.3.2 EGL. Details under plan 7.9c.
-3. The 7.9a watcher should follow a KWin restart (it sends one pid and exits; after a KWin crash the new KWin is not matched, and plasmashell is not restarted): Sonnet medium.
+3. ~~The 7.9a watcher follows a KWin restart~~ done 2026-12-18, and `pave stop` leaves nothing behind (plan 7.9c, "KWin restart"). Open: plasmashell is not restarted after a KWin crash (no systemd in the guest): the owner decides.
 4. 9.4 Xwayland (the guest has no `/tmp/.X11-unix`).
 
 In parallel, and before G4: issue #1 (plan §6.11), the reboot under Zink load. Ask the owner before replying on GitHub and before any stress run.
