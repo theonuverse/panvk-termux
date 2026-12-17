@@ -7,8 +7,8 @@ Session notes are in [HISTORY.md](HISTORY.md), the plan in [PLAN-FEDORA-PANVK.md
 
 **Next, one at a time** (plan "Order of work" in section 9):
 1. ~~7.9a fullscreen~~ done 2026-12-17: Android mounts `/proc` with `hidepid=invisible`, so Pave could not read KWin's `comm`. `pave start` now runs a watcher that sends `wm session-pid:<pid>`; Pave also checks at map time (the window is not in `toplevels` before it maps). Tested in `core/tests/ctl.rs`, seen on the phone. The window is still black inside: that is 7.9c.
-2. 7.9b wallpaper and panel (9.1 services and 9.2 settings are not written yet).
-3. 7.9c window contents.
+2. 7.9b and 7.9c have one cause (found 2026-12-17, details under plan 7.9c): every Zink GL client on a Wayland EGL surface renders black (plasmashell, the Welcome Center, `es2gears_wayland`), Vulkan WSI clients and KWin itself are fine. With `QT_QUICK_BACKEND=software` the desktop shows fully (stopgap file `~/.config/plasma-workspace/env/zz-dbg.sh` in the guest). Next: find why Zink's EGL-Wayland path is black, **Opus high** (stop rule: two tries failed on Sonnet medium). Zink also reports only GL 2.1/ES 2.0 because PanVK lacks `VK_EXT_transform_feedback` (D-0018 assumes it exists): driver step, **Opus xhigh**.
+3. (merged into 2)
 4. 9.4 Xwayland (the guest has no `/tmp/.X11-unix`).
 
 In parallel, and before G4: issue #1 (plan §6.11), the reboot under Zink load. Ask the owner before replying on GitHub and before any stress run.
