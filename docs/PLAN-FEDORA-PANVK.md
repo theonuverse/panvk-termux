@@ -1851,7 +1851,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] P0.2 `pave` (2026-12-19)
 - [x] P0.3 guest user, runtime directory, time zone, locale (2026-12-19)
 - [x] P0.4 packages (owner's yes)
-- [ ] P0.5 baselines
+- [x] P0.5 baselines (2026-12-19, numbers in STATUS)
 - [x] P0.6 development loop (guest.sh, sync, dev build, dev ICD)
 - [x] P0.7 CTS for the guest
 
@@ -1885,7 +1885,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] 7.6 DisplayKeys
 - [x] 7.7 theme and trackpad
 - [x] 7.8 CLI in the guest
-- [ ] 7.9 guest Plasma session without shims
+- [x] 7.9 guest Plasma session without shims (2026-12-19: no PRELOAD/TWL_ in KWin's environ)
   - [x] 7.9a KWin's window is fullscreen in Pave (2026-12-17)
   - [x] 7.9b wallpaper and panel are visible on the GPU (2026-12-18)
   - [x] 7.9c window contents show (Welcome Center) (2026-12-18)
