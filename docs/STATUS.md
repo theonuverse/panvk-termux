@@ -20,7 +20,7 @@ Session notes are in [HISTORY.md](HISTORY.md), the plan in [PLAN-FEDORA-PANVK.md
 
 In parallel, and before G4: issue #1 (plan §6.11), the reboot under Zink load. Ask the owner before replying on GitHub and before any stress run.
 
-After gate G4: D-0027a (can kbase do incremental rendering?), then Phase 5.
+After gate G4: D-0027a (can kbase do incremental rendering?), then Phase 5. **Before D-0027a read the unverified external leads and the checklist under plan D-0027a** (uAPI 1.38 sources; zenithblue Issue #46: 16-byte USER_IO stride, single group, Tiler-OOM handler). They may explain the "one queue per kernel group" finding in LESSONS. Verify them against source and the live Mali-G1-Ultra kernel first.
 
 Notes for this work are under plan 7.9 and 7.10. The install flow the owner wants is in plan §10.2.
 

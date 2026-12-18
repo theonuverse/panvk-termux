@@ -1247,6 +1247,20 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
   - Reproduce the failure first with one test program that overflows the heap on purpose. This is a fault test: ask the owner before running it.
   - Candidates: a tiler OOM handler in the vertex/tiler group that does the partial fragment pass itself; or another way to have one heap user across streams. One group with three streams was tried twice and only the first queue ran (`LESSONS.md`); do not repeat it without a new idea.
   - **Done when:** `docs/LESSONS.md` says which approach works, with a throwaway proof, or that none does. If none does, tell the owner: it puts Phase 8 (games) at risk.
+  - **Unverified external leads (added 2026-12-19): verify against source and the live Mali-G1-Ultra / MT6993 (v14) kernel first.** None of this was tested by us. Check it before D-0027a, and before assuming the "MediaTek IO-page bug" in `LESSONS.md` ("One queue per kernel group").
+    1. **Public kbase uAPI 1.38 sources** (1.38 corresponds to Arm's r54p1, e.g. r54p1-11eac0):
+       - Arm Developer GPLv2 tarballs, "Valhall 4th Gen GPU Architecture Kernel Drivers" (CVE-2025-3212 notes say r54p1 applies to Valhall and 5th Gen): `VX504X08X-SW-99002-r54p0-01eac0.tar` (2025-05-19), `VX504X08X-SW-99002-r54p1-12eac0.tar` (2025-07-11), `VX504X08X-SW-99002-r54p2-00eac0.tar`. Check `BASE_UK_VERSION_MINOR` after unpacking.
+       - Xiaomi warhol / MT6993, branch `bsp-warhol-w-oss` (kernel 6.12.38-android16-5, published 2026-07-03): `MiCode/MTK_kernel_modules`, `MiCode/MTK_kernel_device_modules` (its Issue #7 says 28 GPL modules are missing), `MiCode/kernel_build`. `MiCode/Xiaomi_Kernel_OpenSource` still lacked that branch.
+       - `nest-open-source.googlesource.com/manifest_repos/mali-driver/`, commit `74b36275883f2947b9d7c8d88f6abedf65090a5c` (`mali_kbase_csf_ioctl.h`; `BASE_UK_VERSION_MINOR` 38 is its predecessor), `github.com/BkaNeko/mali-r54-port` (r54p1-11eac0 / UK 1.38 on MT6895), and `zenithblue-oss/panvk-kbase-android` `worklogs/g615-dxvk/PROGRESS.md` (mentions uAPI 1.38 headers).
+    2. **zenithblue-oss/panvk-kbase-android Issue #46** (reported on two Pixel / Mali-G715 v11 devices, Android 17, uAPI 1.38; **not confirmed on Mali-G1-Ultra / MT6993 v14**):
+       - All queues of a group share the same USER_IO input and output pages when mapped (same `mmap_handle` 0x30000). The fields of CS index n sit at a **16-byte stride**: input page `CS_INSERT` at 16*n and `CS_EXTRACT_INIT` at 16*n + 8; output page `CS_EXTRACT` at 16*n and `CS_ACTIVE` at 16*n + 8.
+       - Writing at offset 0 every time gave work to CS 0 only; CS 1 and CS 2 saw an empty ring and timed out. This may be our "MediaTek IO-page bug".
+       - With the stride, one group (`queue_group_create` 112 bytes, 3 CS, `csi_handlers` 0x1) using `MALI_CS_SYNC_SCOPE_CSG` instead of SYSTEM worked.
+       - Issue #46 says the Tiler-OOM handler is registered only for a single-group layout; with one group per subqueue it stays inactive and every OOM goes through the kernel. Check this first in D-0027a, before redesigning PanVK's IR.
+  - **D-0027a checklist:**
+    - [ ] (a) Compare the r54p1 / uAPI 1.38 headers and `MiCode/MTK_kernel_modules` with the live kernel.
+    - [ ] (b) Test the 16-byte USER_IO stride for single-group submission on Mali-G1-Ultra (v14) before assuming an MTK IO-page bug.
+    - [ ] (c) Only after single-group submission and the OOM handler are confirmed: the small `max_chunks` standalone partial-render test (a fault test: ask the owner first).
 - **D-0027b, the fix (before Phase 8).**
   - **Done when:** the test program above renders correctly with no device loss, and `dEQP-VK.memory.pipeline_barrier.graphics.*` still passes.
 
