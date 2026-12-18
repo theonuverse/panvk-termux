@@ -1593,6 +1593,7 @@ QT_QPA_PLATFORM=wayland                     # Plasma sets this itself; listed fo
   - If `VK_DRIVER_FILES` is enough, drop `KWIN_DISABLE_VULKAN`.
 
 ### 9.4 Xwayland
+- **Done 2026-12-19.** KWin needs `/tmp/.X11-unix` (sticky, owned by root or the user) before it makes sockets; the guest has no systemd-tmpfiles at boot, so `pave` creates it at session start (LESSONS, "Xwayland socket directory"). Seen on the phone: sockets `X0`, `X1`; `xdpyinfo` answers; an `xmessage` window shows in Plasma.
 - KWin starts Xwayland itself (`--xwayland`). Without GBM it runs **without glamor**, so X11 windows are SHM-backed. That is correct and stable, and X11 apps that do 2D look normal.
 - **X11 GL apps:** Mesa's GLX falls back to DRISW. With Zink and kopper, it presents through Vulkan's X11 WSI, which needs D-0030. Check `glxgears` and `glxinfo -B` after D-0030; it must say zink.
 - **X11 Vulkan apps** (Wine without the Wayland driver, older games): D-0030.
@@ -1911,7 +1912,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [ ] 9.1 services
 - [ ] 9.2 configuration
 - [ ] 9.3 environment (decide `GALLIUM_DRIVER` and `KWIN_DISABLE_VULKAN`)
-- [ ] 9.4 Xwayland
+- [x] 9.4 Xwayland (2026-12-19; GLX/Vulkan on X11 wait for D-0030)
 - [ ] 9.5 gate
 
 **Issue #1 (§6.11), settled before G4**

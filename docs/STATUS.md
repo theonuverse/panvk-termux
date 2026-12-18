@@ -3,14 +3,14 @@
 Session notes are in [HISTORY.md](HISTORY.md), the plan in [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md). Keep this file to the current state.
 
 ## Next session: start here (written 2026-12-17)
-**Where we are:** Phase 4b (plan 7.9 and section 9). The patched KWin (8.1, 8.2) is installed in the guest and composites with Zink on PanVK inside Pave. **Plasma is not usable yet:** the Welcome Center is black inside, no panel or wallpaper is visible, KWin's window is not fullscreen, there is no Xwayland. Causes not confirmed.
+**Where we are:** Phase 4b (plan 7.9 and section 9). The patched KWin (8.1, 8.2) and the rebuilt Fedora `mesa` are installed in the guest. Plasma is usable inside Pave: wallpaper, panel, Welcome Center and apps draw on the GPU through Zink, and Xwayland now has its socket (9.4). Open: plasmashell does not restart after a KWin crash (the owner decides), 9.1 services, 9.2 configuration, 9.3 environment, gate G4.
 
 **Next, one at a time** (plan "Order of work" in section 9):
 1. ~~7.9a fullscreen~~ done 2026-12-17: Android mounts `/proc` with `hidepid=invisible`, so Pave could not read KWin's `comm`. `pave start` now runs a watcher that sends `wm session-pid:<pid>`; Pave also checks at map time (the window is not in `toplevels` before it maps). Tested in `core/tests/ctl.rs`, seen on the phone. The window is still black inside: that is 7.9c.
 2. ~~7.9b and 7.9c~~ done 2026-12-18: Fedora's `mesa` rebuilt in CI with patch 0037 (`mesa-26.3.2-2.fc45.pave1`, `mesa/`, `.github/workflows/mesa-rpm.yml`), installed in the guest, `mesa*` excluded from updates, stopgap `zz-dbg.sh` gone. On the phone: wallpaper and panel and the Welcome Center draw on the GPU through Zink; KWin keeps `zwp_linux_dmabuf_v1` on the 26.3.2 EGL. Details under plan 7.9c.
 3. ~~The 7.9a watcher follows a KWin restart~~ done 2026-12-18, and `pave stop` leaves nothing behind (plan 7.9c, "KWin restart"). Open: plasmashell is not restarted after a KWin crash (no systemd in the guest): the owner decides.
 4. ~~`pave` menu, quick stop and socket `quit`~~ done 2026-12-18 (owner's request, not a plan step): bare `pave` is a borderless text UI (display, desktop, settings, health; async, no auto-launch of the app; a status overview when there is no terminal), `pave stop` takes 0.5 to 0.7 s instead of 4 s, `pave stop -f`, `quit` on the control socket. Measurements and root cause in LESSONS ("Stopping a Plasma session fast"). Not pushed yet. Guest `pave` was replaced on the phone; the old one is still at `/usr/local/sbin/pave.before-restart-watch`.
-5. 9.4 Xwayland (the guest has no `/tmp/.X11-unix`).
+5. ~~9.4 Xwayland~~ done 2026-12-19: the guest's `pave` creates `/tmp/.X11-unix` (mode 1777) when a Plasma session starts; KWin made `X0` and `X1`, started Xwayland on the first client, and `xdpyinfo` and `xmessage` (plain 2D) worked, the window shown in Plasma with a title bar and a task-manager entry. X11 GL and Vulkan through Zink wait for D-0030. Details in LESSONS ("Xwayland socket directory").
 
 In parallel, and before G4: issue #1 (plan §6.11), the reboot under Zink load. Ask the owner before replying on GitHub and before any stress run.
 

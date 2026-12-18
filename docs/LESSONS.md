@@ -173,3 +173,9 @@ Measured on the phone (Plasma, 23 processes), before and after:
 - Reinstalling the APK over the running one makes Android restart its service, and with Autostart on the desktop starts on its own a few seconds later.
 - The terminal font is the terminal's business (Termux, Konsole, an SSH client): `pave` chooses colours and symbols only, and falls back to ASCII symbols outside a UTF-8 locale.
 
+## Xwayland socket directory (2026-12-19)
+- KWin's `checkSocketsDirectory()` (`xwaylandsocket.cpp`) refuses to make Xwayland sockets unless `/tmp/.X11-unix` exists, is a directory with the sticky bit, and is owned by root or by the user. Fedora's `tmpfiles.d/x11.conf` (`D /tmp/.X11-unix 1777 root root`) makes it at boot; the guest has no systemd, and `/tmp` is Termux's `tmp`, which Termux empties on start. The guest user cannot own it as root, but KWin accepts its own uid, so `guest_env()` (`env.rs`) creates it with mode 1777 when a Plasma session starts. No shim: the same rule, applied by the session starter.
+- KWin binds `X0` and `X1` and starts Xwayland on the first client. A client needs KWin's cookie: `XAUTHORITY=$XDG_RUNTIME_DIR/xauth_*` (newest), `DISPLAY=:0`, `XDG_RUNTIME_DIR=/tmp/pave-runtime-<uid>`. Without it: "Authorization required".
+- **Starting a session from `proot-distro login --detach` (`guest.sh -d 'pave start'`) kills it** a few seconds later, with nothing in `session.log` (status "plasma stopped"). Start from Termux: `ssh ... pave start` (it blocks the login: run it in the background and read `pave status` from another connection).
+- xmessage's text is blank: the guest has no fonts for it (`Missing charsets in String to FontSet conversion`). Not an Xwayland problem.
+

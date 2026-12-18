@@ -160,6 +160,17 @@ fn guest_wayland_display(paths: &Paths) -> PathBuf {
     }
 }
 
+/// The directory KWin's Xwayland sockets live in. Fedora's `tmpfiles.d/x11.conf` makes it (`D /tmp/.X11-unix 1777 root root`) at boot,
+/// but the guest has no systemd and `/tmp` is Termux's, which Termux empties on start. KWin only accepts a sticky directory owned by
+/// root or by the user (`checkSocketsDirectory()`), so the same rule, owned by us, is what a guest session can have (plan 9.4).
+fn ensure_x11_socket_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Path::new("/tmp/.X11-unix");
+    if std::fs::create_dir(dir).is_ok() {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1777));
+    }
+}
+
 /// What a guest's desktop session gets (plan §9.3): the real programs, told where the display and our driver are. No preloads.
 pub fn guest_env(paths: &Paths, cfg: &Config) -> ClientEnv {
     use std::os::unix::fs::PermissionsExt;
@@ -168,6 +179,7 @@ pub fn guest_env(paths: &Paths, cfg: &Config) -> ClientEnv {
     if std::fs::create_dir_all(&run).is_ok() {
         let _ = std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700));
     }
+    ensure_x11_socket_dir();
     e.put("XDG_RUNTIME_DIR", run.to_string_lossy());
     e.put("WAYLAND_DISPLAY", guest_wayland_display(paths).to_string_lossy());
     e.put("XDG_SESSION_TYPE", "wayland");
