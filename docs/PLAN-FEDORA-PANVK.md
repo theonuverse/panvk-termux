@@ -1848,8 +1848,8 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 
 **Phase 0**
 - [x] P0.1 checks C1–C8
-- [ ] P0.2 `pave`
-- [ ] P0.3 guest user, runtime directory, time zone, locale
+- [x] P0.2 `pave` (2026-12-19)
+- [x] P0.3 guest user, runtime directory, time zone, locale (2026-12-19)
 - [x] P0.4 packages (owner's yes)
 - [ ] P0.5 baselines
 - [x] P0.6 development loop (guest.sh, sync, dev build, dev ICD)
@@ -1909,9 +1909,9 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 **Phase 4**
 - [x] 8.1 KWin patch
 - [x] 8.2 KWin RPM
-- [ ] 9.1 services
-- [ ] 9.2 configuration
-- [ ] 9.3 environment (decide `GALLIUM_DRIVER` and `KWIN_DISABLE_VULKAN`)
+- [x] 9.1 services (2026-12-19)
+- [x] 9.2 configuration (2026-12-19)
+- [x] 9.3 environment (decide `GALLIUM_DRIVER` and `KWIN_DISABLE_VULKAN`) (2026-12-19; `KWIN_DISABLE_VULKAN` dropped, `GALLIUM_DRIVER=zink` kept)
 - [x] 9.4 Xwayland (2026-12-19; GLX/Vulkan on X11 wait for D-0030)
 - [ ] 9.5 gate
 
