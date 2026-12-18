@@ -8,6 +8,7 @@ mod identity;
 mod install;
 mod ime_bridge;
 mod paths;
+mod services;
 mod session;
 mod stop;
 mod tui;

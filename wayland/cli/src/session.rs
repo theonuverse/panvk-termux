@@ -173,12 +173,25 @@ pub fn start(paths: &Paths, cfg: &Config, name: &str) -> Result<State, String> {
     let (cmd, _) = command_for(name)?;
     fs::create_dir_all(&paths.state).map_err(|e| e.to_string())?;
     let log = fs::File::create(paths.session_log()).map_err(|e| e.to_string())?;
+    let mut cmd = cmd;
+    if paths.guest && name == "plasma" {
+        // plan 9.1: the real system bus and the PipeWire services, before the session; 9.2: default settings, only where missing
+        let mut notes = vec![];
+        notes.extend(crate::services::ensure_system_bus());
+        if let Some(dir) = crate::services::config_home() {
+            if let Err(e) = crate::services::write_plasma_defaults(&dir) {
+                notes.push(format!("Plasma defaults not written: {e}"));
+            }
+        }
+        cmd = format!("{}{cmd}", crate::services::pipewire_prelude(&crate::env::guest_runtime_dir(), |b| which(b).is_some()));
+        for n in notes {
+            eprintln!("pave: {n}");
+        }
+    }
     let mut c = Command::new("sh");
     c.arg("-c").arg(cmd).stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
     if paths.guest && name == "plasma" {
         guest_env(paths, cfg).apply(&mut c);
-        // KWin would otherwise take lavapipe for its software device (plan §9.3)
-        c.env("KWIN_DISABLE_VULKAN", "1");
         // Qt logs to the journal when stderr is no terminal, and there is no journal here: keep the messages in session.log
         c.env("QT_FORCE_STDERR_LOGGING", "1");
         crate::ctl::wm(&paths.ctl_socket(), "session-window:kwin_wayland")?;
