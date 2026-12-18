@@ -7,7 +7,9 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 
 /**
  * Hosts the compositor so Android does not kill it when the activity is in the background: a foreground service with a
@@ -16,6 +18,7 @@ import android.os.IBinder
 class CompositorService : Service() {
     override fun onCreate() {
         super.onCreate()
+        instance = this
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "Wayland compositor", NotificationManager.IMPORTANCE_LOW))
         startForeground(ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -26,15 +29,20 @@ class CompositorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            Native.stop()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }
+        if (intent?.action == ACTION_STOP) shutDown()
         return START_NOT_STICKY
     }
 
+    private fun shutDown() {
+        // Stop closes the app: a screen left in front would start the compositor again
+        MainActivity.instance?.finishAndRemoveTask()
+        Native.stop()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     override fun onDestroy() {
+        if (instance === this) instance = null
         Native.stop()
         super.onDestroy()
     }
@@ -62,5 +70,14 @@ class CompositorService : Service() {
         const val CHANNEL = "compositor"
         const val ID = 1
         const val ACTION_STOP = "com.termux.pave.STOP"
+
+        private var instance: CompositorService? = null
+
+        /** `quit` on the control socket (called from its thread by JNI): the same as the notification's Stop button, without starting a JVM tool. */
+        @JvmStatic
+        fun quit() {
+            val s = instance ?: return
+            Handler(Looper.getMainLooper()).post { s.shutDown() }
+        }
     }
 }

@@ -49,6 +49,29 @@ pub extern "system" fn Java_com_termux_pave_Native_start(mut env: JNIEnv, _: JCl
     let capture_out = capture_callback(&mut env);
     let scale_out = scale_callback(&mut env);
     let (idle_inhibit_out, bell_out) = display_callbacks(&mut env);
+    // `quit` on the control socket: the service stops itself (and the compositor with it), as its notification's Stop button does. Android may
+    // freeze the process as soon as the service is gone, before the compositor thread has dropped its socket: so wait for it here, and
+    // remove what it leaves (the socket and its lock file) ourselves, so the next start finds nothing stale.
+    let quit_path = path.clone();
+    crate::ctl::set_quit_hook(Bridge::new(&mut env, "com/termux/pave/CompositorService").map(|b| {
+        std::sync::Arc::new(move || {
+            let r = b.with(|env, class| env.call_static_method(class, "quit", "()V", &[]).map(|_| ()));
+            for _ in 0..80 {
+                if SENDER.lock().unwrap().is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            // unless a new start already took the name
+            if SENDER.lock().unwrap().is_none() {
+                let _ = std::fs::remove_file(&quit_path);
+                let mut lock = quit_path.clone().into_os_string();
+                lock.push(".lock");
+                let _ = std::fs::remove_file(lock);
+            }
+            r
+        }) as std::sync::Arc<dyn Fn() + Send + Sync>
+    }));
     let (tx, rx) = crate::channel();
     // the X11 window manager of the rootless Xwayland (started by the user from Termux: pave x11) attaches when its socket appears
     crate::xconn::supervise(path.parent().unwrap_or(std::path::Path::new(".")).join(".X11-unix/X8"), tx.clone());
