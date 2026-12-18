@@ -20,7 +20,18 @@ pub struct Desktop {
     pub command: &'static str,
     /// what to install when it is missing (Termux package names; other distributions name them alike or similarly)
     pub install_hint: &'static str,
+    /// the programs that must outlast the others when the session stops: the compositor, its wrapper and the session bus. The clients
+    /// are asked first (see `stop.rs`)
+    pub stop_last: &'static [&'static str],
+    /// the programs asked to end before all others (see `stop.rs`)
+    pub stop_first: &'static [&'static str],
 }
+
+/// Plasma's compositor (KWin), the wrapper that restarts it, and the session bus (`dbus-run-session` runs it).
+const PLASMA_LAST: &[&str] = &["kwin_wayland", "kwin_wayland_wrapper", "dbus-daemon", "dbus-run-session"];
+
+/// The shell and its keyboard: they hang when the services they talk to end at the same moment, so they go first.
+const PLASMA_FIRST: &[&str] = &["plasmashell", "plasma-keyboard"];
 
 pub const DESKTOPS: &[Desktop] = &[
     Desktop {
@@ -32,6 +43,8 @@ pub const DESKTOPS: &[Desktop] = &[
         command: "exec dbus-run-session -- sh -c 'xfconf-query -c xsettings -l >/dev/null 2>&1; xfsettingsd & xfce4-panel & \\
                   command -v xfdesktop >/dev/null && xfdesktop & wait'",
         install_hint: "xfce4-panel xfce4-settings xfdesktop dbus",
+        stop_last: &[],
+        stop_first: &[],
     },
     Desktop {
         name: "plasma",
@@ -44,6 +57,8 @@ pub const DESKTOPS: &[Desktop] = &[
                   export WAYLAND_DISPLAY=wayland-k QT_QPA_PLATFORM=wayland XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true KDE_SESSION_VERSION=6; \\
                   while kill -0 $K 2>/dev/null; do plasmashell; sleep 1; done'",
         install_hint: "pave install plasma",
+        stop_last: PLASMA_LAST,
+        stop_first: PLASMA_FIRST,
     },
     Desktop {
         name: "sway",
@@ -51,6 +66,8 @@ pub const DESKTOPS: &[Desktop] = &[
         needs: &["sway"],
         command: "exec sway",
         install_hint: "sway",
+        stop_last: &["sway"],
+        stop_first: &[],
     },
     Desktop {
         name: "lxqt",
@@ -58,6 +75,8 @@ pub const DESKTOPS: &[Desktop] = &[
         needs: &["lxqt-panel"],
         command: "exec dbus-run-session -- lxqt-panel",
         install_hint: "lxqt-panel",
+        stop_last: &[],
+        stop_first: &[],
     },
 ];
 
@@ -69,6 +88,8 @@ const PLASMA_SESSION: Desktop = Desktop {
     needs: &["startplasma-wayland", "dbus-run-session", "kwin_wayland"],
     command: "exec dbus-run-session -- startplasma-wayland",
     install_hint: "dnf install plasma-workspace dbus-daemon",
+    stop_last: PLASMA_LAST,
+    stop_first: PLASMA_FIRST,
 };
 
 /// The entry that stands for `d` on a search path: the real Plasma where it can be started.
@@ -145,6 +166,10 @@ pub fn start(paths: &Paths, cfg: &Config, name: &str) -> Result<State, String> {
     if let Some(s) = running(paths) {
         return Err(format!("session {} is already running (pid {})", s.name, s.pid));
     }
+    // a desktop needs the display; it is never opened from here (that is the user's explicit start, see `compositor::start_display`)
+    if !crate::compositor::alive(paths) {
+        return Err("the display is not running: start it first (`pave start --no-session`, or Start display in the menu)".into());
+    }
     let (cmd, _) = command_for(name)?;
     fs::create_dir_all(&paths.state).map_err(|e| e.to_string())?;
     let log = fs::File::create(paths.session_log()).map_err(|e| e.to_string())?;
@@ -187,7 +212,7 @@ pub fn start(paths: &Paths, cfg: &Config, name: &str) -> Result<State, String> {
 /// cannot read the program name of the client behind a window; this watcher (its own session, so the shell that ran `pave start` cannot
 /// take it down) finds KWin here and sends its pid. It keeps watching while the session's process group has members, and sends the pid
 /// again whenever it changes: `kwin_wayland_wrapper` starts a new KWin after a crash, and the new window must be fullscreen too.
-/// `PAVE_DEBUG=1` keeps what it sends in `watch.log` next to the session log.
+/// In debug mode (`debug.rs`) what it sends is kept in `watch.log` next to the session log.
 fn watch_session_window(paths: &Paths, group: i32) {
     let Ok(me) = std::env::current_exe() else { return };
     let script = format!(
@@ -195,7 +220,7 @@ fn watch_session_window(paths: &Paths, group: i32) {
          p=$(pgrep -x -g {group} kwin_wayland | tail -n 1); [ -n \"$p\" ] || p=$(pgrep -x kwin_wayland | tail -n 1); \
          if [ -n \"$p\" ] && [ \"$p\" != \"$last\" ]; then echo pid=$p; '{}' wm session-pid:$p && last=$p; fi; sleep 0.5; done",
         me.display());
-    let log = std::env::var_os("PAVE_DEBUG").and_then(|_| fs::File::create(paths.state.join("watch.log")).ok());
+    let log = crate::debug::on(paths).then(|| fs::File::create(paths.state.join("watch.log")).ok()).flatten();
     let mut c = Command::new("sh");
     c.arg("-c").arg(script).stdin(Stdio::null());
     match log.and_then(|l| l.try_clone().ok().map(|l2| (l, l2))) {
@@ -249,31 +274,21 @@ pub fn plasma_env(helper: &[std::path::PathBuf], state: &Path, st: &crate::ctl::
     v
 }
 
-/// Whether anything is left in the session's process group. The leader can be gone while others live on: KWin's wrapper starts a new
-/// KWin after a crash, and when the wrapper exits first, that KWin is an orphan of the same group.
-fn group_alive(group: i32) -> bool {
-    (unsafe { libc::kill(-group, 0) }) == 0
-}
-
-/// Stops the session: SIGTERM to its process group, SIGKILL after three seconds to what is still in it (not only the leader).
-/// Returns whether one was running.
-pub fn stop(paths: &Paths) -> bool {
-    let Some(s) = running(paths) else {
-        let _ = fs::remove_file(paths.session_state());
-        return false;
-    };
-    unsafe { libc::kill(-s.pid, libc::SIGTERM) };
-    for _ in 0..30 {
-        if !group_alive(s.pid) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    if group_alive(s.pid) {
-        unsafe { libc::kill(-s.pid, libc::SIGKILL) };
-    }
+/// Stops the running session in two waves (`stop.rs`); `force` kills the group at once. None when no session was running. Under
+/// `PAVE_DEBUG` (see `debug.rs`) the times of every process go to `stop.log`.
+pub fn stop(paths: &Paths, force: bool, tick: &mut dyn FnMut(&crate::stop::Progress)) -> Option<crate::stop::Report> {
+    let state = read_state(paths)?;
     let _ = fs::remove_file(paths.session_state());
-    true
+    let (first, last) = find(&state.name).map(|d| (d.stop_first, d.stop_last)).unwrap_or((&[], &[]));
+    // the leader may be gone while others of the group live on: the group counts, not the leader
+    if crate::stop::members(state.pid).is_empty() {
+        return None;
+    }
+    let report = crate::stop::stop_group(state.pid, first, last, &crate::stop::Opts { force, ..Default::default() }, tick);
+    if crate::debug::on(paths) {
+        crate::debug::write(paths, "stop.log", &crate::stop::debug_lines(&report));
+    }
+    Some(report)
 }
 
 /// `exec` a program with the client environment (and the browser flags when it is one).
@@ -332,17 +347,43 @@ mod tests {
         assert!(d.is_none());
     }
 
+    /// A control socket that answers `status` as a running display does.
+    fn fake_display(paths: &Paths) {
+        std::fs::create_dir_all(&paths.runtime).unwrap();
+        let l = std::os::unix::net::UnixListener::bind(paths.ctl_socket()).unwrap();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                use std::io::{BufRead, Write};
+                let mut line = String::new();
+                let _ = std::io::BufReader::new(&c).read_line(&mut line);
+                let _ = writeln!(&c, r#"{{"ok":true,"version":"t","uptime_s":1,"width":1,"height":1,"scale":1.0,"refresh_hz":60.0,"gpu":"","fps":0,"workspace":1,"clients":0,"windows":[]}}"#);
+            }
+        });
+    }
+
+    #[test]
+    fn a_desktop_needs_the_display_and_never_opens_it() {
+        let dir = std::env::temp_dir().join(format!("twl-sess-nodisp-{}", std::process::id()));
+        let paths = Paths { native: false, guest: false, runtime: dir.clone(), state: dir.join("state") };
+        let e = start(&paths, &Config::default(), "custom:sleep 1").unwrap_err();
+        assert!(e.contains("display is not running"), "{e}");
+        assert!(running(&paths).is_none());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn a_session_starts_is_found_and_stops_with_its_children() {
         let dir = std::env::temp_dir().join(format!("twl-sess-test-{}", std::process::id()));
         let paths = Paths { native: false, guest: false, runtime: dir.clone(), state: dir.join("state") };
+        fake_display(&paths);
         let st = start(&paths, &Config::default(), "custom:sh -c 'sleep 30 & wait'").unwrap();
         assert!(running(&paths).is_some());
         assert!(start(&paths, &Config::default(), "custom:sleep 1").unwrap_err().contains("already running"));
         assert_eq!(read_state(&paths).unwrap(), st);
-        assert!(stop(&paths));
+        let r = stop(&paths, false, &mut |_| {}).expect("a session was running");
+        assert!(r.killed.is_empty(), "{r:?}");
         assert!(running(&paths).is_none());
-        assert!(!stop(&paths), "nothing left to stop");
+        assert!(stop(&paths, false, &mut |_| {}).is_none(), "nothing left to stop");
         std::fs::remove_dir_all(dir).ok();
     }
 }

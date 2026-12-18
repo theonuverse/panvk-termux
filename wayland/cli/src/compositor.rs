@@ -47,41 +47,68 @@ pub fn front(paths: &Paths) -> Result<(), String> {
     if am(paths, "start", &["-n", ACTIVITY]) { Ok(()) } else { Err("could not start com.termux.pave (is the Pave app installed?)".into()) }
 }
 
-/// Makes sure the compositor runs: starts the app when needed and waits for its control socket.
-pub fn ensure(paths: &Paths, timeout: Duration) -> Result<(), String> {
+/// Waits until the compositor answers on its control socket; `tick` gets the time waited, about every 50 ms. False on timeout.
+pub fn wait_alive(paths: &Paths, timeout: Duration, tick: &mut dyn FnMut(Duration)) -> bool {
+    let t0 = Instant::now();
+    loop {
+        if alive(paths) {
+            return true;
+        }
+        if t0.elapsed() >= timeout {
+            return false;
+        }
+        tick(t0.elapsed());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Starts the display (the Pave app) when it is not running, and waits for its control socket. This is only for an explicit request:
+/// opening `pave`, asking for the status or flipping a setting never calls it. Android starts the app only while Termux or Pave is in
+/// front, so a launch that did not work is reported after `timeout`, in words, not left to hang.
+pub fn start_display(paths: &Paths, timeout: Duration, tick: &mut dyn FnMut(Duration)) -> Result<(), String> {
     if alive(paths) {
         return Ok(());
     }
     if !paths.starts_app() {
-        return Err(format!("no compositor at {}: open the Pave app", paths.runtime.display()));
+        return Err(format!("no display at {}: open the Pave app", paths.runtime.display()));
     }
     front(paths)?;
-    let t0 = Instant::now();
-    while t0.elapsed() < timeout {
-        if alive(paths) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
-    Err("the Pave app did not come up (Android starts it only while Termux or Pave is in front): open it by hand".into())
+    if wait_alive(paths, timeout, tick) { Ok(()) } else { Err(crate::ui::display_hint(paths)) }
 }
 
-/// Stops the compositor (the notification's Stop button does the same).
-pub fn stop(paths: &Paths) -> Result<(), String> {
-    if !paths.starts_app() {
-        return Err("only Termux can stop the app".into());
+/// How the display was stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stopped {
+    NotRunning,
+    /// through the control socket (`quit`): no JVM start
+    Socket,
+    /// through Termux's `am`, because the socket did not answer
+    Am,
+}
+
+/// Stops the display app. `quit` on the control socket does it without starting Android's `am` tool (about a second); when the socket
+/// does not answer, `am` is the fallback. Returns when the sockets are gone, so the next start finds nothing left behind.
+pub fn stop(paths: &Paths) -> Result<Stopped, String> {
+    if !alive(paths) {
+        return Ok(Stopped::NotRunning);
     }
-    if !am(paths, "startservice", &["-n", SERVICE, "-a", "com.termux.pave.STOP"]) {
-        return Err("could not send Stop to the app".into());
-    }
-    if paths.guest {
-        let t0 = Instant::now();
-        while alive(paths) {
-            if t0.elapsed() > Duration::from_secs(5) {
-                return Err("the app did not stop: use the Stop button of its notification".into());
-            }
-            std::thread::sleep(Duration::from_millis(200));
+    let via = if crate::ctl::request(&paths.ctl_socket(), &serde_json::json!({"cmd": "quit"})).is_ok_and(|r| r["ok"] == true) {
+        Stopped::Socket
+    } else {
+        if !paths.starts_app() {
+            return Err("only Termux can stop the app".into());
         }
+        if !am(paths, "startservice", &["-n", SERVICE, "-a", "com.termux.pave.STOP"]) {
+            return Err("could not send Stop to the app".into());
+        }
+        Stopped::Am
+    };
+    let t0 = Instant::now();
+    while alive(paths) || paths.wayland_socket().exists() {
+        if t0.elapsed() > Duration::from_secs(5) {
+            return Err("the app did not stop: use the Stop button of its notification".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
-    Ok(())
+    Ok(via)
 }
