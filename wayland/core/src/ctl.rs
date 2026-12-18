@@ -1,5 +1,5 @@
 //! The control socket (`termux-wayland.ctl` next to the Wayland socket): one JSON object per line in, one JSON object per line out.
-//! The `pave` command and its text UI use it. Requests: {"cmd":"ping"}, {"cmd":"status"}, {"cmd":"wm","arg":"workspace:2"}.
+//! The `pave` command and its text UI use it. Requests: {"cmd":"ping"}, {"cmd":"status"}, {"cmd":"wm","arg":"workspace:2"}, {"cmd":"quit"}.
 //! Everything runs on the compositor's thread through `Input::Inspect`; this thread only does the socket I/O.
 
 use crate::seat::Inspector;
@@ -9,17 +9,31 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::Resource;
 
+/// What `quit` does to end the program that hosts the compositor (the Android app stops its service). Without one, `quit` ends the compositor.
+type QuitHook = Arc<dyn Fn() + Send + Sync>;
+static QUIT_HOOK: Mutex<Option<QuitHook>> = Mutex::new(None);
+/// Set by `quit`: the serving thread must not bind the socket again when its file goes.
+type Quitting = Arc<std::sync::atomic::AtomicBool>;
+
+pub fn set_quit_hook(hook: Option<QuitHook>) {
+    *QUIT_HOOK.lock().unwrap() = hook;
+}
+
 /// Starts the control socket at `path` (a stale file is replaced). The socket is bound again when its file is deleted (Termux clears its `tmp`
 /// directory when it starts), noticed through an inotify watch on the directory, without polling.
 pub fn serve(path: PathBuf, tx: Sender<Input>) {
+    let quitting: Quitting = Arc::default();
     let _ = std::fs::remove_file(&path);
-    let bind = |p: &PathBuf| UnixListener::bind(p).map_err(|e| log::warn!("control socket {}: {e}", p.display())).ok();
+    let path = Arc::new(path);
+    let bind = |p: &Arc<PathBuf>| UnixListener::bind(p.as_path()).map_err(|e| log::warn!("control socket {}: {e}", p.display())).ok();
     let Some(mut listener) = bind(&path) else { return };
+    // the file we bound: a later start may replace it, and that one is not ours to remove
+    let mine = file_id(&path);
     let _ = std::thread::Builder::new().name("twl-ctl".into()).spawn(move || {
         use std::os::fd::AsRawFd;
         let ino = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
@@ -29,13 +43,16 @@ pub fn serve(path: PathBuf, tx: Sender<Input>) {
             let mut fds = [libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: if watching { ino } else { -1 }, events: libc::POLLIN, revents: 0 }];
             // a timeout also ends the thread once the compositor is gone (its channel closed)
             let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, 5000) };
+            if quitting.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
             if n < 0 {
                 continue;
             }
             if fds[0].revents & libc::POLLIN != 0 {
                 if let Ok((stream, _)) = listener.accept() {
-                    let tx = tx.clone();
-                    let _ = std::thread::Builder::new().name("twl-ctl-conn".into()).spawn(move || connection(stream, tx));
+                    let (tx, quitting) = (tx.clone(), quitting.clone());
+                    let _ = std::thread::Builder::new().name("twl-ctl-conn".into()).spawn(move || connection(stream, tx, quitting));
                 }
             }
             if watching && fds[1].revents & libc::POLLIN != 0 {
@@ -52,24 +69,38 @@ pub fn serve(path: PathBuf, tx: Sender<Input>) {
                 break;
             }
         }
+        // nothing may be left behind for the next start to trip over
+        remove_own(&path, mine);
     });
 }
 
-fn connection(stream: UnixStream, tx: Sender<Input>) {
+fn file_id(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| m.ino())
+}
+
+/// Unlinks the socket file, unless a newer start has replaced it.
+fn remove_own(path: &std::path::Path, mine: Option<u64>) {
+    if file_id(path) == mine {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn connection(stream: UnixStream, tx: Sender<Input>, quitting: Quitting) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let mut out = match stream.try_clone() {
         Ok(o) => o,
         Err(_) => return,
     };
     for line in BufReader::new(stream).lines().map_while(Result::ok) {
-        let reply = handle(&line, &tx);
+        let reply = handle(&line, &tx, &quitting);
         if writeln!(out, "{reply}").is_err() {
             return;
         }
     }
 }
 
-fn handle(line: &str, tx: &Sender<Input>) -> Value {
+fn handle(line: &str, tx: &Sender<Input>, quitting: &Quitting) -> Value {
     let Ok(req) = serde_json::from_str::<Value>(line) else { return json!({"ok": false, "error": "not json"}) };
     match req["cmd"].as_str().unwrap_or("") {
         "ping" => json!({"ok": true}),
@@ -79,6 +110,20 @@ fn handle(line: &str, tx: &Sender<Input>) -> Value {
                 return json!({"ok": false, "error": "compositor is gone"});
             }
             rrx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| json!({"ok": false, "error": "no answer"}))
+        }
+        // ends the compositor and the program around it, after this reply went out; the serve loop then removes the socket file
+        "quit" => {
+            let (tx, quitting) = (tx.clone(), quitting.clone());
+            let _ = std::thread::Builder::new().name("twl-ctl-quit".into()).spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                quitting.store(true, std::sync::atomic::Ordering::SeqCst);
+                let hook = QUIT_HOOK.lock().unwrap().clone();
+                match hook {
+                    Some(h) => h(),
+                    None => { let _ = tx.send(Input::Quit); }
+                }
+            });
+            json!({"ok": true})
         }
         "wm" => match req["arg"].as_str() {
             Some(a) if tx.send(Input::Wm(a.to_string())).is_ok() => json!({"ok": true}),

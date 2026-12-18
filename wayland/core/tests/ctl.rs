@@ -103,3 +103,19 @@ fn a_new_session_pid_replaces_the_old_one() {
     drop(win);
     server.alive();
 }
+
+/// `pave stop` asks the compositor to end through the socket (no `am` start of a JVM tool): it answers, ends, and leaves no socket file.
+#[test]
+fn quit_answers_ends_the_compositor_and_removes_the_socket() {
+    let server = common::spawn_server("twl-ctl-quit", (320, 200), false);
+    let path = server.socket.with_file_name("twl-ctl-quit.ctl");
+    twl_core::ctl::serve(path.clone(), server.tx.clone());
+    assert_eq!(ask(&path, r#"{"cmd":"ping"}"#)["ok"], true);
+    assert_eq!(ask(&path, r#"{"cmd":"quit"}"#)["ok"], true);
+    let t0 = std::time::Instant::now();
+    while path.exists() && t0.elapsed() < std::time::Duration::from_secs(3) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!path.exists(), "the control socket file is gone");
+    assert!(UnixStream::connect(&path).is_err(), "nothing listens any more");
+}
