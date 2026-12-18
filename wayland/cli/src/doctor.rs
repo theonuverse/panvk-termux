@@ -127,17 +127,6 @@ fn guest(paths: &Paths, cfg: &Config) -> Vec<Check> {
     v
 }
 
-/// Prints the report; returns true when nothing required is missing.
-pub fn print(checks: &[Check]) -> bool {
-    let mut all = true;
-    for k in checks {
-        let mark = if k.ok { "ok  " } else if k.optional { "warn" } else { "FAIL" };
-        all &= k.ok || k.optional;
-        println!("  {mark}  {:<22} {}", k.what, k.detail);
-    }
-    all
-}
-
 #[cfg(test)]
 mod tests {
     use super::zink_on;

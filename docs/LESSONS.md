@@ -153,3 +153,23 @@ Found 2026-12-13 while writing D-0004. These matter before `vkCreateDevice` can 
 - **plasmashell does not come back after a KWin crash:** it exits (`Could not create a shell surface object`, `QRhiGles2: Context is lost`) and nothing restarts it: with no systemd in the guest, `startplasma-wayland` fails to reach `org.freedesktop.systemd1` and starts it itself; on a real system `plasma-plasmashell.service` has `Restart=on-failure`. Not worked around (R1); the owner decides.
 - The Pave app is not started by `pave start` when the phone has another app in front ("did not come up"): `am force-stop com.termux.pave` and `am start -n com.termux.pave/.MainActivity` over adb, as in the `pave stop` note above.
 - **Leftover to clean up later:** `/usr/local/sbin/pave.before-restart-watch` in the guest is the `pave` binary from before the watcher and `stop` fix (2026-12-18). Delete it once the new one has had a few sessions.
+
+## Stopping a Plasma session fast (2026-12-18)
+Measured on the phone (Plasma, 23 processes), before and after:
+
+| | before (SIGTERM to the group, 3 s, then SIGKILL; `am` for the app) | now |
+|---|---|---|
+| `pave stop --session-only`, healthy | 3.07 s | 0.65 s (0.5 s shell, 0.2 s clients, no SIGKILL) |
+| `pave stop`, healthy, display and desktop | about 4.1 s (3.07 + 1.07) | 0.5 to 0.7 s |
+| display stop alone | 1.07 s (`am` starts a JVM: 1.03 s of it) | 0.1 s through `quit` on the control socket |
+| `pave stop` after `kill -ABRT` on KWin | 4.08 s | 0.5 s (0.35 s for the session, 0.1 s for the display) |
+| `pave stop -f` | | 0.2 s, everything SIGKILLed |
+
+- **Why the group hung (root cause, measured):** `kwin_wayland`, `plasma-keyboard` and `plasmashell` all catch SIGTERM, but when the whole group is signalled at once these three stay for more than 10 s. Asked *alone*, with everything else up, `plasma-keyboard` ends in 0.2 s and `plasmashell` in 0.6 s, and together in 0.5 s (`shellpair` run). So they hang when the services they talk to (`kded6`, `ksmserver`, `kactivitymanagerd`, the portals) die at the same moment, and KWin hangs while its clients still run. Not the GPU and not Pave: `konsole`, `es2gears_wayland` and `vkcube` end within 0.1 s.
+- **Two waves were not enough (attempt 1):** TERM to everything except KWin, its wrapper and the session bus, then the rest, still left `plasmashell`, `plasma-keyboard` and `kwin_wayland` for the 1.5 s cap and SIGKILL (2.67 s in all). **Three tiers work (attempt 2):** the shell (`plasmashell`, `plasma-keyboard`) first, then the other clients, then KWin, `kwin_wayland_wrapper` and the bus (`dbus-daemon`, `dbus-run-session`). The wrapper is in the last tier so that it cannot start a new KWin while the session ends. Nothing needed SIGKILL in five runs. The tiers live in `Desktop.stop_first` and `Desktop.stop_last` (`session.rs`); `stop.rs` does the waiting. Hypothesis, not confirmed (gdb cannot attach under proot): the shell blocks on D-Bus calls to services that are already gone.
+- `pave stop` never signals the group before the first status line (`stopping plasma`), and prints the time of each tier. With `PAVE_DEBUG=1` (or the Debug logging switch in `pave`) `stop.log` holds when every process ended and which, if any, needed SIGKILL.
+- **Socket `quit`:** the display stops itself when asked on its control socket, so `pave stop` does not start Android's `am` (about 1 s). `am` stays the fallback when the socket does not answer. Two traps found on the way: (1) the Pave screen in front starts the compositor again when only the service is stopped, so the service now closes the screen too (`finishAndRemoveTask`); (2) Android may freeze the process right after `stopSelf`, before the compositor thread has dropped its socket, so the quit thread waits for the compositor and removes `wayland-0` and its lock itself; the control socket removes only the file it bound (inode), because a start that follows must not lose its own.
+- **No implicit app launch:** only `pave start`, and Start display in the menu, open the Pave app, and only while Termux or Pave is in front (otherwise Android refuses: the message says so after 5 s; a normal start takes 0.6 to 1.3 s). `pave run`, `pave x11`, `pave status`, `pave doctor` and the menu never do. Opening the app does `pave autostart` (the Autostart setting), which is the app's own doing.
+- Reinstalling the APK over the running one makes Android restart its service, and with Autostart on the desktop starts on its own a few seconds later.
+- The terminal font is the terminal's business (Termux, Konsole, an SSH client): `pave` chooses colours and symbols only, and falls back to ASCII symbols outside a UTF-8 locale.
+
