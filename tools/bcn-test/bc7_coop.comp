@@ -1,0 +1,122 @@
+#version 450
+/* D-0016/D-0017 research: subgroup-cooperative BC7 (test only, not in Mesa).
+ *
+ * The one-texel-per-invocation layout of bcn_common.h (BCN_TEXELS 1), where
+ * a 16-wide Mali warp is one block. Instead of every lane decoding all six
+ * endpoints (bcn_bc7.comp), lane j < 6 decodes endpoint j with generic
+ * field-offset code and every lane takes all six with subgroupBroadcast,
+ * then its subset's two. Same results as bcn_bc7.comp.
+ */
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+#define BCN_TEXELS 1
+#define BCN_OUT_FORMAT rgba8ui
+#include "bcn_common.h"
+#include "bcn_bptc.h"
+#include "bcn_bptc_tables.h"
+
+/* n-bit value to 8 bits by repeating its top bits */
+uint
+expand8(uint v, uint n)
+{
+   return (v << (8u - n)) | (v >> (2u * n - 8u));
+}
+
+void
+main()
+{
+   bcn_block b;
+   bool live = bcn_begin(b);
+   /* Every lane of a block in the region fetches it, even one whose texel is
+    * cut off at the edge: its endpoint is needed by the others.
+    */
+   uvec3 l = gl_LocalInvocationID;
+   ivec3 rel = ivec3(ivec2(gl_WorkGroupID.xy) * 8 + ivec2(l.z & 1u, l.z >> 1) * 4, int(gl_WorkGroupID.z));
+   ivec3 origin = regs.offset + rel;
+   uvec4 p = all(lessThan(rel, regs.extent)) ? texelFetch(u_blocks, ivec3(origin.xy >> 2, origin.z), 0) : uvec4(0u);
+   int mode = findLSB(p.x & 0xffu);
+   uint m = mode < 0 ? 0u : bcn_bc7_modes[mode];
+   uint ns = m & 3u, pb = (m >> 2) & 7u, rb = (m >> 5) & 1u, isb = (m >> 6) & 1u;
+   uint cb = ((m >> 7) & 7u) + 4u, ab = (m >> 10) & 15u, epb = (m >> 14) & 1u, spb = (m >> 15) & 1u;
+   uint ib = ((m >> 16) & 3u) + 2u, ib2 = (m >> 18) & 3u;
+   uint start = uint(mode) + 1u;
+   uint fields = start + pb + 2u * rb + isb;
+
+   /* endpoint j of this lane (lanes 6..15 compute a dummy one) */
+   uint j = min(gl_SubgroupInvocationID, 5u), s = j >> 1;
+   uint pbit = 0u, n = cb, na = ab;
+   if (epb != 0u || spb != 0u) {
+      uint ppos = fields + 2u * ns * (3u * cb + ab) + (epb != 0u ? j : s);
+      pbit = bcn_bits(p, min(ppos, 127u), 1u);
+      n++;
+      na++;
+   }
+   uint e = 0u;
+   [[unroll]] for (uint c = 0u; c < 3u; c++) {
+      uint v = bcn_bits(p, min(fields + (c * 2u * ns + j) * cb, 127u), cb);
+      if (n > cb)
+         v = (v << 1) | pbit;
+      e |= expand8(v, n) << (8u * c);
+   }
+   if (ab != 0u) {
+      uint v = bcn_bits(p, min(fields + 6u * ns * cb + j * ab, 127u), ab);
+      if (na > ab)
+         v = (v << 1) | pbit;
+      e |= expand8(v, na) << 24;
+   } else {
+      e |= 0xff000000u;
+   }
+   if (s >= ns || mode < 0)
+      e = 0u;
+
+   uint part_id = bcn_bits(p, start, pb);
+   uint rotation = rb != 0u ? bcn_bits(p, start + pb, 2u) : 0u;
+   uint sel = isb != 0u ? bcn_bits(p, start + pb + 2u, 1u) : 0u;
+   uint subsets = ns == 2u ? bcn_part2[part_id] : ns == 3u ? bcn_part3[part_id] : 0u;
+   uint a = bcn_anchor[part_id];
+   uint anchors = 1u | (ns == 2u ? 1u << (a & 15u) : 0u) |
+                  (ns == 3u ? (1u << ((a >> 4) & 15u)) | (1u << ((a >> 8) & 15u)) : 0u);
+   uint n2 = ib2 != 0u ? 16u * ib2 - 1u : 0u;
+   uint n1 = 16u * ib - ns;
+
+   int t = b.first;
+   uint sub = (subsets >> (2 * t)) & 3u;
+   /* Broadcasts with constant lanes: one CLPER each on Mali. (A shuffle with
+    * a per-lane index, subgroupShuffle(e, 2 * sub), has no Mali instruction:
+    * NIR lowers it to a loop over the 16 lanes, 4 times slower overall.)
+    */
+   uint e0 = subgroupBroadcast(e, 0u), e1 = subgroupBroadcast(e, 1u);
+   uint e2 = subgroupBroadcast(e, 2u), e3 = subgroupBroadcast(e, 3u);
+   uint e4 = subgroupBroadcast(e, 4u), e5 = subgroupBroadcast(e, 5u);
+   uint lo = sub == 0u ? e0 : sub == 1u ? e2 : e4;
+   uint hi = sub == 0u ? e1 : sub == 1u ? e3 : e5;
+   if (!live)
+      return;
+   if (mode < 0) {
+      bcn_store(b, t, uvec4(0u));
+      return;
+   }
+
+   uvec2 s1 = bcn_indices_init(p, 128u - n2 - n1, ib, anchors, t);
+   uvec2 s2 = bcn_indices_init(p, 128u - n2, ib2, anchors, t);
+   uint i1 = bcn_index(s1, ib, anchors, t);
+   uint i2 = ib2 != 0u ? bcn_index(s2, ib2, anchors, t) : i1;
+   uint cbits = sel != 0u ? ib2 : ib;
+   uint abits = ib2 != 0u && sel == 0u ? ib2 : ib;
+   uint ci = sel != 0u ? i2 : i1;
+   uint ai = ib2 != 0u && sel == 0u ? i2 : i1;
+   uint cw = uint(bcn_weight(ci, cbits)), aw = uint(bcn_weight(ai, abits));
+   uint rb2 = (((lo & 0x00ff00ffu) * (64u - cw) + (hi & 0x00ff00ffu) * cw + 0x00200020u) >> 6) & 0x00ff00ffu;
+   uint g = (((lo >> 8) & 0xffu) * (64u - cw) + ((hi >> 8) & 0xffu) * cw + 32u) >> 6;
+   uint al = ((lo >> 24) * (64u - aw) + (hi >> 24) * aw + 32u) >> 6;
+   uvec4 col = uvec4(rb2 & 0xffu, g, rb2 >> 16, al);
+   if (rotation == 1u)
+      col = col.agbr;
+   else if (rotation == 2u)
+      col = col.rabg;
+   else if (rotation == 3u)
+      col = col.rgab;
+   bcn_store(b, t, col);
+}

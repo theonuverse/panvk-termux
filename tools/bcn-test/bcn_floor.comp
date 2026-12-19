@@ -1,0 +1,22 @@
+#version 450
+/* D-0015 benchmark floor: the same I/O as the BCn decode shaders
+ * (bcn_common.h, either layout) with no decoding. A decoder's time minus
+ * this is what its arithmetic costs. Build with -DBCN_OUT_FORMAT=<format>
+ * and -DBCN_TEXELS=<1, 4 or 16>.
+ */
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "bcn_common.h"
+
+void
+main()
+{
+   bcn_block b;
+   if (!bcn_begin(b))
+      return;
+   /* use the payload so the fetch is not removed */
+   [[unroll]] for (int k = 0; k < BCN_TEXELS; k++) {
+      int t = b.first + k;
+      bcn_store(b, t, b.payload ^ uvec4(t));
+   }
+}

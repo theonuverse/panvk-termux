@@ -1,0 +1,1640 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 00:29:30 +0100
+Subject: [PATCH 42/42] vulkan/runtime: add vk_texcompress_bcn, a compute
+ decoder for BC1-BC7
+
+What: a common helper, in the shape of vk_texcompress_etc2 and
+vk_texcompress_astc, that decodes BC1, BC2, BC3, BC4 and BC5 (UNORM and
+SNORM), BC6H (UFLOAT and SFLOAT) and BC7 on the GPU into an uncompressed
+image, bit-exact, for drivers that emulate the BC formats. Nothing uses
+it yet.
+Why: Mali GPUs have no BCn, and desktop games and DXVK need
+textureCompressionBC. RADV and ANV already emulate ETC2 and ASTC through
+these runtime helpers; a BCn twin is the same design at the same layer,
+usable by any driver on BC-less hardware. BC textures are decoded at
+every upload, so the decode must be fast.
+How:
+- vk_texcompress_bcn.c: a push-descriptor set (binding 0 the blocks as a
+  sampled R32G32_UINT or R32G32B32A32_UINT view, binding 1 a UINT storage
+  view of the decoded image), one pipeline per format class and image
+  type (2D array or 3D), made on first use under a mutex and selected by
+  specialization constants; vk_texcompress_bcn_decode() records bind,
+  push (region: offset, extent; z is the first layer or slice and the
+  count) and a dispatch with each shader's workgroup size. The header has
+  the emulation, load and store format helpers.
+- The shaders (bcn/) are written from the Khronos Data Format
+  specification. They store the exact integer encoding: RGBA8 for
+  BC1/2/3/7 (SRGB images through a UINT view), 16 bits for BC4/BC5
+  (R16/R16G16 UNORM or SNORM: their mixes need more than 8 bits),
+  half-float bits for BC6H (-0.0 kept, as in the spec). So no float to
+  UNORM conversion can round differently between devices.
+- bcn_common.h: BCN_TEXELS (1, 4, 8 or 16 texels per invocation) picks
+  the layout at build time; the decoders' source is the same for all.
+  Measured on Mali-G1-Ultra: one block per invocation makes a warp's
+  store touch 16 blocks and costs 2.5 times the stores of a warp that
+  writes one block, while one texel per invocation repeats the block's
+  work (mode, endpoints, palette) 16 times; 4 or 8 texels per invocation
+  (4 or 2 invocations per block) store as fast as 1 and repeat the work
+  only 4 or 2 times. Staging texels in shared memory was slower (it goes
+  through the same load/store unit). bcn/meson.build builds each shader
+  with its fastest layout: 4 for BC1, BC2, BC4 and BC6H, 8 for BC3, BC5
+  and BC7 (BC3 gets its own build of the S3TC shader).
+- BC1-BC5: the spec's real mixes (thirds, halves, sevenths, fifths)
+  rounded exactly, ties up (BC1's 1/2 mix can tie), as a multiply and a
+  shift, (n * K + 2^(S-1)) >> S, instead of a division (a long
+  special-function sequence on Mali); each K and S was checked for every
+  numerator the formats can give by tools/bcn-test/bcn_magic.py in the
+  panvk-termux repo. RGTC SNORM: -128 reads as -127, the mode is chosen
+  on the raw values. The palette is computed once per invocation.
+- BC6H/BC7: bcn_bptc_tables.py (run at build time) reads the BPTC tables
+  of Mesa's CPU decoder (src/util/format/texcompress_bptc_tmp.h: BC7
+  mode parameters, partition and anchor tables, the bit layout of each
+  BC6H mode), so the GPU and CPU decoders cannot disagree, and writes
+  bcn_bptc_tables.h: packed tables and one function per mode that
+  gathers the endpoint bits at constant positions. The modes are chosen
+  through a tree of [[dont_flatten]] ifs: panfrost's peephole select
+  (limit 64) otherwise turned each mode into selects, so that every
+  block computed all of them (62 registers with spills). BC7 endpoints
+  are packed RGBA8 words mixed two channels at a time in 16-bit lanes.
+  Texel indices are read as a stream from the invocation's first texel;
+  the interpolation weights are (i * 4095 / (2^b - 1) + 32) >> 6, which
+  gives the spec's tables. bcn_bptc.h holds the shared helpers.
+- Built with glslang like the ASTC decoder, only if glslang is found;
+  one SPIR-V header per shader and image type.
+Reference: Khronos Data Format spec 1.3, S3TC, RGTC and BPTC chapters;
+src/util/format/texcompress_bptc_tmp.h (tables, and the test's
+reference); vk_texcompress_etc2.c and vk_texcompress_astc.c (structure).
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra MC12, kbase uAPI 1.38) and
+llvmpipe (Fedora 45 lavapipe), Fedora 45 guest, tools/bcn-test in the
+panvk-termux repo: the shipped SPIR-V and every layout (1, 4, 8, 16),
+11 formats, 2D array and 3D, an image whose last block column and row
+are cut off and three regions each, against a CPU reference (BC1-BC5
+spec math in doubles, BC6H/BC7 util/format BPTC): 110 of 110 bit-exact
+on both devices. Steered blocks cover BC1's three-colour mode and 1/2
+tie, RGTC -128 and the five-value mode, each BC7 mode and the reserved
+one, and BC6H -0.0. Wrong K constants (S3TC, RGTC SNORM), a wrong BPTC
+weight or a wrong BC6H unquantize bias each fail every layout.
+2048x2048 decode on Mali-G1 (random blocks, ms): BC1 0.44, BC2 0.43,
+BC3 0.47, BC4 0.36, BC5 0.43, BC6H 0.96/1.08, BC7 0.86; every block in
+one mode (as in real textures): BC7 0.66-0.69, BC6H 0.74-0.86. BC1-BC5
+run at the cost of fetching the blocks and storing the texels alone.
+Kraid: 28-36 registers for BC1-BC5, BC6H 55-58 without spills, BC7 64
+with 6 spills (still its fastest layout). Built without warnings.
+No functional change on: all drivers (no user yet).
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/vulkan/runtime/bcn/bcn_bc6.comp       | 120 +++++++++
+ src/vulkan/runtime/bcn/bcn_bc7.comp       |  97 +++++++
+ src/vulkan/runtime/bcn/bcn_bptc.h         |  68 +++++
+ src/vulkan/runtime/bcn/bcn_bptc_tables.py | 249 ++++++++++++++++++
+ src/vulkan/runtime/bcn/bcn_common.h       | 137 ++++++++++
+ src/vulkan/runtime/bcn/bcn_rgtc.comp      |  45 ++++
+ src/vulkan/runtime/bcn/bcn_rgtc.h         | 119 +++++++++
+ src/vulkan/runtime/bcn/bcn_s3tc.comp      |  84 ++++++
+ src/vulkan/runtime/bcn/meson.build        |  42 +++
+ src/vulkan/runtime/meson.build            |   3 +
+ src/vulkan/runtime/vk_texcompress_bcn.c   | 302 ++++++++++++++++++++++
+ src/vulkan/runtime/vk_texcompress_bcn.h   | 184 +++++++++++++
+ 12 files changed, 1450 insertions(+)
+ create mode 100644 src/vulkan/runtime/bcn/bcn_bc6.comp
+ create mode 100644 src/vulkan/runtime/bcn/bcn_bc7.comp
+ create mode 100644 src/vulkan/runtime/bcn/bcn_bptc.h
+ create mode 100644 src/vulkan/runtime/bcn/bcn_bptc_tables.py
+ create mode 100644 src/vulkan/runtime/bcn/bcn_common.h
+ create mode 100644 src/vulkan/runtime/bcn/bcn_rgtc.comp
+ create mode 100644 src/vulkan/runtime/bcn/bcn_rgtc.h
+ create mode 100644 src/vulkan/runtime/bcn/bcn_s3tc.comp
+ create mode 100644 src/vulkan/runtime/bcn/meson.build
+ create mode 100644 src/vulkan/runtime/vk_texcompress_bcn.c
+ create mode 100644 src/vulkan/runtime/vk_texcompress_bcn.h
+
+diff --git a/src/vulkan/runtime/bcn/bcn_bc6.comp b/src/vulkan/runtime/bcn/bcn_bc6.comp
+new file mode 100644
+index 00000000000..f3d7ba40e8b
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_bc6.comp
+@@ -0,0 +1,120 @@
++#version 450
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* BC6H (Khronos Data Format Specification, "BPTC Compressed Texture Image
++ * Formats", BC6H / RGB FLOAT), signed or unsigned, to the half-float bits of
++ * R16G16B16A16_SFLOAT through a UINT view, alpha 1.0.
++ *
++ * Per block: the mode, its endpoint fields (bcn_bptc_tables.h: straight-line
++ * code per mode), the delta transform and the unquantization; per texel: its
++ * subset, its index, the mix and the final scaling to half-float bits.
++ */
++
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_control_flow_attributes : require
++
++#define BCN_OUT_FORMAT rgba16ui
++#include "bcn_common.h"
++#include "bcn_bptc.h"
++#include "bcn_bptc_tables.h"
++
++layout(constant_id = 0) const bool SIGNED = false;
++
++/* Endpoint to the 16-bit range the mix works in. */
++ivec3
++unquantize(ivec3 v, int bits)
++{
++   ivec3 r;
++   if (SIGNED) {
++      if (bits >= 16)
++         return v;
++      ivec3 mag = abs(v);
++      r = mix((mag * 32768 + 16384) >> (bits - 1), ivec3(0x7fff), greaterThanEqual(mag, ivec3((1 << (bits - 1)) - 1)));
++      r = mix(r, ivec3(0), equal(v, ivec3(0)));
++      return mix(r, -r, lessThan(v, ivec3(0)));
++   }
++   if (bits >= 15)
++      return v;
++   r = (v * 32768 + 16384) >> (bits - 1);
++   r = mix(r, ivec3(0xffff), equal(v, ivec3((1 << bits) - 1)));
++   return mix(r, ivec3(0), equal(v, ivec3(0)));
++}
++
++ivec3
++sign_extend(ivec3 v, ivec3 bits)
++{
++   return ivec3(bitfieldExtract(v.x, 0, bits.x), bitfieldExtract(v.y, 0, bits.y), bitfieldExtract(v.z, 0, bits.z));
++}
++
++void
++main()
++{
++   bcn_block b;
++   if (!bcn_begin(b))
++      return;
++
++   uvec4 p = b.payload;
++   /* Two-bit modes 0 and 1, otherwise a five-bit code (table index 2..17). */
++   int mode = (p.x & 2u) == 0u ? int(p.x & 1u) : 2 + int(((p.x >> 1) & 0xeu) | (p.x & 1u));
++   uint m = bcn_bc6_modes[mode];
++   if ((m & 1u) == 0u) {
++      /* Reserved mode: zero, alpha 1.0. */
++      [[unroll]] for (int k = 0; k < BCN_TEXELS; k++)
++         bcn_store(b, b.first + k, uvec4(0u, 0u, 0u, 0x3c00u));
++      return;
++   }
++   int epb = int((m >> 2) & 31u);
++   uint ib = (m >> 7) & 7u;
++   bool two = (m & (1u << 10)) != 0u;
++   ivec3 dbits = ivec3((uvec3(m) >> uvec3(11, 16, 21)) & 31u);
++
++   ivec3 e0, e1, e2, e3;
++   bcn_bc6_fields(p, mode, e0, e1, e2, e3);
++
++   if ((m & 2u) != 0u) {
++      /* Transformed endpoints: the others are signed offsets from e0. */
++      int mask = (1 << epb) - 1;
++      e1 = (e0 + sign_extend(e1, dbits)) & mask;
++      e2 = (e0 + sign_extend(e2, dbits)) & mask;
++      e3 = (e0 + sign_extend(e3, dbits)) & mask;
++   }
++   if (SIGNED) {
++      ivec3 eb = ivec3(epb);
++      e0 = sign_extend(e0, eb);
++      e1 = sign_extend(e1, eb);
++      e2 = sign_extend(e2, eb);
++      e3 = sign_extend(e3, eb);
++   }
++   e0 = unquantize(e0, epb);
++   e1 = unquantize(e1, epb);
++   e2 = unquantize(e2, epb);
++   e3 = unquantize(e3, epb);
++
++   /* Indices fill the end of the block; a two-region mode has its 5
++    * partition bits just before them.
++    */
++   uint nindex = 16u * ib - (two ? 2u : 1u);
++   uint part_id = two ? bcn_bits(p, 128u - nindex - 5u, 5u) : 0u;
++   uint subsets = two ? bcn_part2[part_id] : 0u;
++   uint anchors = 1u | (two ? 1u << (bcn_anchor[part_id] & 15u) : 0u);
++   uvec2 s = bcn_indices_init(p, 128u - nindex, ib, anchors, b.first);
++
++   [[unroll]] for (int k = 0; k < BCN_TEXELS; k++) {
++      int t = b.first + k;
++      uint i = bcn_index(s, ib, anchors, t);
++      bool second = ((subsets >> (2 * t)) & 3u) != 0u;
++      int w = bcn_weight(i, ib);
++      ivec3 c = bcn_mix(ivec4(second ? e2 : e0, 0), ivec4(second ? e3 : e1, 0), w).rgb;
++      /* Scale to half-float bits: 31/64 of the unsigned range; 31/32 of the
++       * magnitude with the sign bit for signed (-0.0 stays -0.0).
++       */
++      if (SIGNED)
++         c = mix((c * 31) >> 5, 0x8000 | ((-c * 31) >> 5), lessThan(c, ivec3(0)));
++      else
++         c = (c * 31) >> 6;
++      bcn_store(b, t, uvec4(uvec3(c), 0x3c00u));
++   }
++}
+diff --git a/src/vulkan/runtime/bcn/bcn_bc7.comp b/src/vulkan/runtime/bcn/bcn_bc7.comp
+new file mode 100644
+index 00000000000..c48f0321996
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_bc7.comp
+@@ -0,0 +1,97 @@
++#version 450
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* BC7 (Khronos Data Format Specification, "BPTC Compressed Texture Image
++ * Formats", BC7 / RGBA UNORM) to RGBA8 through a UINT view.
++ *
++ * Per block: the mode, its endpoints (bcn_bptc_tables.h: straight-line code
++ * per mode), partition, rotation, index selection and the anchor texels; per
++ * texel: its subset, its index (or two) and the mix.
++ */
++
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_control_flow_attributes : require
++
++#define BCN_OUT_FORMAT rgba8ui
++#include "bcn_common.h"
++#include "bcn_bptc.h"
++#include "bcn_bptc_tables.h"
++
++void
++main()
++{
++   bcn_block b;
++   if (!bcn_begin(b))
++      return;
++
++   uvec4 p = b.payload;
++   int mode = findLSB(p.x & 0xffu);
++   if (mode < 0) {
++      /* No mode bit: a reserved block, which decodes to zero. */
++      [[unroll]] for (int k = 0; k < BCN_TEXELS; k++)
++         bcn_store(b, b.first + k, uvec4(0u));
++      return;
++   }
++
++   uint m = bcn_bc7_modes[mode];
++   uint ns = m & 3u, pb = (m >> 2) & 7u, rb = (m >> 5) & 1u, isb = (m >> 6) & 1u;
++   uint ib = ((m >> 16) & 3u) + 2u, ib2 = (m >> 18) & 3u;
++
++   uint start = uint(mode) + 1u;
++   uint part_id = bcn_bits(p, start, pb);
++   uint rotation = rb != 0u ? bcn_bits(p, start + pb, 2u) : 0u;
++   uint sel = isb != 0u ? bcn_bits(p, start + pb + 2u, 1u) : 0u;
++
++   uint e0, e1, e2, e3, e4, e5;
++   bcn_bc7_endpoints(p, mode, e0, e1, e2, e3, e4, e5);
++
++   uint subsets = ns == 2u ? bcn_part2[part_id] : ns == 3u ? bcn_part3[part_id] : 0u;
++   uint a = bcn_anchor[part_id];
++   /* Anchor texels store their index with one bit less. */
++   uint anchors = 1u | (ns == 2u ? 1u << (a & 15u) : 0u) |
++                  (ns == 3u ? (1u << ((a >> 4) & 15u)) | (1u << ((a >> 8) & 15u)) : 0u);
++
++   /* The indices fill the end of the block: primary, then secondary. */
++   uint n2 = ib2 != 0u ? 16u * ib2 - 1u : 0u;
++   uint n1 = 16u * ib - ns;
++   uvec2 s1 = bcn_indices_init(p, 128u - n2 - n1, ib, anchors, b.first);
++   uvec2 s2 = bcn_indices_init(p, 128u - n2, ib2, anchors, b.first);
++
++   /* Colour and alpha weights' index widths (modes 4 and 5 have two index
++    * sets; the selection bit swaps them).
++    */
++   uint cbits = sel != 0u ? ib2 : ib;
++   uint abits = ib2 != 0u && sel == 0u ? ib2 : ib;
++
++   [[unroll]] for (int k = 0; k < BCN_TEXELS; k++) {
++      int t = b.first + k;
++      uint i1 = bcn_index(s1, ib, anchors, t);
++      uint i2 = ib2 != 0u ? bcn_index(s2, ib2, anchors, t) : i1;
++      uint ci = sel != 0u ? i2 : i1;
++      uint ai = ib2 != 0u && sel == 0u ? i2 : i1;
++
++      uint s = (subsets >> (2 * t)) & 3u;
++      uint lo = s == 0u ? e0 : s == 1u ? e2 : e4;
++      uint hi = s == 0u ? e1 : s == 1u ? e3 : e5;
++      /* the spec's mix, ((64 - w) a + w b + 32) >> 6, for red and blue at
++       * once in 16-bit lanes (at most 255 * 64 + 32: no carry between them)
++       */
++      uint cw = uint(bcn_weight(ci, cbits)), aw = uint(bcn_weight(ai, abits));
++      uint rb = (((lo & 0x00ff00ffu) * (64u - cw) + (hi & 0x00ff00ffu) * cw + 0x00200020u) >> 6) & 0x00ff00ffu;
++      uint g = (((lo >> 8) & 0xffu) * (64u - cw) + ((hi >> 8) & 0xffu) * cw + 32u) >> 6;
++      uint a = ((lo >> 24) * (64u - aw) + (hi >> 24) * aw + 32u) >> 6;
++      uvec4 c = uvec4(rb & 0xffu, g, rb >> 16, a);
++
++      /* Rotation 1, 2, 3 swaps alpha with red, green, blue. */
++      if (rotation == 1u)
++         c = c.agbr;
++      else if (rotation == 2u)
++         c = c.rabg;
++      else if (rotation == 3u)
++         c = c.rgab;
++      bcn_store(b, t, uvec4(c));
++   }
++}
+diff --git a/src/vulkan/runtime/bcn/bcn_bptc.h b/src/vulkan/runtime/bcn/bcn_bptc.h
+new file mode 100644
+index 00000000000..3a3d18fb15b
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_bptc.h
+@@ -0,0 +1,68 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Helpers shared by the BC6H and BC7 decoders (Khronos Data Format
++ * Specification, "BPTC Compressed Texture Image Formats").
++ */
++
++#ifndef BCN_BPTC_H
++#define BCN_BPTC_H
++
++/* Bits [start, start + n) of the 128-bit block, n <= 32, start + n <= 128. */
++uint
++bcn_bits(uvec4 p, uint start, uint n)
++{
++   uint w = start >> 5, o = start & 31u;
++   uint lo = p[w] >> o;
++   if (o + n > 32u)
++      lo |= p[min(w + 1u, 3u)] << (32u - o);  /* o > 0 here */
++   return n == 32u ? lo : lo & ((1u << n) - 1u);
++}
++
++/* The texel indices of a block: a stream of bits from `start` to the end of
++ * the block, texel 0's index first, `bits` wide, an anchor texel's (a bit of
++ * `anchors`) one bit narrower. The reader holds a 64-bit window from the
++ * invocation's first texel on and takes its texels' indices in order.
++ */
++uvec2
++bcn_indices_init(uvec4 p, uint start, uint bits, uint anchors, int first)
++{
++   uint pos = start + bits * uint(first) - uint(bitCount(anchors & ((1u << first) - 1u)));
++   if (pos >= 128u)
++      return uvec2(0u);
++   uint w = pos >> 5, o = pos & 31u;
++   uvec3 q = uvec3(p[w], w < 3u ? p[w + 1u] : 0u, w < 2u ? p[w + 2u] : 0u);
++   return o == 0u ? q.xy : uvec2((q.x >> o) | (q.y << (32u - o)), (q.y >> o) | (q.z << (32u - o)));
++}
++
++/* The index of texel t, the next one of the stream. */
++uint
++bcn_index(inout uvec2 s, uint bits, uint anchors, int t)
++{
++   uint n = bits - ((anchors >> t) & 1u);
++   uint v = s.x & ((1u << n) - 1u);
++   s = uvec2((s.x >> n) | (s.y << (32u - n)), s.y >> n);
++   return v;
++}
++
++/* The interpolation weight of index i of a bits-wide index (2, 3 or 4),
++ * the spec's tables: (i * 4095 / (2^bits - 1) + 32) >> 6 gives them
++ * (tools/bcn-test/bcn_magic.py checks it), 4095 / (2^bits - 1) is exact.
++ */
++int
++bcn_weight(uint i, uint bits)
++{
++   uint k = bits == 2u ? 1365u : bits == 3u ? 585u : 273u;
++   return int((i * k + 32u) >> 6);
++}
++
++/* The spec's interpolation of two endpoints with a 0..64 weight. */
++ivec4
++bcn_mix(ivec4 e0, ivec4 e1, int w)
++{
++   return ((64 - w) * e0 + w * e1 + 32) >> 6;
++}
++
++#endif
+diff --git a/src/vulkan/runtime/bcn/bcn_bptc_tables.py b/src/vulkan/runtime/bcn/bcn_bptc_tables.py
+new file mode 100644
+index 00000000000..6bf59120d45
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_bptc_tables.py
+@@ -0,0 +1,249 @@
++# Copyright 2026 theonuverse
++# SPDX-License-Identifier: MIT
++"""Generate bcn_bptc_tables.h, the BC6H/BC7 tables of the BCn decode shaders.
++
++The tables are the fixed data of the BPTC formats (Khronos Data Format
++Specification, "BPTC Compressed Texture Image Formats"): BC7's mode
++parameters, the partition and anchor tables, and the bit layout of every BC6H
++mode. They are read from Mesa's CPU decoder (src/util/format/
++texcompress_bptc_tmp.h), so the GPU decoders and the CPU decoder can never
++disagree about them.
++
++The output is GLSL: packed constant arrays, and one function per BC6H mode
++that gathers the endpoint bits with constant positions, so a block's endpoint
++decode is straight-line code instead of a loop over a table.
++"""
++
++import argparse
++import re
++
++
++def parse(text):
++    def block(name):
++        m = re.search(r"\b%s\b[^=]*=\s*\{(.*?)\n\};" % name, text, re.S)
++        if not m:
++            raise SystemExit("bcn_bptc_tables.py: %s not found" % name)
++        return m.group(1)
++
++    def ints(s):
++        return [int(v, 0) for v in re.findall(r"0x[0-9a-fA-F]+|-?\d+", s)]
++
++    unorm = []
++    for row in re.findall(r"/\*\s*\d\s*\*/\s*\{([^}]*)\}", block("bptc_unorm_modes")):
++        vals = [v.strip() for v in row.split(",")]
++        unorm.append([1 if v == "true" else 0 if v == "false" else int(v) for v in vals])
++    assert len(unorm) == 8
++
++    floats = []
++    body = block("bptc_float_modes")
++    entries = re.split(r"/\*\s*[01]+\s*\*/", body)[1:]
++    for e in entries:
++        if "reserved" in e:
++            floats.append(None)
++            continue
++        head = re.match(r"\s*\{\s*false,\s*(true|false),\s*(\d+),\s*(\d+),\s*(\d+),\s*\{\s*(\d+),\s*(\d+),\s*(\d+)\s*\}", e)
++        fields = re.findall(r"\{\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(true|false)\s*\}", e)
++        floats.append({
++            "transformed": head.group(1) == "true",
++            "pb": int(head.group(2)),
++            "epb": int(head.group(3)),
++            "ib": int(head.group(4)),
++            "delta": [int(head.group(i)) for i in (5, 6, 7)],
++            "fields": [(int(a), int(b), int(c), int(d), r == "true") for a, b, c, d, r in fields],
++        })
++    assert len(floats) == 18
++
++    part2 = ints(block("partition_table1"))
++    part3 = ints(block("partition_table2"))
++    anchors = ints(block("anchor_indices"))
++    assert len(part2) == 64 and len(part3) == 64 and len(anchors) == 192
++    return unorm, floats, part2, part3, anchors
++
++
++def bits_expr(offset, n):
++    """GLSL for bits [offset, offset + n) of the uvec4 p, n <= 16."""
++    w, o = offset >> 5, offset & 31
++    if o + n <= 32:
++        return "bitfieldExtract(p[%d], %d, %d)" % (w, o, n)
++    lo = 32 - o
++    return "(bitfieldExtract(p[%d], %d, %d) | (bitfieldExtract(p[%d], 0, %d) << %du))" % (w, o, lo, w + 1, n - lo, lo)
++
++
++def dispatch(out, modes, call, depth=1):
++    """A binary tree of ifs on `mode` over the sorted list modes, each marked
++    [[dont_flatten]]: Mesa's peephole select would otherwise turn a mode's few
++    dozen instructions into selects, so that every block computed every mode
++    (all at once, in many more registers). With branches a warp runs only the
++    modes of its own blocks."""
++    ind = "   " * depth
++    if len(modes) == 1:
++        out.append(ind + call(modes[0]))
++        return
++    half = len(modes) // 2
++    out.append(ind + "[[dont_flatten]] if (mode < %d) {" % modes[half])
++    dispatch(out, modes[:half], call, depth + 1)
++    out.append(ind + "} else {")
++    dispatch(out, modes[half:], call, depth + 1)
++    out.append(ind + "}")
++
++
++def emit(unorm, floats, part2, part3, anchors):
++    out = ["/* Generated by bcn_bptc_tables.py from src/util/format/texcompress_bptc_tmp.h. Do not edit. */",
++           "", "#ifndef BCN_BPTC_TABLES_H", "#define BCN_BPTC_TABLES_H", ""]
++
++    def arr(name, vals, fmt="0x%08xu"):
++        out.append("const uint %s[%d] = uint[](" % (name, len(vals)))
++        for i in range(0, len(vals), 8):
++            out.append("   " + ", ".join(fmt % v for v in vals[i:i + 8]) + ("," if i + 8 < len(vals) else ""))
++        out.append(");")
++        out.append("")
++
++    out.append("/* Subset of each texel, 2 bits per texel (texel 0 in bits 0-1). */")
++    arr("bcn_part2", part2)
++    arr("bcn_part3", part3)
++    out.append("/* Anchor texels: bits 0-3 second subset of 2, 4-7 second of 3, 8-11 third of 3. */")
++    arr("bcn_anchor", [anchors[i] | anchors[64 + i] << 4 | anchors[128 + i] << 8 for i in range(64)], "0x%03xu")
++
++    # BC7 mode parameters, packed:
++    # 0-1 subsets, 2-4 partition bits, 5 rotation bits (2), 6 index selection bit, 7-9 colour bits - 4,
++    # 10-13 alpha bits, 14 endpoint p-bits, 15 shared p-bits, 16-17 index bits - 2, 18-19 secondary index bits
++    packed = []
++    for ns, pb, rb, isb, cb, ab, epb, spb, ib, ib2 in unorm:
++        packed.append(ns | pb << 2 | rb << 5 | isb << 6 | (cb - 4) << 7 | ab << 10 | epb << 14 | spb << 15 |
++                      (ib - 2) << 16 | ib2 << 18)
++    out.append("/* BC7 modes, see bcn_bptc_tables.py for the packing. */")
++    arr("bcn_bc7_modes", packed)
++
++    # BC7: one function per mode returning the six endpoints (subset s: e[2s], e[2s+1]) as RGBA8 packed
++    # in a word (red in bits 0-7).
++    out.append("/* BC7 endpoints, mode by mode: fields, p-bits and the expansion to 8 bits, with constant")
++    out.append(" * positions; each endpoint's RGBA8 packed in a word, red in bits 0-7. Unused subsets are zero. */")
++    for mode, (ns, pb, rb, isb, cb, ab, epb, spb, ib, ib2) in enumerate(unorm):
++        pos = mode + 1 + pb + (2 if rb else 0) + isb
++        raw = {}
++        for comp in range(3):
++            for s in range(ns):
++                for e in range(2):
++                    raw[(s, e, comp)] = bits_expr(pos, cb)
++                    pos += cb
++        if ab:
++            for s in range(ns):
++                for e in range(2):
++                    raw[(s, e, 3)] = bits_expr(pos, ab)
++                    pos += ab
++        pbit = {}
++        if epb:
++            for s in range(ns):
++                for e in range(2):
++                    pbit[(s, e)] = bits_expr(pos, 1)
++                    pos += 1
++        elif spb:
++            for s in range(ns):
++                v = bits_expr(pos, 1)
++                pos += 1
++                pbit[(s, 0)] = pbit[(s, 1)] = v
++        n_index = 16 * ib - ns + (16 * ib2 - 1 if ib2 else 0)
++        assert pos + n_index == 128, "BC7 mode %d: endpoints end at bit %d" % (mode, pos)
++
++        out.append("void")
++        out.append("bcn_bc7_endpoints_%d(uvec4 p, out uint e0, out uint e1, out uint e2, out uint e3, "
++                   "out uint e4, out uint e5)" % mode)
++        out.append("{")
++        for s in range(3):
++            for e in range(2):
++                name = "e%d" % (2 * s + e)
++                if s >= ns:
++                    out.append("   %s = 0u;" % name)
++                    continue
++                comps = []
++                for comp in range(4):
++                    if comp == 3 and not ab:
++                        comps.append("0xff000000u")
++                        continue
++                    bits = cb if comp < 3 else ab
++                    v = raw[(s, e, comp)]
++                    if (s, e) in pbit:
++                        v = "((%s << 1u) | %s)" % (v, pbit[(s, e)])
++                        bits += 1
++                    var = "v%d%d%d" % (s, e, comp)
++                    out.append("   uint %s = %s;" % (var, v))
++                    # n bits to 8 by repeating the top bits, then to its byte
++                    comps.append("(((%s << %du) | (%s >> %du)) << %du)" % (var, 8 - bits, var, 2 * bits - 8, 8 * comp))
++                out.append("   %s = %s;" % (name, " | ".join(comps)))
++        out.append("}")
++        out.append("")
++
++    out.append("void")
++    out.append("bcn_bc7_endpoints(uvec4 p, int mode, out uint e0, out uint e1, out uint e2, out uint e3, "
++               "out uint e4, out uint e5)")
++    out.append("{")
++    out.append("   e0 = e1 = e2 = e3 = e4 = e5 = 0u;")
++    dispatch(out, list(range(8)), lambda m: "bcn_bc7_endpoints_%d(p, e0, e1, e2, e3, e4, e5);" % m)
++    out.append("}")
++    out.append("")
++
++    # BC6H: one function per mode gathering the endpoint fields with constant offsets.
++    out.append("/* BC6H endpoint fields, mode by mode (mode index as in the table: 0, 1, then 2 + the 5-bit")
++    out.append(" * code's bits 4-2 and 0). Each returns the raw endpoints e[0..3], before the delta")
++    out.append(" * transform and unquantization. */")
++    params = []
++    for idx, m in enumerate(floats):
++        if m is None:
++            params.append(0)
++            continue
++        pos = 2 if idx < 2 else 5
++        acc = {}
++        for ep, comp, off, n, rev in m["fields"]:
++            v = bits_expr(pos, n)
++            if rev:
++                v = "(bitfieldReverse(%s) >> %du)" % (v, 32 - n)
++            if off:
++                v = "(%s << %du)" % (v, off)
++            acc.setdefault((ep, comp), []).append(v)
++            pos += n
++        out.append("void")
++        out.append("bcn_bc6_fields_%d(uvec4 p, out ivec3 e0, out ivec3 e1, out ivec3 e2, out ivec3 e3)" % idx)
++        out.append("{")
++        for ep in range(4):
++            comps = []
++            for comp in range(3):
++                parts = acc.get((ep, comp))
++                comps.append(" | ".join(parts) if parts else "0u")
++            out.append("   e%d = ivec3(uvec3(%s));" % (ep, ", ".join(comps)))
++        out.append("}")
++        out.append("")
++        # the partition bits follow the fields, and the indices fill the block up to bit 128
++        n_index = 16 * m["ib"] - (2 if m["pb"] else 1)
++        assert pos + m["pb"] + n_index == 128, "BC6H mode %d: fields end at bit %d" % (idx, pos)
++        # params: 0 valid, 1 transformed, 2-6 endpoint bits, 7-9 index bits, 10 has partition,
++        # 11-15, 16-20, 21-25 delta bits r, g, b
++        params.append(1 | int(m["transformed"]) << 1 | m["epb"] << 2 | m["ib"] << 7 | int(m["pb"] > 0) << 10 |
++                      m["delta"][0] << 11 | m["delta"][1] << 16 | m["delta"][2] << 21)
++    out.append("/* BC6H mode parameters, see bcn_bptc_tables.py for the packing. */")
++    arr("bcn_bc6_modes", params)
++
++    out.append("void")
++    out.append("bcn_bc6_fields(uvec4 p, int mode, out ivec3 e0, out ivec3 e1, out ivec3 e2, out ivec3 e3)")
++    out.append("{")
++    out.append("   e0 = e1 = e2 = e3 = ivec3(0);")
++    dispatch(out, [i for i, m in enumerate(floats) if m is not None],
++             lambda m: "bcn_bc6_fields_%d(p, e0, e1, e2, e3);" % m)
++    out.append("}")
++    out.append("")
++    out.append("#endif")
++    return "\n".join(out) + "\n"
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("input")
++    ap.add_argument("output")
++    args = ap.parse_args()
++    with open(args.input) as f:
++        text = f.read()
++    with open(args.output, "w") as f:
++        f.write(emit(*parse(text)))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/vulkan/runtime/bcn/bcn_common.h b/src/vulkan/runtime/bcn/bcn_common.h
+new file mode 100644
+index 00000000000..5aedcc0ba6f
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_common.h
+@@ -0,0 +1,137 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Shared interface of the BCn decode shaders (vk_texcompress_bcn.c).
++ *
++ * BCN_TEXELS, the texels one invocation decodes, picks the layout at build
++ * time (a decoder's source is the same for all three):
++ *
++ * - 16: one invocation per block. The block's shared work (mode,
++ *   endpoints, palette) is done once, but a 16-wide Mali warp's store
++ *   instruction touches 16 blocks. A workgroup is 8x8 blocks.
++ * - 8: two invocations per block, two rows each; a warp is eight blocks
++ *   in a row, a workgroup 8x8 blocks.
++ * - 4: four invocations per block, one row of 4 texels each; a warp is
++ *   four blocks, a workgroup 16x16 texels.
++ * - 1: one invocation per texel; a warp is one block (its fetch is one
++ *   address, its stores one block of the destination), a workgroup four
++ *   blocks, 8x8 texels. Every lane repeats the block's shared work.
++ *
++ * The source is a view of the compressed image as R32G32_UINT (8-byte
++ * blocks) or R32G32B32A32_UINT (16-byte blocks), one texel per block. The
++ * destination is a UINT view of the decoded image: the shaders compute the
++ * exact integer encoding of every texel, so no float to UNORM/SNORM
++ * conversion can round differently on different hardware.
++ *
++ * A shader defines BCN_OUT_FORMAT (the destination's format qualifier),
++ * BCN_3D for 3D images (2D array otherwise) and BCN_TEXELS (16 if not),
++ * then has the shape
++ *
++ *    bcn_block b;
++ *    if (!bcn_begin(b))
++ *       return;
++ *    ...block state...
++ *    [[unroll]] for (int k = 0; k < BCN_TEXELS; k++) {
++ *       int t = b.first + k;
++ *       ...texel t (0..15, row-major)...
++ *       bcn_store(b, t, value);
++ *    }
++ */
++
++#ifndef BCN_COMMON_H
++#define BCN_COMMON_H
++
++#extension GL_EXT_samplerless_texture_functions : require
++
++#ifndef BCN_TEXELS
++#define BCN_TEXELS 16
++#endif
++
++#if BCN_TEXELS == 16
++#define BCN_WG_TEXELS 32
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++#elif BCN_TEXELS == 8
++#define BCN_WG_TEXELS 32
++layout(local_size_x = 2, local_size_y = 8, local_size_z = 8) in;
++#elif BCN_TEXELS == 4
++#define BCN_WG_TEXELS 16
++layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
++#elif BCN_TEXELS == 1
++#define BCN_WG_TEXELS 8
++layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
++#else
++#error "BCN_TEXELS must be 1, 4, 8 or 16"
++#endif
++
++#ifdef BCN_3D
++layout(set = 0, binding = 0) uniform utexture3D u_blocks;
++layout(set = 0, binding = 1, BCN_OUT_FORMAT) writeonly uniform uimage3D u_out;
++#else
++layout(set = 0, binding = 0) uniform utexture2DArray u_blocks;
++layout(set = 0, binding = 1, BCN_OUT_FORMAT) writeonly uniform uimage2DArray u_out;
++#endif
++
++/* Must match struct vk_texcompress_bcn_push_constants. offset and extent
++ * are in texels (offset x and y are multiples of 4, as for any copy into a
++ * compressed image); z is the first layer (or slice) and the layer count.
++ */
++layout(push_constant) uniform Registers
++{
++   ivec3 offset;
++   int pad0;
++   ivec3 extent;
++   int pad1;
++} regs;
++
++struct bcn_block {
++   uvec4 payload;
++   ivec3 origin;  /* texel of the block's top-left corner */
++   ivec2 limit;   /* texels to write in x and y, 1..4 at the region's edge */
++   int first;     /* this invocation's first texel */
++};
++
++/* False for invocations with nothing to write. */
++bool
++bcn_begin(out bcn_block b)
++{
++   uvec3 l = gl_LocalInvocationID;
++#if BCN_TEXELS == 16
++   ivec2 blk = ivec2(gl_GlobalInvocationID.xy) * 4;
++   b.first = 0;
++#elif BCN_TEXELS == 8
++   /* x: the half; y, z: the block */
++   ivec2 blk = ivec2(gl_WorkGroupID.xy) * 32 + ivec2(l.yz) * 4;
++   b.first = int(l.x) * 8;
++#elif BCN_TEXELS == 4
++   /* x: the row; y: the block in a 2x2 group; z: the group in 2x2 */
++   ivec2 blk = ivec2(gl_WorkGroupID.xy) * 16 + ivec2(l.z & 1u, l.z >> 1) * 8 + ivec2(l.y & 1u, l.y >> 1) * 4;
++   b.first = int(l.x) * 4;
++#else
++   /* x, y: the texel; z: the block in 2x2 */
++   ivec2 blk = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(l.z & 1u, l.z >> 1) * 4;
++   b.first = int(l.y * 4u + l.x);
++#endif
++   ivec3 rel = ivec3(blk, int(gl_WorkGroupID.z));
++   b.limit = min(regs.extent.xy - rel.xy, ivec2(4));
++   ivec2 first_xy = ivec2(b.first & 3, b.first >> 2);
++   if (any(greaterThanEqual(first_xy, b.limit)) || rel.z >= regs.extent.z)
++      return false;
++   b.origin = regs.offset + rel;
++   b.payload = texelFetch(u_blocks, ivec3(b.origin.xy >> 2, b.origin.z), 0);
++   return true;
++}
++
++void
++bcn_store(bcn_block b, int t, uvec4 value)
++{
++   ivec2 xy = ivec2(t & 3, t >> 2);
++#if BCN_TEXELS != 1
++   if (any(greaterThanEqual(xy, b.limit)))
++      return;
++#endif
++   imageStore(u_out, b.origin + ivec3(xy, 0), value);
++}
++
++#endif
+diff --git a/src/vulkan/runtime/bcn/bcn_rgtc.comp b/src/vulkan/runtime/bcn/bcn_rgtc.comp
+new file mode 100644
+index 00000000000..43b81a575fa
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_rgtc.comp
+@@ -0,0 +1,45 @@
++#version 450
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* BC4 and BC5 (define BCN_RGTC_DUAL) to the exact 16-bit result: R16/R16G16
++ * UNORM or SNORM bits through a UINT view (their mixes need more than 8 bits
++ * to be exact).
++ */
++
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_control_flow_attributes : require
++
++#ifdef BCN_RGTC_DUAL
++#define BCN_OUT_FORMAT rg16ui
++#else
++#define BCN_OUT_FORMAT r16ui
++#endif
++#include "bcn_common.h"
++#include "bcn_rgtc.h"
++
++layout(constant_id = 0) const bool SIGNED = false;
++
++void
++main()
++{
++   bcn_block b;
++   if (!bcn_begin(b))
++      return;
++
++   int kind = SIGNED ? BCN_RGTC_SNORM16 : BCN_RGTC_UNORM16;
++   uvec4 red = bcn_rgtc_palette(b.payload.x, kind);
++#ifdef BCN_RGTC_DUAL
++   uvec4 green = bcn_rgtc_palette(b.payload.z, kind);
++#endif
++   [[unroll]] for (int k = 0; k < BCN_TEXELS; k++) {
++      int t = b.first + k;
++      uvec4 v = uvec4(bcn_rgtc_pick(red, bcn_rgtc_index(b.payload.xy, t)), 0u, 0u, 0u);
++#ifdef BCN_RGTC_DUAL
++      v.y = bcn_rgtc_pick(green, bcn_rgtc_index(b.payload.zw, t));
++#endif
++      bcn_store(b, t, v);
++   }
++}
+diff --git a/src/vulkan/runtime/bcn/bcn_rgtc.h b/src/vulkan/runtime/bcn/bcn_rgtc.h
+new file mode 100644
+index 00000000000..108220157db
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_rgtc.h
+@@ -0,0 +1,119 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* RGTC channel blocks (BC3 alpha, BC4, BC5): an 8-byte block holds two 8-bit
++ * endpoints and a 3-bit index per texel (Khronos Data Format Specification,
++ * "RGTC Compressed Texture Image Formats").
++ */
++
++#ifndef BCN_RGTC_H
++#define BCN_RGTC_H
++
++/* round(n * out / div), ties up, for 0 <= n <= the largest numerator of
++ * its case, as a multiply and a shift (an integer division by a constant is
++ * slow on Mali). tools/bcn-test/bcn_magic.py checks every n of every K and S
++ * used here and in bcn_s3tc.comp.
++ */
++uint
++bcn_scale(uint n, uint k, uint s)
++{
++   return (n * k + (1u << (s - 1u))) >> s;
++}
++
++#define BCN_RGTC_UNORM8 0
++#define BCN_RGTC_UNORM16 1
++#define BCN_RGTC_SNORM16 2
++
++/* The block's eight values as the integer encoding of the destination
++ * (kind: 8-bit UNORM, 16-bit UNORM or 16-bit SNORM), 16 bits each, value i
++ * in bits 16 * (i & 1) of word i >> 1.
++ *
++ * The spec defines each value in real arithmetic: the endpoints are e / 255
++ * (unsigned) or max(e, -127) / 127 (signed), mixed in sevenths when
++ * endpoint 0 > endpoint 1 (compared as stored, -128 included) and in fifths
++ * plus the two extremes otherwise. Each value is the exact fraction rounded
++ * to nearest, ties away from zero, so every device gets the same bits.
++ */
++uvec4
++bcn_rgtc_palette(uint word, int kind)
++{
++   bool is_signed = kind == BCN_RGTC_SNORM16;
++   int raw0, raw1, emax;
++   if (is_signed) {
++      raw0 = bitfieldExtract(int(word), 0, 8);
++      raw1 = bitfieldExtract(int(word), 8, 8);
++      emax = 127;
++   } else {
++      raw0 = int(word & 0xffu);
++      raw1 = int((word >> 8) & 0xffu);
++      emax = 255;
++   }
++   bool eight = raw0 > raw1;
++   int e0 = max(raw0, -127);
++   int e1 = max(raw1, -127);
++
++   /* K and S for a division by emax, 5 emax and 7 emax */
++   uvec3 k, sh;
++   if (kind == BCN_RGTC_UNORM8) {
++      k = uvec3(2, 819, 585);
++      sh = uvec3(1, 12, 12);
++   } else if (kind == BCN_RGTC_UNORM16) {
++      k = uvec3(514, 421069, 601527);
++      sh = uvec3(1, 13, 14);
++   } else {
++      k = uvec3(33025, 6605, 4831087);
++      sh = uvec3(7, 7, 17);
++   }
++
++   uint v[8];
++   [[unroll]] for (int c = 0; c < 8; c++) {
++      int num;
++      uint ck, cs;
++      if (c < 2) {
++         num = c == 0 ? e0 : e1;
++         ck = k.x;
++         cs = sh.x;
++      } else if (eight) {
++         num = (8 - c) * e0 + (c - 1) * e1;
++         ck = k.z;
++         cs = sh.z;
++      } else if (c < 6) {
++         num = (6 - c) * e0 + (c - 1) * e1;
++         ck = k.y;
++         cs = sh.y;
++      } else {
++         num = c == 6 ? (is_signed ? -emax : 0) : emax;
++         ck = k.x;
++         cs = sh.x;
++      }
++      uint q = bcn_scale(uint(abs(num)), ck, cs);
++      v[c] = (num < 0 ? -q : q) & 0xffffu;
++   }
++   return uvec4(v[0] | v[1] << 16, v[2] | v[3] << 16, v[4] | v[5] << 16, v[6] | v[7] << 16);
++}
++
++/* The 3-bit index of texel t (a constant after unrolling) of the block in
++ * payload (indices in bits 16..63).
++ */
++uint
++bcn_rgtc_index(uvec2 payload, int t)
++{
++   int bit = 16 + 3 * t;
++   if (bit + 3 <= 32)
++      return bitfieldExtract(payload.x, bit, 3);
++   if (bit >= 32)
++      return bitfieldExtract(payload.y, bit - 32, 3);
++   return (payload.x >> 31) | ((payload.y & 3u) << 1);
++}
++
++/* Value i of a palette from bcn_rgtc_palette(). */
++uint
++bcn_rgtc_pick(uvec4 pal, uint i)
++{
++   uint w = i < 4u ? (i < 2u ? pal.x : pal.y) : (i < 6u ? pal.z : pal.w);
++   return (w >> (16u * (i & 1u))) & 0xffffu;
++}
++
++#endif
+diff --git a/src/vulkan/runtime/bcn/bcn_s3tc.comp b/src/vulkan/runtime/bcn/bcn_s3tc.comp
+new file mode 100644
+index 00000000000..5cdb0831a95
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_s3tc.comp
+@@ -0,0 +1,84 @@
++#version 450
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* BC1, BC2 and BC3 (Khronos Data Format Specification, "S3TC Compressed
++ * Texture Image Formats") to exact RGBA8 through a UINT view.
++ */
++
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_control_flow_attributes : require
++
++#define BCN_OUT_FORMAT rgba8ui
++#include "bcn_common.h"
++#include "bcn_rgtc.h"
++
++layout(constant_id = 0) const bool USE_ALPHA = false;
++layout(constant_id = 1) const int BC_VERSION = 1;
++
++/* One channel of the four palette colours, packed 8 bits each (colour i in
++ * bits 8i). The endpoints are 5- or 6-bit (cmax 31 or 63); the spec mixes
++ * them in real arithmetic: c / cmax, (2 c0 + c1) / 3 and (c0 + 2 c1) / 3, or
++ * (c0 + c1) / 2 and black in the three-colour mode. Rounded to nearest, ties
++ * up (only the 1/2 mix can tie, e.g. 5-bit 15 and 16), with bcn_scale():
++ * k and s hold its constants for a division by cmax, 2 cmax and 3 cmax.
++ */
++uint
++s3tc_channel(uint c0, uint c1, uvec3 k, uvec3 s, bool four)
++{
++   uint v0 = bcn_scale(c0, k.x, s.x);
++   uint v1 = bcn_scale(c1, k.x, s.x);
++   uint v2, v3;
++   if (four) {
++      v2 = bcn_scale(2u * c0 + c1, k.z, s.z);
++      v3 = bcn_scale(c0 + 2u * c1, k.z, s.z);
++   } else {
++      v2 = bcn_scale(c0 + c1, k.y, s.y);
++      v3 = 0u;
++   }
++   return v0 | v1 << 8 | v2 << 16 | v3 << 24;
++}
++
++void
++main()
++{
++   bcn_block b;
++   if (!bcn_begin(b))
++      return;
++
++   uvec2 color = BC_VERSION == 1 ? b.payload.xy : b.payload.zw;
++   uint col0 = color.x & 0xffffu, col1 = color.x >> 16;
++   /* BC2 and BC3 always use four colours; BC1 only when color0 > color1. */
++   bool four = BC_VERSION > 1 || col0 > col1;
++
++   uvec3 c0 = (uvec3(col0) >> uvec3(11, 5, 0)) & uvec3(31, 63, 31);
++   uvec3 c1 = (uvec3(col1) >> uvec3(11, 5, 0)) & uvec3(31, 63, 31);
++   const uvec3 k5 = uvec3(1053, 1053, 11231), s5 = uvec3(7, 8, 12);
++   const uvec3 k6 = uvec3(4145, 4145, 11053), s6 = uvec3(10, 11, 13);
++   uint pal_r = s3tc_channel(c0.r, c1.r, k5, s5, four);
++   uint pal_g = s3tc_channel(c0.g, c1.g, k6, s6, four);
++   uint pal_b = s3tc_channel(c0.b, c1.b, k5, s5, four);
++   /* Alpha of each palette colour: index 3 of a three-colour BC1 block is
++    * transparent black when the format has alpha.
++    */
++   uint pal_a = (!four && USE_ALPHA && BC_VERSION == 1) ? 0x00ffffffu : 0xffffffffu;
++
++   uvec4 alpha_pal = uvec4(0u);
++   if (USE_ALPHA && BC_VERSION == 3)
++      alpha_pal = bcn_rgtc_palette(b.payload.x, BCN_RGTC_UNORM8);
++
++   [[unroll]] for (int k = 0; k < BCN_TEXELS; k++) {
++      int t = b.first + k;
++      uint s = 8u * ((color.y >> (2 * t)) & 3u);
++      uvec4 rgba = (uvec4(pal_r, pal_g, pal_b, pal_a) >> s) & 0xffu;
++      if (USE_ALPHA && BC_VERSION == 2) {
++         int bit = 4 * t;
++         rgba.a = bitfieldExtract(bit < 32 ? b.payload.x : b.payload.y, bit & 31, 4) * 17u;
++      } else if (USE_ALPHA && BC_VERSION == 3) {
++         rgba.a = bcn_rgtc_pick(alpha_pal, bcn_rgtc_index(b.payload.xy, t));
++      }
++      bcn_store(b, t, rgba);
++   }
++}
+diff --git a/src/vulkan/runtime/bcn/meson.build b/src/vulkan/runtime/bcn/meson.build
+new file mode 100644
+index 00000000000..5700332a9a0
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/meson.build
+@@ -0,0 +1,42 @@
++# Copyright 2026 theonuverse
++# SPDX-License-Identifier: MIT
++
++# The BCn decode shaders of vk_texcompress_bcn.c: one SPIR-V header per
++# shader, for 2D array and for 3D images.
++
++# BC6H/BC7 tables and per-mode endpoint code, from Mesa's CPU BPTC decoder.
++bcn_bptc_tables = custom_target(
++  'bcn_bptc_tables.h',
++  input : ['bcn_bptc_tables.py', files('../../../util/format/texcompress_bptc_tmp.h')],
++  output : 'bcn_bptc_tables.h',
++  command : [prog_python, '@INPUT0@', '@INPUT1@', '@OUTPUT@'],
++)
++
++# BCN_TEXELS, the texels per invocation (bcn_common.h), is each shader's
++# fastest on Mali-G1 (tools/bcn-test bench); it must match the workgroup
++# size in vk_texcompress_bcn.c. BC3 shares BC1/BC2's shader but is fastest
++# with 8.
++bcn_spv = []
++foreach s : [
++  ['s3tc', 'bcn_s3tc.comp', ['-DBCN_TEXELS=4']],
++  ['s3tc_t8', 'bcn_s3tc.comp', ['-DBCN_TEXELS=8']],
++  ['rgtc1', 'bcn_rgtc.comp', ['-DBCN_TEXELS=4']],
++  ['rgtc2', 'bcn_rgtc.comp', ['-DBCN_RGTC_DUAL', '-DBCN_TEXELS=8']],
++  ['bc6', 'bcn_bc6.comp', ['-DBCN_TEXELS=4']],
++  ['bc7', 'bcn_bc7.comp', ['-DBCN_TEXELS=8']],
++]
++  foreach d : [['2d', []], ['3d', ['-DBCN_3D']]]
++    name = 'bcn_@0@_@1@_spv'.format(s[0], d[0])
++    bcn_spv += custom_target(
++      name + '.h',
++      input : files(s[1]),
++      output : name + '.h',
++      command : [
++        prog_glslang, '-V', '-S', 'comp', '--vn', name, s[2], d[1],
++        '-I' + meson.current_build_dir(), '-o', '@OUTPUT@', '@INPUT@', glslang_quiet, glslang_depfile,
++      ],
++      depends : bcn_bptc_tables,
++      depfile : name + '.h.d',
++    )
++  endforeach
++endforeach
+diff --git a/src/vulkan/runtime/meson.build b/src/vulkan/runtime/meson.build
+index 3679129548f..b88626ee66a 100644
+--- a/src/vulkan/runtime/meson.build
++++ b/src/vulkan/runtime/meson.build
+@@ -279,6 +279,9 @@ if prog_glslang.found()
+     vulkan_runtime_files += bvh_spv
+   endif
+   vulkan_runtime_files += files('vk_texcompress_astc.c')
++  subdir('bcn')
++  vulkan_runtime_files += files('vk_texcompress_bcn.c')
++  vulkan_runtime_files += bcn_spv
+   vulkan_runtime_files += custom_target(
+     'astc_spv.h',
+     input : astc_decoder_glsl_file,
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.c b/src/vulkan/runtime/vk_texcompress_bcn.c
+new file mode 100644
+index 00000000000..0ae702d9e99
+--- /dev/null
++++ b/src/vulkan/runtime/vk_texcompress_bcn.c
+@@ -0,0 +1,302 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "vk_texcompress_bcn.h"
++
++#include "vk_util.h"
++
++#include "bcn_s3tc_2d_spv.h"
++#include "bcn_s3tc_3d_spv.h"
++#include "bcn_s3tc_t8_2d_spv.h"
++#include "bcn_s3tc_t8_3d_spv.h"
++#include "bcn_rgtc1_2d_spv.h"
++#include "bcn_rgtc1_3d_spv.h"
++#include "bcn_rgtc2_2d_spv.h"
++#include "bcn_rgtc2_3d_spv.h"
++#include "bcn_bc6_2d_spv.h"
++#include "bcn_bc6_3d_spv.h"
++#include "bcn_bc7_2d_spv.h"
++#include "bcn_bc7_3d_spv.h"
++
++struct bcn_shader {
++   const uint32_t *code[2]; /* 2D array, 3D */
++   size_t size[2];
++   unsigned wg_texels; /* texels per workgroup in x and y (BCN_TEXELS in bcn/meson.build) */
++};
++
++#define BCN_SHADER(name, wg)                                                                                 \
++   {                                                                                                         \
++      .code = {bcn_##name##_2d_spv, bcn_##name##_3d_spv},                                                    \
++      .size = {sizeof(bcn_##name##_2d_spv), sizeof(bcn_##name##_3d_spv)},                                    \
++      .wg_texels = wg,                                                                                       \
++   }
++
++/* bcn_common.h: 4 texels per invocation is a 16x16 workgroup, 8 a 32x32 one */
++static const struct bcn_shader bcn_s3tc = BCN_SHADER(s3tc, 16);
++static const struct bcn_shader bcn_s3tc_t8 = BCN_SHADER(s3tc_t8, 32);
++static const struct bcn_shader bcn_rgtc1 = BCN_SHADER(rgtc1, 16);
++static const struct bcn_shader bcn_rgtc2 = BCN_SHADER(rgtc2, 32);
++static const struct bcn_shader bcn_bc6 = BCN_SHADER(bc6, 16);
++static const struct bcn_shader bcn_bc7 = BCN_SHADER(bc7, 32);
++
++/* Each kind is a shader and the values of its specialization constants
++ * 0 and 1 (see the shaders: USE_ALPHA/BC_VERSION for s3tc, SIGNED for the
++ * others).
++ */
++static const struct {
++   const struct bcn_shader *shader;
++   uint32_t spec[2];
++} bcn_kinds[VK_TEXCOMPRESS_BCN_KIND_COUNT] = {
++   [VK_TEXCOMPRESS_BCN_BC1_RGB] = {&bcn_s3tc, {false, 1}},
++   [VK_TEXCOMPRESS_BCN_BC1_RGBA] = {&bcn_s3tc, {true, 1}},
++   [VK_TEXCOMPRESS_BCN_BC2] = {&bcn_s3tc, {true, 2}},
++   [VK_TEXCOMPRESS_BCN_BC3] = {&bcn_s3tc_t8, {true, 3}},
++   [VK_TEXCOMPRESS_BCN_BC4_UNORM] = {&bcn_rgtc1, {false, 0}},
++   [VK_TEXCOMPRESS_BCN_BC4_SNORM] = {&bcn_rgtc1, {true, 0}},
++   [VK_TEXCOMPRESS_BCN_BC5_UNORM] = {&bcn_rgtc2, {false, 0}},
++   [VK_TEXCOMPRESS_BCN_BC5_SNORM] = {&bcn_rgtc2, {true, 0}},
++   [VK_TEXCOMPRESS_BCN_BC6H_UFLOAT] = {&bcn_bc6, {false, 0}},
++   [VK_TEXCOMPRESS_BCN_BC6H_SFLOAT] = {&bcn_bc6, {true, 0}},
++   [VK_TEXCOMPRESS_BCN_BC7] = {&bcn_bc7, {0, 0}},
++};
++
++static enum vk_texcompress_bcn_kind
++bcn_kind(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
++   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
++      return VK_TEXCOMPRESS_BCN_BC1_RGB;
++   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
++   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
++      return VK_TEXCOMPRESS_BCN_BC1_RGBA;
++   case VK_FORMAT_BC2_UNORM_BLOCK:
++   case VK_FORMAT_BC2_SRGB_BLOCK:
++      return VK_TEXCOMPRESS_BCN_BC2;
++   case VK_FORMAT_BC3_UNORM_BLOCK:
++   case VK_FORMAT_BC3_SRGB_BLOCK:
++      return VK_TEXCOMPRESS_BCN_BC3;
++   case VK_FORMAT_BC4_UNORM_BLOCK:
++      return VK_TEXCOMPRESS_BCN_BC4_UNORM;
++   case VK_FORMAT_BC4_SNORM_BLOCK:
++      return VK_TEXCOMPRESS_BCN_BC4_SNORM;
++   case VK_FORMAT_BC5_UNORM_BLOCK:
++      return VK_TEXCOMPRESS_BCN_BC5_UNORM;
++   case VK_FORMAT_BC5_SNORM_BLOCK:
++      return VK_TEXCOMPRESS_BCN_BC5_SNORM;
++   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
++      return VK_TEXCOMPRESS_BCN_BC6H_UFLOAT;
++   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
++      return VK_TEXCOMPRESS_BCN_BC6H_SFLOAT;
++   case VK_FORMAT_BC7_UNORM_BLOCK:
++   case VK_FORMAT_BC7_SRGB_BLOCK:
++      return VK_TEXCOMPRESS_BCN_BC7;
++   default:
++      UNREACHABLE("not a BCn format");
++   }
++}
++
++/* Set 0: binding 0 the blocks (sampled), binding 1 the decoded texels
++ * (storage), pushed with vkCmdPushDescriptorSetKHR so the driver needs no
++ * descriptor pool for its internal decodes.
++ */
++static VkResult
++bcn_init_layouts(struct vk_device *device, struct vk_texcompress_bcn_state *bcn)
++{
++   const struct vk_device_dispatch_table *disp = &device->dispatch_table;
++   VkDevice _device = vk_device_to_handle(device);
++   VkResult result;
++
++   const VkDescriptorSetLayoutCreateInfo ds_layout_info = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
++      .bindingCount = 2,
++      .pBindings =
++         (VkDescriptorSetLayoutBinding[]){
++            {
++               .binding = 0,
++               .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
++               .descriptorCount = 1,
++               .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++            },
++            {
++               .binding = 1,
++               .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
++               .descriptorCount = 1,
++               .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++            },
++         },
++   };
++   result = disp->CreateDescriptorSetLayout(_device, &ds_layout_info, bcn->allocator, &bcn->ds_layout);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const VkPipelineLayoutCreateInfo pipeline_layout_info = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++      .setLayoutCount = 1,
++      .pSetLayouts = &bcn->ds_layout,
++      .pushConstantRangeCount = 1,
++      .pPushConstantRanges =
++         &(VkPushConstantRange){
++            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++            .size = sizeof(struct vk_texcompress_bcn_push_constants),
++         },
++   };
++   result = disp->CreatePipelineLayout(_device, &pipeline_layout_info, bcn->allocator, &bcn->pipeline_layout);
++   if (result != VK_SUCCESS) {
++      disp->DestroyDescriptorSetLayout(_device, bcn->ds_layout, bcn->allocator);
++      bcn->ds_layout = VK_NULL_HANDLE;
++   }
++   return result;
++}
++
++static VkResult
++bcn_init_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
++                  enum vk_texcompress_bcn_kind kind, unsigned dim, VkPipeline *pipeline)
++{
++   const struct vk_device_dispatch_table *disp = &device->dispatch_table;
++   VkDevice _device = vk_device_to_handle(device);
++   const struct bcn_shader *shader = bcn_kinds[kind].shader;
++
++   const VkSpecializationMapEntry spec_entries[] = {
++      {.constantID = 0, .offset = 0, .size = sizeof(uint32_t)},
++      {.constantID = 1, .offset = sizeof(uint32_t), .size = sizeof(uint32_t)},
++   };
++   const VkSpecializationInfo spec_info = {
++      .mapEntryCount = ARRAY_SIZE(spec_entries),
++      .pMapEntries = spec_entries,
++      .dataSize = sizeof(bcn_kinds[kind].spec),
++      .pData = bcn_kinds[kind].spec,
++   };
++
++   /* The module is only needed while the pipeline is made. */
++   const VkShaderModuleCreateInfo module_info = {
++      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++      .codeSize = shader->size[dim],
++      .pCode = shader->code[dim],
++   };
++   VkShaderModule module;
++   VkResult result = disp->CreateShaderModule(_device, &module_info, bcn->allocator, &module);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const VkComputePipelineCreateInfo pipeline_info = {
++      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++      .stage =
++         {
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
++            .module = module,
++            .pName = "main",
++            .pSpecializationInfo = &spec_info,
++         },
++      .layout = bcn->pipeline_layout,
++   };
++   result = disp->CreateComputePipelines(_device, bcn->pipeline_cache, 1, &pipeline_info, bcn->allocator, pipeline);
++   disp->DestroyShaderModule(_device, module, bcn->allocator);
++   return result;
++}
++
++void
++vk_texcompress_bcn_init(struct vk_device *device, struct vk_texcompress_bcn_state *bcn)
++{
++   simple_mtx_init(&bcn->mutex, mtx_plain);
++}
++
++void
++vk_texcompress_bcn_finish(struct vk_device *device, struct vk_texcompress_bcn_state *bcn)
++{
++   const struct vk_device_dispatch_table *disp = &device->dispatch_table;
++   VkDevice _device = vk_device_to_handle(device);
++
++   for (unsigned k = 0; k < VK_TEXCOMPRESS_BCN_KIND_COUNT; k++) {
++      for (unsigned d = 0; d < 2; d++) {
++         if (bcn->pipelines[k][d] != VK_NULL_HANDLE)
++            disp->DestroyPipeline(_device, bcn->pipelines[k][d], bcn->allocator);
++      }
++   }
++   if (bcn->pipeline_layout != VK_NULL_HANDLE)
++      disp->DestroyPipelineLayout(_device, bcn->pipeline_layout, bcn->allocator);
++   if (bcn->ds_layout != VK_NULL_HANDLE)
++      disp->DestroyDescriptorSetLayout(_device, bcn->ds_layout, bcn->allocator);
++
++   simple_mtx_destroy(&bcn->mutex);
++}
++
++VkResult
++vk_texcompress_bcn_get_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
++                                VkFormat format, VkImageType image_type, VkPipeline *pipeline)
++{
++   enum vk_texcompress_bcn_kind kind = bcn_kind(format);
++   unsigned dim = image_type == VK_IMAGE_TYPE_3D;
++   VkResult result = VK_SUCCESS;
++
++   simple_mtx_lock(&bcn->mutex);
++
++   if (bcn->pipeline_layout == VK_NULL_HANDLE) {
++      result = bcn_init_layouts(device, bcn);
++      if (result != VK_SUCCESS)
++         goto out;
++   }
++
++   if (bcn->pipelines[kind][dim] == VK_NULL_HANDLE) {
++      result = bcn_init_pipeline(device, bcn, kind, dim, &bcn->pipelines[kind][dim]);
++      if (result != VK_SUCCESS)
++         goto out;
++   }
++
++   *pipeline = bcn->pipelines[kind][dim];
++
++out:
++   simple_mtx_unlock(&bcn->mutex);
++   return result;
++}
++
++VkResult
++vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCommandBuffer cmd,
++                          VkFormat format, VkImageType image_type, VkImageView src_view, VkImageLayout src_layout,
++                          VkImageView dst_view, VkOffset3D offset, VkExtent3D extent)
++{
++   const struct vk_device_dispatch_table *disp = &device->dispatch_table;
++   VkPipeline pipeline;
++
++   VkResult result = vk_texcompress_bcn_get_pipeline(device, bcn, format, image_type, &pipeline);
++   if (result != VK_SUCCESS)
++      return result;
++
++   disp->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
++
++   const VkDescriptorImageInfo src_info = {.imageView = src_view, .imageLayout = src_layout};
++   const VkDescriptorImageInfo dst_info = {.imageView = dst_view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
++   const VkWriteDescriptorSet writes[] = {
++      {
++         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++         .dstBinding = 0,
++         .descriptorCount = 1,
++         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
++         .pImageInfo = &src_info,
++      },
++      {
++         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++         .dstBinding = 1,
++         .descriptorCount = 1,
++         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
++         .pImageInfo = &dst_info,
++      },
++   };
++   disp->CmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bcn->pipeline_layout, 0, ARRAY_SIZE(writes),
++                                 writes);
++
++   const struct vk_texcompress_bcn_push_constants push = {
++      .offset = {offset.x, offset.y, offset.z},
++      .extent = {extent.width, extent.height, extent.depth},
++   };
++   disp->CmdPushConstants(cmd, bcn->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
++
++   /* A workgroup per wg_texels^2 texels of one layer or slice (bcn_common.h). */
++   const unsigned wg = bcn_kinds[bcn_kind(format)].shader->wg_texels;
++   disp->CmdDispatch(cmd, DIV_ROUND_UP(extent.width, wg), DIV_ROUND_UP(extent.height, wg), extent.depth);
++   return VK_SUCCESS;
++}
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.h b/src/vulkan/runtime/vk_texcompress_bcn.h
+new file mode 100644
+index 00000000000..f73cb3007e1
+--- /dev/null
++++ b/src/vulkan/runtime/vk_texcompress_bcn.h
+@@ -0,0 +1,184 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef VK_TEXCOMPRESS_BCN_H
++#define VK_TEXCOMPRESS_BCN_H
++
++#include "util/simple_mtx.h"
++
++#include "vk_device.h"
++#include "vk_format.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* A compute decoder for BC1 to BC7, for drivers that emulate the BC formats
++ * on GPUs without them, in the shape of vk_texcompress_etc2 and
++ * vk_texcompress_astc. The shaders (bcn/) follow the Khronos Data Format
++ * Specification and give bit-exact results; an invocation decodes a row or
++ * two of a 4x4 block, its block's mode and endpoints once (bcn_common.h).
++ *
++ * The driver keeps the compressed blocks and a decoded image, and after
++ * every write to the blocks records vk_texcompress_bcn_decode() over the
++ * written region:
++ *
++ *  - source: a view of the compressed image in
++ *    vk_texcompress_bcn_load_format() (one texel per 4x4 block), sampled
++ *    image, layout as given in the descriptor;
++ *  - destination: a view of the decoded image (format
++ *    vk_texcompress_bcn_emulation_format()) in
++ *    vk_texcompress_bcn_store_format(), a UINT format of the same size, as a
++ *    storage image in VK_IMAGE_LAYOUT_GENERAL. The shaders write the exact
++ *    integer encoding of every texel (16 bits for BC4 and BC5), so the
++ *    result is the same on every device.
++ *
++ * Both views are of type vk_texcompress_bcn_image_view_type() and cover one
++ * mip level. The driver needs VK_KHR_push_descriptor, records the barriers
++ * around the decode itself, and saves and restores the compute state it
++ * disturbs (pipeline, set 0, push constants).
++ */
++
++enum vk_texcompress_bcn_kind {
++   VK_TEXCOMPRESS_BCN_BC1_RGB,
++   VK_TEXCOMPRESS_BCN_BC1_RGBA,
++   VK_TEXCOMPRESS_BCN_BC2,
++   VK_TEXCOMPRESS_BCN_BC3,
++   VK_TEXCOMPRESS_BCN_BC4_UNORM,
++   VK_TEXCOMPRESS_BCN_BC4_SNORM,
++   VK_TEXCOMPRESS_BCN_BC5_UNORM,
++   VK_TEXCOMPRESS_BCN_BC5_SNORM,
++   VK_TEXCOMPRESS_BCN_BC6H_UFLOAT,
++   VK_TEXCOMPRESS_BCN_BC6H_SFLOAT,
++   VK_TEXCOMPRESS_BCN_BC7,
++   VK_TEXCOMPRESS_BCN_KIND_COUNT,
++};
++
++struct vk_texcompress_bcn_state {
++   /* set by the driver before the first use */
++   const VkAllocationCallbacks *allocator;
++   VkPipelineCache pipeline_cache;
++
++   simple_mtx_t mutex;
++   VkDescriptorSetLayout ds_layout;
++   VkPipelineLayout pipeline_layout;
++   /* [kind][0 = 2D array, 1 = 3D], made on first use */
++   VkPipeline pipelines[VK_TEXCOMPRESS_BCN_KIND_COUNT][2];
++};
++
++/* The push constants of the shaders (bcn_common.h): the region in texels;
++ * z is the first array layer (or 3D slice) and the count.
++ */
++struct vk_texcompress_bcn_push_constants {
++   int32_t offset[3];
++   int32_t pad0;
++   int32_t extent[3];
++   int32_t pad1;
++};
++
++void vk_texcompress_bcn_init(struct vk_device *device, struct vk_texcompress_bcn_state *bcn);
++
++void vk_texcompress_bcn_finish(struct vk_device *device, struct vk_texcompress_bcn_state *bcn);
++
++/* The pipeline for format and image type, made on first use. Thread-safe. */
++VkResult vk_texcompress_bcn_get_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
++                                         VkFormat format, VkImageType image_type, VkPipeline *pipeline);
++
++/* Records the decode of the texels offset..offset+extent of one mip level
++ * (see the comment at the top for the views). Offsets and extents are in
++ * texels; offsets in x and y are multiples of 4 (as for any copy into a
++ * compressed image), extents need not be at the image's edge.
++ */
++VkResult vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
++                                   VkCommandBuffer cmd, VkFormat format, VkImageType image_type,
++                                   VkImageView src_view, VkImageLayout src_layout, VkImageView dst_view,
++                                   VkOffset3D offset, VkExtent3D extent);
++
++static inline bool
++vk_texcompress_bcn_is_bcn(VkFormat format)
++{
++   return format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_BC7_SRGB_BLOCK;
++}
++
++static inline VkFormat
++vk_texcompress_bcn_emulation_format(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
++   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
++   case VK_FORMAT_BC2_UNORM_BLOCK:
++   case VK_FORMAT_BC3_UNORM_BLOCK:
++   case VK_FORMAT_BC7_UNORM_BLOCK:
++      return VK_FORMAT_R8G8B8A8_UNORM;
++   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
++   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
++   case VK_FORMAT_BC2_SRGB_BLOCK:
++   case VK_FORMAT_BC3_SRGB_BLOCK:
++   case VK_FORMAT_BC7_SRGB_BLOCK:
++      return VK_FORMAT_R8G8B8A8_SRGB;
++   case VK_FORMAT_BC4_UNORM_BLOCK:
++      return VK_FORMAT_R16_UNORM;
++   case VK_FORMAT_BC4_SNORM_BLOCK:
++      return VK_FORMAT_R16_SNORM;
++   case VK_FORMAT_BC5_UNORM_BLOCK:
++      return VK_FORMAT_R16G16_UNORM;
++   case VK_FORMAT_BC5_SNORM_BLOCK:
++      return VK_FORMAT_R16G16_SNORM;
++   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
++   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
++      return VK_FORMAT_R16G16B16A16_SFLOAT;
++   default:
++      return VK_FORMAT_UNDEFINED;
++   }
++}
++
++/* The format of the source view: one texel holds one block. */
++static inline VkFormat
++vk_texcompress_bcn_load_format(VkFormat format)
++{
++   return vk_format_get_blocksize(format) == 16 ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32_UINT;
++}
++
++/* The format of the destination view: a UINT format of the same size as the
++ * emulation format.
++ */
++static inline VkFormat
++vk_texcompress_bcn_store_format(VkFormat format)
++{
++   switch (vk_texcompress_bcn_emulation_format(format)) {
++   case VK_FORMAT_R8G8B8A8_UNORM:
++   case VK_FORMAT_R8G8B8A8_SRGB:
++      return VK_FORMAT_R8G8B8A8_UINT;
++   case VK_FORMAT_R16_UNORM:
++   case VK_FORMAT_R16_SNORM:
++      return VK_FORMAT_R16_UINT;
++   case VK_FORMAT_R16G16_UNORM:
++   case VK_FORMAT_R16G16_SNORM:
++      return VK_FORMAT_R16G16_UINT;
++   case VK_FORMAT_R16G16B16A16_SFLOAT:
++      return VK_FORMAT_R16G16B16A16_UINT;
++   default:
++      return VK_FORMAT_UNDEFINED;
++   }
++}
++
++static inline VkImageViewType
++vk_texcompress_bcn_image_view_type(VkImageType image_type)
++{
++   switch (image_type) {
++   case VK_IMAGE_TYPE_2D:
++      return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
++   case VK_IMAGE_TYPE_3D:
++      return VK_IMAGE_VIEW_TYPE_3D;
++   default:
++      UNREACHABLE("BCn images are 2D or 3D");
++   }
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* VK_TEXCOMPRESS_BCN_H */
