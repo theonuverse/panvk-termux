@@ -1,6 +1,6 @@
 # Status and handoff
 
-Session notes are in [HISTORY.md](HISTORY.md), the plan in [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md). Keep this file to the current state.
+The plan is in [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md); older session notes are in git history (`docs/HISTORY.md`, removed 2026-12-19). Keep this file to the current state.
 
 ## Next session: start here (written 2026-12-17)
 **Where we are:** Phase 4b (plan 7.9 and section 9). The patched KWin (8.1, 8.2) and the rebuilt Fedora `mesa` are installed in the guest. Plasma is usable inside Pave: wallpaper, panel, Welcome Center and apps draw on the GPU through Zink, and Xwayland now has its socket (9.4). Open: plasmashell does not restart after a KWin crash (the owner decides), 9.1 services, 9.2 configuration, 9.3 environment, gate G4.
