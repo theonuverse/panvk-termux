@@ -20,6 +20,7 @@ The old `0.1.7` release stays as it is until the cut-over. Written 2026-12-19.
 - Vulkan CTS 1.4.7.2, 1/16 sample, 196 groups: pass 62,988, fail 0, crashed 0, not supported 160,636 (the same counts as the phone-built RPM and the dev build).
 
 ## Caveats
+- Observation, not investigated: Android SystemUI memory was 439 MB after the first smoke run and 462 MB after the CI RPM's runs (425 to 451 MB in earlier runs, so within the usual range; no leak check was done). The earlier 8.5 GB growth (2026-12-16) has not been reproduced and its cause is unknown.
 - The RPM is **unsigned** (`dnf` skips the OpenPGP check).
 - **Conformance version is 0.0.0.0**: this is not a conformant implementation.
 - **Issue #1** (reboot or kernel panic on a Mali-G615 tablet under sustained Zink load) is not settled; no 30-minute stress run has been done.
