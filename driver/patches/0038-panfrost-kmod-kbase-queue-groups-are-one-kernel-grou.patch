@@ -1,0 +1,471 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 16:01:47 +0100
+Subject: [PATCH 38/38] panfrost/kmod: kbase queue groups are one kernel group
+ on uAPI 1.35 and later
+
+What: a pan_kmod group of N queues is one kbase kernel group of N streams
+when the kernel's uAPI is 1.35 or newer, with the tiler OOM handler flag;
+the version check offers 1.38 instead of 0.0; PanVK treats the subqueues
+as sharing a group on it (CSG-scope syncs, the fragment queue on the heap,
+incremental rendering). Older kernels, and PANVK_KBASE_SPLIT=1, keep one
+kernel group per queue. PANVK_TILER_MAX_CHUNKS=<n> sets the heap limit for
+tests.
+Why: from uAPI 1.35 a kernel group has ONE pair of CS_USER IO pages, and
+queue n sits in them at n * 16 bytes (CS_USER_INPUT_BLOCK_SIZE). The
+earlier "queues alias" finding was the stride, not a MediaTek bug, so the
+split layout was never needed. It cost system-scope syncs, and left a
+render pass larger than the heap fatal.
+How:
+- pan_kmod_csf_ops::queues_share_group (optional) and the wrapper
+  pan_kmod_csf_queues_share_group(); panvk_subqueues_share_group() asks it.
+- kbase: QUEUE_GROUP_CREATE once with cs_min = N and csi_handlers =
+  BASE_CSF_TILER_OOM_EXCEPTION_FLAG; each queue is bound at csi_index i and
+  maps its own cookie (the mapping completes the bind); input and output
+  blocks are at 16 * i in the shared pages, the doorbell page is the
+  queue's. Errors name the CS for queue errors; group errors fail every
+  queue. The group is terminated once.
+- The ring-submit stream setup sets the heap on the fragment queue too.
+Reference: Xiaomi MT6993 kbase source (MiCode/MTK_kernel_modules,
+bsp-warhol-w-oss, uAPI 1.38): mali_kbase_csf_mcu_shared_reg.c
+(queue->user_io_gpu_va = group->user_io_gpu_va + csi_index * 0x10),
+mali_kbase_csf.c kbase_queue_oom_event(), mali_kbase_mem_linux.c
+kbase_csf_cpu_mmap_user_io_pages().
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45 guest,
+dev build, Plasma on Pave. vkmark cube 803 FPS; glmark2 (Zink) full run
+score 488 (207 on the split layout), no error, no device loss; SystemUI
+flat at 425 MB, logcat clean. Incremental rendering: glmark2 terrain with
+PANVK_TILER_MAX_CHUNKS=1 finished in 8 of 10 runs (68, 34 and 33 FPS); in
+2 of 10 the group failed (exception 0xc0, queue 0, sideband
+0x424244421000, or a hang). The split layout hung in its one run.
+No functional change on: panthor, panfrost, kernels older than uAPI 1.35.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c            | 147 +++++++++++++++---
+ src/panfrost/lib/kmod/pan_kmod.h              |  17 ++
+ src/panfrost/vulkan/csf/panvk_queue.h         |   3 +-
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c  |  18 ++-
+ .../vulkan/csf/panvk_vX_queue_submit_ring.c   |   7 +-
+ 5 files changed, 160 insertions(+), 32 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 7494881300c..4a314dfec8a 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -21,6 +21,7 @@
+ 
+ #include "util/detect_arch.h"
+ #include "util/timespec.h"
++#include "util/u_debug.h"
+ #include "util/u_dynarray.h"
+ #include "util/u_idalloc.h"
+ #include "util/u_math.h"
+@@ -37,6 +38,16 @@
+ #define KBASE_MIN_CSF_MAJOR 1
+ #define KBASE_MIN_CSF_MINOR 6
+ 
++/* The newest uAPI minor whose ioctl layouts the code below handles. */
++#define KBASE_KNOWN_CSF_MINOR 38
++
++/* From this minor the CS_USER IO pages belong to the kernel group: one pair of
++ * pages, queue n at n * KBASE_CS_USER_BLOCK_SIZE (1.35, "Move CS_USER IO
++ * allocation from CS binding to CSG creation").
++ */
++#define KBASE_GROUP_IO_MINOR 35
++#define KBASE_CS_USER_BLOCK_SIZE 16
++
+ /* GPU VAs below this are never handed to users. */
+ #define KBASE_VA_RESERVE 0x2000000ull
+ 
+@@ -362,9 +373,15 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+                       const struct pan_kmod_allocator *allocator)
+ {
+    /* The version check comes first: every other ioctl fails with EPERM until
+-    * it has succeeded. Sending 0.0 makes the kernel answer with its own.
++    * it has succeeded. We offer the newest minor whose structures we know; the
++    * kernel answers with the lower of that and its own, and records the answer
++    * as this context's API version (which decides, for instance, whether the
++    * CS_USER IO pages belong to a queue or to its group, see below).
+     */
+-   struct kbase_ioctl_version_check version = {0};
++   struct kbase_ioctl_version_check version = {
++      .major = KBASE_MIN_CSF_MAJOR,
++      .minor = KBASE_KNOWN_CSF_MINOR,
++   };
+    if (pan_kmod_ioctl(fd, KBASE_IOCTL_VERSION_CHECK, &version)) {
+       /* A job manager kbase answers EPERM here and accepts ioctl 0. Anything
+        * else is not kbase, which is normal while probing a DRM fd.
+@@ -1400,9 +1417,17 @@ static_assert(BASEP_QUEUE_NR_MMAP_USER_PAGES == 3, "doorbell, input, output");
+ struct kbase_group_queue {
+    struct pan_kmod_bo *ring;
+ 
+-   /* The kernel group this queue alone is bound to, or KBASE_NO_GROUP. */
++   /* The kernel group this queue is bound to, or KBASE_NO_GROUP. With
++    * kbase_group::shared it is the group's one kernel group, else the queue's
++    * own.
++    */
+    int kgroup;
+ 
++   /* Where the queue's input and output blocks are in their pages: 0, or the
++    * stride times the CS index in a shared kernel group.
++    */
++   uint32_t io_block_offset;
++
+    /* The three pages of kbase_queue_io_page, or NULL until bound. */
+    uint8_t *io;
+ 
+@@ -1417,6 +1442,9 @@ struct kbase_group {
+    uint32_t state_flags;
+    uint32_t fatal_queues;
+ 
++   /* All queues are bound to one kernel group (uAPI 1.35 and later). */
++   bool shared;
++
+    uint32_t queue_count;
+    struct kbase_group_queue queues[];
+ };
+@@ -1445,7 +1473,9 @@ static uint8_t *
+ kbase_queue_io_page(const struct kbase_group_queue *queue,
+                     enum kbase_queue_io_page page)
+ {
+-   return queue->io + page * getpagesize();
++   uint32_t offset = page == KBASE_QUEUE_IO_DOORBELL ? 0 : queue->io_block_offset;
++
++   return queue->io + page * getpagesize() + offset;
+ }
+ 
+ static uint64_t
+@@ -1569,8 +1599,10 @@ kbase_dead_groups_add(struct kbase_kmod_dev *kbase_dev, int delta)
+       mesa_loge("kbase: updating the dead-group eventfd failed (err=%d)", errno);
+ }
+ 
+-/* Called with csf_lock held. Every kernel group runs exactly one queue, at
+- * stream 0, so the error is about that queue whatever its type.
++/* Called with csf_lock held. A kernel group of one queue runs it at stream 0,
++ * so the error is about that queue whatever its type. A shared kernel group
++ * names the queue (CS index) in the errors that are a queue's; the others are
++ * the whole group's.
+  */
+ static void
+ kbase_record_group_error(struct kbase_kmod_dev *kbase_dev,
+@@ -1580,8 +1612,9 @@ kbase_record_group_error(struct kbase_kmod_dev *kbase_dev,
+    const struct base_gpu_queue_group_error *error =
+       &n->payload.csg_error.error;
+    struct kbase_group *group = kbase_dev->kgroup_owner[kgroup];
+-   const uint32_t queue = kbase_dev->kgroup_queue[kgroup];
++   uint32_t queue = kbase_dev->kgroup_queue[kgroup];
+    uint32_t flags = 0;
++   bool queue_error = true;
+    char who[64];
+ 
+    if (group) {
+@@ -1600,6 +1633,22 @@ kbase_record_group_error(struct kbase_kmod_dev *kbase_dev,
+                  sizeof(struct base_gpu_queue_error_fault_payload),
+                  "fatal and recoverable queue errors share a layout");
+ 
++   if (group && group->shared) {
++      /* Fatal and recoverable queue errors name the CS. */
++      if (error->error_type == BASE_GPU_QUEUE_GROUP_QUEUE_ERROR_FATAL)
++         queue = error->payload.fatal_queue.csi_index;
++      else if (error->error_type == BASE_GPU_QUEUE_GROUP_QUEUE_ERROR_FAULT)
++         queue = error->payload.fault_queue.csi_index;
++      else
++         queue_error = false;
++      if (queue >= group->queue_count) {
++         queue = 0;
++         queue_error = false;
++      }
++      snprintf(who, sizeof(who), "group %u queue %u (kernel group %u)",
++               group->handle, queue, kgroup);
++   }
++
+    switch (error->error_type) {
+    case BASE_GPU_QUEUE_GROUP_ERROR_FATAL: {
+       const struct base_gpu_queue_group_error_fatal_payload *e =
+@@ -1647,8 +1696,12 @@ kbase_record_group_error(struct kbase_kmod_dev *kbase_dev,
+       kbase_dead_groups_add(kbase_dev, 1);
+    group->state_flags |= flags;
+    /* A timeout is the group's, not a queue's. */
+-   if (flags & PAN_KMOD_GROUP_STATE_FATAL_FAULT)
+-      group->fatal_queues |= BITFIELD_BIT(queue);
++   if (flags & PAN_KMOD_GROUP_STATE_FATAL_FAULT) {
++      if (group->shared && !queue_error)
++         group->fatal_queues |= BITFIELD_MASK(group->queue_count);
++      else
++         group->fatal_queues |= BITFIELD_BIT(queue);
++   }
+ }
+ 
+ /* Reads the pending CSF notifications. Called with csf_lock held. read() never
+@@ -1720,7 +1773,7 @@ kbase_group_release(struct kbase_kmod_dev *kbase_dev, struct kbase_group *group)
+    for (uint32_t i = 0; i < group->queue_count; i++) {
+       struct kbase_group_queue *queue = &group->queues[i];
+ 
+-      if (queue->kgroup != KBASE_NO_GROUP) {
++      if (queue->kgroup != KBASE_NO_GROUP && !(group->shared && i > 0)) {
+          struct kbase_ioctl_cs_queue_group_term term = {
+             .group_handle = queue->kgroup,
+          };
+@@ -1747,23 +1800,50 @@ kbase_group_release(struct kbase_kmod_dev *kbase_dev, struct kbase_group *group)
+    free(group);
+ }
+ 
+-/* Creates a kernel group for one queue. Returns its handle, or -1. */
++/* Whether groups of queues are one kernel group: the kernel gives a kernel
++ * group one pair of CS_USER IO pages from uAPI 1.35 on, and PANVK_KBASE_SPLIT=1
++ * keeps one kernel group per queue anyway (for comparing the two).
++ */
++static bool
++kbase_groups_shared(const struct kbase_kmod_dev *kbase_dev)
++{
++   return pan_kmod_driver_version_at_least(&kbase_dev->base.driver, 1,
++                                           KBASE_GROUP_IO_MINOR) &&
++          !debug_get_bool_option("PANVK_KBASE_SPLIT", false);
++}
++
++static bool
++kbase_kmod_queues_share_group(const struct pan_kmod_dev *dev)
++{
++   return kbase_groups_shared(
++      container_of(dev, const struct kbase_kmod_dev, base));
++}
++
++/* Creates a kernel group with cs_min streams: one queue alone, or, when
++ * shared, every queue of the pan_kmod group. Returns its handle, or -1.
++ */
+ static int
+ kbase_kgroup_create(struct kbase_kmod_dev *kbase_dev,
+-                    const struct pan_kmod_group_info *info)
++                    const struct pan_kmod_group_info *info, uint32_t cs_min,
++                    bool shared)
+ {
+    const struct pan_kmod_driver *drv = &kbase_dev->base.driver;
+    int fd = kbase_dev->base.fd;
+ 
+-   /* Tiler OOM stays with the kernel, which grows the heap: no CSI exception
+-    * handlers. The extra fields of the newer layouts stay zero.
++   /* A group of one queue leaves tiler OOM to the kernel, which grows the
++    * heap and has no exception handler to run. A shared group lets the
++    * fragment queue take the OOM exception (BASE_CSF_TILER_OOM_EXCEPTION_FLAG)
++    * when the heap cannot grow: the kernel then answers with a null chunk and
++    * the firmware runs the handler the fragment queue registered, which
++    * renders what the heap holds so far (incremental rendering). The extra
++    * fields of the newer layouts stay zero.
+     */
+ #define KBASE_GROUP_CREATE_IN(in)                                              \
+    do {                                                                        \
+       (in).tiler_mask = info->tiler_core_mask;                                 \
+       (in).fragment_mask = info->fragment_core_mask;                           \
+       (in).compute_mask = info->compute_core_mask;                             \
+-      (in).cs_min = 1;                                                         \
++      (in).cs_min = cs_min;                                                    \
+       (in).priority = kbase_group_priority(info->priority);                    \
+       (in).tiler_max = info->max_tiler_cores;                                  \
+       (in).fragment_max = info->max_fragment_cores;                            \
+@@ -1773,6 +1853,8 @@ kbase_kgroup_create(struct kbase_kmod_dev *kbase_dev,
+    if (pan_kmod_driver_version_at_least(drv, 1, 19)) {
+       union kbase_ioctl_cs_queue_group_create req = {0};
+       KBASE_GROUP_CREATE_IN(req.in);
++      if (shared)
++         req.in.csi_handlers = BASE_CSF_TILER_OOM_EXCEPTION_FLAG;
+       /* Recoverable faults come as notifications, for the log. */
+       req.in.cs_fault_report_enable =
+          pan_kmod_driver_version_at_least(drv, 1, 25);
+@@ -1801,9 +1883,9 @@ kbase_kgroup_create(struct kbase_kmod_dev *kbase_dev,
+ /* The ring, its registration, its kernel group, and the binding to it. */
+ static int
+ kbase_queue_create(struct kbase_kmod_dev *kbase_dev, struct pan_kmod_vm *vm,
+-                   const struct pan_kmod_group_info *info,
++                   const struct pan_kmod_group_info *info, uint32_t csi_index,
+                    const struct pan_kmod_group_queue_info *qi,
+-                   struct kbase_group_queue *queue)
++                   struct kbase_group *group, struct kbase_group_queue *queue)
+ {
+    struct pan_kmod_dev *dev = &kbase_dev->base;
+ 
+@@ -1834,18 +1916,26 @@ kbase_queue_create(struct kbase_kmod_dev *kbase_dev, struct pan_kmod_vm *vm,
+    }
+    queue->registered = true;
+ 
+-   queue->kgroup = kbase_kgroup_create(kbase_dev, info);
+-   if (queue->kgroup < 0) {
+-      mesa_loge("kbase: CS_QUEUE_GROUP_CREATE failed (err=%d)", errno);
+-      queue->kgroup = KBASE_NO_GROUP;
+-      return -1;
++   if (group->shared && csi_index > 0) {
++      /* The first queue made the kernel group. */
++      queue->kgroup = group->queues[0].kgroup;
++   } else {
++      queue->kgroup = kbase_kgroup_create(
++         kbase_dev, info, group->shared ? info->queue_count : 1, group->shared);
++      if (queue->kgroup < 0) {
++         mesa_loge("kbase: CS_QUEUE_GROUP_CREATE failed (err=%d)", errno);
++         queue->kgroup = KBASE_NO_GROUP;
++         return -1;
++      }
+    }
++   queue->io_block_offset =
++      group->shared ? csi_index * KBASE_CS_USER_BLOCK_SIZE : 0;
+ 
+    union kbase_ioctl_cs_queue_bind bind = {
+       .in = {
+          .buffer_gpu_addr = kbase_ring_va(queue),
+          .group_handle = queue->kgroup,
+-         .csi_index = 0,
++         .csi_index = group->shared ? csi_index : 0,
+       },
+    };
+    if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_BIND, &bind)) {
+@@ -1853,6 +1943,11 @@ kbase_queue_create(struct kbase_kmod_dev *kbase_dev, struct pan_kmod_vm *vm,
+       return -1;
+    }
+ 
++   /* Every queue maps its own handle, also in a shared group: the mapping
++    * completes the bind, and a queue that is not mapped never runs. The
++    * doorbell page is the queue's own; the input and output pages are the
++    * group's, the same for every queue.
++    */
+    void *io = os_mmap(NULL, kbase_queue_io_size(), PROT_READ | PROT_WRITE,
+                       MAP_SHARED, dev->fd, bind.out.mmap_handle);
+    if (io == MAP_FAILED) {
+@@ -1887,11 +1982,12 @@ kbase_kmod_group_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
+       return -1;
+    }
+    group->queue_count = info->queue_count;
++   group->shared = kbase_groups_shared(kbase_dev);
+    for (uint32_t i = 0; i < info->queue_count; i++)
+       group->queues[i].kgroup = KBASE_NO_GROUP;
+ 
+    for (uint32_t i = 0; i < info->queue_count; i++) {
+-      if (kbase_queue_create(kbase_dev, vm, info, &info->queues[i],
++      if (kbase_queue_create(kbase_dev, vm, info, i, &info->queues[i], group,
+                              &group->queues[i]))
+          goto err_release;
+    }
+@@ -1910,6 +2006,8 @@ kbase_kmod_group_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
+       kbase_dev->groups[handle] = group;
+       for (uint32_t i = 0; i < group->queue_count; i++) {
+          int kgroup = group->queues[i].kgroup;
++         if (group->shared && i > 0)
++            break;
+          assert(!kbase_dev->kgroup_owner[kgroup]);
+          kbase_dev->kgroup_owner[kgroup] = group;
+          kbase_dev->kgroup_queue[kgroup] = i;
+@@ -2290,6 +2388,7 @@ kbase_kmod_cpu_sync_update(struct pan_kmod_dev *dev)
+ 
+ static const struct pan_kmod_csf_ops kbase_kmod_csf_ops = {
+    .submit_model = PAN_KMOD_CSF_SUBMIT_USER_RING,
++   .queues_share_group = kbase_kmod_queues_share_group,
+    .get_csif_info = kbase_kmod_get_csif_info,
+    .get_flush_id = kbase_kmod_get_flush_id,
+    .group_create = kbase_kmod_group_create,
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index d1c0c8f935a..4fc0159ae86 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -706,6 +706,13 @@ struct pan_kmod_csf_sync_ref {
+ struct pan_kmod_csf_ops {
+    enum pan_kmod_csf_submit_model submit_model;
+ 
++   /* Optional (NULL means yes for kernel-ring back-ends, no for user-ring
++    * ones with a NULL op): whether all the queues of a pan_kmod group are
++    * queues of ONE kernel group, so that CSG-scope syncs reach every queue and
++    * the fragment queue may use the group's tiler heap (incremental rendering).
++    */
++   bool (*queues_share_group)(const struct pan_kmod_dev *dev);
++
+    /* Query the firmware interface. The result lives as long as the device. */
+    const struct pan_kmod_csif_info *(*get_csif_info)(
+       const struct pan_kmod_dev *dev);
+@@ -1415,6 +1422,16 @@ pan_kmod_csf_submit_model(const struct pan_kmod_dev *dev)
+    return dev->ops->csf->submit_model;
+ }
+ 
++static inline bool
++pan_kmod_csf_queues_share_group(const struct pan_kmod_dev *dev)
++{
++   const struct pan_kmod_csf_ops *csf = dev->ops->csf;
++
++   if (csf->queues_share_group)
++      return csf->queues_share_group(dev);
++   return csf->submit_model != PAN_KMOD_CSF_SUBMIT_USER_RING;
++}
++
+ static inline const struct pan_kmod_csif_info *
+ pan_kmod_csf_get_csif_info(const struct pan_kmod_dev *dev)
+ {
+diff --git a/src/panfrost/vulkan/csf/panvk_queue.h b/src/panfrost/vulkan/csf/panvk_queue.h
+index b526fa8f6e2..d076e794f64 100644
+--- a/src/panfrost/vulkan/csf/panvk_queue.h
++++ b/src/panfrost/vulkan/csf/panvk_queue.h
+@@ -69,8 +69,7 @@ struct panvk_tiler_heap {
+ static inline bool
+ panvk_subqueues_share_group(const struct panvk_device *dev)
+ {
+-   return pan_kmod_csf_submit_model(dev->kmod.dev) !=
+-          PAN_KMOD_CSF_SUBMIT_USER_RING;
++   return pan_kmod_csf_queues_share_group(dev->kmod.dev);
+ }
+ 
+ struct panvk_subqueue {
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index d7873c0497c..f1131456410 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -20,6 +20,7 @@
+ 
+ #include "util/bitscan.h"
+ #include "util/log.h"
++#include "util/u_debug.h"
+ #include "vk_drm_syncobj.h"
+ #include "vk_log.h"
+ 
+@@ -829,13 +830,22 @@ init_tiler(struct panvk_gpu_queue *queue)
+     * chunks only when the tiler runs out, so a larger limit costs nothing
+     * until it is needed.
+     */
+-   const uint32_t max_chunks = panvk_subqueues_share_group(dev)
+-                                  ? phys_dev->csf.tiler.max_chunks
+-                                  : 512;
++   uint32_t max_chunks = panvk_subqueues_share_group(dev)
++                            ? phys_dev->csf.tiler.max_chunks
++                            : 512;
++   uint32_t initial_chunks = phys_dev->csf.tiler.initial_chunks;
++
++   /* For tests of incremental rendering: a heap that is easy to overflow. */
++   const int64_t forced_max =
++      debug_get_num_option("PANVK_TILER_MAX_CHUNKS", 0);
++   if (forced_max > 0) {
++      max_chunks = forced_max;
++      initial_chunks = MIN2(initial_chunks, max_chunks);
++   }
+ 
+    const struct pan_kmod_tiler_heap_info thc = {
+       .chunk_size = tiler_heap->chunk_size,
+-      .initial_chunk_count = phys_dev->csf.tiler.initial_chunks,
++      .initial_chunk_count = initial_chunks,
+       .max_chunks = max_chunks,
+       .target_in_flight = 65535,
+    };
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+index 605c3b05d44..0460d310c3e 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+@@ -319,10 +319,13 @@ entry_emit_stream_state(struct panvk_gpu_queue *queue, struct ring_entry *e,
+    cs_move64_to(b, cs_subqueue_ctx_reg(b),
+                 panvk_priv_mem_dev_addr(queue->subqueues[subqueue].context));
+ 
+-   /* Only the vertex/tiler group uses the heap, see
++   /* The fragment subqueue uses the heap too (incremental rendering) when the
++    * subqueues share a group; otherwise only the vertex/tiler group does, see
+     * panvk_subqueues_share_group().
+     */
+-   if (subqueue == PANVK_SUBQUEUE_VERTEX_TILER &&
++   if ((subqueue == PANVK_SUBQUEUE_VERTEX_TILER ||
++        (subqueue == PANVK_SUBQUEUE_FRAGMENT &&
++         panvk_subqueues_share_group(dev))) &&
+        queue->tiler_heap.context.dev_addr) {
+       struct cs_index heap = ring_reg64(csif, 0);
+ 

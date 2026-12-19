@@ -75,4 +75,5 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0035](patches/0035-panvk-csf-check-the-group-state-before-a-ring-submit.patch) | panvk/csf: check the group state before a ring submit |
 | [0036](patches/0036-panvk-check-the-device-status-when-a-query-result-is.patch) | panvk: check the device status when a query result is not available |
 | [0037](patches/0037-egl-wayland-keep-Zink-when-the-compositor-names-no-u.patch) | egl/wayland: keep Zink when the compositor names no usable render node |
+| [0038](patches/0038-panfrost-kmod-kbase-queue-groups-are-one-kernel-grou.patch) | panfrost/kmod: kbase queue groups are one kernel group on uAPI 1.35 and later |
 <!-- /patches -->
