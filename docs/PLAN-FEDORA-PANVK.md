@@ -1927,16 +1927,16 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [x] 9.2 configuration (2026-12-19)
 - [x] 9.3 environment (decide `GALLIUM_DRIVER` and `KWIN_DISABLE_VULKAN`) (2026-12-19; `KWIN_DISABLE_VULKAN` dropped, `GALLIUM_DRIVER=zink` kept)
 - [x] 9.4 Xwayland (2026-12-19; GLX/Vulkan on X11 wait for D-0030)
-- [ ] 9.5 gate
+- [ ] 9.5 gate (2026-12-19: E6 passes; E2 and E7 pass apart from Firefox on the GPU; open: Overview at 12 to 29 fps (Phase 7), Firefox WebGL on the GPU, vkcube and GL under Xwayland (D-0030); STATUS 19)
 
 **Issue #1 (§6.11), settled before G4**
 - [~] I-1 collect from the reporter (owner approves the reply): questions posted 2026-12-18, no answer yet (checked 2026-12-19)
-- [ ] I-2 reproduce on the phone (owner starts the stress run)
-- [ ] I-3 narrow
-- [ ] I-4 fix or contain; 30-minute runs clean
+- [x] I-2 reproduce on the phone (owner starts the stress run): 2026-12-19, 30 min glmark2 under Zink inside Plasma, no reboot, panic or device loss; not reproduced on the Xiaomi (STATUS 20). Two KWin stalls of 24 to 30 s seen (LESSONS, "KWin stalls under an unthrottled GPU client")
+- [ ] I-3 narrow (open: the KWin stall, and the reporter's G615 data from I-1)
+- [ ] I-4 fix or contain; 30-minute runs clean (both 30-minute runs done and clean of crashes on the Xiaomi; the reporter's crash is not reproduced, so nothing to fix yet)
 
 **After gate G4**
-- [ ] D-0027a incremental rendering, feasibility
+- [x] D-0027a incremental rendering, feasibility (2026-12-19: works on kbase with a shared kernel group and a heap of 2 chunks or more; LESSONS, patch 0038 entry)
 
 **Phase 5**
 - [ ] D-0015 BC decoder
