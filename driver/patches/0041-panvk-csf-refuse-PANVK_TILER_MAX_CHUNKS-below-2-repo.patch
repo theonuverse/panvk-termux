@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:47:25 +0100
+Subject: [PATCH 41/41] panvk/csf: refuse PANVK_TILER_MAX_CHUNKS below 2,
+ report tiler heap peak
+
+What: PANVK_TILER_MAX_CHUNKS below 2 is raised to 2 with a warning. The
+kbase back-end gets the uAPI 1.34 ioctl CS_TILER_HEAP_SIZE, behind a new
+optional pan_kmod_csf_ops::tiler_heap_query. When PANVK_HEAP_STATS=1 or
+PANVK_TILER_MAX_CHUNKS is set, the queue logs the heap's size and peak, in
+bytes and chunks, when it is destroyed.
+Why: a 1-chunk heap livelocks inside one render pass in the tiler OOM
+handler (docs/LESSONS.md, patch 0038 entry), so it is not a valid test
+setting. And whether 2 and 3 chunks really overflow in glmark2 terrain was
+not proven.
+How: kbase_kmod_tiler_heap_query() maps the heap handle to its context VA
+and calls the ioctl; panthor leaves the op NULL (ENOSYS).
+Reference: docs/LESSONS.md, the patch 0038 entry; uAPI 1.34 in the Xiaomi MT6993 kbase source.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45 guest,
+dev build, Plasma session, glmark2 -b terrain through Zink: with
+PANVK_TILER_MAX_CHUNKS=2 the peak is 2 chunks (the cap), score 69; with 3
+the peak is 3 chunks (the cap), score 72; with the default heap the peak is
+5 chunks of 64, score 71. So 2 and 3 chunks do overflow, the default heap
+does not. No error, SystemUI 433 MB flat, logcat clean. Built without
+warnings.
+No functional change on: default runs (no env), panthor.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ .../lib/kmod/kbase/csf/mali_kbase_csf_ioctl.h | 22 ++++++++++++
+ src/panfrost/lib/kmod/kbase_kmod.c            | 36 +++++++++++++++++++
+ src/panfrost/lib/kmod/pan_kmod.h              | 17 +++++++++
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c  | 27 +++++++++++++-
+ 4 files changed, 101 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase/csf/mali_kbase_csf_ioctl.h b/src/panfrost/lib/kmod/kbase/csf/mali_kbase_csf_ioctl.h
+index eefaedd1bd4..a72472541a9 100644
+--- a/src/panfrost/lib/kmod/kbase/csf/mali_kbase_csf_ioctl.h
++++ b/src/panfrost/lib/kmod/kbase/csf/mali_kbase_csf_ioctl.h
+@@ -688,6 +688,28 @@ struct kbase_ioctl_queue_group_clear_faults {
+ #define KBASE_IOCTL_QUEUE_GROUP_CLEAR_FAULTS \
+ 	_IOW(KBASE_IOCTL_TYPE, 61, struct kbase_ioctl_queue_group_clear_faults)
+ 
++/**
++ * union kbase_ioctl_cs_tiler_heap_size - Query size information from a tiler heap.
++ * Added in uAPI 1.34.
++ *
++ * @in:               Input parameters.
++ * @in.heap_ptr:      GPU virtual address of the tiler heap context.
++ * @out:              Output parameters.
++ * @out.size:         Current size of the tiler heap.
++ * @out.peak_size:    Peak size of the tiler heap.
++ */
++union kbase_ioctl_cs_tiler_heap_size {
++	struct {
++		__u64 heap_ptr;
++	} in;
++	struct {
++		__u64 size;
++		__u64 peak_size;
++	} out;
++};
++#define KBASE_IOCTL_CS_TILER_HEAP_SIZE \
++	_IOWR(KBASE_IOCTL_TYPE, 62, union kbase_ioctl_cs_tiler_heap_size)
++
+ /***************
+  * test ioctls *
+  ***************/
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 237cea318b9..2d9a45e0698 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -2271,6 +2271,41 @@ err:
+    return -1;
+ }
+ 
++static int
++kbase_kmod_tiler_heap_query(struct pan_kmod_dev *dev, uint32_t heap_handle,
++                            uint64_t *size, uint64_t *peak_size)
++{
++   struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, struct kbase_kmod_dev, base);
++   uint64_t heap_va = 0;
++
++   /* The ioctl is new in uAPI 1.34. */
++   if (dev->driver.version.minor < 34) {
++      errno = ENOSYS;
++      return -1;
++   }
++
++   simple_mtx_lock(&kbase_dev->csf_lock);
++   if (heap_handle &&
++       heap_handle <= util_dynarray_num_elements(&kbase_dev->heaps, uint64_t))
++      heap_va =
++         *util_dynarray_element(&kbase_dev->heaps, uint64_t, heap_handle - 1);
++   simple_mtx_unlock(&kbase_dev->csf_lock);
++
++   if (!heap_va) {
++      errno = EINVAL;
++      return -1;
++   }
++
++   union kbase_ioctl_cs_tiler_heap_size req = {.in = {.heap_ptr = heap_va}};
++   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_SIZE, &req))
++      return -1;
++
++   *size = req.out.size;
++   *peak_size = req.out.peak_size;
++   return 0;
++}
++
+ static int
+ kbase_kmod_tiler_heap_destroy(struct pan_kmod_dev *dev, uint32_t heap_handle)
+ {
+@@ -2403,6 +2438,7 @@ static const struct pan_kmod_csf_ops kbase_kmod_csf_ops = {
+    .group_get_state = kbase_kmod_group_get_state,
+    .tiler_heap_create = kbase_kmod_tiler_heap_create,
+    .tiler_heap_destroy = kbase_kmod_tiler_heap_destroy,
++   .tiler_heap_query = kbase_kmod_tiler_heap_query,
+    .queue_ring_info = kbase_kmod_queue_ring_info,
+    .queue_kick = kbase_kmod_queue_kick,
+    .sync_ref = kbase_kmod_sync_ref,
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 4fc0159ae86..bd129fd4f96 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -740,6 +740,12 @@ struct pan_kmod_csf_ops {
+    /* Destroy a tiler heap. */
+    int (*tiler_heap_destroy)(struct pan_kmod_dev *dev, uint32_t heap_handle);
+ 
++   /* Optional (NULL when the kernel cannot tell): current and peak size of a
++    * tiler heap, in bytes. Fails with ENOSYS where it is not available.
++    */
++   int (*tiler_heap_query)(struct pan_kmod_dev *dev, uint32_t heap_handle,
++                           uint64_t *size, uint64_t *peak_size);
++
+    /* Queue command streams on a group, in order. Only for
+     * PAN_KMOD_CSF_SUBMIT_KERNEL_RING. Either all of them are queued or none.
+     */
+@@ -1480,6 +1486,17 @@ pan_kmod_csf_tiler_heap_destroy(struct pan_kmod_dev *dev, uint32_t heap_handle)
+    return dev->ops->csf->tiler_heap_destroy(dev, heap_handle);
+ }
+ 
++static inline int
++pan_kmod_csf_tiler_heap_query(struct pan_kmod_dev *dev, uint32_t heap_handle,
++                              uint64_t *size, uint64_t *peak_size)
++{
++   if (!dev->ops->csf->tiler_heap_query) {
++      errno = ENOSYS;
++      return -1;
++   }
++   return dev->ops->csf->tiler_heap_query(dev, heap_handle, size, peak_size);
++}
++
+ static inline int
+ pan_kmod_csf_kernel_ring_submit(struct pan_kmod_dev *dev, uint32_t group_handle,
+                                 const struct pan_kmod_queue_submit *submits,
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index 51138dced4a..e9ecf1c39e8 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -840,9 +840,17 @@ init_tiler(struct panvk_gpu_queue *queue)
+    uint32_t initial_chunks = phys_dev->csf.tiler.initial_chunks;
+ 
+    /* For tests of incremental rendering: a heap that is easy to overflow. */
+-   const int64_t forced_max =
++   int64_t forced_max =
+       debug_get_num_option("PANVK_TILER_MAX_CHUNKS", 0);
+    if (forced_max > 0) {
++      /* One chunk cannot make progress: a render pass that overflows it
++       * livelocks in the OOM handler (docs/LESSONS.md, patch 0038 entry).
++       */
++      if (forced_max < 2) {
++         mesa_logw("panvk: PANVK_TILER_MAX_CHUNKS=%" PRId64 " is below 2, "
++                   "using 2", forced_max);
++         forced_max = 2;
++      }
+       max_chunks = forced_max;
+       initial_chunks = MIN2(initial_chunks, max_chunks);
+    }
+@@ -889,6 +897,23 @@ cleanup_tiler(struct panvk_gpu_queue *queue)
+ {
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    struct panvk_tiler_heap *tiler_heap = &queue->tiler_heap;
++
++   /* Peak heap use of the queue's life, to see whether a small
++    * PANVK_TILER_MAX_CHUNKS really overflowed (uAPI 1.34 and later).
++    */
++   if (debug_get_bool_option("PANVK_HEAP_STATS", false) ||
++       debug_get_num_option("PANVK_TILER_MAX_CHUNKS", 0) > 0) {
++      uint64_t size, peak;
++      if (!pan_kmod_csf_tiler_heap_query(dev->kmod.dev,
++                                         tiler_heap->context.handle, &size,
++                                         &peak))
++         mesa_logi("panvk: tiler heap at exit: %" PRIu64 " bytes (%" PRIu64
++                   " chunks), peak %" PRIu64 " bytes (%" PRIu64 " chunks), "
++                   "chunk size %u", size, size / tiler_heap->chunk_size,
++                   peak, peak / tiler_heap->chunk_size,
++                   tiler_heap->chunk_size);
++   }
++
+    ASSERTED int ret =
+       pan_kmod_csf_tiler_heap_destroy(dev->kmod.dev, tiler_heap->context.handle);
+    assert(!ret);

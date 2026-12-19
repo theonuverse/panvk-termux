@@ -78,4 +78,5 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0038](patches/0038-panfrost-kmod-kbase-queue-groups-are-one-kernel-grou.patch) | panfrost/kmod: kbase queue groups are one kernel group on uAPI 1.35 and later |
 | [0039](patches/0039-panvk-csf-add-PANVK_HANG_WATCH-and-say-which-kbase-e.patch) | panvk/csf: add PANVK_HANG_WATCH and say which kbase error a group died of |
 | [0040](patches/0040-panvk-csf-PANVK_HANG_WATCH-prints-the-OOM-counter-of.patch) | panvk/csf: PANVK_HANG_WATCH prints the OOM counter of every subqueue |
+| [0041](patches/0041-panvk-csf-refuse-PANVK_TILER_MAX_CHUNKS-below-2-repo.patch) | panvk/csf: refuse PANVK_TILER_MAX_CHUNKS below 2, report tiler heap peak |
 <!-- /patches -->
