@@ -1,5 +1,6 @@
 //! wp_presentation (presentation-time). A feedback request belongs to the next content commit of its surface:
-//! `presented` when that content is drawn, `discarded` when it is replaced first or the commit has no new content.
+//! `presented` when the frame that shows it is drawn (also for a commit without a new buffer: it is still a content
+//! update), `discarded` when a new buffer replaces it first, the surface goes away or nothing is drawn (background).
 //! Shortcut: the timestamp is the moment the frame is submitted (CLOCK_MONOTONIC), not the true display time, and the
 //! refresh period is reported as unknown (0).
 

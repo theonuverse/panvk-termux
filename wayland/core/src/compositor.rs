@@ -74,7 +74,8 @@ impl Pending {
             }
             crate::presentation::discard_all(std::mem::replace(&mut self.feedback, new.feedback));
         } else {
-            crate::presentation::discard_all(new.feedback); // no new content: nothing to present
+            // no new buffer is still a content update (subsurfaces, damage): it is shown with the next frame
+            self.feedback.extend(new.feedback);
         }
         self.frames.extend(new.frames);
         self.scale = new.scale.or(self.scale);
@@ -476,12 +477,13 @@ fn apply(state: &mut State, surface: &WlSurface, s: &mut Surf, p: Pending) {
         }
     }
     s.frames.extend(p.frames);
-    // feedback belongs to this commit's content: content never shown is replaced; no new content = nothing to present
+    // feedback belongs to this commit: a new buffer supersedes content never shown; a commit without one is still a
+    // content update (a nested compositor such as KWin commits its subsurfaces through it) and is shown with the next frame
     let asked = p.feedback;
     if p.buffer.is_some() {
         crate::presentation::discard_all(std::mem::replace(&mut s.fb_waiting, asked));
     } else {
-        crate::presentation::discard_all(asked);
+        s.fb_waiting.extend(asked);
     }
     match p.buffer {
         None => {}
