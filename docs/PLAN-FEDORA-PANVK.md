@@ -1932,7 +1932,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 **Issue #1 (§6.11), settled before G4**
 - [~] I-1 collect from the reporter (owner approves the reply): questions posted 2026-12-18, no answer yet (checked 2026-12-19)
 - [x] I-2 reproduce on the phone (owner starts the stress run): 2026-12-19, 30 min glmark2 under Zink inside Plasma, no reboot, panic or device loss; not reproduced on the Xiaomi (STATUS 20). Two KWin stalls of 24 to 30 s seen (LESSONS, "KWin stalls under an unthrottled GPU client")
-- [ ] I-3 narrow (open: the KWin stall, and the reporter's G615 data from I-1)
+- [ ] I-3 narrow (waits for the reporter's G615 data from I-1; the KWin stall was Plasma dimming the screen, the owner's observation, skipped 2026-12-19)
 - [ ] I-4 fix or contain; 30-minute runs clean (both 30-minute runs done and clean of crashes on the Xiaomi; the reporter's crash is not reproduced, so nothing to fix yet)
 
 **After gate G4**
