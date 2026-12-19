@@ -5,7 +5,7 @@ The plan is in [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md); older session notes
 ## Next session: start here (written 2026-12-19)
 **Where we are:** Phase 4 is done except gate G4 (9.5), which cannot close before later phases: Overview runs at 12 to 29 fps (Phase 7, P-6), Firefox does not use the GPU (libpci exit in its probe: owner decides; ES 3.0 needs transform feedback, Phase 5), and `vkcube`/GL under Xwayland need D-0030 (Phase 5). Issue #1: I-2 done (30 minutes in Plasma, no crash), I-1 waits for the reporter, I-3 waits for the reporter too (the KWin stall was Plasma dimming the screen, skipped). D-0027a is done. Items 19 to 21 below have the details.
 
-**Next, in the plan's order:** Phase 5, starting with D-0015 (BC decoder: **Opus high**), one hard step per session (§16.1); then D-0016 (Opus high), D-0017 (Opus high), D-0018 (Sonnet high), D-0019 to D-0024 (**Opus xhigh**), D-0030 (Sonnet high); D-0027b before Phase 8 (Opus xhigh); Phase 6 (Opus high). In parallel when the reporter answers: Issue #1 I-1/I-3 (Opus xhigh).
+**Next, in the plan's order:** Phase 5, starting with D-0015 (BC decoder: **Opus high**; read its "Findings before coding" in the plan first: Granite source cloned, gaps listed, test reference must not be `util/format`), one hard step per session (§16.1); then D-0016 (Opus high), D-0017 (Opus high), D-0018 (Sonnet high), D-0019 to D-0024 (**Opus xhigh**), D-0030 (Sonnet high); D-0027b before Phase 8 (Opus xhigh); Phase 6 (Opus high). In parallel when the reporter answers: Issue #1 I-1/I-3 (Opus xhigh).
 
 **Owner decisions open:** Firefox's GPU probe exits in libpci under Android's SELinux (an upstream Firefox fix or a report; no shim); plasmashell is not restarted after a KWin crash.
 
