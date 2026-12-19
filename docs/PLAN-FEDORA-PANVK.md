@@ -1315,7 +1315,7 @@ Issue [#1](https://github.com/theonuverse/panvk-termux/issues/1), opened 2026-12
 
 **What we know and do not know:**
 - A user-space driver should never be able to take the kernel down. A reboot or panic means the kernel or firmware path after a GPU fault or timeout is also broken, and what we send starts it. Both halves matter: fix what we send, and report the kernel side to the vendor.
-- Check in the kbase source which path prints that message. I expect a progress timeout or a fatal queue error, but that is a guess.
+- Check in the kbase source which path prints that message. **Checked 2026-12-19:** user space prints it (the old series' `kbase_kmod.c`) when kbase sends a CPU-queue-dump request, which kbase does after a KCPU `FENCE_SIGNAL` has waited past its timeout (or on a root-only debugfs read). So the GPU had stopped making progress for that long before the crash: a stall, not a fault (LESSONS, "Issue #1: what ... means").
 - Hypotheses to test first, cheapest first: (a) a render pass larger than the tiler heap, which is fatal on kbase today (D-0027, the open bug in `docs/STATUS.md`); (b) the fatal queue fault 0x88 seen with a slow full-screen client (STATUS: "4 of 4 then, not reproduced since"); (c) a missing or wrong wait between jobs (compare the open `vkCmdWaitEvents` bug); (d) something in the termux-x11 present path (`WSI_X11_TERMUX`) that Pave's path does not have.
 
 **Steps (all on the phone, one at a time; the owner decides when a stress run starts, §16.1):**
@@ -1930,7 +1930,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 - [ ] 9.5 gate
 
 **Issue #1 (§6.11), settled before G4**
-- [ ] I-1 collect from the reporter (owner approves the reply)
+- [~] I-1 collect from the reporter (owner approves the reply): questions posted 2026-12-18, no answer yet (checked 2026-12-19)
 - [ ] I-2 reproduce on the phone (owner starts the stress run)
 - [ ] I-3 narrow
 - [ ] I-4 fix or contain; 30-minute runs clean
