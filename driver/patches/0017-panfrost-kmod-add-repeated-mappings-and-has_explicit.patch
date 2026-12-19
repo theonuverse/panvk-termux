@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 22:13:41 +0100
-Subject: [PATCH 17/38] panfrost/kmod: add repeated mappings and
+Subject: [PATCH 17/39] panfrost/kmod: add repeated mappings and
  has_explicit_va
 
 What: two additions to pan_kmod for back-ends that pick GPU VAs

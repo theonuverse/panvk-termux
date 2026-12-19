@@ -76,4 +76,5 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0036](patches/0036-panvk-check-the-device-status-when-a-query-result-is.patch) | panvk: check the device status when a query result is not available |
 | [0037](patches/0037-egl-wayland-keep-Zink-when-the-compositor-names-no-u.patch) | egl/wayland: keep Zink when the compositor names no usable render node |
 | [0038](patches/0038-panfrost-kmod-kbase-queue-groups-are-one-kernel-grou.patch) | panfrost/kmod: kbase queue groups are one kernel group on uAPI 1.35 and later |
+| [0039](patches/0039-panvk-csf-add-PANVK_HANG_WATCH-and-say-which-kbase-e.patch) | panvk/csf: add PANVK_HANG_WATCH and say which kbase error a group died of |
 <!-- /patches -->

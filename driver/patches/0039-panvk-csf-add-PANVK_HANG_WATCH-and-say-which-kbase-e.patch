@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 16:47:18 +0100
+Subject: [PATCH 39/39] panvk/csf: add PANVK_HANG_WATCH and say which kbase
+ error a group died of
+
+What: PANVK_HANG_WATCH=<seconds> starts a read-only thread per queue that,
+when a subqueue has work and does not move for that long, or the group
+died, logs the ring state, the instructions around CS_EXTRACT, the tiler
+heap context counters and the fragment subqueue's tiler OOM context. The
+kbase error log now names the error type and, for a shared kernel group,
+says whether the error is a queue's or the whole group's.
+Why: incremental rendering on the shared kernel group fails in about 2 of
+10 forced-overflow runs, as a hang or as a group the kernel terminates;
+the failures had no state to look at (the app waits on a fence, no kernel
+log without root).
+How: the thread samples insert, extract and the group state once a
+second; it is stopped before the group is destroyed (it reads the rings).
+The heap context is the kernel's, mapped by GPU address: the counters in
+words 4, 5 and 7 are the passes started, tiled and finished by fragment.
+Reference: docs/LESSONS.md, "Heavy frames lost the device".
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45 guest,
+dev build, glmark2 terrain with PANVK_TILER_MAX_CHUNKS=1 and the watch on:
+a hang is logged after the given seconds with all three subqueues inside a
+CALL and the heap counters one pass apart; with the watch off, vkmark cube
+and glmark2 terrain are unchanged (1374, 83 FPS). Built without warnings.
+No functional change on: runs without PANVK_HANG_WATCH, panthor.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c            |  11 +-
+ src/panfrost/vulkan/csf/panvk_queue.h         |  12 ++
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c  |   4 +
+ .../vulkan/csf/panvk_vX_queue_submit_ring.c   | 138 ++++++++++++++++++
+ 4 files changed, 163 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 4a314dfec8a..237cea318b9 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -1645,8 +1645,15 @@ kbase_record_group_error(struct kbase_kmod_dev *kbase_dev,
+          queue = 0;
+          queue_error = false;
+       }
+-      snprintf(who, sizeof(who), "group %u queue %u (kernel group %u)",
+-               group->handle, queue, kgroup);
++      if (queue_error) {
++         snprintf(who, sizeof(who),
++                  "group %u queue %u (kernel group %u, type %u)",
++                  group->handle, queue, kgroup, error->error_type);
++      } else {
++         snprintf(who, sizeof(who),
++                  "group %u (kernel group %u, whole group, type %u)",
++                  group->handle, kgroup, error->error_type);
++      }
+    }
+ 
+    switch (error->error_type) {
+diff --git a/src/panfrost/vulkan/csf/panvk_queue.h b/src/panfrost/vulkan/csf/panvk_queue.h
+index d076e794f64..387511ccfdb 100644
+--- a/src/panfrost/vulkan/csf/panvk_queue.h
++++ b/src/panfrost/vulkan/csf/panvk_queue.h
+@@ -18,6 +18,8 @@
+ 
+ #include "kmod/pan_kmod.h"
+ 
++#include "c11/threads.h"
++
+ #include "vk_queue.h"
+ 
+ enum panvk_subqueue_id {
+@@ -145,6 +147,15 @@ struct panvk_gpu_queue {
+    } utrace;
+ 
+    struct panvk_subqueue subqueues[PANVK_SUBQUEUE_COUNT];
++
++   /* PANVK_HANG_WATCH=<seconds>: a thread that logs the state of a subqueue
++    * that has work and does not move (user-ring back-ends, for debugging).
++    */
++   struct {
++      bool running;
++      volatile bool stop;
++      thrd_t thread;
++   } hang_watch;
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(panvk_gpu_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
+@@ -173,6 +184,7 @@ VkResult panvk_per_arch(queue_kernel_run_stream)(struct panvk_gpu_queue *queue,
+  * is destroyed.
+  */
+ VkResult panvk_per_arch(queue_ring_init)(struct panvk_gpu_queue *queue);
++void panvk_per_arch(queue_ring_stop_watch)(struct panvk_gpu_queue *queue);
+ void panvk_per_arch(queue_ring_finish)(struct panvk_gpu_queue *queue);
+ VkResult panvk_per_arch(queue_ring_submit)(struct vk_queue *vk_queue,
+                                            struct vk_queue_submit *vk_submit);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index f1131456410..51138dced4a 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -739,6 +739,10 @@ static void
+ destroy_group(struct panvk_gpu_queue *queue)
+ {
+    const struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++
++   /* The hang watchdog reads the rings the group owns. */
++   panvk_per_arch(queue_ring_stop_watch)(queue);
++
+    ASSERTED int ret =
+       pan_kmod_csf_group_destroy(dev->kmod.dev, queue->group_handle);
+    assert(!ret);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+index 0460d310c3e..d0893e06bec 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+@@ -38,6 +38,7 @@
+ 
+ #include <inttypes.h>
+ #include <sched.h>
++#include <sys/mman.h>
+ #include <string.h>
+ 
+ #include "genxml/cs_builder.h"
+@@ -56,6 +57,7 @@
+ #include "util/bitscan.h"
+ #include "util/log.h"
+ #include "util/os_time.h"
++#include "util/u_debug.h"
+ #include "vk_drm_syncobj.h"
+ #include "vk_log.h"
+ 
+@@ -155,6 +157,124 @@ log_subqueue_state(struct panvk_gpu_queue *queue,
+    }
+ }
+ 
++
++/* PANVK_HANG_WATCH=<seconds>. Every second, look at the rings. When a
++ * subqueue has work (insert != extract) and nothing moved for that many
++ * seconds, log its state, the next instructions the firmware reads, the ones
++ * it just ran, and the tiler OOM context the fragment subqueue's handler
++ * uses. Read-only: it changes nothing the GPU sees.
++ */
++/* The kernel lets user space map the heap context it keeps by GPU address.
++ * The firmware writes its pass counters there (LESSONS: words 4, 5 and 7 are
++ * the passes started, tiled and finished by fragment); while a group runs
++ * the live copy is elsewhere, so this is only meaningful once the group
++ * stopped.
++ */
++static void
++log_heap_context(struct panvk_gpu_queue *queue)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   const uint64_t va = queue->tiler_heap.context.dev_addr;
++   const uint64_t page = va & ~(uint64_t)0xfff;
++
++   if (!va)
++      return;
++
++   volatile uint32_t *map =
++      mmap(NULL, 4096, PROT_READ, MAP_SHARED, dev->kmod.dev->fd, page);
++   if (map == MAP_FAILED) {
++      mesa_loge("panvk:   heap context 0x%" PRIx64 ": mmap failed (%s)", va,
++                strerror(errno));
++      return;
++   }
++   const volatile uint32_t *w = map + (va - page) / 4;
++   mesa_loge("panvk:   heap context 0x%" PRIx64 ": %08x %08x %08x %08x | "
++             "%08x %08x %08x %08x | %08x %08x %08x %08x",
++             va, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9],
++             w[10], w[11]);
++   munmap((void *)map, 4096);
++}
++
++static void
++log_hang_state(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
++{
++   struct panvk_subqueue *subq = &queue->subqueues[subqueue];
++   const struct pan_kmod_user_ring *ring = &subq->uring.ring;
++
++   log_subqueue_state(queue, subqueue);
++
++   const volatile uint64_t *instrs = ring->cpu;
++   uint32_t at = (ring->output->extract % ring->size) / 8;
++   uint32_t count = ring->size / 8;
++   for (int i = -8; i < 0; i += 4) {
++      mesa_loge("panvk:   before @%" PRId64 ": %016" PRIx64 " %016" PRIx64
++                " %016" PRIx64 " %016" PRIx64,
++                (int64_t)ring->output->extract + i * 8,
++                instrs[(at + count + i) % count],
++                instrs[(at + count + i + 1) % count],
++                instrs[(at + count + i + 2) % count],
++                instrs[(at + count + i + 3) % count]);
++   }
++
++   log_heap_context(queue);
++
++   const struct panvk_cs_subqueue_context *ctx =
++      panvk_priv_mem_host_addr(queue->subqueues[PANVK_SUBQUEUE_FRAGMENT].context);
++   mesa_loge("panvk:   fragment tiler_oom_ctx: counter %u layer_count %u "
++             "td_count %u layer_fbd_ptr 0x%" PRIx64 " scratch 0x%" PRIx64
++             " final 0x%" PRIx64,
++             ctx->tiler_oom_ctx.counter, ctx->tiler_oom_ctx.layer_count,
++             ctx->tiler_oom_ctx.td_count, ctx->tiler_oom_ctx.layer_fbd_ptr,
++             ctx->tiler_oom_ctx.ir_scratch_fbd_ptr,
++             ctx->tiler_oom_ctx.ir_final_fbds);
++   for (unsigned k = 0; k < PANVK_IR_PASS_COUNT; k++)
++      mesa_loge("panvk:   ir_descs[%u] 0x%" PRIx64, k,
++                ctx->tiler_oom_ctx.ir_descs[k]);
++}
++
++static int
++hang_watch_main(void *data)
++{
++   struct panvk_gpu_queue *queue = data;
++   const int64_t limit = debug_get_num_option("PANVK_HANG_WATCH", 0);
++   uint64_t last_extract[PANVK_SUBQUEUE_COUNT] = {0};
++   uint64_t last_insert[PANVK_SUBQUEUE_COUNT] = {0};
++   int64_t still[PANVK_SUBQUEUE_COUNT] = {0};
++
++   bool dead_logged = false;
++
++   while (!queue->hang_watch.stop) {
++      os_time_sleep(1000 * 1000);
++
++      /* A group that died is logged once, with all its subqueues. */
++      struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++      struct pan_kmod_group_state gs = {0};
++      pan_kmod_csf_group_get_state(dev->kmod.dev, queue->group_handle, &gs);
++      if (gs.flags && !dead_logged) {
++         dead_logged = true;
++         mesa_loge("panvk: group died, flags 0x%x fatal queues 0x%x", gs.flags,
++                   gs.fatal_queues);
++         for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
++            log_hang_state(queue, i);
++      }
++
++      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
++         const struct pan_kmod_user_ring *ring = &queue->subqueues[i].uring.ring;
++         uint64_t insert = ring->input->insert;
++         uint64_t extract = ring->output->extract;
++         bool busy = insert != extract;
++
++         if (!busy || insert != last_insert[i] || extract != last_extract[i])
++            still[i] = 0;
++         else if (++still[i] == limit)
++            log_hang_state(queue, i);
++         last_insert[i] = insert;
++         last_extract[i] = extract;
++      }
++   }
++   return 0;
++}
++
+ /* Wait until the subqueue finished entry `seqno`. */
+ static VkResult
+ wait_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue,
+@@ -815,9 +935,27 @@ panvk_per_arch(queue_ring_init)(struct panvk_gpu_queue *queue)
+       subq->uring.seqno = 0;
+    }
+ 
++   if (debug_get_num_option("PANVK_HANG_WATCH", 0) > 0) {
++      queue->hang_watch.stop = false;
++      queue->hang_watch.running =
++         thrd_create(&queue->hang_watch.thread, hang_watch_main, queue) ==
++         thrd_success;
++   }
++
+    return VK_SUCCESS;
+ }
+ 
++/* Before the group is gone: the watchdog reads the rings. */
++void
++panvk_per_arch(queue_ring_stop_watch)(struct panvk_gpu_queue *queue)
++{
++   if (queue->hang_watch.running) {
++      queue->hang_watch.stop = true;
++      thrd_join(queue->hang_watch.thread, NULL);
++      queue->hang_watch.running = false;
++   }
++}
++
+ /* After the group is gone, so nothing writes the progress objects any more. */
+ void
+ panvk_per_arch(queue_ring_finish)(struct panvk_gpu_queue *queue)
