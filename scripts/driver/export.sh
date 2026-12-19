@@ -24,6 +24,13 @@ mkdir -p "$root/driver/patches"
 rm -f "$root"/driver/patches/*.patch
 git -C "$mesa" format-patch -q --no-signature --zero-commit -o "$root/driver/patches" "$lock..HEAD"
 
+# Patches that mesa/ carries a copy of (CI compares them byte for byte, and the
+# series count in the Subject changes when the series grows): refresh the copies.
+for c in "$root"/mesa/0*.patch; do
+    [ -e "$c" ] || continue
+    cp "$root/driver/patches/$(basename "$c")" "$c"
+done
+
 table=$(mktemp)
 trap 'rm -f "$table"' EXIT
 {

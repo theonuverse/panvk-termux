@@ -4,7 +4,8 @@ The old `0.1.7` release stays as it is until the cut-over. Written 2026-12-19.
 
 ## pave-mesa-vulkan-panvk (Fedora 45, aarch64)
 - File: `pave-mesa-vulkan-panvk-27.0.0~git20261212.e925789d72d-1.pave1.fc45.aarch64.rpm`
-- SHA-256: `d8cedd8b0cfe7b66a659d2a65c56d4bc6ce8bf49065e679f57929e37d884adc0`
+- SHA-256 of the RPM built on the phone (guest, 2026-12-19, the one tested below): `d8cedd8b0cfe7b66a659d2a65c56d4bc6ce8bf49065e679f57929e37d884adc0`
+- SHA-256 of the RPM built by CI (`driver-rpm`, run 50523622014, same patches, same name): `a8a1a559bbe0978e4a677b698f8347ed824e8a430c8999eb742980d179a9d828`. **The two files differ** (3,361,611 and 3,359,642 bytes); the build is not bit-for-bit reproducible. The CI file has not been run on the phone. Publish the hash of whichever file is attached, and test that one.
 - Vulkan 1.4.370, Mesa 27.0.0-devel on upstream `e925789d72d`, patches 0001 to 0041 (`driver/patches`).
 - Target: Mali-G1-Ultra MC12 (Dimensity 9500, arch v14) on the vendor kbase kernel driver.
 - Installs `/usr/lib64/pave-mesa/libvulkan_panfrost.so` and `pave_panvk.aarch64.json`; Fedora's Mesa is left alone.
