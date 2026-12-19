@@ -1258,8 +1258,8 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
        - With the stride, one group (`queue_group_create` 112 bytes, 3 CS, `csi_handlers` 0x1) using `MALI_CS_SYNC_SCOPE_CSG` instead of SYSTEM worked.
        - Issue #46 says the Tiler-OOM handler is registered only for a single-group layout; with one group per subqueue it stays inactive and every OOM goes through the kernel. Check this first in D-0027a, before redesigning PanVK's IR.
   - **D-0027a checklist:**
-    - [ ] (a) Compare the r54p1 / uAPI 1.38 headers and `MiCode/MTK_kernel_modules` with the live kernel.
-    - [ ] (b) Test the 16-byte USER_IO stride for single-group submission on Mali-G1-Ultra (v14) before assuming an MTK IO-page bug.
+    - [x] (a) Done 2026-12-19: the Xiaomi MT6993 tree (`bsp-warhol-w-oss`, commit 7c4db91) is uAPI 1.38 like the live kernel; the group-level USER_IO layout and the tiler-OOM code were read (LESSONS, "One queue per kernel group"). The Arm r54p1 tarballs were not fetched (Arm's download needs a licence click); not needed.
+    - [x] (b) Done 2026-12-19: not an MTK bug. One group, 3 queues, stride 0x10, every cookie mmapped: 3 of 3 queues ran, with `csi_handlers` 0 and 1 (LESSONS). The driver still makes one kernel group per queue; moving to one group with the stride is a change for D-0027b if (c) needs it.
     - [ ] (c) Only after single-group submission and the OOM handler are confirmed: the small `max_chunks` standalone partial-render test (a fault test: ask the owner first).
 - **D-0027b, the fix (before Phase 8).**
   - **Done when:** the test program above renders correctly with no device loss, and `dEQP-VK.memory.pipeline_barrier.graphics.*` still passes.
