@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:18:40 +0100
+Subject: [PATCH 40/40] panvk/csf: PANVK_HANG_WATCH prints the OOM counter of
+ every subqueue
+
+What: the hang dump shows, for each subqueue, its own tiler_oom_ctx
+counter, layer_count and td_count.
+Why: the tiler OOM handler is registered by the fragment subqueue but the
+firmware could in principle run it on another one; the handler stores its
+run count in the context of the subqueue it runs on, so the counters say
+where it ran.
+How: read-only, in log_hang_state().
+Reference: docs/LESSONS.md, the patch 0038 entry.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra, kbase uAPI 1.38), Fedora 45 guest,
+dev build: in a 1-chunk hang the vertex/tiler and compute counters are 0
+and the fragment one 48659; vkmark cube 1249, glmark2 terrain 78 FPS
+unchanged. Built without warnings.
+No functional change on: runs without PANVK_HANG_WATCH, panthor.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+index d0893e06bec..6f79366cf5a 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+@@ -218,6 +218,14 @@ log_hang_state(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+ 
+    log_heap_context(queue);
+ 
++   for (unsigned k = 0; k < PANVK_SUBQUEUE_COUNT; k++) {
++      const struct panvk_cs_subqueue_context *c =
++         panvk_priv_mem_host_addr(queue->subqueues[k].context);
++      mesa_loge("panvk:   subqueue %u own tiler_oom_ctx.counter %u "
++                "layer_count %u td_count %u", k, c->tiler_oom_ctx.counter,
++                c->tiler_oom_ctx.layer_count, c->tiler_oom_ctx.td_count);
++   }
++
+    const struct panvk_cs_subqueue_context *ctx =
+       panvk_priv_mem_host_addr(queue->subqueues[PANVK_SUBQUEUE_FRAGMENT].context);
+    mesa_loge("panvk:   fragment tiler_oom_ctx: counter %u layer_count %u "
