@@ -1,0 +1,572 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:42:47 +0100
+Subject: [PATCH 60/60] panvk/csf: transform feedback and primitives generated
+ queries
+
+What: VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT (primitives written and
+needed, 2 reports + availability) and primitives generated queries per
+stream. The pre-GS kernel counts into the active queries' reports; a GS
+draw no longer takes the old direct-draw counting. The count and pre-GS
+kernels run only while transform feedback or a query needs them. A GS that
+writes no position still runs while a query counts. Both queries on one
+stream get the "needed" delta through a small kernel. EXT_primitives_
+generated_query is exposed under PANVK_XFB_WIP. The query copy writes a
+64-bit availability in 64-bit mode.
+Why: D-0018 step 5; about 13,400 transform-feedback CTS cases wait on it.
+How: csf/panvk_vX_cmd_query.c (stream-indexed begin/end, reset size, a copy
+for two-value queries), counter pointers in init_xfb_params() and gating in
+launch_gs() in panvk_vX_cmd_draw.c, panlib_xfb_add_delta in geometry.cl.
+Reference: VK_EXT_transform_feedback and VK_EXT_primitives_generated_query.
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2, PANVK_XFB_WIP=1.
+transform-feedback 0,40: 1570 pass, 12 fail, 1205 not supported (before the
+availability fix 790 pass). dEQP-VK.geometry 0,2: 123 / 2 / 9 as before.
+query-pool 0,6: 33 pass, 0 fail. Still failing: 11 cases with a
+primitives generated and a transform feedback query on the same stream and
+two draws (second draw's PG delta lost, 32 instead of 64) and one point_list
+case reading 0.
+No functional change on: devices below v10, draws without queries or GS.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/libpan/geometry.cl               |   9 ++
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h    |   7 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   | 101 +++++++++++--
+ src/panfrost/vulkan/csf/panvk_vX_cmd_query.c  | 140 ++++++++++++++----
+ .../vulkan/panvk_vX_physical_device.c         |   4 +
+ src/panfrost/vulkan/panvk_vX_query_pool.c     |  21 ++-
+ 6 files changed, 241 insertions(+), 41 deletions(-)
+
+diff --git a/src/panfrost/libpan/geometry.cl b/src/panfrost/libpan/geometry.cl
+index 63aa10d6a6b..b630c2223fd 100644
+--- a/src/panfrost/libpan/geometry.cl
++++ b/src/panfrost/libpan/geometry.cl
+@@ -54,6 +54,15 @@ panlib_xfb_copy_counter(global uint *dst, global uint *src)
+    *dst = *src;
+ }
+ 
++/* A primitives generated query and a transform feedback query on the same
++ * stream: the pre-GS kernel has one "needed" counter, so it adds to the
++ * transform feedback one and this adds the difference to the other. */
++KERNEL(1)
++panlib_xfb_add_delta(global uint *dst, global uint *now, global uint *before)
++{
++   *dst += *now - *before;
++}
++
+ /* vkCmdDrawIndirectByteCountEXT: a VkDrawIndirectCommand from a counter */
+ KERNEL(1)
+ panlib_xfb_byte_count_draw(global uint *out, global uint *counter,
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index 79d6a92dc6d..864a0c43446 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -615,6 +615,13 @@ struct panvk_xfb_state {
+    /* Four u32 byte offsets (one per buffer) in device memory, advanced by the
+     * pre-GS kernel of every draw. */
+    uint64_t offsets_addr;
++
++   /* Reports of the active queries per vertex stream (0 when none): the
++    * pre-GS kernel adds to them. pg: VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT
++    * (one value), tf: VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT (primitives
++    * written, primitives needed). */
++   uint64_t pg_report[4];
++   uint64_t tf_report[4];
+ };
+ 
+ struct panvk_cmd_buffer {
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 5b4dacb0e57..1a785bbe2a4 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -755,8 +755,18 @@ init_xfb_params(struct panvk_cmd_buffer *cmdbuf,
+    const struct panvk_xfb_state *xfb = &cmdbuf->state.xfb;
+ 
+    for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; i++) {
+-      gp->prims_generated_counter[i] = PAN_SHADER_OOB_ADDRESS;
+-      gp->xfb_prims_generated_counter[i] = PAN_SHADER_OOB_ADDRESS;
++      /* "Needed" primitives: what the GS emitted into the stream, counted by
++       * a primitives generated query or by the "needed" word of a transform
++       * feedback query (both on one stream: launch_gs() copies the delta
++       * to the generated one). */
++      gp->prims_generated_counter[i] =
++         xfb->tf_report[i]   ? xfb->tf_report[i] + sizeof(uint64_t)
++         : xfb->pg_report[i] ? xfb->pg_report[i]
++                             : PAN_SHADER_OOB_ADDRESS;
++
++      /* "Written" primitives: the ones that fit in the buffers */
++      gp->xfb_prims_generated_counter[i] =
++         xfb->tf_report[i] ? xfb->tf_report[i] : PAN_SHADER_OOB_ADDRESS;
+       gp->xfb_overflow[i] = PAN_SHADER_OOB_ADDRESS;
+    }
+    gp->xfb_any_overflow = PAN_SHADER_OOB_ADDRESS;
+@@ -3639,11 +3649,22 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       dispatches_left++;
+    if (main->bin_size)
+       dispatches_left++;
+-   if (count->bin_size)
++   /* The count and pre-GS kernels serve transform feedback and the counters
++    * of the queries; they only run when one of them can use the results. */
++   bool xfb_or_queries = gsi->xfb;
++   for (unsigned i = 0; i < 4; i++) {
++      xfb_or_queries |= cmdbuf->state.xfb.pg_report[i] != 0 ||
++                        cmdbuf->state.xfb.tf_report[i] != 0;
++   }
++   const bool run_count = xfb_or_queries && count->bin_size;
++   const bool run_prefix_sum = xfb_or_queries && gsi->prefix_sum;
++   const bool run_pre = xfb_or_queries && pre->bin_size;
++
++   if (run_count)
+       dispatches_left++;
+-   if (gsi->prefix_sum)
++   if (run_prefix_sum)
+       dispatches_left++;
+-   if (pre->bin_size)
++   if (run_pre)
+       dispatches_left++;
+ 
+    if (is_indirect) {
+@@ -3702,7 +3723,7 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+ 
+    /* Count the vertices each GS invocation emits, then (transform feedback)
+     * let one invocation turn the counts into XFB offsets and the draw. */
+-   if (count->bin_size) {
++   if (run_count) {
+       dispatches_left--;
+       struct panvk_dispatch_info count_disp;
+       if (is_indirect) {
+@@ -3726,7 +3747,7 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       launch_gfx_cs(cmdbuf, count, &cmdbuf->state.gfx.gs.desc, 0, &count_disp);
+    }
+ 
+-   if (gsi->prefix_sum) {
++   if (run_prefix_sum) {
+       dispatches_left--;
+       struct panlib_prefix_sum_geom_args sum = {
+          .p = cmdbuf->state.gfx.poly.gp_addr,
+@@ -3738,7 +3759,33 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+                                     barrier, sum);
+    }
+ 
+-   if (pre->bin_size) {
++   /* Streams with both queries: remember the "needed" counter before the
++    * pre-GS kernel moves it */
++   struct pan_ptr snaps = {0};
++   const struct panvk_xfb_state *xq = &cmdbuf->state.xfb;
++   if (run_pre) {
++      for (unsigned i = 0; i < 4; i++) {
++         if (!xq->pg_report[i] || !xq->tf_report[i])
++            continue;
++         if (!snaps.gpu) {
++            snaps = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 16, 16);
++            if (!snaps.gpu) {
++               vk_command_buffer_set_error(&cmdbuf->vk,
++                                           VK_ERROR_OUT_OF_DEVICE_MEMORY);
++               return draw;
++            }
++         }
++         struct panlib_xfb_copy_counter_args args = {
++            .dst = snaps.gpu + 4 * i,
++            .src = xq->tf_report[i] + sizeof(uint64_t),
++         };
++         struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
++         panlib_xfb_copy_counter_struct(&ctx, panlib_1d(1),
++                                        PANLIB_BARRIER_CSF_WAIT, args);
++      }
++   }
++
++   if (run_pre) {
+       dispatches_left--;
+       struct panvk_dispatch_info pre_disp = {
+          .direct.wg_count = {.x = 1, .y = 1, .z = 1},
+@@ -3748,6 +3795,21 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       launch_gfx_cs(cmdbuf, pre, &cmdbuf->state.gfx.gs.desc, 0, &pre_disp);
+    }
+ 
++   if (snaps.gpu) {
++      for (unsigned i = 0; i < 4; i++) {
++         if (!xq->pg_report[i] || !xq->tf_report[i])
++            continue;
++         struct panlib_xfb_add_delta_args args = {
++            .dst = xq->pg_report[i],
++            .now = xq->tf_report[i] + sizeof(uint64_t),
++            .before = snaps.gpu + 4 * i,
++         };
++         struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
++         panlib_xfb_add_delta_struct(&ctx, panlib_1d(1),
++                                     PANLIB_BARRIER_CSF_WAIT, args);
++      }
++   }
++
+    if (main->bin_size) {
+       dispatches_left--;
+       struct panvk_dispatch_info gs_disp;
+@@ -4295,8 +4357,20 @@ panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
+     * positions so it's all undefined and we can skip the draw.  If we don't,
+     * we can end up in a situation where the IDVS faults.
+     */
+-   if (!panvk_priv_mem_check_alloc(get_hw_vs(cmdbuf)->spd))
+-      return;
++   bool skip_raster = false;
++   if (!panvk_priv_mem_check_alloc(get_hw_vs(cmdbuf)->spd)) {
++      /* A geometry shader that writes no position draws nothing, but its
++       * primitives still count for the queries: run it and skip the
++       * rasterization. */
++      bool counting = false;
++      for (unsigned i = 0; i < 4; i++) {
++         counting |= cmdbuf->state.xfb.pg_report[i] != 0 ||
++                     cmdbuf->state.xfb.tf_report[i] != 0;
++      }
++      if (!cmdbuf->state.gfx.gs.shader || !counting)
++         return;
++      skip_raster = true;
++   }
+ 
+    /* Needs to be done before get_fs() is called because it depends on
+     * fs.required being initialized. */
+@@ -4371,11 +4445,16 @@ panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
+       panvk_per_arch(emit_barrier)(cmdbuf, deps);
+    }
+ 
++   if (skip_raster)
++      return;
++
+    result = prepare_draw(cmdbuf, &draw);
+    if (result != VK_SUCCESS)
+       return;
+ 
+-   update_prims_generated_query(cmdbuf, &draw);
++   /* With a geometry shader the pre-GS kernel counts the primitives */
++   if (!gs)
++      update_prims_generated_query(cmdbuf, &draw);
+ 
+    if (draw.indirect.buffer_dev_addr)
+       launch_indirect_draw(cmdbuf, &draw);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+index d6b69251e00..b4da7425caa 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+@@ -35,6 +35,7 @@ panvk_subqueue_for_query_type(VkQueryType type)
+    case VK_QUERY_TYPE_OCCLUSION:
+       return PANVK_SUBQUEUE_FRAGMENT;
+    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
++   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+       return PANVK_SUBQUEUE_COMPUTE;
+    default:
+       UNREACHABLE("Unsupported query type");
+@@ -135,7 +136,8 @@ panvk_cmd_reset_queries(struct panvk_cmd_buffer *cmd,
+    reset_queries_batch(b, addr, zero_regs, query_count);
+ 
+    cs_move64_to(b, addr, panvk_query_report_dev_addr(pool, first_query));
+-   reset_queries_batch(b, addr, zero_regs, query_count);
++   reset_queries_batch(b, addr, zero_regs,
++                       query_count * pool->reports_per_query);
+ 
+    /* reset_queries_batch() only does the stores, we need to flush those explicitly
+     * here. */
+@@ -161,8 +163,9 @@ copy_result_batch(struct cs_builder *b,
+                   uint32_t query_count)
+ {
+    uint32_t res_size = (flags & VK_QUERY_RESULT_64_BIT) ? 2 : 1;
++   /* In 64-bit mode the availability is 64 bits too */
+    uint32_t regs_per_copy =
+-      res_size + ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 1 : 0);
++      res_size + ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? res_size : 0);
+ 
+    assert(query_count <= scratch_regs.size / regs_per_copy);
+ 
+@@ -175,7 +178,11 @@ copy_result_batch(struct cs_builder *b,
+                  i * sizeof(uint64_t));
+ 
+       if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
++      {
+          cs_load32_to(b, avail, avail_addr, i * sizeof(struct panvk_cs_sync32));
++         if (res_size == 2)
++            cs_move32_to(b, cs_reg32(b, avail.reg + 1), 0);
++      }
+    }
+ 
+    for (uint32_t i = 0; i < query_count; i++) {
+@@ -207,8 +214,9 @@ panvk_copy_query_results(struct panvk_cmd_buffer *cmd,
+       cs_wait_slot(b, SB_ID(DEFERRED_SYNC));
+ 
+    uint32_t res_size = (flags & VK_QUERY_RESULT_64_BIT) ? 2 : 1;
++   /* In 64-bit mode the availability is 64 bits too */
+    uint32_t regs_per_copy =
+-      res_size + ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 1 : 0);
++      res_size + ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? res_size : 0);
+ 
+    struct cs_index dst_addr = cs_scratch_reg64(b, 16);
+    struct cs_index res_addr = cs_scratch_reg64(b, 14);
+@@ -670,22 +678,32 @@ panvk_copy_timestamp_query_results(struct panvk_cmd_buffer *cmd,
+                                       PANLIB_BARRIER_CSF_SYNC, push);
+ }
+ 
++/* VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT and
++ * VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: counted on the compute queue,
++ * by the draw (stream 0, no geometry shader) or by the pre-GS kernel. */
+ static void
+-panvk_cmd_begin_prims_generated_query(
+-   struct panvk_cmd_buffer *cmd, struct panvk_query_pool *pool, uint32_t query,
+-   VkQueryControlFlags flags)
++panvk_cmd_begin_xfb_query(struct panvk_cmd_buffer *cmd,
++                          struct panvk_query_pool *pool, uint32_t query,
++                          VkQueryControlFlags flags, uint32_t stream)
+ {
+    uint64_t report_addr = panvk_query_report_dev_addr(pool, query);
+-
+-   cmd->state.gfx.prims_generated_query.ptr = report_addr;
+-   cmd->state.gfx.prims_generated_query.syncobj =
+-      panvk_query_available_dev_addr(pool, query);
++   assert(stream < ARRAY_SIZE(cmd->state.xfb.pg_report));
++
++   if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
++      cmd->state.xfb.tf_report[stream] = report_addr;
++   } else {
++      cmd->state.xfb.pg_report[stream] = report_addr;
++      if (stream == 0) {
++         cmd->state.gfx.prims_generated_query.ptr = report_addr;
++         cmd->state.gfx.prims_generated_query.syncobj =
++            panvk_query_available_dev_addr(pool, query);
++      }
++   }
+ 
+    /* From the Vulkan spec:
+     *
+     *   "When a primitives generated query begins, the count of primitives
+     *    generated starts from zero."
+-    *
+     */
+    struct cs_builder *b = panvk_get_cs_builder(cmd, PANVK_SUBQUEUE_COMPUTE);
+ 
+@@ -693,22 +711,33 @@ panvk_cmd_begin_prims_generated_query(
+    struct cs_index clear_value = cs_scratch_reg64(b, 2);
+    cs_move64_to(b, report_addr_gpu, report_addr);
+    cs_move64_to(b, clear_value, 0);
+-   cs_store64(b, clear_value, report_addr_gpu, 0);
++   for (uint32_t i = 0; i < pool->reports_per_query; i++)
++      cs_store64(b, clear_value, report_addr_gpu, i * sizeof(uint64_t));
+    cs_flush_stores(b);
+ }
+ 
+ static void
+-panvk_cmd_end_prims_generated_query(
+-   struct panvk_cmd_buffer *cmd, struct panvk_query_pool *pool, uint32_t query)
++panvk_cmd_end_xfb_query(struct panvk_cmd_buffer *cmd,
++                        struct panvk_query_pool *pool, uint32_t query,
++                        uint32_t stream)
+ {
+-   cmd->state.gfx.prims_generated_query.ptr = 0;
+-   cmd->state.gfx.prims_generated_query.syncobj = 0;
++   assert(stream < ARRAY_SIZE(cmd->state.xfb.pg_report));
++
++   if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
++      cmd->state.xfb.tf_report[stream] = 0;
++   } else {
++      cmd->state.xfb.pg_report[stream] = 0;
++      if (stream == 0) {
++         cmd->state.gfx.prims_generated_query.ptr = 0;
++         cmd->state.gfx.prims_generated_query.syncobj = 0;
++      }
++   }
+ 
+    struct cs_builder *b = panvk_get_cs_builder(cmd, PANVK_SUBQUEUE_COMPUTE);
+    struct cs_index query_syncobj = cs_scratch_reg64(b, 0);
+    struct cs_index val = cs_scratch_reg32(b, 2);
+ 
+-   /* Query accumulates sample counts to the report which is on a cached memory.
++   /* Query accumulates counts to the report which is on a cached memory.
+     * Wait for the accumulation and flush the caches.
+     *
+     * No need to wait on iter_sb because all shader invocations to update the
+@@ -728,6 +757,57 @@ panvk_cmd_end_prims_generated_query(
+                  cs_defer(SB_MASK(DEFERRED_FLUSH), SB_ID(DEFERRED_SYNC)));
+ }
+ 
++/* Copy for queries with two values (transform feedback streams) */
++static void
++panvk_copy_xfb_query_results(struct panvk_cmd_buffer *cmd,
++                             struct panvk_query_pool *pool,
++                             uint32_t first_query, uint32_t query_count,
++                             uint64_t dst_buffer_addr, VkDeviceSize stride,
++                             VkQueryResultFlags flags)
++{
++   struct cs_builder *b =
++      panvk_get_cs_builder(cmd, panvk_subqueue_for_query_type(pool->vk.query_type));
++
++   if (flags & VK_QUERY_RESULT_WAIT_BIT)
++      cs_wait_slot(b, SB_ID(DEFERRED_SYNC));
++
++   const bool is64 = flags & VK_QUERY_RESULT_64_BIT;
++   const uint32_t res_size = is64 ? 2 : 1;
++
++   struct cs_index dst_addr = cs_scratch_reg64(b, 16);
++   struct cs_index res_addr = cs_scratch_reg64(b, 14);
++   struct cs_index avail_addr = cs_scratch_reg64(b, 12);
++   struct cs_index counter = cs_scratch_reg32(b, 11);
++   /* written, needed, availability, each res_size registers */
++   struct cs_index written = cs_reg_tuple(b, cs_scratch_reg32(b, 0).reg, res_size);
++   struct cs_index needed = cs_reg_tuple(b, cs_scratch_reg32(b, 0).reg + res_size, res_size);
++   struct cs_index avail = cs_reg_tuple(b, cs_scratch_reg32(b, 0).reg + 2 * res_size, res_size);
++   const uint32_t out_regs = 2 * res_size + (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? res_size : 0);
++   struct cs_index out = cs_reg_tuple(b, cs_scratch_reg32(b, 0).reg, out_regs);
++
++   cs_move64_to(b, dst_addr, dst_buffer_addr);
++   cs_move64_to(b, res_addr, panvk_query_report_dev_addr(pool, first_query));
++   cs_move64_to(b, avail_addr, panvk_query_available_dev_addr(pool, first_query));
++   cs_move32_to(b, counter, query_count);
++
++   cs_while(b, MALI_CS_CONDITION_GREATER, counter) {
++      cs_load_to(b, written, res_addr, BITFIELD_MASK(res_size), 0);
++      cs_load_to(b, needed, res_addr, BITFIELD_MASK(res_size), 8);
++      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
++         cs_load32_to(b, cs_reg32(b, avail.reg), avail_addr, 0);
++         if (is64)
++            cs_move32_to(b, cs_reg32(b, avail.reg + 1), 0);
++      }
++      cs_store(b, out, dst_addr, BITFIELD_MASK(out_regs), 0);
++      cs_flush_stores(b);
++
++      cs_add_imm32(b, counter, counter, -1);
++      cs_add_imm64(b, dst_addr, dst_addr, stride);
++      cs_add_imm64(b, res_addr, res_addr, 2 * sizeof(uint64_t));
++      cs_add_imm64(b, avail_addr, avail_addr, sizeof(struct panvk_cs_sync32));
++   }
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_per_arch(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
+                                   VkQueryPool queryPool, uint32_t firstQuery,
+@@ -741,7 +821,8 @@ panvk_per_arch(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
+ 
+    switch (pool->vk.query_type) {
+    case VK_QUERY_TYPE_OCCLUSION:
+-   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
++   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
++   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
+       panvk_cmd_reset_queries(cmd, pool, firstQuery, queryCount);
+       break;
+    }
+@@ -763,16 +844,15 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
+ 
+-   /* TODO: transform feedback */
+-   assert(index == 0);
+-
+    switch (pool->vk.query_type) {
+    case VK_QUERY_TYPE_OCCLUSION: {
++      assert(index == 0);
+       panvk_cmd_begin_occlusion_query(cmd, pool, query, flags);
+       break;
+    }
+-   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+-      panvk_cmd_begin_prims_generated_query(cmd, pool, query, flags);
++   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
++   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
++      panvk_cmd_begin_xfb_query(cmd, pool, query, flags, index);
+       break;
+    }
+    default:
+@@ -788,16 +868,15 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
+ 
+-   /* TODO: transform feedback */
+-   assert(index == 0);
+-
+    switch (pool->vk.query_type) {
+    case VK_QUERY_TYPE_OCCLUSION: {
++      assert(index == 0);
+       panvk_cmd_end_occlusion_query(cmd, pool, query);
+       break;
+    }
+-   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+-      panvk_cmd_end_prims_generated_query(cmd, pool, query);
++   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
++   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
++      panvk_cmd_end_xfb_query(cmd, pool, query, index);
+       break;
+    }
+    default:
+@@ -835,6 +914,11 @@ panvk_per_arch(CmdCopyQueryPoolResults)(
+                                dst_buffer_addr, stride, flags);
+       break;
+    }
++   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
++      panvk_copy_xfb_query_results(cmd, pool, firstQuery, queryCount,
++                                   dst_buffer_addr, stride, flags);
++      break;
++   }
+ #if PAN_ARCH >= 10
+    case VK_QUERY_TYPE_TIMESTAMP: {
+       panvk_copy_timestamp_query_results(cmd, pool, firstQuery, queryCount,
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 89f1e239bc3..6837108a333 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -205,6 +205,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_primitive_topology_list_restart = true,
+       .EXT_provoking_vertex = true,
+       .EXT_transform_feedback = getenv("PANVK_XFB_WIP") != NULL, /* XFB_WIP_TEST */
++      .EXT_primitives_generated_query = PAN_ARCH >= 10 && getenv("PANVK_XFB_WIP") != NULL, /* XFB_WIP_TEST */
+       .EXT_queue_family_foreign = true,
+       .EXT_rasterization_order_attachment_access = PAN_ARCH >= 10,
+       .EXT_rgba10x6_formats = PAN_ARCH >= 11,
+@@ -629,6 +630,9 @@ panvk_per_arch(get_physical_device_features)(
+ 
+       .transformFeedback = getenv("PANVK_XFB_WIP") != NULL, /* XFB_WIP_TEST */
+       .geometryStreams = getenv("PANVK_XFB_WIP") != NULL,
++      .primitivesGeneratedQuery = PAN_ARCH >= 10 && getenv("PANVK_XFB_WIP") != NULL,
++      .primitivesGeneratedQueryWithRasterizerDiscard = false,
++      .primitivesGeneratedQueryWithNonZeroStreams = PAN_ARCH >= 10 && getenv("PANVK_XFB_WIP") != NULL,
+       /* VK_EXT_provoking_vertex */
+       .provokingVertexLast = true,
+       .transformFeedbackPreservesProvokingVertex = false,
+diff --git a/src/panfrost/vulkan/panvk_vX_query_pool.c b/src/panfrost/vulkan/panvk_vX_query_pool.c
+index a09ee5b3f82..30040bf8405 100644
+--- a/src/panfrost/vulkan/panvk_vX_query_pool.c
++++ b/src/panfrost/vulkan/panvk_vX_query_pool.c
+@@ -70,6 +70,11 @@ panvk_per_arch(CreateQueryPool)(VkDevice _device,
+       reports_per_query = 1;
+       break;
+    }
++   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
++      /* primitives written, primitives needed */
++      reports_per_query = 2;
++      break;
++   }
+ #endif
+    default:
+       UNREACHABLE("Unsupported query type");
+@@ -284,6 +289,13 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
+                cpu_write_query_result(dst, 0, flags, src[0].value);
+             break;
+          }
++         case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
++            if (write_results) {
++               cpu_write_query_result(dst, 0, flags, src[0].value);
++               cpu_write_query_result(dst, 1, flags, src[1].value);
++            }
++            break;
++         }
+ #endif
+          default:
+             UNREACHABLE("Unsupported query type");
+@@ -293,8 +305,13 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
+       if (!write_results)
+          status = VK_NOT_READY;
+ 
+-      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+-         cpu_write_query_result(dst, 1, flags, available);
++      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
++         /* Availability follows the values: two for transform feedback */
++         const uint32_t avail_idx =
++            pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT
++               ? 2 : 1;
++         cpu_write_query_result(dst, avail_idx, flags, available);
++      }
+ 
+       all_available &= available;
+    }

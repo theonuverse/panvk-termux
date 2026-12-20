@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 02:58:37 +0100
-Subject: [PATCH 01/59] meson: add the panfrost-kmds option
+Subject: [PATCH 01/60] meson: add the panfrost-kmds option
 
 What: a panfrost-kmds array option (panfrost, panthor; default both) that
 selects which pan_kmod back-ends are built, with HAVE_PAN_KMOD_<NAME>

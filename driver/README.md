@@ -97,4 +97,5 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0057](patches/0057-panvk-PANVK_XFB_WIP-exposes-VK_EXT_transform_feedbac.patch) | panvk: PANVK_XFB_WIP exposes VK_EXT_transform_feedback for compile tests |
 | [0058](patches/0058-panvk-csf-run-transform-feedback-on-the-GS-path-coun.patch) | panvk/csf: run transform feedback on the GS path: count, prefix sum, pre-GS |
 | [0059](patches/0059-panvk-csf-transform-feedback-counter-buffers-and-vkC.patch) | panvk/csf: transform feedback counter buffers and vkCmdDrawIndirectByteCount |
+| [0060](patches/0060-panvk-csf-transform-feedback-and-primitives-generate.patch) | panvk/csf: transform feedback and primitives generated queries |
 <!-- /patches -->
