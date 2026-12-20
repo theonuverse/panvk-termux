@@ -18,10 +18,11 @@
 #     ASTC transcoder against its CPU reference, four wallpaper crops
 #     (1024x1024) of the guest, random BC1 blocks; built alone
 #   transcode: only the transcoder check (needs phone-sync.sh first)
+#   tcbench: the transcoder's GPU time on 2048x2048 (random, four-colour, two cut-outs)
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 devices=${*:-lvp panvk}
-if [ "$devices" = psnr ] || [ "$devices" = transcode ]; then
+if [ "$devices" = psnr ] || [ "$devices" = transcode ] || [ "$devices" = tcbench ]; then
    for f in bcn_ref.h bcn_lowmem_ref.h bcn_psnr.c bcn_psnr_fetch.comp; do
       "$root/scripts/phone/guest.sh" "mkdir -p ~/bcn-test && cat >~/bcn-test/$f" <"$root/tools/bcn-test/$f"
    done
@@ -41,6 +42,10 @@ cd \$b && cc -O2 -std=gnu11 -Wall -Wno-unused-function -o ~/bcn-test/bcn_psnr ~/
 cd ~/bcn-test && mkdir -p img
 if [ $devices = transcode ]; then
    VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_psnr Mali transcode
+   exit
+fi
+if [ $devices = tcbench ]; then
+   VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_psnr Mali tcstats tcbench img/f45-night.rgba:1024x1024 img/next-dark.rgba:1024x1024
    exit
 fi
 conv() { [ -s img/\$2.rgba ] || ffmpeg -loglevel error -y -i \$1 -vf \"crop=1024:1024:\$3:\$4\" -f rawvideo -pix_fmt rgba img/\$2.rgba; }

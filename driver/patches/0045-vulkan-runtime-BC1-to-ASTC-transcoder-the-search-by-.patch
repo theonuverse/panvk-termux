@@ -1,0 +1,893 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 13:12:36 +0100
+Subject: [PATCH 45/45] vulkan/runtime: BC1 to ASTC transcoder, the search by
+ subgroups and pruned
+
+What: a faster bcn_bc1_astc.comp with the same output bytes: the pattern
+search of a block runs on a whole subgroup and only tries the candidates
+that can win; 16x16 blocks per workgroup; no register spills.
+Why: lowmem BC1 uploads were 60 times slower than the exact decode (2048x2048
+with mips on random blocks: 37.6 ms against 0.61 ms).
+How:
+- Blocks that need the search are gathered in shared memory, one per
+  subgroup; each lane keeps estimate << 10 | candidate (estimates are
+  integers below 2^22) and one subgroupMin gives the reference's first
+  lowest estimate.
+- A black texel left on the line costs at least e3l, so the candidates
+  holding every black texel go first, found by ANDing per-texel candidate
+  bit columns (bcn_astc_cand_cols, new in bcn_astc_tables.py); their best
+  U settles the block when below e3l (98% of random blocks), else only the
+  candidates missing at most U / e3l black texels are tried (bit-sliced
+  "at most one miss", or all). With alpha only the first exist.
+- Estimates and colour errors in float FMA (exact: integers below 2^24)
+  instead of integer multiplies; endpoint expansion by a float reciprocal
+  (exact for all 5- and 6-bit codes); 8-bit codes skip quantization.
+- 2-partition colour codes go through a 96-bit shift register with fixed
+  shifts instead of run-time bit positions, which removed every spill
+  (19 RGB, 95 RGBA).
+- Workgroups without a search skip the candidate tables.
+- SPIR-V 1.3 for subgroup arithmetic; dispatch in 64x64 texels.
+Reference: Khronos Data Format Specification (ASTC, S3TC); the
+repository's tools/bcn-test/bcn_lowmem_ref.h (the CPU reference); patch
+0044.
+Tested: Mali-G1-Ultra MC12, Fedora guest. Shader against bcn_lowmem_ref.h,
+steered random blocks now also with c0 at or near black (the rare search
+paths: per RGB run 167 blocks settled by "one miss", 244 by all): 0 wrong
+of 6771 blocks in 8 of 8 runs. Transcoder alone, 2048x2048, one level:
+random RGB 24.6 -> 5.9 ms, random RGBA 23.0 -> 4.3 ms, four-colour 5.47 ->
+0.65 ms, two cut-out images 15.6 -> 2.7 and 6.2 -> 1.1 ms. bcn_upload
+lowmem: 32 images, 0 wrong; upload bench 2048x2048 BC1 with mips 37.6 ->
+7.5 ms. CTS vk-default BC list: default 4659 / 16 / 1714 and lowmem 4515 /
+160 / 1714, unchanged.
+No functional change on: the default configuration (panvk_bcn_lowmem off),
+the decoders, GPUs with native BC.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/vulkan/runtime/bcn/bcn_astc_tables.py |  21 +
+ src/vulkan/runtime/bcn/bcn_bc1_astc.comp  | 630 ++++++++++++++++------
+ src/vulkan/runtime/bcn/meson.build        |   3 +-
+ src/vulkan/runtime/vk_texcompress_bcn.c   |   4 +-
+ src/vulkan/runtime/vk_texcompress_bcn.h   |   4 +-
+ 5 files changed, 506 insertions(+), 156 deletions(-)
+
+diff --git a/src/vulkan/runtime/bcn/bcn_astc_tables.py b/src/vulkan/runtime/bcn/bcn_astc_tables.py
+index 836fc3b0c41..4d5897b26c7 100644
+--- a/src/vulkan/runtime/bcn/bcn_astc_tables.py
++++ b/src/vulkan/runtime/bcn/bcn_astc_tables.py
+@@ -151,6 +151,27 @@ def main():
+                 " * seeds give them: seed | partition << 10 | set << 16 */\n" % len(cand))
+         f.write("#define BCN_ASTC_CAND_COUNT %du\n" % len(cand))
+         f.write(glsl_array("bcn_astc_cand", cand))
++        # sorted by set: a binary search finds the one candidate equal to a
++        # block's black texels (the sets are distinct)
++        srt = sorted((c >> 16) << 10 | i for i, c in enumerate(cand))
++        f.write("\n/* the same sets sorted: set << 10 | candidate index */\n")
++        f.write(glsl_array("bcn_astc_cand_sorted", srt))
++        # per texel, which candidates hold it, as bits: candidate i is bit
++        # (i >> 4) & 31 of word ((t * 16 + (i & 15)) * 2 + (i >> 9))
++        assert len(cand) <= 1024
++        cols = []
++        for t in range(16):
++            for v in range(16):
++                for h in range(2):
++                    w = 0
++                    for j in range(32):
++                        i = v + 16 * (32 * h + j)
++                        if i < len(cand) and (cand[i] >> (16 + t)) & 1:
++                            w |= 1 << j
++                    cols.append(w)
++        f.write("\n/* the candidates that hold texel t: candidate i is bit (i >> 4) & 31\n"
++                " * of word (t * 16 + (i & 15)) * 2 + (i >> 9) */\n")
++        f.write(glsl_array("bcn_astc_cand_cols", cols))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/src/vulkan/runtime/bcn/bcn_bc1_astc.comp b/src/vulkan/runtime/bcn/bcn_bc1_astc.comp
+index fd01d5cdb63..bbe5e1a5151 100644
+--- a/src/vulkan/runtime/bcn/bcn_bc1_astc.comp
++++ b/src/vulkan/runtime/bcn/bcn_bc1_astc.comp
+@@ -5,11 +5,11 @@
+  */
+ 
+ /* BC1 to ASTC 4x4 LDR by repacking, for drivers that keep emulated BC1
+- * images as ASTC (a quarter of the memory of the exact RGBA8 decode). One
+- * invocation transcodes one block. The specification of every output bit is
+- * the CPU reference, lm_bc1_to_astc() in the repository's
+- * tools/bcn-test/bcn_lowmem_ref.h, written from the Khronos Data Format
+- * Specification; the two give the same bytes for every block.
++ * images as ASTC (a quarter of the memory of the exact RGBA8 decode). The
++ * specification of every output bit is the CPU reference, lm_bc1_to_astc()
++ * in the repository's tools/bcn-test/bcn_lowmem_ref.h, written from the
++ * Khronos Data Format Specification; the two give the same bytes for every
++ * block.
+  *
+  * - Four-colour blocks: one partition, CEM 8 (RGB direct), endpoints in
+  *   8 bits, weights 0, 21, 43, 64 of 64 for BC1's 0, 1/3, 2/3, 1 (2 bits).
+@@ -17,15 +17,24 @@
+  * - Three-colour blocks with index 3 (black; transparent in BC1_RGBA):
+  *   all black: one partition, CEM 4, constant; else a 2-partition block,
+  *   one partition on the c0-c1 line (CEM 8), the other black alone (CEM 4,
+- *   when one of the 1024 patterns fits the black texels exactly) or black,
+- *   a palette colour X and their middle (CEM 8), or with alpha black and X
+- *   alone (CEM 12, so alpha stays exact), the pattern and X picked by the
+- *   smallest estimated error.
++ *   when one of the 1024 patterns fits the black texels exactly: "pure") or
++ *   black, a palette colour X and their middle (CEM 8), or with alpha black
++ *   and X alone (CEM 12, so alpha stays exact), the pattern and X picked by
++ *   the smallest estimated error.
+  *
+  * Sampled with the R8G8B8A8_UNORM decode mode (VK_EXT_astc_decode_mode),
+  * every endpoint decodes exactly: alpha is exact, colours are at most 2/255
+  * from the BC1 decode, except opaque texels in the last case (black and X).
+  *
++ * Work: one invocation per block, 16x16 blocks per workgroup. A block that
++ * needs the pattern search (three colours with black texels, not all black,
++ * not pure) is handed to a whole subgroup: its lanes split the candidates
++ * and a subgroup minimum gives the reference's winner; then the block's
++ * own invocation encodes it. Pure blocks are found by a binary search
++ * instead (the candidate sets are distinct, so at most one is the black
++ * set). The search only tries the candidates that can win (see search()).
++ * Needs subgroup arithmetic in compute shaders.
++ *
+  * Source: the BC1 image as R32G32_UINT (one texel per block), sampled.
+  * Destination: the ASTC image as R32G32B32A32_UINT (one texel per block),
+  * storage. Push constants as vk_texcompress_bcn's decoders (texels).
+@@ -33,8 +42,11 @@
+ 
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_samplerless_texture_functions : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
+ 
+-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++#define WG_SIZE 256u
++layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+ 
+ /* BC1_RGBA: index 3 of a three-colour block is transparent */
+ layout(constant_id = 0) const bool BCN_ALPHA = false;
+@@ -57,6 +69,16 @@ layout(push_constant) uniform Registers
+ 
+ #include "bcn_astc_tables.h"
+ 
++#define NCAND BCN_ASTC_CAND_COUNT
++#define EVEN 0x55555555u
++#define NONE 0xffffffffu
++
++shared uint s_set[NCAND];     /* the black set of candidate i */
++shared uint s_col[512];       /* bcn_astc_cand_cols: the candidates holding a texel */
++shared uvec2 s_hard[WG_SIZE]; /* the blocks that need the search */
++shared uint s_res[WG_SIZE];   /* their winning candidate */
++shared uint s_nhard;
++
+ /* ---- helpers ----------------------------------------------------------- */
+ 
+ void
+@@ -68,13 +90,17 @@ put(inout uvec4 b, uint pos, uint n, uint v)
+       b[w + 1u] |= v >> (32u - s);
+ }
+ 
+-uint
+-err4(uvec4 a, uvec4 b)
++/* Squared errors in float: exact (integers below 2^24), and FMA work
++ * where integer multiplies take Mali's slow unit.
++ */
++float
++err4f(vec4 a, vec4 b)
+ {
+-   ivec4 d = ivec4(a) - ivec4(b);
+-   return uint(dot(d, d));
++   vec4 d = a - b;
++   return dot(d, d);
+ }
+ 
++
+ /* The bit replication of an m-bit colour code (5 <= m <= 8) to 8 bits. */
+ uint
+ rep(uint c, uint m)
+@@ -86,8 +112,12 @@ rep(uint c, uint m)
+ uint
+ quant(uint v, uint m, out uint unq)
+ {
++   if (m == 8u) {
++      unq = v; /* 8-bit codes are the values */
++      return v;
++   }
+    int c0 = int(v >> (8u - m)), top = (1 << m) - 1;
+-   uint best = 0u, bd = 0xffffffffu;
++   uint best = 0u, bd = NONE;
+    unq = 0u;
+    for (int c = c0 - 1; c <= c0 + 1; c++) {
+       if (c < 0 || c > top)
+@@ -102,10 +132,13 @@ quant(uint v, uint m, out uint unq)
+    return best;
+ }
+ 
++/* T of the n trits in the 2-bit fields first.. of w. */
+ uint
+-trit_T(uint t0, uint t1, uint t2, uint t3, uint t4)
++trit_T(uint w, uint first, uint n)
+ {
+-   uint i = t0 + 3u * t1 + 9u * t2 + 27u * t3 + 81u * t4;
++   uint i = 0u, f = 1u;
++   for (uint j = 0u; j < n; j++, f *= 3u)
++      i += ((w >> (2u * (first + j))) & 3u) * f;
+    return (bcn_astc_trit_T[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu;
+ }
+ 
+@@ -115,10 +148,25 @@ part_mask(uint s)
+    return (bcn_astc_part2[s >> 1u] >> ((s & 1u) * 16u)) & 0xffffu;
+ }
+ 
+-/* The search's candidates (bcn_astc_tables.py), copied into shared memory
+- * by each workgroup: every invocation reads them all, at the same index.
+- */
+-shared uint s_cand[BCN_ASTC_CAND_COUNT];
++/* The 16-bit mask of the 2-bit fields of x that are 1 (x: even bits only). */
++uint
++compact(uint x)
++{
++   x = (x | (x >> 1u)) & 0x33333333u;
++   x = (x | (x >> 2u)) & 0x0f0f0f0fu;
++   x = (x | (x >> 4u)) & 0x00ff00ffu;
++   return (x | (x >> 8u)) & 0xffffu;
++}
++
++/* The 16-bit mask spread to the low bits of 2-bit fields. */
++uint
++spread(uint m)
++{
++   m = (m | (m << 8u)) & 0x00ff00ffu;
++   m = (m | (m << 4u)) & 0x0f0f0f0fu;
++   m = (m | (m << 2u)) & 0x33333333u;
++   return (m | (m << 1u)) & EVEN;
++}
+ 
+ /* ---- one partition's endpoints ----------------------------------------- */
+ 
+@@ -153,6 +201,66 @@ put_rgb_endpoints(inout uvec4 blk, inout uint pos, uvec4 e0, uvec4 e1, uint m, b
+    return swap;
+ }
+ 
++/* The colour codes of a 2-partition block as they are appended: a 96-bit
++ * shift register filled from the top, so that with m fixed each code costs
++ * a few constant shifts (no bit position known only at run time, which
++ * Mali compiles to selects over the block's words).
++ */
++struct ise {
++   uint a0, a1, a2;
++};
++
++void
++push(inout ise q, uint m, uint v)
++{
++   q.a0 = (q.a0 >> m) | (q.a1 << (32u - m));
++   q.a1 = (q.a1 >> m) | (q.a2 << (32u - m));
++   q.a2 = (q.a2 >> m) | (v << (32u - m));
++}
++
++/* The codes of a CEM 8 or 12 partition, as put_rgb_endpoints(). */
++bool
++push_rgb_endpoints(inout ise q, uvec4 e0, uvec4 e1, uint m, bool rgba)
++{
++   uvec4 c0, c1, u0, u1;
++   for (uint ch = 0u; ch < 4u; ch++) {
++      uint t;
++      c0[ch] = quant(e0[ch], m, t);
++      u0[ch] = t;
++      c1[ch] = quant(e1[ch], m, t);
++      u1[ch] = t;
++   }
++   bool swap = u1.r + u1.g + u1.b < u0.r + u0.g + u0.b;
++   uvec4 f = swap ? c1 : c0, l = swap ? c0 : c1;
++   push(q, m, f.r);
++   push(q, m, l.r);
++   push(q, m, f.g);
++   push(q, m, l.g);
++   push(q, m, f.b);
++   push(q, m, l.b);
++   if (rgba) {
++      push(q, m, f.a);
++      push(q, m, l.a);
++   }
++   return swap;
++}
++
++/* The n bits of q (n > 64, its last pushed) at bit pos of the block. */
++void
++put_ise(inout uvec4 blk, ise q, uint n, uint pos)
++{
++   /* down to bit 0: a shift right by 96 - n (< 32) */
++   uint r = 96u - n;
++   uint b0 = r == 0u ? q.a0 : (q.a0 >> r) | (q.a1 << (32u - r));
++   uint b1 = r == 0u ? q.a1 : (q.a1 >> r) | (q.a2 << (32u - r));
++   uint b2 = q.a2 >> r;
++   /* up to pos (0 < pos < 32) */
++   blk.x |= b0 << pos;
++   blk.y |= (b0 >> (32u - pos)) | (b1 << pos);
++   blk.z |= (b1 >> (32u - pos)) | (b2 << pos);
++   blk.w |= b2 >> (32u - pos);
++}
++
+ /* A constant-black CEM 4 partition: L0 L1 A0 A1 = 0 0 a a, in m bits. */
+ void
+ put_black_endpoints(inout uvec4 blk, inout uint pos, uint a, uint m)
+@@ -163,129 +271,135 @@ put_black_endpoints(inout uvec4 blk, inout uint pos, uint a, uint m)
+    pos += 4u * m;
+ }
+ 
+-/* The 16 trit weights (0..2) as the 26-bit ISE stream, at the block's top. */
++/* The 16 trit weights (w: 2-bit fields of 0..2) as the 26-bit ISE stream,
++ * at the block's top.
++ */
+ void
+-put_trit_weights(inout uvec4 blk, uint w[16])
++put_trit_weights(inout uvec4 blk, uint w)
+ {
+-   uint s = trit_T(w[0], w[1], w[2], w[3], w[4]) | trit_T(w[5], w[6], w[7], w[8], w[9]) << 8u |
+-            trit_T(w[10], w[11], w[12], w[13], w[14]) << 16u | (trit_T(w[15], 0u, 0u, 0u, 0u) & 3u) << 24u;
++   uint s = trit_T(w, 0u, 5u) | trit_T(w, 5u, 5u) << 8u | trit_T(w, 10u, 5u) << 16u |
++            (trit_T(w, 15u, 1u) & 3u) << 24u;
+    blk.w |= bitfieldReverse(s);
+ }
+ 
+-/* ---- the transcoder ---------------------------------------------------- */
+-
+-uvec4
+-bc1_to_astc(uvec2 b)
++/* 2 - w in the 2-bit fields of 0..2 of w selected by m (low bits): 0 and 2
++ * swap by flipping the high bit where the low bit is clear.
++ */
++uint
++mirror_trits(uint w, uint m)
+ {
+-   uint c0 = b.x & 0xffffu, c1 = b.x >> 16u, bits = b.y;
+-   bool four = c0 > c1;
+-   uvec4 pal[4];
+-   uint e[2] = uint[](c0, c1);
+-   for (uint k = 0u; k < 2u; k++) {
+-      uint r = e[k] >> 11u, g = (e[k] >> 5u) & 63u, bl = e[k] & 31u;
+-      /* the spec's x * 255 / 31 (or 63), rounded: no ties (odd divisors) */
+-      pal[k] = uvec4((r * 255u + 15u) / 31u, (g * 255u + 31u) / 63u, (bl * 255u + 15u) / 31u, 255u);
+-   }
+-   pal[2] = (pal[0] + pal[1] + 1u) >> 1u;
+-   pal[3] = uvec4(0u, 0u, 0u, BCN_ALPHA ? 0u : 255u);
+-
+-   uint idx[16], w[16], blk3 = 0u, mk[3] = uint[](0u, 0u, 0u);
+-   for (uint t = 0u; t < 16u; t++) {
+-      idx[t] = (bits >> (2u * t)) & 3u;
+-      if (!four && idx[t] == 3u)
+-         blk3 |= 1u << t;
+-      else if (idx[t] < 3u)
+-         mk[idx[t]] |= 1u << t;
+-   }
++   return w ^ ((~w & m) << 1u);
++}
+ 
+-   uvec4 blk = uvec4(0u);
+-   const uint map4[4] = uint[](0u, 3u, 1u, 2u), map3[4] = uint[](0u, 2u, 1u, 1u);
++/* ---- the block --------------------------------------------------------- */
+ 
+-   if (four || blk3 == 0u) {
+-      /* one partition, CEM 8, 8-bit endpoints */
+-      uint wmax = four ? 3u : 2u;
+-      put(blk, 0u, 11u, four ? 0x42u : 0x51u);
+-      put(blk, 13u, 4u, 8u);
+-      uint pos = 17u;
+-      bool swap = put_rgb_endpoints(blk, pos, pal[0], pal[1], 8u, false);
+-      for (uint t = 0u; t < 16u; t++) {
+-         w[t] = four ? map4[idx[t]] : map3[idx[t]];
+-         if (swap)
+-            w[t] = wmax - w[t];
+-      }
+-      if (four) {
+-         uint s = 0u;
+-         for (uint t = 0u; t < 16u; t++)
+-            s |= w[t] << (2u * t);
+-         blk.w |= bitfieldReverse(s);
+-      } else {
+-         put_trit_weights(blk, w);
+-      }
+-      return blk;
+-   }
+-
+-   if (blk3 == 0xffffu) {
+-      /* all black: one partition, CEM 4, constant */
+-      put(blk, 0u, 11u, 0x51u);
+-      put(blk, 13u, 4u, 4u);
+-      uint pos = 17u;
+-      put_black_endpoints(blk, pos, pal[3].a, 8u);
+-      for (uint t = 0u; t < 16u; t++)
+-         w[t] = 0u;
+-      put_trit_weights(blk, w);
+-      return blk;
++struct bc1 {
++   uvec4 pal[4];
++   uint bits; /* the 16 indices, 2 bits each */
++   bool four;
++   uint blk3; /* black texels (index 3 of a three-colour block) */
++   uint mk0, mk1, mk2; /* texels of index 0, 1, 2 */
++};
++
++bc1
++unpack(uvec2 b)
++{
++   bc1 s;
++   uint c0 = b.x & 0xffffu, c1 = b.x >> 16u;
++   s.bits = b.y;
++   s.four = c0 > c1;
++   for (uint k = 0u; k < 2u; k++) {
++      uint e = k == 0u ? c0 : c1;
++      uint r = e >> 11u, g = (e >> 5u) & 63u, bl = e & 31u;
++      /* the spec's x * 255 / 31 (or 63), rounded: no ties (odd divisors);
++       * the float product by the reciprocal truncates to the same integer
++       * for every code (checked for all 32 and 64)
++       */
++      vec3 n = vec3(uvec3(r * 255u + 15u, g * 255u + 31u, bl * 255u + 15u));
++      s.pal[k] = uvec4(uvec3(n * vec3(1.0 / 31.0, 1.0 / 63.0, 1.0 / 31.0)), 255u);
+    }
++   s.pal[2] = (s.pal[0] + s.pal[1] + 1u) >> 1u;
++   s.pal[3] = uvec4(0u, 0u, 0u, BCN_ALPHA ? 0u : 255u);
++
++   uint lo = b.y & EVEN, hi = (b.y >> 1u) & EVEN;
++   s.mk0 = compact(~lo & ~hi & EVEN);
++   s.mk1 = compact(lo & ~hi);
++   s.mk2 = compact(~lo & hi);
++   s.blk3 = s.four ? 0u : compact(lo & hi);
++   return s;
++}
+ 
++/* The search's costs: e3l a black texel on the line (wz its weight there),
++ * D[k][x] a texel of colour k in the black partition with colour X = x.
++ */
++void
++costs(bc1 s, out uint e3l, out uint wz, out uint D[3][3])
++{
+    /* a black texel on the line: its nearest line colour. A transparent one
+     * (BCN_ALPHA) costs more than any colour error of the block (16 texels,
+     * at most 4 * 255^2 each, under 2^22): a pattern that keeps every
+     * transparent texel in the black partition wins whenever one exists.
+     */
+-   uint e0 = err4(pal[0], pal[3]), e1 = err4(pal[1], pal[3]), e2 = err4(pal[2], pal[3]);
+-   uint wz = e0 <= e1 && e0 <= e2 ? 0u : e1 <= e2 ? 2u : 1u, e3l = min(e0, min(e1, e2));
+-   if (BCN_ALPHA)
+-      e3l = 1u << 22;
+-
+-   uint D[3][3];
++   vec4 p[4];
++   for (uint k = 0u; k < 4u; k++)
++      p[k] = vec4(s.pal[k]);
++   float z0 = err4f(p[0], p[3]), z1 = err4f(p[1], p[3]), z2 = err4f(p[2], p[3]);
++   wz = z0 <= z1 && z0 <= z2 ? 0u : z1 <= z2 ? 2u : 1u;
++   e3l = BCN_ALPHA ? 1u << 22 : uint(min(z0, min(z1, z2)));
++   float zk[3] = float[](z0, z1, z2);
+    for (uint x = 0u; x < 3u; x++) {
+-      uvec4 mid = (pal[3] + pal[x] + 1u) >> 1u;
++      vec4 mid = vec4((s.pal[3] + s.pal[x] + 1u) >> 1u);
+       /* opaque texels in the black partition: X alone keeps alpha exact */
+       for (uint k = 0u; k < 3u; k++)
+-         D[k][x] = BCN_ALPHA ? err4(pal[k], pal[x])
+-                             : min(err4(pal[k], pal[x]), min(err4(pal[k], mid), err4(pal[k], pal[3])));
++         D[k][x] = uint(BCN_ALPHA ? err4f(p[k], p[x]) : min(err4f(p[k], p[x]), min(err4f(p[k], mid), zk[k])));
+    }
++}
+ 
+-   /* One pass over the patterns, by seed, the black partition 1 before 0
+-    * (lm_bc1_to_astc's order), each black set only where it first appears:
+-    * the first that holds exactly the black texels makes the block pure and
+-    * ends the search; otherwise the first lowest estimate wins. Neither
+-    * skipping a repeated set nor one whose black texels on the line alone
+-    * cost the best estimate can change the result.
+-    */
+-   uint seed = 0u, bpart = 0u, X = 0u, best = 0xffffffffu;
+-   bool pure = false;
+-   for (uint i = 0u; i < BCN_ASTC_CAND_COUNT; i++) {
+-      uint cand = s_cand[i], B = cand >> 16u, L = ~B & 0xffffu;
+-      if (B == blk3) {
+-         seed = cand & 0x3ffu, bpart = (cand >> 10u) & 1u, pure = true;
+-         break;
+-      }
+-      uint base = uint(bitCount(blk3 & L)) * e3l;
+-      if (base >= best)
+-         continue;
+-      uint n0 = uint(bitCount(mk[0] & B)), n1 = uint(bitCount(mk[1] & B)), n2 = uint(bitCount(mk[2] & B));
+-      for (uint x = 0u; x < 3u; x++) {
+-         uint est = base + n0 * D[0][x] + n1 * D[1][x] + n2 * D[2][x];
+-         if (est < best) {
+-            best = est;
+-            seed = cand & 0x3ffu;
+-            bpart = (cand >> 10u) & 1u;
+-            X = x;
+-         }
+-      }
++/* One partition: four-colour, three-colour without black, or all black. */
++uvec4
++encode_1p(bc1 s)
++{
++   uvec4 blk = uvec4(0u);
++   uint lo = s.bits & EVEN, hi = (s.bits >> 1u) & EVEN;
++
++   if (s.blk3 == 0xffffu) {
++      /* all black: CEM 4, constant, weights 0 */
++      put(blk, 0u, 11u, 0x51u);
++      put(blk, 13u, 4u, 4u);
++      uint pos = 17u;
++      put_black_endpoints(blk, pos, s.pal[3].a, 8u);
++      put_trit_weights(blk, 0u);
++      return blk;
++   }
++
++   /* CEM 8, 8-bit endpoints */
++   put(blk, 0u, 11u, s.four ? 0x42u : 0x51u);
++   put(blk, 13u, 4u, 8u);
++   uint pos = 17u;
++   bool swap = put_rgb_endpoints(blk, pos, s.pal[0], s.pal[1], 8u, false);
++   if (s.four) {
++      /* BC1 index 0 1 2 3 -> weight 0 3 1 2: high bit lo, low bit lo ^ hi */
++      uint w = (lo << 1u) | (lo ^ hi);
++      if (swap)
++         w = ~w; /* 3 - w */
++      blk.w |= bitfieldReverse(w);
++   } else {
++      /* index 0 1 2 -> weight 0 2 1: the two bits swapped */
++      uint w = (lo << 1u) | hi;
++      if (swap)
++         w = mirror_trits(w, EVEN);
++      put_trit_weights(blk, w);
+    }
++   return blk;
++}
+ 
+-   /* the block: 2 partitions, trit weights */
++/* Two partitions, the pattern (seed, bpart: the black partition) and X
++ * chosen.
++ */
++uvec4
++encode_2p(bc1 s, uint wz, uint seed, uint bpart, uint X, bool pure)
++{
++   uvec4 blk = uvec4(0u);
+    uint lcem = 8u, bcem = pure ? 4u : BCN_ALPHA ? 12u : 8u;
+    uint cem0 = bpart == 0u ? bcem : lcem, cem1 = bpart == 0u ? lcem : bcem;
+    uint field;
+@@ -302,53 +416,265 @@ bc1_to_astc(uvec2 b)
+    put(blk, 13u, 10u, seed);
+    put(blk, 23u, 6u, field & 0x3fu);
+ 
+-   uvec4 mid = (pal[3] + pal[X] + 1u) >> 1u;
+-   uint bmask = bpart != 0u ? part_mask(seed) : ~part_mask(seed) & 0xffffu;
+-   for (uint t = 0u; t < 16u; t++) {
+-      if ((bmask >> t & 1u) == 0u) {
+-         w[t] = idx[t] == 3u ? wz : map3[idx[t]];
+-      } else if (pure || idx[t] == 3u) {
+-         w[t] = 0u;
+-      } else if (BCN_ALPHA) {
+-         w[t] = 2u;
+-      } else {
+-         uint z = err4(pal[idx[t]], pal[3]), m = err4(pal[idx[t]], mid), a = err4(pal[idx[t]], pal[X]);
+-         w[t] = z <= m && z <= a ? 0u : m <= a ? 1u : 2u;
++   /* Weights per colour index, as 2-bit fields of a word indexed by 2 * i:
++    * on the line 0 2 1 wz (map3, black at wz); in the black partition
++    * black 0, the others 0 if pure, X (2) with alpha, else the nearest of
++    * black (0), the middle (1) and X (2).
++    */
++   uvec4 pX = X == 0u ? s.pal[0] : X == 1u ? s.pal[1] : s.pal[2];
++   uint wl = 0u | 2u << 2u | 1u << 4u | wz << 6u, wb = 0u;
++   if (!pure) {
++      vec4 mid = vec4((s.pal[3] + pX + 1u) >> 1u), fX = vec4(pX), f3 = vec4(s.pal[3]);
++      for (uint k = 0u; k < 3u; k++) {
++         uint v = 2u;
++         if (!BCN_ALPHA) {
++            vec4 fk = vec4(s.pal[k]);
++            float z = err4f(fk, f3), m = err4f(fk, mid), a = err4f(fk, fX);
++            v = z <= m && z <= a ? 0u : m <= a ? 1u : 2u;
++         }
++         wb |= v << (2u * k);
+       }
+    }
++   uint pmask = part_mask(seed), bmask = bpart != 0u ? pmask : ~pmask & 0xffffu;
++   uint w = 0u;
++   for (uint t = 0u; t < 16u; t++) {
++      uint i = (s.bits >> (2u * t)) & 3u;
++      uint tbl = ((bmask >> t) & 1u) != 0u ? wb : wl;
++      w |= ((tbl >> (2u * i)) & 3u) << (2u * t);
++   }
+ 
+-   uint pos = 29u;
+-   bool swap[2] = bool[](false, false);
++   /* the colour codes from bit 29, partition 0 first */
++   ise q = ise(0u, 0u, 0u);
++   uint ncodes = 6u + (pure ? 4u : BCN_ALPHA ? 8u : 6u);
++   bool swap0 = false, swap1 = false;
+    for (uint p = 0u; p < 2u; p++) {
++      bool sw = false;
+       if (p == bpart) {
+-         if (pure)
+-            put_black_endpoints(blk, pos, pal[3].a, cm);
+-         else
+-            swap[p] = put_rgb_endpoints(blk, pos, pal[3], pal[X], cm, BCN_ALPHA);
++         if (pure) {
++            uint t, ca = quant(s.pal[3].a, cm, t);
++            push(q, cm, 0u);
++            push(q, cm, 0u);
++            push(q, cm, ca);
++            push(q, cm, ca);
++         } else {
++            sw = push_rgb_endpoints(q, s.pal[3], pX, cm, BCN_ALPHA);
++         }
+       } else {
+-         swap[p] = put_rgb_endpoints(blk, pos, pal[0], pal[1], cm, false);
++         sw = push_rgb_endpoints(q, s.pal[0], s.pal[1], cm, false);
+       }
++      if (p == 0u)
++         swap0 = sw;
++      else
++         swap1 = sw;
+    }
+-   uint pmask = part_mask(seed);
+-   for (uint t = 0u; t < 16u; t++)
+-      if (swap[(pmask >> t) & 1u])
+-         w[t] = 2u - w[t];
++   put_ise(blk, q, ncodes * cm, 29u);
++   uint mirror = (swap0 ? ~pmask & 0xffffu : 0u) | (swap1 ? pmask : 0u);
++   w = mirror_trits(w, spread(mirror));
+    put_trit_weights(blk, w);
+    return blk;
+ }
+ 
++/* The candidate whose black set is exactly m (sets are distinct), or NONE. */
++uint
++pure_candidate(uint m)
++{
++   uint lo = 0u; /* entries with a smaller set */
++   for (uint step = 512u; step > 0u; step >>= 1u) {
++      uint j = lo + step;
++      if (j <= NCAND && (bcn_astc_cand_sorted[j - 1u] >> 10u) < m)
++         lo = j;
++   }
++   if (lo < NCAND && (bcn_astc_cand_sorted[lo] >> 10u) == m)
++      return bcn_astc_cand_sorted[lo] & 1023u;
++   return NONE;
++}
++
++/* X for the winning black set B: the first lowest estimate, as the
++ * reference (the estimate of x is the same for every candidate with B).
++ */
++uint
++pick_x(bc1 s, uint e3l, uint D[3][3], uint B)
++{
++   uint n0 = uint(bitCount(s.mk0 & B)), n1 = uint(bitCount(s.mk1 & B)), n2 = uint(bitCount(s.mk2 & B));
++   uint base = uint(bitCount(s.blk3 & ~B)) * e3l, best = NONE, X = 0u;
++   for (uint x = 0u; x < 3u; x++) {
++      uint est = base + n0 * D[0][x] + n1 * D[1][x] + n2 * D[2][x];
++      if (est < best) {
++         best = est;
++         X = x;
++      }
++   }
++   return X;
++}
++
++/* The search state of one lane: the block, its costs as floats (exact:
++ * every estimate is an integer below 2^22, at most 16 texels of
++ * 3 * 255^2), and the lane's best candidate so far as estimate << 10 | i:
++ * its minimum is the first lowest estimate.
++ */
++struct srch {
++   uint mk0, mk1, mk2, blk3;
++   float fe3l, d10, d20, d01, d21, d02, d12;
++   uint best;
++};
++
++/* Candidate i's estimate, the lowest over x: (nblk - n3) e3l +
++ * n0 D[0][x] + n1 D[1][x] + n2 D[2][x], D[x][x] being 0; the first of
++ * the lowest (smallest i) is kept.
++ */
++void
++try_cand(inout srch q, uint i, bool all)
++{
++   uint B = s_set[i];
++   float n0 = float(bitCount(q.mk0 & B)), n1 = float(bitCount(q.mk1 & B)), n2 = float(bitCount(q.mk2 & B));
++   float base = all ? float(bitCount(q.blk3 & ~B)) * q.fe3l : 0.0;
++   float e0 = fma(n1, q.d10, fma(n2, q.d20, base));
++   float e1 = fma(n0, q.d01, fma(n2, q.d21, base));
++   float e2 = fma(n0, q.d02, fma(n1, q.d12, base));
++   q.best = min(q.best, uint(min(e0, min(e1, e2))) << 10u | i);
++}
++
++/* Tries the candidates of mask (word h of virtual lane v, the layout of
++ * bcn_astc_cand_cols).
++ */
++void
++try_mask(inout srch q, uint v, uint h, uint mask, bool all)
++{
++   for (; mask != 0u; mask &= mask - 1u)
++      try_cand(q, v + 16u * (32u * h + uint(findLSB(mask))), all);
++}
++
++/* The candidates of virtual lane v that hold every black texel (z) and
++ * that miss at most one (o).
++ */
++void
++cover(uint blk3, uint v, out uvec2 z, out uvec2 o)
++{
++   uint n1 = (NCAND - 512u - v + 15u) >> 4u; /* candidates in word 1 */
++   z = uvec2(~0u);
++   o = uvec2(~0u, (1u << n1) - 1u);
++   for (uint b = blk3; b != 0u; b &= b - 1u) {
++      uint w = (uint(findLSB(b)) * 16u + v) * 2u;
++      uvec2 col = uvec2(s_col[w], s_col[w + 1u]);
++      o = (o & col) | (z & o);
++      z &= col;
++   }
++}
++
++/* The pattern search of a hard block, by the whole subgroup; it finds the
++ * reference's winner, the first lowest estimate in candidate order (min
++ * over x is enough: pick_x() finds x again).
++ *
++ * A candidate that leaves m black texels on the line costs at least
++ * m e3l. So the candidates holding every black texel go first; their best,
++ * U, settles it when below e3l (every other candidate costs more), else
++ * only those missing at most U / e3l black texels can still win or tie.
++ * With alpha only the first exist: a black texel on the line is
++ * transparent, and the full set is a candidate holding them all.
++ *
++ * Candidates are split over 16 virtual lanes (i % 16), each a lane's or
++ * a few lanes' work when the subgroup is not 16 wide; a lane walks the set
++ * bits of its masks.
++ */
++void
++search(uint slot)
++{
++   bc1 s = unpack(s_hard[slot]);
++   uint e3l, wz, D[3][3];
++   costs(s, e3l, wz, D);
++   srch q;
++   q.mk0 = s.mk0, q.mk1 = s.mk1, q.mk2 = s.mk2, q.blk3 = s.blk3;
++   q.fe3l = float(e3l);
++   q.d10 = float(D[1][0]), q.d20 = float(D[2][0]);
++   q.d01 = float(D[0][1]), q.d21 = float(D[2][1]);
++   q.d02 = float(D[0][2]), q.d12 = float(D[1][2]);
++   q.best = NONE;
++
++   uint lane = gl_SubgroupInvocationID, ns = gl_SubgroupSize;
++   for (uint v = lane; v < 16u; v += ns) {
++      uvec2 z, o;
++      cover(s.blk3, v, z, o);
++      try_mask(q, v, 0u, z.x, false);
++      try_mask(q, v, 1u, z.y, false);
++   }
++   if (!BCN_ALPHA) {
++      uint u = subgroupMin(q.best) >> 10u;
++      if (u >= e3l) {
++         /* rare: the candidates missing 1 .. U / e3l black texels */
++         bool one = e3l != 0u && u / e3l == 1u;
++         for (uint v = lane; v < 16u; v += ns) {
++            uvec2 z, o;
++            cover(s.blk3, v, z, o);
++            if (!one)
++               o = uvec2(~0u, (1u << ((NCAND - 512u - v + 15u) >> 4u)) - 1u);
++            o &= ~z;
++            try_mask(q, v, 0u, o.x, true);
++            try_mask(q, v, 1u, o.y, true);
++         }
++      }
++   }
++   uint gi = subgroupMin(q.best) & 1023u;
++   if (subgroupElect())
++      s_res[slot] = gi;
++}
++
+ void
+ main()
+ {
+-   for (uint i = gl_LocalInvocationIndex; i < BCN_ASTC_CAND_COUNT; i += 64u)
+-      s_cand[i] = bcn_astc_cand[i];
++   uint li = gl_LocalInvocationIndex;
++   if (li == 0u)
++      s_nhard = 0u;
++   memoryBarrierShared();
+    barrier();
+ 
+-   ivec2 blk = ivec2(gl_GlobalInvocationID.xy);
++   ivec2 bc = ivec2(gl_GlobalInvocationID.xy);
+    int z = int(gl_WorkGroupID.z);
+-   if (any(greaterThanEqual(blk * 4, regs.extent.xy)) || z >= regs.extent.z)
++   bool valid = all(lessThan(bc * 4, regs.extent.xy)) && z < regs.extent.z;
++   ivec3 c = ivec3((regs.offset.xy >> 2) + bc, regs.offset.z + z);
++   uvec2 b = uvec2(0u);
++   uint slot = NONE;
++   if (valid) {
++      b = texelFetch(u_blocks, c, 0).xy;
++      bc1 s = unpack(b);
++      if (s.four || s.blk3 == 0u || s.blk3 == 0xffffu) {
++         imageStore(u_out, c, encode_1p(s));
++      } else {
++         uint p = pure_candidate(s.blk3);
++         if (p != NONE) {
++            uint cand = bcn_astc_cand[p], e3l, wz, D[3][3];
++            costs(s, e3l, wz, D);
++            imageStore(u_out, c, encode_2p(s, wz, cand & 0x3ffu, (cand >> 10u) & 1u, 0u, true));
++         } else {
++            slot = atomicAdd(s_nhard, 1u);
++            s_hard[slot] = b;
++         }
++      }
++   }
++   memoryBarrierShared();
++   barrier();
++
++   /* the same for the whole workgroup: no search, no tables */
++   uint nh = s_nhard;
++   if (nh == 0u)
+       return;
+-   ivec3 c = ivec3((regs.offset.xy >> 2) + blk, regs.offset.z + z);
+-   uvec2 b = texelFetch(u_blocks, c, 0).xy;
+-   imageStore(u_out, c, bc1_to_astc(b));
++   for (uint i = li; i < NCAND; i += WG_SIZE)
++      s_set[i] = bcn_astc_cand[i] >> 16u;
++   for (uint i = li; i < 512u; i += WG_SIZE)
++      s_col[i] = bcn_astc_cand_cols[i];
++   memoryBarrierShared();
++   barrier();
++
++   for (uint h = gl_SubgroupID; h < nh; h += gl_NumSubgroups)
++      search(h);
++   memoryBarrierShared();
++   barrier();
++
++   if (slot != NONE) {
++      bc1 s = unpack(b);
++      uint e3l, wz, D[3][3];
++      costs(s, e3l, wz, D);
++      uint cand = bcn_astc_cand[s_res[slot]], B = cand >> 16u;
++      uint X = pick_x(s, e3l, D, B);
++      imageStore(u_out, c, encode_2p(s, wz, cand & 0x3ffu, (cand >> 10u) & 1u, X, false));
++   }
+ }
+diff --git a/src/vulkan/runtime/bcn/meson.build b/src/vulkan/runtime/bcn/meson.build
+index f057f78c84d..bec9962daf5 100644
+--- a/src/vulkan/runtime/bcn/meson.build
++++ b/src/vulkan/runtime/bcn/meson.build
+@@ -33,7 +33,8 @@ foreach s : [
+   ['rgtc2', 'bcn_rgtc.comp', ['-DBCN_RGTC_DUAL', '-DBCN_TEXELS=8']],
+   ['bc6', 'bcn_bc6.comp', ['-DBCN_TEXELS=4']],
+   ['bc7', 'bcn_bc7.comp', ['-DBCN_TEXELS=8']],
+-  ['bc1_astc', 'bcn_bc1_astc.comp', []],
++  # subgroup arithmetic: SPIR-V 1.3
++  ['bc1_astc', 'bcn_bc1_astc.comp', ['--target-env', 'vulkan1.1']],
+ ]
+   foreach d : [['2d', []], ['3d', ['-DBCN_3D']]]
+     name = 'bcn_@0@_@1@_spv'.format(s[0], d[0])
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.c b/src/vulkan/runtime/vk_texcompress_bcn.c
+index 0c21db5d1d4..7e6ffa16930 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.c
++++ b/src/vulkan/runtime/vk_texcompress_bcn.c
+@@ -42,8 +42,8 @@ static const struct bcn_shader bcn_rgtc1 = BCN_SHADER(rgtc1, 16);
+ static const struct bcn_shader bcn_rgtc2 = BCN_SHADER(rgtc2, 32);
+ static const struct bcn_shader bcn_bc6 = BCN_SHADER(bc6, 16);
+ static const struct bcn_shader bcn_bc7 = BCN_SHADER(bc7, 32);
+-/* one invocation per block, 8x8 blocks */
+-static const struct bcn_shader bcn_bc1_astc = BCN_SHADER(bc1_astc, 32);
++/* one invocation per block, 16x16 blocks */
++static const struct bcn_shader bcn_bc1_astc = BCN_SHADER(bc1_astc, 64);
+ 
+ /* Each kind is a shader and the values of its specialization constants
+  * 0 and 1 (see the shaders: USE_ALPHA/BC_VERSION for s3tc, SIGNED for the
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.h b/src/vulkan/runtime/vk_texcompress_bcn.h
+index 2830282047e..63930829583 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.h
++++ b/src/vulkan/runtime/vk_texcompress_bcn.h
+@@ -105,7 +105,9 @@ VkResult vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompre
+  * VK_EXT_astc_decode_mode. Same views and rules as the decode, except the
+  * destination: a view of the ASTC image (vk_texcompress_bcn_transcode_format())
+  * in R32G32B32A32_UINT, one texel per block, storage, GENERAL layout.
+- * Offsets and extents are in texels of the BC image.
++ * Offsets and extents are in texels of the BC image. Needs subgroup
++ * arithmetic in compute shaders, with whole subgroups (workgroups of 256
++ * invocations, 64x64 texels).
+  */
+ static inline bool
+ vk_texcompress_bcn_can_transcode(VkFormat format)

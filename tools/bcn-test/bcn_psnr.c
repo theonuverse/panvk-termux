@@ -72,6 +72,9 @@ static VkCommandPool pool;
 static PFN_vkCmdPushDescriptorSetKHR push_desc;
 static VkPipelineLayout pl, tc_pl;
 static VkPipeline tc_pipe[2][2]; /* [alpha][3D] */
+/* texels per workgroup in x and y: bcn_bc1_astc.comp's 16x16 blocks, as
+ * vk_texcompress_bcn.c dispatches it */
+#define TC_WG_TEXELS 64
 static VkPipeline fetch_pipe;
 
 static uint32_t
@@ -143,14 +146,21 @@ init_device(const char *want)
       ;
    float prio = 1.0f;
    VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, qfam, 1, &prio};
-   const char *exts[] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME};
+   const char *exts[] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME,
+                         VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME};
+   /* the transcoder's compiler statistics ("tcstats") */
+   VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pexec = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR,
+      .pipelineExecutableInfo = VK_TRUE,
+   };
    VkPhysicalDeviceFeatures enable = {.textureCompressionASTC_LDR = feat.textureCompressionASTC_LDR,
                                       .textureCompressionETC2 = feat.textureCompressionETC2};
    VkDeviceCreateInfo dci = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &qci,
-      .enabledExtensionCount = 2,
+      .pNext = &pexec,
+      .enabledExtensionCount = 3,
       .ppEnabledExtensionNames = exts,
       .pEnabledFeatures = &enable,
    };
@@ -208,6 +218,8 @@ init_device(const char *want)
          VkSpecializationInfo si = {2, me, 8, spec};
          VkComputePipelineCreateInfo tci = {
             .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .flags = VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR |
+                     VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR,
             .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, tm,
                       "main", &si},
             .layout = tc_pl,
@@ -223,6 +235,8 @@ init_device(const char *want)
  */
 /* ASTC views: decode mode R8G8B8A8_UNORM (VK_EXT_astc_decode_mode) */
 static bool g_narrow;
+static bool g_tcbench; /* "tcbench": time the transcoder, skip the quality tests */
+static void tc_time(const char *label, bool alpha, const uint8_t *blocks, unsigned bw, unsigned bh);
 
 static float *
 gpu_decode(VkFormat fmt, const void *blocks, size_t bytes, unsigned w, unsigned h)
@@ -538,7 +552,8 @@ run_image(const struct image *im)
    uint8_t *tmp = malloc((size_t)n * 4);
 
    util_format_dxt1_rgb_pack_rgba_8unorm(bc, w * 2, im->rgba, w * 4, w, h);
-   test_bc1("BC1_RGB", bc, w, h, false, im->rgba);
+   if (!g_tcbench)
+      test_bc1("BC1_RGB", bc, w, h, false, im->rgba);
 
    /* cut-out alpha: the darker half transparent (median luminance) */
    unsigned hist[256] = {0}, med = 0;
@@ -550,6 +565,20 @@ run_image(const struct image *im)
    for (unsigned p = 0; p < n; p++)
       tmp[4 * p + 3] = (unsigned)(lum(im->rgba + 4 * p) * 255) > med ? 255 : 0;
    util_format_dxt1_rgba_pack_rgba_8unorm(bc, w * 2, tmp, w * 4, w, h);
+   if (g_tcbench) {
+      /* the image's blocks tiled 2x2 times over 512x512 blocks */
+      unsigned ibw = w / 4, ibh = h / 4;
+      uint8_t *big = malloc((size_t)512 * 512 * 8);
+      for (unsigned y = 0; y < 512; y++)
+         for (unsigned x = 0; x < 512; x++)
+            memcpy(big + 8 * ((size_t)y * 512 + x), bc + 8 * ((size_t)(y % ibh) * ibw + x % ibw), 8);
+      char label[96];
+      snprintf(label, sizeof(label), "%s cut-out, BC1_RGBA", im->name);
+      tc_time(label, true, big, 512, 512);
+      free(big);
+      free(bc), free(bc2), free(tmp);
+      return;
+   }
    test_bc1("BC1_RGBA cut-out", bc, w, h, true, NULL);
 
    /* BC4: luminance */
@@ -695,7 +724,7 @@ tc_run(bool is3d, bool alpha, const uint8_t *blocks, unsigned bw, unsigned bh, u
    /* texels, as vk_texcompress_bcn pushes them */
    int32_t regs[8] = {off[0] * 4, off[1] * 4, off[2], 0, ext[0] * 4, ext[1] * 4, ext[2], 0};
    vkCmdPushConstants(cb, tc_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, regs);
-   vkCmdDispatch(cb, (regs[4] + 31) / 32, (regs[5] + 31) / 32, ext[2]);
+   vkCmdDispatch(cb, (regs[4] + TC_WG_TEXELS - 1) / TC_WG_TEXELS, (regs[5] + TC_WG_TEXELS - 1) / TC_WG_TEXELS, ext[2]);
    tc_barrier(cb, dst, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT,
               VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
    vkCmdCopyImageToBuffer(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &r);
@@ -721,6 +750,106 @@ tc_run(bool is3d, bool alpha, const uint8_t *blocks, unsigned bw, unsigned bh, u
    return out;
 }
 
+/* GPU time of the transcoder alone (timestamps around each dispatch) on
+ * bw x bh blocks of one layer: median and best of reps dispatches, in ms.
+ */
+static void
+tc_time(const char *label, bool alpha, const uint8_t *blocks, unsigned bw, unsigned bh)
+{
+   /* warm-up dispatches first: the GPU clock ramps up under load */
+   const unsigned reps = 24, warm = 16;
+   VkDeviceMemory sm, dm, ub_m;
+   VkImageView sv, dv;
+   VkImage src = tc_image(false, VK_FORMAT_R32G32_UINT, bw, bh, 1,
+                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &sm, &sv);
+   VkImage dst = tc_image(false, VK_FORMAT_R32G32B32A32_UINT, bw, bh, 1, VK_IMAGE_USAGE_STORAGE_BIT, &dm, &dv);
+   size_t n = (size_t)bw * bh;
+   void *um;
+   VkBuffer ub = make_buffer(n * 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &ub_m, &um);
+   memcpy(um, blocks, n * 8);
+   VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                               .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                               .queryCount = 2 * reps};
+   VkQueryPool qp;
+   CHECK(vkCreateQueryPool(dev, &qi, NULL, &qp));
+
+   VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool,
+                                      VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+   VkCommandBuffer cb;
+   CHECK(vkAllocateCommandBuffers(dev, &cai, &cb));
+   VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+   CHECK(vkBeginCommandBuffer(cb, &bi));
+   vkCmdResetQueryPool(cb, qp, 0, 2 * reps);
+   tc_barrier(cb, src, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+              VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+   VkBufferImageCopy r = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {bw, bh, 1}};
+   vkCmdCopyBufferToImage(cb, ub, src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+   tc_barrier(cb, src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+   tc_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, tc_pipe[alpha][0]);
+   VkDescriptorImageInfo si = {VK_NULL_HANDLE, sv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+   VkDescriptorImageInfo di = {VK_NULL_HANDLE, dv, VK_IMAGE_LAYOUT_GENERAL};
+   VkWriteDescriptorSet w[2] = {
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &si},
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di},
+   };
+   push_desc(cb, VK_PIPELINE_BIND_POINT_COMPUTE, tc_pl, 0, 2, w);
+   int32_t regs[8] = {0, 0, 0, 0, (int)bw * 4, (int)bh * 4, 1, 0};
+   vkCmdPushConstants(cb, tc_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, regs);
+   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT,
+                         VK_ACCESS_SHADER_WRITE_BIT};
+   for (unsigned i = 0; i < warm; i++) {
+      vkCmdDispatch(cb, (regs[4] + TC_WG_TEXELS - 1) / TC_WG_TEXELS, (regs[5] + TC_WG_TEXELS - 1) / TC_WG_TEXELS, 1);
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
+                           0, NULL, 0, NULL);
+   }
+   /* end-of-pipe stamps only (a top-of-pipe stamp does not wait for the
+    * work before it here): dispatch i takes stamp i+1 - stamp i
+    */
+   vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 0);
+   for (unsigned i = 0; i < reps; i++) {
+      vkCmdDispatch(cb, (regs[4] + TC_WG_TEXELS - 1) / TC_WG_TEXELS, (regs[5] + TC_WG_TEXELS - 1) / TC_WG_TEXELS, 1);
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
+                           0, NULL, 0, NULL);
+      vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, i + 1);
+   }
+   CHECK(vkEndCommandBuffer(cb));
+   VkSubmitInfo sub = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+   CHECK(vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE));
+   CHECK(vkQueueWaitIdle(queue));
+   uint64_t ts[2 * 24];
+   CHECK(vkGetQueryPoolResults(dev, qp, 0, reps + 1, (reps + 1) * 8, ts, 8,
+                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+   VkPhysicalDeviceProperties props;
+   vkGetPhysicalDeviceProperties(pdev, &props);
+   double ms[24];
+   for (unsigned i = 0; i < reps; i++)
+      ms[i] = (double)(ts[i + 1] - ts[i]) * props.limits.timestampPeriod / 1e6;
+   for (unsigned i = 0; i < reps; i++) /* sort */
+      for (unsigned j = i + 1; j < reps; j++)
+         if (ms[j] < ms[i]) {
+            double t = ms[i];
+            ms[i] = ms[j], ms[j] = t;
+         }
+   printf("  %-34s %ux%u blocks: median %.3f ms, best %.3f ms\n", label, bw, bh, ms[reps / 2], ms[0]);
+   vkFreeCommandBuffers(dev, pool, 1, &cb);
+   vkDestroyQueryPool(dev, qp, NULL);
+   vkDestroyBuffer(dev, ub, NULL);
+   vkFreeMemory(dev, ub_m, NULL);
+   vkDestroyImageView(dev, sv, NULL);
+   vkDestroyImageView(dev, dv, NULL);
+   vkDestroyImage(dev, src, NULL);
+   vkDestroyImage(dev, dst, NULL);
+   vkFreeMemory(dev, sm, NULL);
+   vkFreeMemory(dev, dm, NULL);
+}
+
+
 /* Random BC1 blocks steered at every case of the transcoder: four-colour,
  * three-colour, three-colour with black texels where a pattern isolates
  * them (and its complement), where none does, and all black.
@@ -737,6 +866,15 @@ tc_blocks(uint8_t *bc, unsigned n)
       uint16_t c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8;
       if (c0 > c1) /* three-colour mode */
          b[0] = c1, b[1] = c1 >> 8, b[2] = c0, b[3] = c0 >> 8;
+      if (sel == 5 && (i / 6) % 2) {
+         /* c0 near or at black: black texels on the line cost little or
+          * nothing, the search's rare paths
+          */
+         c1 = b[2] | b[3] << 8;
+         uint16_t dk = rnd8() % 3 ? (rnd8() & 1) << 11 | (rnd8() & 1) << 5 | (rnd8() & 1) : 0;
+         dk = dk < c1 ? dk : c1;
+         b[0] = dk, b[1] = dk >> 8;
+      }
       uint32_t ind = b[4] | b[5] << 8 | b[6] << 16 | (uint32_t)b[7] << 24, black;
       if (sel == 2) {
          black = lm_part_mask[(rnd8() << 2 | rnd8() >> 6) & 1023];
@@ -759,6 +897,54 @@ tc_blocks(uint8_t *bc, unsigned n)
    }
 }
 
+/* Which part of the transcoder's search settles a BC1_RGB block (0: no
+ * search): 1 the candidates holding every black texel, 2 those missing one
+ * more, 3 all (black texels on the line cost at least 2 e3l more, or
+ * nothing).
+ */
+static unsigned
+tc_level(const uint8_t *b)
+{
+   uint8_t pal[4][4];
+   unsigned idx[16], blk = 0, mk[3] = {0};
+   bool four;
+   lm_bc1_palette(b, false, pal, idx, &four);
+   for (unsigned t = 0; t < 16; t++) {
+      if (idx[t] == 3)
+         blk |= 1u << t;
+      else
+         mk[idx[t]] |= 1u << t;
+   }
+   if (four || !blk || blk == 0xffff)
+      return 0;
+   for (unsigned s = 0; s < 1024; s++)
+      if (lm_part_mask[s] == blk || (~lm_part_mask[s] & 0xffff) == blk)
+         return 0;
+   unsigned e3l = ~0u, D[3][3];
+   for (unsigned k = 0; k < 3; k++)
+      e3l = MIN2(e3l, lm_err4(pal[k], pal[3]));
+   for (unsigned x = 0; x < 3; x++) {
+      uint8_t mid[4];
+      for (unsigned ch = 0; ch < 4; ch++)
+         mid[ch] = (pal[3][ch] + pal[x][ch] + 1) >> 1;
+      for (unsigned k = 0; k < 3; k++)
+         D[k][x] = MIN2(lm_err4(pal[k], pal[x]), MIN2(lm_err4(pal[k], mid), lm_err4(pal[k], pal[3])));
+   }
+   unsigned u = ~0u;
+   for (unsigned s = 0; s < 1024; s++)
+      for (unsigned bp = 0; bp < 2; bp++) {
+         unsigned B = bp ? lm_part_mask[s] : ~lm_part_mask[s] & 0xffff;
+         if (blk & ~B)
+            continue;
+         unsigned n[3];
+         for (unsigned k = 0; k < 3; k++)
+            n[k] = __builtin_popcount(mk[k] & B);
+         for (unsigned x = 0; x < 3; x++)
+            u = MIN2(u, n[0] * D[0][x] + n[1] * D[1][x] + n[2] * D[2][x]);
+      }
+   return u < e3l ? 1 : e3l && u / e3l == 1 ? 2 : 3;
+}
+
 /* Every output block of the GPU transcoder against the CPU reference, both
  * BC1 kinds, 2D array and 3D, the whole image and a region at an offset.
  */
@@ -779,7 +965,7 @@ run_transcoder(void)
             }
             uint8_t *got = tc_run(is3d, alpha, bc, bw, bh, bd, off, ext);
             struct lm_stats st = {0};
-            unsigned bad = 0, checked = 0;
+            unsigned bad = 0, checked = 0, lev[4] = {0};
             for (unsigned z = 0; z < bd; z++)
                for (unsigned y = 0; y < bh; y++)
                   for (unsigned x = 0; x < bw; x++) {
@@ -789,6 +975,8 @@ run_transcoder(void)
                      uint8_t want[16] = {0}, model[16][4];
                      if (in) {
                         lm_bc1_to_astc(bc + 8 * i, alpha, want, model, &st);
+                        if (!alpha)
+                           lev[tc_level(bc + 8 * i)]++;
                         checked++;
                      }
                      if (memcmp(got + 16 * i, want, 16)) {
@@ -807,6 +995,8 @@ run_transcoder(void)
                    "all black %lu)\n",
                    alpha ? "BC1_RGBA" : "BC1_RGB", is3d ? "3D" : "2D array", part ? "region" : "whole", bad,
                    bw * bh * bd, st.four, st.three, st.black_2p, st.black_cem4, st.black_all);
+            if (!alpha)
+               printf("   search settled by: covering %u, one miss %u, all %u\n", lev[1], lev[2], lev[3]);
             (void)checked;
             bad_total += bad;
             free(got);
@@ -818,6 +1008,97 @@ run_transcoder(void)
 /* Random BC1 blocks (bcn_ref.h's steered generator: every block kind) and
  * blocks of three colours plus black, for the model check.
  */
+
+/* "tcstats": the compiler's statistics of the four transcoder pipelines */
+static void
+run_tcstats(void)
+{
+   PFN_vkGetPipelineExecutableStatisticsKHR get_stats =
+      (PFN_vkGetPipelineExecutableStatisticsKHR)vkGetDeviceProcAddr(dev, "vkGetPipelineExecutableStatisticsKHR");
+   for (unsigned al = 0; al < 2; al++)
+      for (unsigned d3 = 0; d3 < 2; d3++) {
+         VkPipelineExecutableInfoKHR ei = {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR, NULL, tc_pipe[al][d3], 0};
+         VkPipelineExecutableStatisticKHR st[64];
+         uint32_t n = 64;
+         for (unsigned i = 0; i < n; i++)
+            st[i] = (VkPipelineExecutableStatisticKHR){.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR};
+         CHECK(get_stats(dev, &ei, &n, st));
+         printf("%s %s:", al ? "BC1_RGBA" : "BC1_RGB", d3 ? "3D" : "2D");
+         for (unsigned i = 0; i < n; i++) {
+            printf(" %s=", st[i].name);
+            switch (st[i].format) {
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+               printf("%u", st[i].value.b32);
+               break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+               printf("%lld", (long long)st[i].value.i64);
+               break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+               printf("%llu", (unsigned long long)st[i].value.u64);
+               break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
+               printf("%.2f", st[i].value.f64);
+               break;
+            default:
+               break;
+            }
+         }
+         printf("\n");
+
+         /* the internal representations, to tc_ir_<kind>_<name>.txt */
+         PFN_vkGetPipelineExecutableInternalRepresentationsKHR get_ir =
+            (PFN_vkGetPipelineExecutableInternalRepresentationsKHR)vkGetDeviceProcAddr(
+               dev, "vkGetPipelineExecutableInternalRepresentationsKHR");
+         VkPipelineExecutableInternalRepresentationKHR ir[8];
+         uint32_t nir = 8;
+         for (unsigned i = 0; i < nir; i++)
+            ir[i] = (VkPipelineExecutableInternalRepresentationKHR){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR};
+         CHECK(get_ir(dev, &ei, &nir, ir));
+         for (unsigned i = 0; i < nir; i++)
+            ir[i].pData = malloc(ir[i].dataSize);
+         CHECK(get_ir(dev, &ei, &nir, ir));
+         for (unsigned i = 0; i < nir; i++) {
+            char fn[128];
+            snprintf(fn, sizeof(fn), "tc_ir_%s%s_%s.txt", al ? "rgba" : "rgb", d3 ? "3d" : "2d", ir[i].name);
+            for (char *c = fn; *c; c++)
+               if (*c == ' ' || *c == '/')
+                  *c = '_';
+            FILE *f = fopen(fn, "w");
+            if (f) {
+               fwrite(ir[i].pData, 1, ir[i].dataSize ? ir[i].dataSize - 1 : 0, f);
+               fclose(f);
+            }
+            free(ir[i].pData);
+         }
+      }
+}
+
+/* "tcbench": the transcoder's time on a 2048x2048 image (512x512 blocks):
+ * steered random blocks (the worst case: most need the pattern search),
+ * four-colour blocks only, and the cut-out of each image argument
+ */
+static void
+run_tcbench(void)
+{
+   const unsigned bw = 512, bh = 512, n = bw * bh;
+   uint8_t *bc = malloc((size_t)n * 8);
+   printf("\n== transcoder time\n");
+   tc_blocks(bc, n);
+   tc_time("steered random, BC1_RGB", false, bc, bw, bh);
+   tc_time("steered random, BC1_RGBA", true, bc, bw, bh);
+   for (unsigned i = 0; i < n; i++) {
+      uint8_t *b = bc + 8 * i;
+      uint16_t c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8;
+      if (c0 < c1)
+         b[0] = c1, b[1] = c1 >> 8, b[2] = c0, b[3] = c0 >> 8;
+      else if (c0 == c1)
+         b[0] ^= 1;
+   }
+   tc_time("four-colour only, BC1_RGB", false, bc, bw, bh);
+   free(bc);
+}
+
 static void
 run_random(void)
 {
@@ -856,6 +1137,15 @@ main(int argc, char **argv)
       if (!strcmp(argv[a], "transcode")) {
          if (run_transcoder())
             exit_code = 1;
+         continue;
+      }
+      if (!strcmp(argv[a], "tcstats")) {
+         run_tcstats();
+         continue;
+      }
+      if (!strcmp(argv[a], "tcbench")) {
+         g_tcbench = true;
+         run_tcbench();
          continue;
       }
       if (!strcmp(argv[a], "random")) {

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 18:57:41 +0100
-Subject: [PATCH 12/44] panfrost/kmod: let user-ring command streams reach sync
+Subject: [PATCH 12/45] panfrost/kmod: let user-ring command streams reach sync
  objects
 
 What: a new user-ring operation, sync_ref, gives the GPU address and
