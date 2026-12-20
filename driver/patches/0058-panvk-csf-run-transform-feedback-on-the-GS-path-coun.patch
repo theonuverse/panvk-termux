@@ -1,0 +1,386 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:11:32 +0100
+Subject: [PATCH 58/58] panvk/csf: run transform feedback on the GS path:
+ count, prefix sum, pre-GS
+
+What: launch_gs() dispatches the GS count kernel, the prefix sum
+(new libpan kernel panlib_prefix_sum_geom) and the pre-GS kernel before the
+main GS when the shader has them, and the geometry params carry the XFB
+state: buffers, sizes and offsets, the count buffer, and OOB sinks for
+every counter and overflow pointer that is not in use. A VS with XFB and no
+GS draws through its passthrough GS while a transform feedback pass is
+active. vkCmdBindTransformFeedbackBuffers2EXT, vkCmdBegin and End are
+there in their simplest form (new csf/panvk_vX_cmd_xfb.c): the offsets start
+at 0 and are not stored back.
+Why: D-0018 step 3, with the part of step 4 the dispatches cannot be tested
+without. The pre-GS kernel dereferences all of these pointers, so they must
+never be NULL.
+How: state.xfb in the command buffer (outside state.gfx, which secondary
+command buffers reset); init_xfb_params() in prepare_poly(); panvk_cmd_draw()
+swaps the passthrough GS into the GS slot for one draw (panvk_cmd_draw_inner
+is the old function). Dispatch order: VS, count, prefix sum, pre, main.
+Reference: asahi agx_batch_geometry_params() and agx_launch_gs_prerast() in
+agx_state.c, src/poly/cl/geometry.cl.
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2, PANVK_XFB_WIP=1,
+geometry shaders on. dEQP-VK.transform_feedback simple.basic_1_256 and
+basic_triangles pass. CTS_FRACTION=0,8 of the transform-feedback group: 155
+pass, 0 fail, 13520 not supported (13382 need VK_EXT_primitives_generated_
+query, 121 shaderFloat64, the rest limits that are too low); 1,8: 133 / 0 /
+13980. 17 of 40 fuzz.*.geometry and simple.*streams cases pass, 23 need
+shaderFloat64 or higher limits, none fail. dEQP-VK.geometry 0,2: 123 / 2 /
+9 as before the patch. Not tested: the prefix sum kernel was built but no
+case is known to reach it; indirect draws; counter buffers.
+No functional change on: draws without transform feedback (geometry sample
+unchanged), panthor.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/libpan/geometry.cl             |   8 ++
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h  |  18 +++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 151 +++++++++++++++++++-
+ src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c  |  62 ++++++++
+ src/panfrost/vulkan/meson.build             |   1 +
+ 5 files changed, 238 insertions(+), 2 deletions(-)
+ create mode 100644 src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c
+
+diff --git a/src/panfrost/libpan/geometry.cl b/src/panfrost/libpan/geometry.cl
+index 1224adc5014..790d67a7852 100644
+--- a/src/panfrost/libpan/geometry.cl
++++ b/src/panfrost/libpan/geometry.cl
+@@ -44,4 +44,12 @@ panlib_gs_setup_indirect(global struct poly_vertex_params *vp /* output */,
+                           index_size_B, index_buffer_range_el, prim,
+                           is_prefix_summing, max_indices, shape);
+ }
++
++KERNEL(1024)
++panlib_prefix_sum_geom(constant struct poly_geometry_params *p)
++{
++   local uint scratch[32];
++   poly_prefix_sum(scratch, p->count_buffer, p->input_primitives,
++                   p->count_buffer_stride / 4, cl_group_id.x, 1024);
++}
+ #endif
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index 9a248117a3b..79d6a92dc6d 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -600,6 +600,23 @@ struct panvk_cond_render_state {
+    enum mali_cs_condition exec_cond;
+ };
+ 
++/* VK_EXT_transform_feedback state. It is outside state.gfx on purpose: binding
++ * persists across secondary command buffers' state resets, and a transform
++ * feedback pass is not part of the render pass state. */
++struct panvk_xfb_state {
++   struct {
++      uint64_t addr;
++      uint32_t size;
++   } bufs[4];
++
++   /* Between vkCmdBegin and vkCmdEndTransformFeedback */
++   bool active;
++
++   /* Four u32 byte offsets (one per buffer) in device memory, advanced by the
++    * pre-GS kernel of every draw. */
++   uint64_t offsets_addr;
++};
++
+ struct panvk_cmd_buffer {
+    struct vk_command_buffer vk;
+    VkCommandBufferUsageFlags flags;
+@@ -622,6 +639,7 @@ struct panvk_cmd_buffer {
+       bool uses_poly_heap;
+ 
+       struct panvk_cond_render_state cond_render;
++      struct panvk_xfb_state xfb;
+    } state;
+ };
+ 
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 64ba800d269..3e91e31cf4c 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -745,6 +745,33 @@ prepare_descs(struct panvk_cmd_buffer *cmdbuf,
+    return VK_SUCCESS;
+ }
+ 
++/* The pre-GS kernel updates counters and offsets through these pointers
++ * whether or not transform feedback is active: point whatever is unused at the
++ * OOB sink (reads return zero, writes are dropped). */
++static void
++init_xfb_params(struct panvk_cmd_buffer *cmdbuf,
++                struct poly_geometry_params *gp)
++{
++   const struct panvk_xfb_state *xfb = &cmdbuf->state.xfb;
++
++   for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; i++) {
++      gp->prims_generated_counter[i] = PAN_SHADER_OOB_ADDRESS;
++      gp->xfb_prims_generated_counter[i] = PAN_SHADER_OOB_ADDRESS;
++      gp->xfb_overflow[i] = PAN_SHADER_OOB_ADDRESS;
++   }
++   gp->xfb_any_overflow = PAN_SHADER_OOB_ADDRESS;
++
++   for (unsigned i = 0; i < POLY_MAX_SO_BUFFERS; i++) {
++      gp->xfb_offs_ptrs[i] = PAN_SHADER_OOB_ADDRESS;
++
++      if (xfb->active && xfb->bufs[i].addr) {
++         gp->xfb_base_original[i] = xfb->bufs[i].addr;
++         gp->xfb_size[i] = xfb->bufs[i].size;
++         gp->xfb_offs_ptrs[i] = xfb->offsets_addr + 4 * i;
++      }
++   }
++}
++
+ static VkResult
+ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+              const struct panvk_draw_info *draw)
+@@ -827,6 +854,22 @@ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+ 
+    struct poly_geometry_params *gp = &cmdbuf->state.gfx.poly.gp;
+    poly_geometry_params_init(gp, prim, wg_size);
++   init_xfb_params(cmdbuf, gp);
++
++   /* Without a prefix sum there is one count per word; give the kernels
++    * somewhere to write. With one, a direct draw has a buffer per input
++    * primitive (allocated below) and an indirect draw gets it from the setup
++    * kernel. */
++   gp->count_buffer_stride = gsi->count_words * 4;
++   if (!gsi->prefix_sum && gp->count_buffer_stride) {
++      const uint32_t zeros[4] = {0};
++      assert(gp->count_buffer_stride <= sizeof(zeros));
++      struct pan_ptr counts =
++         panvk_cmd_upload_dev_mem(cmdbuf, desc, zeros, sizeof(zeros), 4);
++      if (!counts.gpu)
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      gp->count_buffer = counts.gpu;
++   }
+ 
+    if (indirect_draw) {
+       if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+@@ -839,6 +882,16 @@ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+       poly_geometry_params_set_draw(gp, prim, gsi->shape, gsi->max_indices,
+                                     draw->vertex.count, draw->instance.count);
+ 
++      const uint32_t counts_size =
++         gp->input_primitives * gp->count_buffer_stride;
++      if (counts_size && gsi->prefix_sum) {
++         struct pan_ptr counts =
++            panvk_cmd_alloc_dev_mem(cmdbuf, desc, counts_size, 4);
++         if (!counts.gpu)
++            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         gp->count_buffer = counts.gpu;
++      }
++
+       if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+          struct pan_ptr gs_index_buffer = panvk_cmd_alloc_dev_mem(
+             cmdbuf, desc, gp->draw.index_count * poly_gs_index_size(gsi->shape),
+@@ -3565,8 +3618,8 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    const struct poly_geometry_params *gp = &cmdbuf->state.gfx.poly.gp;
+    const struct panvk_shader_variant *main = panvk_main_gs_variant(gs);
+    /* count and pre are only needed for xfb/queries */
+-   UNUSED const struct panvk_shader_variant *count = panvk_count_gs_variant(gs);
+-   UNUSED const struct panvk_shader_variant *pre = panvk_pre_gs_variant(gs);
++   const struct panvk_shader_variant *count = panvk_count_gs_variant(gs);
++   const struct panvk_shader_variant *pre = panvk_pre_gs_variant(gs);
+ 
+    bool is_indirect = draw.indirect.buffer_dev_addr != 0;
+    bool is_multiview = cmdbuf->state.gfx.render.view_mask != 0;
+@@ -3586,6 +3639,12 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       dispatches_left++;
+    if (main->bin_size)
+       dispatches_left++;
++   if (count->bin_size)
++      dispatches_left++;
++   if (gsi->prefix_sum)
++      dispatches_left++;
++   if (pre->bin_size)
++      dispatches_left++;
+ 
+    if (is_indirect) {
+       dispatches_left--;
+@@ -3641,6 +3700,54 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       launch_gfx_cs(cmdbuf, vs, &cmdbuf->state.gfx.vs.desc, 0, &vs_disp);
+    }
+ 
++   /* Count the vertices each GS invocation emits, then (transform feedback)
++    * let one invocation turn the counts into XFB offsets and the draw. */
++   if (count->bin_size) {
++      dispatches_left--;
++      struct panvk_dispatch_info count_disp;
++      if (is_indirect) {
++         count_disp = (struct panvk_dispatch_info) {
++            .indirect.buffer_dev_addr = cmdbuf->state.gfx.poly.gp_addr +
++               offsetof(struct poly_geometry_params, grid),
++            .barrier = dispatches_left > 0 ? PANVK_CSF_BARRIER_WAIT
++                                           : PANVK_CSF_BARRIER_SYNC,
++         };
++      } else {
++         count_disp = (struct panvk_dispatch_info) {
++            .direct.wg_count = {
++               .x = gp->grid[0],
++               .y = gp->grid[1],
++               .z = gp->grid[2],
++            },
++            .barrier = dispatches_left > 0 ? PANVK_CSF_BARRIER_WAIT
++                                           : PANVK_CSF_BARRIER_SYNC,
++         };
++      }
++      launch_gfx_cs(cmdbuf, count, &cmdbuf->state.gfx.gs.desc, 0, &count_disp);
++   }
++
++   if (gsi->prefix_sum) {
++      dispatches_left--;
++      struct panlib_prefix_sum_geom_args sum = {
++         .p = cmdbuf->state.gfx.poly.gp_addr,
++      };
++      enum panlib_barrier barrier = dispatches_left > 0 ?
++         PANLIB_BARRIER_CSF_WAIT : PANLIB_BARRIER_CSF_SYNC;
++      struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
++      panlib_prefix_sum_geom_struct(&ctx, panlib_1d(1024 * gsi->count_words),
++                                    barrier, sum);
++   }
++
++   if (pre->bin_size) {
++      dispatches_left--;
++      struct panvk_dispatch_info pre_disp = {
++         .direct.wg_count = {.x = 1, .y = 1, .z = 1},
++         .barrier = dispatches_left > 0 ? PANVK_CSF_BARRIER_WAIT
++                                        : PANVK_CSF_BARRIER_SYNC,
++      };
++      launch_gfx_cs(cmdbuf, pre, &cmdbuf->state.gfx.gs.desc, 0, &pre_disp);
++   }
++
+    if (main->bin_size) {
+       dispatches_left--;
+       struct panvk_dispatch_info gs_disp;
+@@ -4088,8 +4195,48 @@ launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
+    }
+ }
+ 
++static void panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
++                                 struct panvk_draw_info draw);
++
++/* A VS with transform feedback and no GS draws through a passthrough GS while
++ * a transform feedback pass is active. It takes the GS slot for this draw. */
+ static void
+ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
++{
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   struct panvk_shader *vs = (struct panvk_shader *)cmdbuf->state.gfx.vs.shader;
++   bool use_passthrough = cmdbuf->state.xfb.active &&
++                          cmdbuf->state.gfx.gs.shader == NULL &&
++                          cmdbuf->state.gfx.tes.shader == NULL && vs &&
++                          vs->xfb.output_count > 0;
++
++   if (!use_passthrough) {
++      panvk_cmd_draw_inner(cmdbuf, draw);
++      return;
++   }
++
++   struct panvk_shader *gs = NULL;
++   VkResult result = panvk_per_arch(get_xfb_passthrough_gs)(
++      dev, vs, u_decomposed_prim(draw.prim), &gs);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmdbuf->vk, result);
++      return;
++   }
++
++   cmdbuf->state.gfx.gs.shader = gs;
++   gfx_state_set_dirty(cmdbuf, GS);
++   gfx_state_set_dirty(cmdbuf, GS_PUSH_UNIFORMS);
++
++   panvk_cmd_draw_inner(cmdbuf, draw);
++
++   cmdbuf->state.gfx.gs.shader = NULL;
++   gfx_state_set_dirty(cmdbuf, GS);
++   gfx_state_set_dirty(cmdbuf, GS_PUSH_UNIFORMS);
++}
++
++static void
++panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
++                     struct panvk_draw_info draw)
+ {
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+    VkResult result;
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c
+new file mode 100644
+index 00000000000..97806ff42fc
+--- /dev/null
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c
+@@ -0,0 +1,62 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "panvk_cmd_alloc.h"
++#include "panvk_cmd_buffer.h"
++#include "panvk_entrypoints.h"
++
++/* Transform feedback runs on poly's geometry shader path: the draw's
++ * dispatches (launch_gs() in panvk_vX_cmd_draw.c) read the state kept here. */
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdBindTransformFeedbackBuffers2EXT)(
++   VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
++   const VkBindTransformFeedbackBuffer2InfoEXT *pBindingInfos)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++
++   for (uint32_t i = 0; i < bindingCount; i++) {
++      const VkDeviceAddressRangeEXT *range = &pBindingInfos[i].addressRange;
++      struct panvk_xfb_state *xfb = &cmdbuf->state.xfb;
++      assert(firstBinding + i < ARRAY_SIZE(xfb->bufs));
++
++      xfb->bufs[firstBinding + i].addr = range->address;
++      xfb->bufs[firstBinding + i].size = MIN2(range->size, UINT32_MAX);
++   }
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdBeginTransformFeedback2EXT)(
++   VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
++   uint32_t counterBufferCount,
++   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   struct panvk_xfb_state *xfb = &cmdbuf->state.xfb;
++
++   /* TODO (step 4): load the offsets from the counter buffers. Until then
++    * every pass starts at offset 0. */
++   const uint32_t zeros[4] = {0};
++   struct pan_ptr offsets =
++      panvk_cmd_upload_dev_mem(cmdbuf, desc, zeros, sizeof(zeros), 16);
++   if (!offsets.gpu) {
++      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      return;
++   }
++
++   xfb->offsets_addr = offsets.gpu;
++   xfb->active = true;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdEndTransformFeedback2EXT)(
++   VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
++   uint32_t counterBufferCount,
++   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++
++   /* TODO (step 4): store the offsets into the counter buffers. */
++   cmdbuf->state.xfb.active = false;
++}
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index 143700c1e9e..5e8ab66de6b 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -112,6 +112,7 @@ csf_files = [
+   'csf/panvk_vX_cmd_draw.c',
+   'csf/panvk_vX_cmd_event.c',
+   'csf/panvk_vX_cmd_query.c',
++  'csf/panvk_vX_cmd_xfb.c',
+   'csf/panvk_vX_cmd_precomp.c',
+   'csf/panvk_vX_event.c',
+   'csf/panvk_vX_exception_handler.c',

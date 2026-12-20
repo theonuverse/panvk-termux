@@ -95,4 +95,5 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0055](patches/0055-panvk-keep-the-XFB-layout-of-VS-and-GS-shaders-in-pa.patch) | panvk: keep the XFB layout of VS and GS shaders in panvk_shader |
 | [0056](patches/0056-panvk-passthrough-GS-for-a-VS-with-transform-feedbac.patch) | panvk: passthrough GS for a VS with transform feedback |
 | [0057](patches/0057-panvk-PANVK_XFB_WIP-exposes-VK_EXT_transform_feedbac.patch) | panvk: PANVK_XFB_WIP exposes VK_EXT_transform_feedback for compile tests |
+| [0058](patches/0058-panvk-csf-run-transform-feedback-on-the-GS-path-coun.patch) | panvk/csf: run transform feedback on the GS path: count, prefix sum, pre-GS |
 <!-- /patches -->
