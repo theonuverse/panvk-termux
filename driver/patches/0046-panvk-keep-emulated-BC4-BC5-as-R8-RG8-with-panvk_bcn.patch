@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 13:27:49 +0100
-Subject: [PATCH 46/47] panvk: keep emulated BC4/BC5 as R8/RG8 with
+Subject: [PATCH 46/49] panvk: keep emulated BC4/BC5 as R8/RG8 with
  panvk_bcn_lowmem
 
 What: under panvk_bcn_lowmem, the hidden plane of BC4/BC5 images holds

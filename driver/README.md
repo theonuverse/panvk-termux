@@ -85,4 +85,6 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0045](patches/0045-vulkan-runtime-BC1-to-ASTC-transcoder-the-search-by-.patch) | vulkan/runtime: BC1 to ASTC transcoder, the search by subgroups and pruned |
 | [0046](patches/0046-panvk-keep-emulated-BC4-BC5-as-R8-RG8-with-panvk_bcn.patch) | panvk: keep emulated BC4/BC5 as R8/RG8 with panvk_bcn_lowmem |
 | [0047](patches/0047-vulkan-runtime-BC1-to-ASTC-transcoder-without-shared.patch) | vulkan/runtime: BC1 to ASTC transcoder without shared memory or barriers |
+| [0048](patches/0048-panfrost-the-AFRC-row-stride-covers-a-partial-last-p.patch) | panfrost: the AFRC row stride covers a partial last paging tile |
+| [0049](patches/0049-panvk-PANVK_AFRC_RATE-AFRC-for-render-targets-as-a-t.patch) | panvk: PANVK_AFRC_RATE, AFRC for render targets as a test knob |
 <!-- /patches -->

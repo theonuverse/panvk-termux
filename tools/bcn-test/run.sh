@@ -21,11 +21,15 @@
 #     (needs phone-sync.sh first)
 #   tcbench: the transcoder's GPU time on 2048x2048 (random, four-colour, two
 #     cut-outs) and block histograms; TC_QUALITY=1 adds the PSNR of its output
+#   afrc: D-0017's AFRC measurement: the exact BC2/BC3/BC7 decode of the four
+#     wallpaper crops rendered into AFRC (PANVK_AFRC_RATE) at 8/12/16 bpp,
+#     PSNR, memory, render-pass time (needs phone-sync.sh first)
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 devices=${*:-lvp panvk}
-if [ "$devices" = psnr ] || [ "$devices" = transcode ] || [ "$devices" = tcbench ]; then
-   for f in bcn_ref.h bcn_lowmem_ref.h bcn_psnr.c bcn_psnr_fetch.comp bcn_psnr_sgprobe.comp; do
+if [ "$devices" = psnr ] || [ "$devices" = transcode ] || [ "$devices" = tcbench ] || [ "$devices" = afrc ]; then
+   for f in bcn_ref.h bcn_lowmem_ref.h bcn_psnr.c bcn_psnr_fetch.comp bcn_psnr_sgprobe.comp \
+            bcn_psnr_afrc.vert bcn_psnr_afrc.frag; do
       "$root/scripts/phone/guest.sh" "mkdir -p ~/bcn-test && cat >~/bcn-test/$f" <"$root/tools/bcn-test/$f"
    done
    exec "$root/scripts/phone/guest.sh" "
@@ -40,6 +44,8 @@ for e in json.load(open(sys.argv[1])):
 cd ~/bcn-test
 glslangValidator -V -S comp --quiet --vn bcn_psnr_fetch_spv -o bcn_psnr_fetch_spv.h bcn_psnr_fetch.comp
 glslangValidator -V -S comp --quiet --target-env vulkan1.1 --vn bcn_psnr_sgprobe_spv -o bcn_psnr_sgprobe_spv.h bcn_psnr_sgprobe.comp
+glslangValidator -V --quiet --vn bcn_psnr_afrc_vert_spv -o bcn_psnr_afrc_vert_spv.h bcn_psnr_afrc.vert
+glslangValidator -V --quiet --vn bcn_psnr_afrc_frag_spv -o bcn_psnr_afrc_frag_spv.h bcn_psnr_afrc.frag
 cd \$b && cc -O2 -std=gnu11 -Wall -Wno-unused-function -o ~/bcn-test/bcn_psnr ~/bcn-test/bcn_psnr.c \$flags -I\$HOME/bcn-test -I\$b/src/vulkan/runtime/bcn \
    \$b/src/util/libmesa_util.a -lvulkan -lm -lpthread -lz -lzstd -ldl
 cd ~/bcn-test && mkdir -p img
@@ -56,6 +62,11 @@ conv /usr/share/wallpapers/Next/contents/images/5120x2880.png next 2048 928
 conv /usr/share/wallpapers/Next/contents/images_dark/5120x2880.png next-dark 3000 1200
 conv /usr/share/backgrounds/f45/default/f45-01-day.jxl f45-day 1400 600
 conv /usr/share/backgrounds/f45/default/f45-01-night.jxl f45-night 400 300
+if [ $devices = afrc ]; then
+   AFRC_WHERE=${AFRC_WHERE:-} VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_psnr Mali afrc \
+      img/next.rgba:1024x1024 img/next-dark.rgba:1024x1024 img/f45-day.rgba:1024x1024 img/f45-night.rgba:1024x1024
+   exit
+fi
 VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_psnr Mali transcode random \
    img/next.rgba:1024x1024 img/next-dark.rgba:1024x1024 img/f45-day.rgba:1024x1024 img/f45-night.rgba:1024x1024
 "

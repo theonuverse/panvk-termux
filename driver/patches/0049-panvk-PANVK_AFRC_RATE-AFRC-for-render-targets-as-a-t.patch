@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:07:08 +0100
+Subject: [PATCH 49/49] panvk: PANVK_AFRC_RATE, AFRC for render targets as a
+ test knob
+
+What: with PANVK_AFRC_RATE=<bits per component> set, images used only as
+colour attachment and sampled (no transfers, storage, host copies,
+aliasing, other formats or sparse) get the AFRC modifier of that rate,
+the rotation-optimized layout, when the GPU and the format allow it, and
+no CRC. Like gallium's PAN_AFRC_RATE.
+Why: D-0017 keeps BC2/BC3/BC7 in AFRC to save memory only if AFRC's loss
+is small on this GPU: this measures it (and gives later AFRC work a way
+to test render targets and texturing). PanVK lists AFRC after every other
+modifier, so it never picked it.
+How: panvk_image_get_test_afrc_mod() before the default modifier choice,
+through pan_afrc_get_modifiers() and panvk_image_can_use_mod(); render
+target and texture descriptors were already AFRC-aware (pan_desc.c,
+pan_texture.c, pan_fb.c's clump-aligned render area).
+Reference: gallium's panfrost_best_modifier() (PAN_AFRC_RATE);
+src/panfrost/lib/pan_afrc.h.
+Tested: Mali-G1-Ultra MC12, Fedora guest, tools/bcn-test "afrc": RGBA8
+targets at rates 2, 3, 4 take exactly 8, 12, 16 bpp; the exact BC2/BC3/
+BC7 decode of four 1024x1024 images through them: 41.9 to 99 dB against
+the exact decode, 0.00 to 1.5 dB lost against the source image; 2048x2048
+render pass 0.63-0.68 ms at every rate and with AFBC (rate unset: the
+exact decode back, 0 texels differ).
+No functional change on: PANVK_AFRC_RATE unset (the default).
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_image.c | 48 ++++++++++++++++++++++++++++++-
+ 1 file changed, 47 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index b6a4f1b4c52..cf50ef4228b 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -13,6 +13,7 @@
+  */
+ 
+ #include "pan_afbc.h"
++#include "pan_afrc.h"
+ #include "pan_props.h"
+ 
+ #include "panvk_android.h"
+@@ -323,6 +324,47 @@ panvk_image_get_mod_from_list(struct panvk_image *image,
+    return DRM_FORMAT_MOD_INVALID;
+ }
+ 
++/* PANVK_AFRC_RATE=<bits per component>, a test knob like gallium's
++ * PAN_AFRC_RATE: images that are only rendered to and sampled (no
++ * transfers, storage, host copies, aliasing or other formats) use AFRC at
++ * that rate when the GPU and the format allow it. AFRC is lossy, so this
++ * is not conformant; it exists to measure AFRC's quality and speed (D-0017).
++ */
++static uint64_t
++panvk_image_get_test_afrc_mod(struct panvk_image *image,
++                              const struct pan_image_usage *iusage)
++{
++   const VkImageUsageFlags2KHR allowed =
++      VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR |
++      VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR;
++   const VkImageCreateFlags2KHR refused =
++      VK_IMAGE_CREATE_2_MUTABLE_FORMAT_BIT_KHR |
++      VK_IMAGE_CREATE_2_ALIAS_BIT_KHR |
++      VK_IMAGE_CREATE_2_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT_KHR |
++      VK_IMAGE_CREATE_2_EXTENDED_USAGE_BIT_KHR |
++      VK_IMAGE_CREATE_2_DISJOINT_BIT_KHR |
++      VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR |
++      VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR |
++      VK_IMAGE_CREATE_2_SPARSE_ALIASED_BIT_KHR;
++   uint32_t rate = debug_get_num_option("PANVK_AFRC_RATE", 0);
++   uint64_t mod;
++
++   if (!rate || image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
++       image->vk.samples != 1 || image->plane_count != 1 || iusage->wsi ||
++       iusage->host_copy || (image->vk.usage & ~allowed) ||
++       !(image->vk.usage & VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR) ||
++       (image->vk.create_flags & refused))
++      return DRM_FORMAT_MOD_INVALID;
++
++   /* The first modifier of the rate: the rotation-optimized layout. */
++   if (!pan_afrc_get_modifiers(vk_format_to_pipe_format(image->vk.format),
++                               rate, 1, &mod) ||
++       !panvk_image_can_use_mod(image, iusage, mod, true))
++      return DRM_FORMAT_MOD_INVALID;
++
++   return mod;
++}
++
+ static uint64_t
+ panvk_image_get_mod(struct panvk_image *image,
+                     const VkImageCreateInfo *pCreateInfo)
+@@ -353,6 +395,10 @@ panvk_image_get_mod(struct panvk_image *image,
+    if (iusage.legacy_scanout)
+       return DRM_FORMAT_MOD_LINEAR;
+ 
++   uint64_t afrc = panvk_image_get_test_afrc_mod(image, &iusage);
++   if (afrc != DRM_FORMAT_MOD_INVALID)
++      return afrc;
++
+    /* Without external dependencies, pick the best modifier that supports the image. */
+    return panvk_image_get_mod_from_list(image, &iusage, NULL, 0);
+ }
+@@ -405,7 +451,7 @@ static bool
+ panvk_should_checksum(struct panvk_image *image,
+                       const VkImageCreateInfo *pCreateInfo)
+ {
+-   if (PANVK_DEBUG(NO_CRC))
++   if (PANVK_DEBUG(NO_CRC) || drm_is_afrc(image->vk.drm_format_mod))
+       return false;
+ 
+    const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_info =

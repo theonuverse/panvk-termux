@@ -43,9 +43,12 @@
 #include "util/format/texcompress_bptc_tmp.h"
 #include "util/format/u_format_s3tc.h"
 #include "util/format/u_format_rgtc.h"
+#include "util/format/u_format_bptc.h"
 
 #include "bcn_psnr_fetch_spv.h"
 #include "bcn_psnr_sgprobe_spv.h"
+#include "bcn_psnr_afrc_vert_spv.h"
+#include "bcn_psnr_afrc_frag_spv.h"
 /* the transcoder as the Mesa build embeds it (src/vulkan/runtime/bcn) */
 #include "bcn_bc1_astc_2d_spv.h"
 #include "bcn_bc1_astc_3d_spv.h"
@@ -237,6 +240,7 @@ init_device(const char *want)
 /* ASTC views: decode mode R8G8B8A8_UNORM (VK_EXT_astc_decode_mode) */
 static bool g_narrow;
 static bool g_tcbench; /* "tcbench": time the transcoder, skip the quality tests */
+static bool g_afrc;    /* "afrc": AFRC quality and speed for the images that follow */
 static void tc_hist(const char *label, bool alpha, const uint8_t *bc, size_t n);
 static void tc_quality(const char *label, bool alpha, const uint8_t *bc, unsigned bw, unsigned bh);
 static bool
@@ -628,6 +632,487 @@ run_image(const struct image *im)
    free(bc);
    free(bc2);
    free(tmp);
+}
+
+
+/* ---- "afrc": what AFRC loses (D-0017, BC2/BC3/BC7) ------------------------
+ *
+ * The exact decode of a BC image (Mesa's util/format decoders, RGBA8) is
+ * rendered by a fragment pass into an RGBA8 colour attachment that PanVK
+ * makes AFRC (PANVK_AFRC_RATE=<bits per component>, a test knob: only for
+ * images used as colour attachment and sampled alone), then read back
+ * through the texture unit. Rate 0 is PanVK's own choice (AFBC), which
+ * must give the exact decode back.
+ */
+static VkRenderPass afrc_rp;
+static VkPipelineLayout afrc_pl;
+static VkPipeline afrc_pipe;
+
+static void
+afrc_init(void)
+{
+   if (afrc_pipe)
+      return;
+   VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+   VkDescriptorSetLayoutCreateInfo dsli = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL,
+                                           VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, 1, &b};
+   VkDescriptorSetLayout dsl;
+   CHECK(vkCreateDescriptorSetLayout(dev, &dsli, NULL, &dsl));
+   VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &dsl, 0, NULL};
+   CHECK(vkCreatePipelineLayout(dev, &pli, NULL, &afrc_pl));
+
+   VkAttachmentDescription att = {
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+      .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+   };
+   VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+   VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              .colorAttachmentCount = 1,
+                              .pColorAttachments = &ref};
+   VkSubpassDependency dep[2] = {
+      {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, 0},
+      {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0},
+   };
+   VkRenderPassCreateInfo rpi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+                                 .attachmentCount = 1,
+                                 .pAttachments = &att,
+                                 .subpassCount = 1,
+                                 .pSubpasses = &sp,
+                                 .dependencyCount = 2,
+                                 .pDependencies = dep};
+   CHECK(vkCreateRenderPass(dev, &rpi, NULL, &afrc_rp));
+
+   VkShaderModule vm, fm;
+   VkShaderModuleCreateInfo vmi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0,
+                                   sizeof(bcn_psnr_afrc_vert_spv), bcn_psnr_afrc_vert_spv};
+   VkShaderModuleCreateInfo fmi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0,
+                                   sizeof(bcn_psnr_afrc_frag_spv), bcn_psnr_afrc_frag_spv};
+   CHECK(vkCreateShaderModule(dev, &vmi, NULL, &vm));
+   CHECK(vkCreateShaderModule(dev, &fmi, NULL, &fm));
+   VkPipelineShaderStageCreateInfo st[2] = {
+      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main", NULL},
+      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fm, "main", NULL},
+   };
+   VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+   VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0,
+                                                VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+   VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                                           .viewportCount = 1,
+                                           .scissorCount = 1};
+   VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                .polygonMode = VK_POLYGON_MODE_FILL,
+                                                .cullMode = VK_CULL_MODE_NONE,
+                                                .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+                                                .lineWidth = 1.0f};
+   VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                              .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+   VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 0xf};
+   VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                             .attachmentCount = 1,
+                                             .pAttachments = &cba};
+   VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+   VkPipelineDynamicStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 2, dyn};
+   VkGraphicsPipelineCreateInfo gi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                                      .stageCount = 2,
+                                      .pStages = st,
+                                      .pVertexInputState = &vi,
+                                      .pInputAssemblyState = &ia,
+                                      .pViewportState = &vp,
+                                      .pRasterizationState = &rs,
+                                      .pMultisampleState = &ms,
+                                      .pColorBlendState = &cb,
+                                      .pDynamicState = &ds,
+                                      .layout = afrc_pl,
+                                      .renderPass = afrc_rp};
+   CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gi, NULL, &afrc_pipe));
+   vkDestroyShaderModule(dev, vm, NULL);
+   vkDestroyShaderModule(dev, fm, NULL);
+}
+
+struct afrc_img {
+   VkImage img;
+   VkDeviceMemory mem;
+   VkImageView view;
+   VkFramebuffer fb;
+   VkDeviceSize size;
+};
+
+/* An RGBA8 2D image; rate > 0: the render target PanVK makes AFRC. */
+static struct afrc_img
+afrc_image(unsigned w, unsigned h, VkImageUsageFlags usage, unsigned rate)
+{
+   struct afrc_img r = {0};
+   VkImageCreateInfo ii = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = {w, h, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = usage,
+   };
+   char rs[16];
+   snprintf(rs, sizeof(rs), "%u", rate);
+   if (rate)
+      setenv("PANVK_AFRC_RATE", rs, 1);
+   CHECK(vkCreateImage(dev, &ii, NULL, &r.img));
+   unsetenv("PANVK_AFRC_RATE");
+   VkMemoryRequirements req;
+   vkGetImageMemoryRequirements(dev, r.img, &req);
+   r.size = req.size;
+   r.mem = alloc_mem(req, 0);
+   CHECK(vkBindImageMemory(dev, r.img, r.mem, 0));
+   VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                               .image = r.img,
+                               .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                               .format = VK_FORMAT_R8G8B8A8_UNORM,
+                               .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+   CHECK(vkCreateImageView(dev, &vi, NULL, &r.view));
+   if (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
+      VkFramebufferCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                                    .renderPass = afrc_rp,
+                                    .attachmentCount = 1,
+                                    .pAttachments = &r.view,
+                                    .width = w,
+                                    .height = h,
+                                    .layers = 1};
+      CHECK(vkCreateFramebuffer(dev, &fi, NULL, &r.fb));
+   }
+   return r;
+}
+
+static void
+afrc_free(struct afrc_img *r)
+{
+   if (r->fb)
+      vkDestroyFramebuffer(dev, r->fb, NULL);
+   vkDestroyImageView(dev, r->view, NULL);
+   vkDestroyImage(dev, r->img, NULL);
+   vkFreeMemory(dev, r->mem, NULL);
+}
+
+/* Records: the source's upload (from buffer sb) and its layout change. */
+static void
+afrc_upload(VkCommandBuffer cb, VkBuffer sb, const struct afrc_img *src, unsigned w, unsigned h)
+{
+   VkImageMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                             .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                             .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                             .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                             .image = src->img,
+                             .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                        &b);
+   VkBufferImageCopy r = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
+   vkCmdCopyBufferToImage(cb, sb, src->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+   b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+   b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+   b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL,
+                        1, &b);
+}
+
+/* Records: one render pass writing src (repeated) over all of dst. */
+static void
+afrc_render(VkCommandBuffer cb, const struct afrc_img *src, const struct afrc_img *dst, unsigned w, unsigned h)
+{
+   VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                .renderPass = afrc_rp,
+                                .framebuffer = dst->fb,
+                                .renderArea = {{0, 0}, {w, h}}};
+   vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, afrc_pipe);
+   VkDescriptorImageInfo dii = {VK_NULL_HANDLE, src->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+   VkWriteDescriptorSet wr = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
+                              .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &dii};
+   push_desc(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, afrc_pl, 0, 1, &wr);
+   VkViewport v = {0, 0, (float)w, (float)h, 0, 1};
+   VkRect2D sc = {{0, 0}, {w, h}};
+   vkCmdSetViewport(cb, 0, 1, &v);
+   vkCmdSetScissor(cb, 0, 1, &sc);
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   vkCmdEndRenderPass(cb);
+}
+
+/* The image rgba (w x h) through a render target at rate; returns the
+ * texels read back (floats) and the target's size in bytes. The target is
+ * rounded up to 4x4 (AFRC's RGBA8 clumps, the BC blocks), as the driver's
+ * hidden plane would be rendered, so the texels past the edge are shaded
+ * (repeating the edge) instead of left undefined in the clumps.
+ */
+static float *
+afrc_roundtrip(const uint8_t *rgba, unsigned w, unsigned h, unsigned rate, VkDeviceSize *size)
+{
+   afrc_init();
+   struct afrc_img src = afrc_image(w, h, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0);
+   unsigned aw = (w + 3) & ~3u, ah = (h + 3) & ~3u;
+   struct afrc_img dst = afrc_image(aw, ah, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, rate);
+   *size = dst.size;
+   VkDeviceMemory smem, omem;
+   void *smap, *omap;
+   VkBuffer sb = make_buffer((size_t)w * h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &smem, &smap);
+   memcpy(smap, rgba, (size_t)w * h * 4);
+   size_t obytes = (size_t)w * h * 16;
+   VkBuffer ob = make_buffer(obytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &omem, &omap);
+
+   VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool,
+                                      VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+   VkCommandBuffer cb;
+   CHECK(vkAllocateCommandBuffers(dev, &cai, &cb));
+   VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                  .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+   CHECK(vkBeginCommandBuffer(cb, &bi));
+   afrc_upload(cb, sb, &src, w, h);
+   afrc_render(cb, &src, &dst, aw, ah);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, fetch_pipe);
+   VkDescriptorImageInfo dii = {VK_NULL_HANDLE, dst.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+   VkDescriptorBufferInfo dbi = {ob, 0, VK_WHOLE_SIZE};
+   VkWriteDescriptorSet wr[2] = {
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &dii},
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi},
+   };
+   push_desc(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 2, wr);
+   int32_t ext[2] = {(int32_t)w, (int32_t)h};
+   vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, ext);
+   vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
+   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0,
+                        NULL);
+   CHECK(vkEndCommandBuffer(cb));
+   VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+   CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+   CHECK(vkQueueWaitIdle(queue));
+   float *res = malloc(obytes);
+   memcpy(res, omap, obytes);
+   vkFreeCommandBuffers(dev, pool, 1, &cb);
+   vkDestroyBuffer(dev, sb, NULL);
+   vkDestroyBuffer(dev, ob, NULL);
+   vkFreeMemory(dev, smem, NULL);
+   vkFreeMemory(dev, omem, NULL);
+   afrc_free(&src);
+   afrc_free(&dst);
+   return res;
+}
+
+/* GPU time of the render pass alone into a 2048x2048 target at rate (the
+ * source repeated): median and best of 24 after 8 warm-up passes.
+ */
+static void
+afrc_time(const uint8_t *rgba, unsigned w, unsigned h, unsigned rate)
+{
+   const unsigned reps = 24, warm = 8, tw = 2048, th = 2048;
+   afrc_init();
+   struct afrc_img src = afrc_image(w, h, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0);
+   struct afrc_img dst = afrc_image(tw, th, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, rate);
+   VkDeviceMemory smem;
+   void *smap;
+   VkBuffer sb = make_buffer((size_t)w * h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &smem, &smap);
+   memcpy(smap, rgba, (size_t)w * h * 4);
+   VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                               .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                               .queryCount = reps + 1};
+   VkQueryPool qp;
+   CHECK(vkCreateQueryPool(dev, &qi, NULL, &qp));
+   VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool,
+                                      VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+   VkCommandBuffer cb;
+   CHECK(vkAllocateCommandBuffers(dev, &cai, &cb));
+   VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+   CHECK(vkBeginCommandBuffer(cb, &bi));
+   vkCmdResetQueryPool(cb, qp, 0, reps + 1);
+   afrc_upload(cb, sb, &src, w, h);
+   for (unsigned i = 0; i < warm; i++)
+      afrc_render(cb, &src, &dst, tw, th);
+   vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 0);
+   for (unsigned i = 0; i < reps; i++) {
+      afrc_render(cb, &src, &dst, tw, th);
+      vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, i + 1);
+   }
+   CHECK(vkEndCommandBuffer(cb));
+   VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+   CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+   CHECK(vkQueueWaitIdle(queue));
+   uint64_t ts[25];
+   CHECK(vkGetQueryPoolResults(dev, qp, 0, reps + 1, sizeof(ts), ts, 8,
+                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+   VkPhysicalDeviceProperties props;
+   vkGetPhysicalDeviceProperties(pdev, &props);
+   double ms[24];
+   for (unsigned i = 0; i < reps; i++)
+      ms[i] = (double)(ts[i + 1] - ts[i]) * props.limits.timestampPeriod / 1e6;
+   for (unsigned i = 0; i < reps; i++)
+      for (unsigned j = i + 1; j < reps; j++)
+         if (ms[j] < ms[i]) {
+            double t = ms[i];
+            ms[i] = ms[j], ms[j] = t;
+         }
+   printf("  render pass into 2048x2048, rate %u: median %.3f ms, best %.3f ms, target %.2f MB\n", rate,
+          ms[reps / 2], ms[0], dst.size / 1048576.0);
+   vkFreeCommandBuffers(dev, pool, 1, &cb);
+   vkDestroyQueryPool(dev, qp, NULL);
+   vkDestroyBuffer(dev, sb, NULL);
+   vkFreeMemory(dev, smem, NULL);
+   afrc_free(&src);
+   afrc_free(&dst);
+}
+
+/* PSNR in dB of a sum of squared errors over n values (99: none). */
+static double
+afrc_db(double se, unsigned long n)
+{
+   return se && n ? 10 * log10(255.0 * 255.0 * n / se) : 99.0;
+}
+
+/* One BC image (exact decode ex, source src) through rates 0 (PanVK's
+ * choice), 2, 3, 4 bits per component: RGB (opaque texels only when it has
+ * alpha) and alpha against the exact decode, and RGB against the source.
+ */
+static void
+afrc_case(const char *label, const uint8_t *ex, const uint8_t *src, unsigned w, unsigned h, bool alpha)
+{
+   static const unsigned rates[] = {0, 2, 3, 4};
+   double se_bc = 0;
+   unsigned long n_src = 0;
+   for (unsigned p = 0; p < w * h; p++)
+      if (!alpha || ex[4 * p + 3])
+         for (unsigned c = 0; c < 3; c++) {
+            double d = (double)ex[4 * p + c] - src[4 * p + c];
+            se_bc += d * d, n_src++;
+         }
+   printf(" %s %ux%u: the BC encoding itself %.2f dB RGB against the source\n", label, w, h, afrc_db(se_bc, n_src));
+   for (unsigned r = 0; r < sizeof(rates) / sizeof(rates[0]); r++) {
+      VkDeviceSize size;
+      float *g = afrc_roundtrip(ex, w, h, rates[r], &size);
+      double se = 0, se_a = 0, se_s = 0;
+      unsigned long n = 0, n_a = 0, differ = 0;
+      int maxd = 0, maxd_a = 0;
+      for (unsigned p = 0; p < w * h; p++) {
+         int v[4];
+         bool dif = false;
+         for (unsigned c = 0; c < 4; c++) {
+            v[c] = (int)floor(g[4 * p + c] * 255.0f + 0.5f);
+            dif |= v[c] != ex[4 * p + c];
+         }
+         differ += dif;
+         if (!alpha || ex[4 * p + 3])
+            for (unsigned c = 0; c < 3; c++) {
+               int d = v[c] - ex[4 * p + c], ds = v[c] - src[4 * p + c];
+               se += d * d, se_s += ds * ds, n++;
+               maxd = MAX2(maxd, abs(d));
+            }
+         if (alpha) {
+            int d = v[3] - ex[4 * p + 3];
+            se_a += d * d, n_a++;
+            maxd_a = MAX2(maxd_a, abs(d));
+         }
+      }
+      if (getenv("AFRC_WHERE") && *getenv("AFRC_WHERE")) {
+         /* where the texels more than AFRC_WHERE off are */
+         unsigned x0 = w, y0 = h, x1 = 0, y1 = 0, nbad = 0, hx[64] = {0}, hy[64] = {0};
+         for (unsigned p = 0; p < w * h; p++) {
+            int worst = 0;
+            for (unsigned c = 0; c < 4; c++)
+               worst = MAX2(worst, abs((int)floor(g[4 * p + c] * 255.0f + 0.5f) - ex[4 * p + c]));
+            if (worst > atoi(getenv("AFRC_WHERE"))) {
+               unsigned x = p % w, y = p / w;
+               x0 = MIN2(x0, x), y0 = MIN2(y0, y), x1 = MAX2(x1, x), y1 = MAX2(y1, y);
+               hx[x / 32 % 64]++, hy[y / 32 % 64]++;
+               nbad++;
+            }
+         }
+         printf("   rate %u: %u texels > %s off, x %u..%u, y %u..%u; by 32-texel column:", rates[r], nbad, getenv("AFRC_WHERE"), x0, x1, y0,
+                y1);
+         for (unsigned i = 0; i < (w + 31) / 32; i++)
+            if (hx[i])
+               printf(" %u:%u", i, hx[i]);
+         printf("; by row:");
+         for (unsigned i = 0; i < (h + 31) / 32; i++)
+            if (hy[i])
+               printf(" %u:%u", i, hy[i]);
+         printf("\n");
+      }
+      printf("  rate %u (%5.2f bpp): RGB %6.2f dB (max %3d)", rates[r], size * 8.0 / ((double)w * h),
+             afrc_db(se, n), maxd);
+      if (alpha)
+         printf(", alpha %6.2f dB (max %3d)", afrc_db(se_a, n_a), maxd_a);
+      printf(", against the source %6.2f dB; %lu of %u texels differ from the exact decode\n", afrc_db(se_s, n),
+             differ, w * h);
+      free(g);
+   }
+}
+
+static void
+run_afrc(const struct image *im, bool first)
+{
+   unsigned w = im->w, h = im->h, n = w * h;
+   printf("\n== AFRC: %s %ux%u\n", im->name, w, h);
+   uint8_t *src = malloc((size_t)n * 4), *ex = malloc((size_t)n * 4), *bc = malloc((size_t)n);
+   /* luminance as smooth alpha; the cut-out: the darker half transparent */
+   unsigned hist[256] = {0}, med = 0;
+   for (unsigned p = 0; p < n; p++)
+      hist[(unsigned)(lum(im->rgba + 4 * p) * 255)]++;
+   for (unsigned acc = 0; med < 255 && (acc += hist[med]) < n / 2; med++)
+      ;
+   for (unsigned v = 0; v < 4; v++) {
+      static const char *names[4] = {"BC7 opaque", "BC7 smooth alpha", "BC3 smooth alpha", "BC2 smooth alpha"};
+      memcpy(src, im->rgba, (size_t)n * 4);
+      for (unsigned p = 0; p < n; p++)
+         src[4 * p + 3] = v == 0 ? 255 : (uint8_t)(lum(im->rgba + 4 * p) * 255);
+      if (v < 2) {
+         util_format_bptc_rgba_unorm_pack_rgba_8unorm(bc, w * 4, src, w * 4, w, h);
+         util_format_bptc_rgba_unorm_unpack_rgba_8unorm(ex, w * 4, bc, w * 4, w, h);
+      } else if (v == 2) {
+         util_format_dxt5_rgba_pack_rgba_8unorm(bc, w * 4, src, w * 4, w, h);
+         util_format_dxt5_rgba_unpack_rgba_8unorm(ex, w * 4, bc, w * 4, w, h);
+      } else {
+         util_format_dxt3_rgba_pack_rgba_8unorm(bc, w * 4, src, w * 4, w, h);
+         util_format_dxt3_rgba_unpack_rgba_8unorm(ex, w * 4, bc, w * 4, w, h);
+      }
+      afrc_case(names[v], ex, src, w, h, v != 0);
+      if (first && v == 0) {
+         /* edges: sizes that are no multiple of the clumps or tiles */
+         static const unsigned crop[][2] = {{1001, 777}, {1, 1}, {3, 3}, {17, 5}, {33, 65}};
+         for (unsigned k = 0; k < 5; k++) {
+            unsigned cw = crop[k][0], ch = crop[k][1], ox = MIN2(800, w - cw), oy = MIN2(200, h - ch);
+            uint8_t *c = malloc((size_t)cw * ch * 4), *cs = malloc((size_t)cw * ch * 4);
+            for (unsigned y = 0; y < ch; y++) {
+               memcpy(c + (size_t)y * cw * 4, ex + ((size_t)(y + oy) * w + ox) * 4, (size_t)cw * 4);
+               memcpy(cs + (size_t)y * cw * 4, src + ((size_t)(y + oy) * w + ox) * 4, (size_t)cw * 4);
+            }
+            afrc_case("BC7 opaque, cropped", c, cs, cw, ch, false);
+            free(c), free(cs);
+         }
+         static const unsigned rates[] = {0, 2, 3, 4};
+         for (unsigned r = 0; r < 4; r++)
+            afrc_time(ex, w, h, rates[r]);
+      }
+   }
+   /* cut-out alpha (foliage): binary alpha, BC3 */
+   memcpy(src, im->rgba, (size_t)n * 4);
+   for (unsigned p = 0; p < n; p++)
+      src[4 * p + 3] = (unsigned)(lum(im->rgba + 4 * p) * 255) > med ? 255 : 0;
+   util_format_dxt5_rgba_pack_rgba_8unorm(bc, w * 4, src, w * 4, w, h);
+   util_format_dxt5_rgba_unpack_rgba_8unorm(ex, w * 4, bc, w * 4, w, h);
+   afrc_case("BC3 cut-out alpha", ex, src, w, h, true);
+   free(src), free(ex), free(bc);
 }
 
 /* ---- the GPU transcoder against lm_bc1_to_astc ------------------------ */
@@ -1368,6 +1853,10 @@ main(int argc, char **argv)
             exit_code = 1;
          continue;
       }
+      if (!strcmp(argv[a], "afrc")) {
+         g_afrc = true;
+         continue;
+      }
       if (!strcmp(argv[a], "sgprobe")) {
          if (run_sgprobe())
             exit_code = 1;
@@ -1406,7 +1895,11 @@ main(int argc, char **argv)
       fclose(f);
       const char *base = strrchr(argv[a], '/');
       im.name = base ? base + 1 : argv[a];
-      run_image(&im);
+      static bool afrc_first = true;
+      if (g_afrc)
+         run_afrc(&im, afrc_first), afrc_first = false;
+      else
+         run_image(&im);
       free(im.rgba);
    }
    return exit_code;
