@@ -92,4 +92,5 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0052](patches/0052-panvk-PANVK_DEBUG-bcn-the-emulated-BC-images-memory-.patch) | panvk: PANVK_DEBUG=bcn, the emulated BC images' memory by path |
 | [0053](patches/0053-panvk-emulated-BC-blocks-in-a-linear-plane-not-64K-i.patch) | panvk: emulated BC blocks in a linear plane, not 64K interleaved |
 | [0054](patches/0054-panfrost-kmod-kbase-sync-a-timeline-wait-on-point-0-.patch) | panfrost/kmod: kbase sync, a timeline wait on point 0 is a binary wait |
+| [0055](patches/0055-panvk-keep-the-XFB-layout-of-VS-and-GS-shaders-in-pa.patch) | panvk: keep the XFB layout of VS and GS shaders in panvk_shader |
 <!-- /patches -->

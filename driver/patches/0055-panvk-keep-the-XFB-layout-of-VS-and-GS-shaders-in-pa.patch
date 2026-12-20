@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:28:16 +0100
+Subject: [PATCH 55/55] panvk: keep the XFB layout of VS and GS shaders in
+ panvk_shader
+
+What: panvk_shader gets a plain copy of nir_xfb_info (stream and buffer
+masks, strides, buffer-to-stream map, up to 128 outputs) for vertex and
+geometry shaders, taken before the variants drop xfb_info, and it is
+serialized with the shader.
+Why: D-0018 step 1. The command buffer needs the layout at draw time to
+fill the geometry params' XFB fields and to bind the passthrough GS; the
+NIR is gone by then (panvk_nir_make_compute_shader() clears xfb_info).
+How: panvk_shader_copy_xfb_info() in panvk_compile_shader(); more than 128
+outputs fails with VK_ERROR_FEATURE_NOT_PRESENT. Nothing reads it yet.
+Reference: src/compiler/nir/nir_xfb_info.h.
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2, geometry shaders on,
+CTS_FRACTION=0,2 of dEQP-VK.geometry: 123 pass, 2 fail, 9 not supported,
+0 crashed. The 2 (geometry.layered.cube.36_36_6.readback and
+cube_array.64_64_12.readback) fail the same on the tree without this patch
+(patch 0054 only), so they are not from it.
+No functional change on: shaders without transform feedback (nothing reads
+the copy), panthor.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_shader.h    | 18 +++++++++++
+ src/panfrost/vulkan/panvk_vX_shader.c | 45 +++++++++++++++++++++++++++
+ 2 files changed, 63 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index bcd2fca979a..7d375c37312 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -20,6 +20,7 @@
+ #include "panvk_macros.h"
+ #include "panvk_mempool.h"
+ 
++#include "compiler/nir/nir_xfb_info.h"
+ #include "poly/nir/poly_nir.h"
+ 
+ #include "vk_pipeline_layout.h"
+@@ -490,12 +491,29 @@ enum panvk_gs_variant {
+    PANVK_GS_VARIANTS,
+ };
+ 
++/* Transform feedback layout of a VS or GS, kept from nir_xfb_info so the
++ * command buffer can set up the XFB buffers for the draw (a plain copy, so it
++ * can be serialized with the shader). */
++#define PANVK_MAX_XFB_OUTPUTS 128
++
++struct panvk_xfb_info {
++   uint8_t buffers_written;
++   uint8_t streams_written;
++   nir_xfb_buffer_info buffers[NIR_MAX_XFB_BUFFERS];
++   uint8_t buffer_to_stream[NIR_MAX_XFB_BUFFERS];
++   uint16_t output_count;
++   nir_xfb_output_info outputs[PANVK_MAX_XFB_OUTPUTS];
++};
++
+ struct panvk_shader {
+    struct vk_shader vk;
+ 
+    struct panvk_shader_desc_info desc_info;
+    struct poly_gs_info gs_info;
+ 
++   /* output_count == 0 when the shader has no transform feedback */
++   struct panvk_xfb_info xfb;
++
+    struct panvk_shader_variant variants[];
+ };
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index d1ceeaacfbf..67505573bef 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1542,6 +1542,30 @@ panvk_nir_lower_compute_vs(nir_shader *nir)
+             nir_metadata_control_flow, NULL);
+ }
+ 
++static VkResult
++panvk_shader_copy_xfb_info(struct panvk_device *dev,
++                           struct panvk_shader *shader,
++                           const nir_shader *nir)
++{
++   const nir_xfb_info *xfb = nir->xfb_info;
++   if (xfb == NULL)
++      return VK_SUCCESS;
++
++   if (xfb->output_count > PANVK_MAX_XFB_OUTPUTS)
++      return panvk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
++
++   struct panvk_xfb_info *out = &shader->xfb;
++   out->buffers_written = xfb->buffers_written;
++   out->streams_written = xfb->streams_written;
++   memcpy(out->buffers, xfb->buffers, sizeof(out->buffers));
++   memcpy(out->buffer_to_stream, xfb->buffer_to_stream,
++          sizeof(out->buffer_to_stream));
++   out->output_count = xfb->output_count;
++   memcpy(out->outputs, xfb->outputs,
++          xfb->output_count * sizeof(xfb->outputs[0]));
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ panvk_compile_shader(struct panvk_device *dev,
+                      struct vk_shader_compile_info *info,
+@@ -1579,6 +1603,16 @@ panvk_compile_shader(struct panvk_device *dev,
+       .robust_descriptors = dev->vk.enabled_features.nullDescriptor,
+    };
+ 
++   /* Keep the XFB layout before the variants drop it from their NIR */
++   if (info->stage == MESA_SHADER_VERTEX ||
++       info->stage == MESA_SHADER_GEOMETRY) {
++      result = panvk_shader_copy_xfb_info(dev, shader, info->nir);
++      if (result != VK_SUCCESS) {
++         vk_shader_free(&dev->vk, pAllocator, &shader->vk);
++         return result;
++      }
++   }
++
+    switch (info->stage) {
+    case MESA_SHADER_VERTEX: {
+       VkShaderStageFlags next_stage_mask = info->next_stage_mask;
+@@ -2231,6 +2265,13 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+          return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+    }
+ 
++   if (shader->vk.stage == MESA_SHADER_VERTEX ||
++       shader->vk.stage == MESA_SHADER_GEOMETRY) {
++      blob_copy_bytes(blob, &shader->xfb, sizeof(shader->xfb));
++      if (blob->overrun || shader->xfb.output_count > PANVK_MAX_XFB_OUTPUTS)
++         return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
++   }
++
+    panvk_shader_foreach_variant(shader, variant) {
+       result = panvk_deserialize_shader_variant(vk_dev, blob, pAllocator,
+                                                 variant);
+@@ -2344,6 +2385,10 @@ panvk_shader_serialize(struct vk_device *vk_dev,
+    if (shader->vk.stage == MESA_SHADER_GEOMETRY)
+       blob_write_bytes(blob, &shader->gs_info, sizeof(shader->gs_info));
+ 
++   if (shader->vk.stage == MESA_SHADER_VERTEX ||
++       shader->vk.stage == MESA_SHADER_GEOMETRY)
++      blob_write_bytes(blob, &shader->xfb, sizeof(shader->xfb));
++
+    panvk_shader_foreach_variant(shader, variant) {
+       panvk_shader_serialize_variant(vk_dev, variant, blob);
+    }
