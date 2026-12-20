@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:59:48 +0100
+Subject: [PATCH 56/57] panvk: passthrough GS for a VS with transform feedback
+
+What: the VS shader keeps what it writes (output mask, types, component
+counts, clip/cull sizes) next to its XFB layout, and
+get_xfb_passthrough_gs() builds poly's passthrough GS from it for a
+decomposed primitive (points, lines, triangles), compiles it through the
+GS path and caches it on the VS (one per primitive, freed with the VS).
+The lowering also turns ro_to_rw_poly into its source: the read-only sink
+is the OOB address, which the hardware drops writes to.
+Why: D-0018 step 2. Transform feedback runs on poly's GS path, so a VS with
+XFB and no GS needs a GS of its own. The pre-GS kernel (geometry.cl) uses
+ro_to_rw_poly, which Kraid panics on ("Unsupported intrinsic") as soon as
+a GS has XFB.
+How: gather_vs_output() on the SW VS variant after panvk_lower_nir_io();
+poly_nir_passthrough_gs() with a key made from it; panvk_per_arch(
+create_shader)() for the compile; cmpxchg into vs->xfb_gs[]. Nothing binds
+it yet (step 3 needs it at draw time).
+Reference: src/poly/nir/poly_nir_passthrough_gs.c, the asahi caller
+agx_get_passthrough_gs() in agx_state.c, src/poly/cl/geometry.cl.
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2. With a temporary
+env knob exposing the extension, dEQP-VK.transform_feedback.simple.
+backward_dependency creates its pipeline and the passthrough GS compiles
+(result 0, 1 output); the case then stops, as the XFB commands do not
+exist yet. Geometry shaders on, CTS_FRACTION=0,2 of dEQP-VK.geometry:
+123 pass, 2 fail (same as before the patch), 9 not supported, 0 crashed.
+No functional change on: shaders without transform feedback, panthor.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_shader.h            |  18 +++
+ .../vulkan/panvk_vX_physical_device.c         |  16 +++
+ src/panfrost/vulkan/panvk_vX_shader.c         | 132 +++++++++++++++++-
+ 3 files changed, 165 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index 7d375c37312..8da2e6a8057 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -503,6 +503,14 @@ struct panvk_xfb_info {
+    uint8_t buffer_to_stream[NIR_MAX_XFB_BUFFERS];
+    uint16_t output_count;
+    nir_xfb_output_info outputs[PANVK_MAX_XFB_OUTPUTS];
++
++   /* Vertex shaders only: what the VS writes, for the passthrough GS that
++    * carries its transform feedback (poly_passthrough_gs_key). */
++   uint64_t vs_outputs;
++   nir_alu_type vs_output_types[NUM_TOTAL_VARYING_SLOTS];
++   uint8_t vs_output_components[NUM_TOTAL_VARYING_SLOTS];
++   uint8_t clip_distance_array_size;
++   uint8_t cull_distance_array_size;
+ };
+ 
+ struct panvk_shader {
+@@ -514,6 +522,12 @@ struct panvk_shader {
+    /* output_count == 0 when the shader has no transform feedback */
+    struct panvk_xfb_info xfb;
+ 
++   /* Vertex shaders with XFB and no GS in the pipeline: the passthrough GS
++    * for points, lines and triangles (indexed by u_reduced_prim - 1 order:
++    * PANVK_XFB_GS_POINTS/LINES/TRIANGLES). Built on first use, not
++    * serialized, freed with the VS. */
++   struct panvk_shader *xfb_gs[3];
++
+    struct panvk_shader_variant variants[];
+ };
+ 
+@@ -695,6 +709,10 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_internal_shader, vk.base, VkShaderEXT,
+ void panvk_per_arch(compiler_lock)(void);
+ void panvk_per_arch(compiler_unlock)(void);
+ 
++VkResult panvk_per_arch(get_xfb_passthrough_gs)(
++   struct panvk_device *dev, struct panvk_shader *vs,
++   enum mesa_prim decomposed_prim, struct panvk_shader **gs_out);
++
+ VkResult panvk_per_arch(create_internal_shader)(
+    struct panvk_device *dev, nir_shader *nir,
+    struct pan_compile_inputs *compiler_inputs,
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index c45bc7f7dbb..89f1e239bc3 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -204,6 +204,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_private_data = true,
+       .EXT_primitive_topology_list_restart = true,
+       .EXT_provoking_vertex = true,
++      .EXT_transform_feedback = getenv("PANVK_XFB_WIP") != NULL, /* XFB_WIP_TEST */
+       .EXT_queue_family_foreign = true,
+       .EXT_rasterization_order_attachment_access = PAN_ARCH >= 10,
+       .EXT_rgba10x6_formats = PAN_ARCH >= 11,
+@@ -626,6 +627,8 @@ panvk_per_arch(get_physical_device_features)(
+       .primitiveTopologyListRestart = true,
+       .primitiveTopologyPatchListRestart = false,
+ 
++      .transformFeedback = getenv("PANVK_XFB_WIP") != NULL, /* XFB_WIP_TEST */
++      .geometryStreams = getenv("PANVK_XFB_WIP") != NULL,
+       /* VK_EXT_provoking_vertex */
+       .provokingVertexLast = true,
+       .transformFeedbackPreservesProvokingVertex = false,
+@@ -1451,6 +1454,19 @@ panvk_per_arch(get_physical_device_properties)(
+    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
+             "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
+ 
++   if (getenv("PANVK_XFB_WIP")) { /* XFB_WIP_TEST */
++      properties->maxTransformFeedbackStreams = 4;
++      properties->maxTransformFeedbackBuffers = 4;
++      properties->maxTransformFeedbackBufferSize = 1u << 30;
++      properties->maxTransformFeedbackStreamDataSize = 512;
++      properties->maxTransformFeedbackBufferDataSize = 512;
++      properties->maxTransformFeedbackBufferDataStride = 512;
++      properties->transformFeedbackQueries = true;
++      properties->transformFeedbackStreamsLinesTriangles = true;
++      properties->transformFeedbackRasterizationStreamSelect = false;
++      properties->transformFeedbackDraw = true;
++   }
++
+    if (instance->drirc.misc.enable_gs_xfb) {
+       properties->maxGeometryShaderInvocations = 32;
+       /* These are the same as maxVertexOutputComponents. GS outputs
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 67505573bef..fa9b9948c1d 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -211,6 +211,12 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
+       val = nir_imm_int64(b, PAN_SHADER_OOB_ADDRESS);
+       break;
+ 
++   case nir_intrinsic_ro_to_rw_poly:
++      /* The sink is an OOB address: the hardware drops writes to it, so the
++       * read-only sink is already a valid write target. */
++      val = intr->src[0].ssa;
++      break;
++
+    case nir_intrinsic_load_vertex_param_buffer_poly:
+       val = load_sysval(b, graphics, bit_size, poly.vertex_params);
+       break;
+@@ -1473,6 +1479,11 @@ panvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
+    panvk_pool_free_mem(&shader->desc_info.others.map);
+ #endif
+ 
++   for (unsigned i = 0; i < ARRAY_SIZE(shader->xfb_gs); i++) {
++      if (shader->xfb_gs[i])
++         panvk_shader_destroy(vk_dev, &shader->xfb_gs[i]->vk, pAllocator);
++   }
++
+    vk_shader_free(vk_dev, pAllocator, &shader->vk);
+ }
+ 
+@@ -1542,6 +1553,44 @@ panvk_nir_lower_compute_vs(nir_shader *nir)
+             nir_metadata_control_flow, NULL);
+ }
+ 
++static bool
++gather_vs_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   struct panvk_xfb_info *xfb = data;
++
++   if (intr->intrinsic != nir_intrinsic_store_output)
++      return false;
++
++   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++   const unsigned comps =
++      nir_intrinsic_component(intr) + intr->src[0].ssa->num_components;
++
++   for (unsigned s = 0; s < sem.num_slots; s++) {
++      const unsigned loc = sem.location + s;
++      assert(loc < NUM_TOTAL_VARYING_SLOTS);
++
++      xfb->vs_outputs |= BITFIELD64_BIT(loc);
++      xfb->vs_output_types[loc] = nir_intrinsic_src_type(intr);
++      xfb->vs_output_components[loc] =
++         MAX2(xfb->vs_output_components[loc], comps);
++   }
++
++   return false;
++}
++
++/* Called on the VS NIR after its outputs are lowered to store_output. */
++static void
++panvk_shader_gather_vs_outputs(struct panvk_shader *shader, nir_shader *nir)
++{
++   if (shader->xfb.output_count == 0)
++      return;
++
++   nir_shader_intrinsics_pass(nir, gather_vs_output, nir_metadata_all,
++                              &shader->xfb);
++   shader->xfb.clip_distance_array_size = nir->info.clip_distance_array_size;
++   shader->xfb.cull_distance_array_size = nir->info.cull_distance_array_size;
++}
++
+ static VkResult
+ panvk_shader_copy_xfb_info(struct panvk_device *dev,
+                            struct panvk_shader *shader,
+@@ -1703,8 +1752,10 @@ panvk_compile_shader(struct panvk_device *dev,
+          pan_build_varying_layout_compact(&varying_layout, nir, PAN_ARCH);
+          variant_inputs.varying_layout = &varying_layout;
+ 
+-         if (v == PANVK_VS_VARIANT_SW)
++         if (v == PANVK_VS_VARIANT_SW) {
++            panvk_shader_gather_vs_outputs(shader, nir);
+             panvk_nir_lower_compute_vs(nir);
++         }
+ 
+          variant->own_bin = true;
+ 
+@@ -2973,3 +3024,82 @@ VkResult panvk_per_arch(create_shader)(
+ 
+    return VK_SUCCESS;
+ }
++
++/* Transform feedback is layered on geometry shaders: a VS with XFB and no GS
++ * in the pipeline runs through this passthrough GS, which copies the VS
++ * outputs and writes the XFB streams. One per VS and decomposed primitive,
++ * built on first use. */
++VkResult panvk_per_arch(get_xfb_passthrough_gs)(
++   struct panvk_device *dev, struct panvk_shader *vs,
++   enum mesa_prim decomposed_prim, struct panvk_shader **gs_out)
++{
++   const struct panvk_xfb_info *xfb = &vs->xfb;
++
++   assert(vs->vk.stage == MESA_SHADER_VERTEX);
++   assert(xfb->output_count > 0);
++
++   unsigned slot;
++   switch (decomposed_prim) {
++   case MESA_PRIM_POINTS: slot = 0; break;
++   case MESA_PRIM_LINES: slot = 1; break;
++   case MESA_PRIM_TRIANGLES: slot = 2; break;
++   default:
++      assert(!"passthrough GS needs a decomposed primitive without adjacency");
++      return panvk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
++   }
++
++   struct panvk_shader *cached = p_atomic_read(&vs->xfb_gs[slot]);
++   if (cached) {
++      *gs_out = cached;
++      return VK_SUCCESS;
++   }
++
++   struct poly_passthrough_gs_key *key =
++      calloc(1, poly_passthrough_gs_key_size(xfb->output_count));
++   if (key == NULL)
++      return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   key->outputs = xfb->vs_outputs;
++   memcpy(key->output_types, xfb->vs_output_types, sizeof(key->output_types));
++   for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++)
++      key->output_components[i] = xfb->vs_output_components[i];
++   key->clip_distance_array_size = xfb->clip_distance_array_size;
++   key->cull_distance_array_size = xfb->cull_distance_array_size;
++   for (unsigned i = 0; i < NIR_MAX_XFB_BUFFERS; i++)
++      key->xfb_stride[i] = xfb->buffers[i].stride;
++   key->prim = decomposed_prim;
++
++   key->xfb_info.buffers_written = xfb->buffers_written;
++   key->xfb_info.streams_written = xfb->streams_written;
++   memcpy(key->xfb_info.buffers, xfb->buffers, sizeof(xfb->buffers));
++   memcpy(key->xfb_info.buffer_to_stream, xfb->buffer_to_stream,
++          sizeof(xfb->buffer_to_stream));
++   key->xfb_info.output_count = xfb->output_count;
++   memcpy(key->xfb_info.outputs, xfb->outputs,
++          xfb->output_count * sizeof(xfb->outputs[0]));
++
++   nir_builder b = nir_builder_init_simple_shader(
++      MESA_SHADER_GEOMETRY,
++      pan_get_nir_shader_compiler_options(PAN_ARCH, MESA_SHADER_GEOMETRY,
++                                          false),
++      "xfb passthrough GS");
++   poly_nir_passthrough_gs(&b, key);
++   free(key);
++
++   struct panvk_shader *gs = NULL;
++   VkResult result = panvk_per_arch(create_shader)(dev, b.shader, &gs);
++   ralloc_free(b.shader);
++   if (result != VK_SUCCESS)
++      return result;
++
++   struct panvk_shader *old =
++      p_atomic_cmpxchg(&vs->xfb_gs[slot], NULL, gs);
++   if (old != NULL) {
++      /* Another thread was first */
++      panvk_shader_destroy(&dev->vk, &gs->vk, NULL);
++      gs = old;
++   }
++
++   *gs_out = gs;
++   return VK_SUCCESS;
++}

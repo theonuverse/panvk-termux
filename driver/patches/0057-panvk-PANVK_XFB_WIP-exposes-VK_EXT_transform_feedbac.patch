@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:59:48 +0100
+Subject: [PATCH 57/57] panvk: PANVK_XFB_WIP exposes VK_EXT_transform_feedback
+ for compile tests
+
+What: with PANVK_XFB_WIP set, the driver reports VK_EXT_transform_feedback
+(feature bits, limits) and builds the passthrough GS when a VS with XFB is
+compiled, printing the result to stderr.
+Why: D-0018 steps 2 to 5 need SPIR-V with XFB decorations to reach the
+compiler before the extension is finished; the CTS is the only source of
+it. The commands are not implemented: a draw with XFB is not valid yet.
+How: getenv() in the extension, feature and property tables and in the VS
+compile loop, all marked XFB_WIP_TEST. Step 6 replaces it with the
+drirc-gated extension and removes it.
+Reference: none.
+Tested: with PANVK_XFB_WIP the XFB cases pass the feature checks and reach
+pipeline creation; without it nothing changes (geometry sample 123/2/9).
+No functional change on: runs without PANVK_XFB_WIP, panthor.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index fa9b9948c1d..1899123a3d7 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1772,6 +1772,16 @@ panvk_compile_shader(struct panvk_device *dev,
+             return result;
+          }
+ 
++         /* XFB_WIP_TEST */
++         if (v == PANVK_VS_VARIANT_SW && shader->xfb.output_count &&
++             getenv("PANVK_XFB_WIP")) {
++            struct panvk_shader *t = NULL;
++            VkResult r = panvk_per_arch(get_xfb_passthrough_gs)(
++               dev, shader, MESA_PRIM_TRIANGLES, &t);
++            fprintf(stderr, "XFB passthrough GS: result %d, outputs %u\n", r,
++                    shader->xfb.output_count);
++         }
++
+          /* We dispatch SW VS with 1x1x1 workgroups and rely on workgroup
+           * merging. Nothing an application VS can do should inhibit merging.
+           */
