@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:09:35 +0100
+Subject: [PATCH 54/54] panfrost/kmod: kbase sync, a timeline wait on point 0
+ is a binary wait
+
+What: kbase_sync_timeline_wait() treats a point of 0 like no point: a
+wait on the object's current binary payload, as
+DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT does. It took 0 as a value already
+reached, so every such wait returned at once.
+Why: the runtime asks WAIT_PENDING (WAIT_AVAILABLE) of binary objects with
+a timeline wait on point 0 (vk_drm_syncobj_wait_many()). With a submit
+thread (any queue that once had a wait-before-signal), vkQueueSubmit()
+checks a binary semaphore's signal is submitted before it moves the
+payload into a temporary (vk_queue_submit_move_binary_waits_to_temps()).
+The check passed before the submit thread had submitted the signal, so the
+move swapped the objects first: the earlier batch signalled the
+semaphore's new payload, the waiting batch waited on an object nothing
+would signal, the submit thread failed on it and stopped, and the next
+vkQueueWaitIdle() waited forever.
+How: `.want = points && points[i] ? points[i] : target`; the GPU wait
+path already reads point 0 as the binary payload.
+Reference: src/vulkan/runtime/vk_drm_syncobj.c (WAIT_PENDING),
+src/vulkan/runtime/vk_queue.c; drm_syncobj timeline wait semantics.
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2.
+dEQP-VK.synchronization2.op.single_queue.binary_semaphore.
+write_blit_image_read_image_geometry.image_128_r32_uint hung in 10 of 11
+runs of the first 8435 of the 10131 *_read_image_geometry cases of
+synchronization and synchronization2 in one process (geometry shaders and
+vertex pipeline stores on; alone it passed 30 of 30); with the fix 2 of 2
+runs of all 10131 finish: 2129 pass, 0 fail, 8002 not
+supported. Full synchronization 5820 / 0 / 59052 and synchronization2
+8322 / 0 / 73295, no crash; BC list d0016 4659 / 16 / 1714 unchanged.
+No functional change on: waits with nonzero points or no points,
+panthor.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_sync.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_sync.c b/src/panfrost/lib/kmod/kbase_sync.c
+index 2997f183f57..3f4be270767 100644
+--- a/src/panfrost/lib/kmod/kbase_sync.c
++++ b/src/panfrost/lib/kmod/kbase_sync.c
+@@ -1366,10 +1366,15 @@ kbase_sync_timeline_wait(struct util_sync_provider *p, uint32_t *handles,
+ 
+    if (handles_live(s, handles, num_handles)) {
+       for (unsigned i = 0; i < num_handles; i++) {
+-         /* `points` NULL is a binary wait on the payload of the moment. */
++         /* `points` NULL, or a point of 0, is a binary wait on the payload
++          * of the moment, as for DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT: the
++          * runtime asks WAIT_AVAILABLE of binary objects that way, and must
++          * not be told a payload is submitted before it is.
++          */
+          objs[i] = (struct kbase_sync_wait_obj){
+             .handle = handles[i],
+-            .want = points ? points[i] : obj_get(s, handles[i])->target,
++            .want = points && points[i] ? points[i]
++                                        : obj_get(s, handles[i])->target,
+          };
+       }
+       ret = wait_objs(s, objs, num_handles, deadline_from(timeout_nsec), flags,
