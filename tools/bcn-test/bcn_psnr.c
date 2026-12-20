@@ -45,6 +45,7 @@
 #include "util/format/u_format_rgtc.h"
 
 #include "bcn_psnr_fetch_spv.h"
+#include "bcn_psnr_sgprobe_spv.h"
 /* the transcoder as the Mesa build embeds it (src/vulkan/runtime/bcn) */
 #include "bcn_bc1_astc_2d_spv.h"
 #include "bcn_bc1_astc_3d_spv.h"
@@ -236,6 +237,14 @@ init_device(const char *want)
 /* ASTC views: decode mode R8G8B8A8_UNORM (VK_EXT_astc_decode_mode) */
 static bool g_narrow;
 static bool g_tcbench; /* "tcbench": time the transcoder, skip the quality tests */
+static void tc_hist(const char *label, bool alpha, const uint8_t *bc, size_t n);
+static void tc_quality(const char *label, bool alpha, const uint8_t *bc, unsigned bw, unsigned bh);
+static bool
+tc_want_quality(void)
+{
+   const char *q = getenv("TC_QUALITY");
+   return q && *q;
+}
 static void tc_time(const char *label, bool alpha, const uint8_t *blocks, unsigned bw, unsigned bh);
 
 static float *
@@ -554,6 +563,8 @@ run_image(const struct image *im)
    util_format_dxt1_rgb_pack_rgba_8unorm(bc, w * 2, im->rgba, w * 4, w, h);
    if (!g_tcbench)
       test_bc1("BC1_RGB", bc, w, h, false, im->rgba);
+   else
+      tc_hist("opaque (Mesa's encoder), BC1_RGB", false, bc, (size_t)n / 16);
 
    /* cut-out alpha: the darker half transparent (median luminance) */
    unsigned hist[256] = {0}, med = 0;
@@ -566,6 +577,7 @@ run_image(const struct image *im)
       tmp[4 * p + 3] = (unsigned)(lum(im->rgba + 4 * p) * 255) > med ? 255 : 0;
    util_format_dxt1_rgba_pack_rgba_8unorm(bc, w * 2, tmp, w * 4, w, h);
    if (g_tcbench) {
+      tc_hist("cut-out (Mesa's encoder), BC1_RGBA", true, bc, (size_t)n / 16);
       /* the image's blocks tiled 2x2 times over 512x512 blocks */
       unsigned ibw = w / 4, ibh = h / 4;
       uint8_t *big = malloc((size_t)512 * 512 * 8);
@@ -575,6 +587,8 @@ run_image(const struct image *im)
       char label[96];
       snprintf(label, sizeof(label), "%s cut-out, BC1_RGBA", im->name);
       tc_time(label, true, big, 512, 512);
+      if (tc_want_quality())
+         tc_quality(label, true, bc, ibw, ibh);
       free(big);
       free(bc), free(bc2), free(tmp);
       return;
@@ -949,16 +963,16 @@ tc_level(const uint8_t *b)
  * BC1 kinds, 2D array and 3D, the whole image and a region at an offset.
  */
 static unsigned
-run_transcoder(void)
+run_transcoder_size(unsigned bw, unsigned bh, unsigned bd, unsigned parts)
 {
-   const unsigned bw = 61, bh = 37, bd = 3, n = bw * bh * bd;
+   const unsigned n = bw * bh * bd;
    uint8_t *bc = malloc((size_t)n * 8);
    unsigned bad_total = 0;
    tc_blocks(bc, n);
    printf("\n== GPU transcoder (Mesa's bcn_bc1_astc) against lm_bc1_to_astc, %ux%ux%u blocks\n", bw, bh, bd);
    for (unsigned alpha = 0; alpha < 2; alpha++)
       for (unsigned is3d = 0; is3d < 2; is3d++)
-         for (unsigned part = 0; part < 2; part++) {
+         for (unsigned part = 0; part < parts; part++) {
             int off[3] = {0, 0, 0}, ext[3] = {bw, bh, bd};
             if (part) {
                off[0] = 5, off[1] = 9, off[2] = 1, ext[0] = 40, ext[1] = bh - 9, ext[2] = 2;
@@ -1004,6 +1018,208 @@ run_transcoder(void)
    free(bc);
    return bad_total;
 }
+
+/* The main check (61x37x3, whole and a region at an offset), then edge
+ * sizes: partial workgroups and partial subgroups of the dispatch (one
+ * block, a row, a column, one workgroup and one more block each way).
+ */
+static unsigned
+run_transcoder(void)
+{
+   static const unsigned sz[][3] = {{1, 1, 1}, {17, 1, 1}, {1, 19, 2}, {16, 16, 1}, {17, 17, 1}, {33, 65, 2}};
+   unsigned bad = run_transcoder_size(61, 37, 3, 2);
+   for (unsigned i = 0; i < sizeof(sz) / sizeof(sz[0]); i++)
+      bad += run_transcoder_size(sz[i][0], sz[i][1], sz[i][2], 1);
+   return bad;
+}
+
+/* "sgprobe": bcn_bc1_astc's subgroup assumptions on the device: the
+ * reported sizes, then bcn_psnr_sgprobe.comp (the transcoder's workgroup)
+ * over several dispatch sizes: every subgroup whole, one size.
+ */
+static unsigned
+run_sgprobe(void)
+{
+   VkPhysicalDeviceSubgroupSizeControlProperties sc = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+   VkPhysicalDeviceSubgroupProperties sp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, &sc};
+   VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sp};
+   vkGetPhysicalDeviceProperties2(pdev, &p2);
+   printf("\n== subgroups: size %u, min %u, max %u, required-size stages 0x%x, compute ops 0x%x (stages 0x%x)\n",
+          sp.subgroupSize, sc.minSubgroupSize, sc.maxSubgroupSize, sc.requiredSubgroupSizeStages,
+          sp.supportedOperations, sp.supportedStages);
+   unsigned bad = 0;
+   const VkSubgroupFeatureFlags need =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+   if ((sp.supportedOperations & need) != need || !(sp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)) {
+      printf("  missing subgroup operations the transcoder needs\n");
+      bad++;
+   }
+
+   VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(bcn_psnr_sgprobe_spv),
+                                  bcn_psnr_sgprobe_spv};
+   VkShaderModule mod;
+   CHECK(vkCreateShaderModule(dev, &mi, NULL, &mod));
+   VkComputePipelineCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main"},
+      .layout = pl,
+   };
+   VkPipeline pipe;
+   CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &pipe));
+   vkDestroyShaderModule(dev, mod, NULL);
+   VkDeviceMemory bm;
+   uint32_t *o;
+   VkBuffer buf = make_buffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &bm, (void **)&o);
+   static const uint32_t g[][3] = {{1, 1, 1}, {1, 2, 3}, {3, 5, 2}, {17, 9, 3}, {32, 32, 1}, {128, 128, 1}};
+   for (unsigned i = 0; i < sizeof(g) / sizeof(g[0]); i++) {
+      uint32_t init[6] = {~0u, 0, 0, 0, 0, 0};
+      memcpy(o, init, sizeof(init));
+      VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool,
+                                         VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+      VkCommandBuffer cb;
+      CHECK(vkAllocateCommandBuffers(dev, &cai, &cb));
+      VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      CHECK(vkBeginCommandBuffer(cb, &bi));
+      vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+      VkDescriptorBufferInfo dbi = {buf, 0, VK_WHOLE_SIZE};
+      VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
+                                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi};
+      push_desc(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &w);
+      vkCmdDispatch(cb, g[i][0], g[i][1], g[i][2]);
+      VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT,
+                            VK_ACCESS_HOST_READ_BIT};
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL,
+                           0, NULL);
+      CHECK(vkEndCommandBuffer(cb));
+      VkSubmitInfo sub = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+      CHECK(vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE));
+      CHECK(vkQueueWaitIdle(queue));
+      vkFreeCommandBuffers(dev, pool, 1, &cb);
+      uint32_t want = g[i][0] * g[i][1] * g[i][2] * 256;
+      bool ok = o[0] == o[1] && o[0] == sp.subgroupSize && !o[2] && !o[3] && o[5] == want;
+      printf("  %3ux%3ux%u workgroups: size %u..%u, partial subgroups %u, wrong count %u, other lane layout %u, "
+             "invocations %u of %u: %s\n",
+             g[i][0], g[i][1], g[i][2], o[0], o[1], o[2], o[3], o[4], o[5], want, ok ? "ok" : "WRONG");
+      bad += !ok;
+   }
+   vkDestroyPipeline(dev, pipe, NULL);
+   vkDestroyBuffer(dev, buf, NULL);
+   vkFreeMemory(dev, bm, NULL);
+   return bad;
+}
+
+/* "tcbench": what the transcoder's blocks need, as percentages: one
+ * partition (four colours, three without black, all black), pure (a pattern
+ * fits the black texels), and the search, with for those the mean number of
+ * candidates holding every black texel, the mean of the busiest of 16 lanes
+ * (candidate i on lane i % 16, the shader's split), and for BC1_RGB how many
+ * the covering candidates do not settle.
+ */
+static void
+tc_hist(const char *label, bool alpha, const uint8_t *bc, size_t n)
+{
+   static uint16_t cand[1024];
+   static unsigned ncand;
+   if (!ncand) {
+      static uint8_t seen[65536];
+      for (unsigned s = 0; s < 1024; s++)
+         for (int bp = 1; bp >= 0; bp--) {
+            unsigned B = bp ? lm_part_mask[s] : ~lm_part_mask[s] & 0xffff;
+            if (!seen[B])
+               seen[B] = 1, cand[ncand++] = B;
+         }
+   }
+   unsigned long one = 0, pure = 0, hard = 0, cov = 0, lanemax = 0, deeper = 0;
+   for (size_t i = 0; i < n; i++) {
+      const uint8_t *b = bc + 8 * i;
+      uint8_t pal[4][4];
+      unsigned idx[16], blk = 0;
+      bool four;
+      lm_bc1_palette(b, alpha, pal, idx, &four);
+      for (unsigned t = 0; t < 16; t++)
+         if (!four && idx[t] == 3)
+            blk |= 1u << t;
+      if (four || !blk || blk == 0xffff) {
+         one++;
+         continue;
+      }
+      bool p = false;
+      for (unsigned c = 0; c < ncand && !p; c++)
+         p = cand[c] == blk;
+      if (p) {
+         pure++;
+         continue;
+      }
+      hard++;
+      unsigned lanes[16] = {0}, m = 0;
+      for (unsigned c = 0; c < ncand; c++)
+         if (!(blk & ~cand[c]))
+            cov++, lanes[c % 16]++;
+      for (unsigned l = 0; l < 16; l++)
+         m = lanes[l] > m ? lanes[l] : m;
+      lanemax += m;
+      if (!alpha && tc_level(b) > 1)
+         deeper++;
+   }
+   printf("  %-36s %zu blocks: one partition %.1f %%, pure %.1f %%, search %.1f %% (covering candidates %.1f, "
+          "busiest lane %.1f; not settled by them %.2f %% of all)\n",
+          label, n, 100.0 * one / n, 100.0 * pure / n, 100.0 * hard / n, hard ? (double)cov / hard : 0,
+          hard ? (double)lanemax / hard : 0, 100.0 * deeper / n);
+}
+
+
+/* "tcbench" with TC_QUALITY set: the GPU transcoder's output and
+ * lm_bc1_to_astc's, each decoded by the Mali, against the exact BC1
+ * decode: PSNR over RGB (and alpha), and blocks that differ.
+ */
+static void
+tc_quality(const char *label, bool alpha, const uint8_t *bc, unsigned bw, unsigned bh)
+{
+   unsigned w = bw * 4, h = bh * 4, nb = bw * bh;
+   int off[3] = {0, 0, 0}, ext[3] = {bw, bh, 1};
+   uint8_t *got = tc_run(false, alpha, bc, bw, bh, 1, off, ext);
+   uint8_t *ref = malloc((size_t)nb * 16);
+   struct lm_stats st = {0};
+   unsigned diff = 0;
+   for (unsigned i = 0; i < nb; i++) {
+      uint8_t m[16][4];
+      lm_bc1_to_astc(bc + 8 * i, alpha, ref + 16 * i, m, &st);
+      diff += memcmp(ref + 16 * i, got + 16 * i, 16) != 0;
+   }
+   float *gg = gpu_decode(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, got, (size_t)nb * 16, w, h);
+   float *gr = gpu_decode(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, ref, (size_t)nb * 16, w, h);
+   double se[2] = {0, 0}, maxd[2] = {0, 0};
+   unsigned long cnt = 0;
+   for (unsigned y = 0; y < h; y++)
+      for (unsigned x = 0; x < w; x++) {
+         uint8_t ex[4];
+         unsigned b = (y / 4) * bw + x / 4, t = (y % 4) * 4 + x % 4, p = y * w + x;
+         ref_s3tc_color(bc + 8 * b, t, false, alpha, ex);
+         for (unsigned c = 0; c < (alpha ? 4u : 3u); c++) {
+            if (c < 3 && alpha && !ex[3])
+               continue; /* colour under alpha 0 does not show */
+            for (unsigned k = 0; k < 2; k++) {
+               double d = floor((k ? gr : gg)[4 * p + c] * 255.0 + 0.5) - ex[c];
+               se[k] += d * d;
+               maxd[k] = fmax(maxd[k], fabs(d));
+            }
+            cnt++;
+         }
+      }
+   for (unsigned k = 0; k < 2; k++) {
+      double mse = se[k] / cnt;
+      printf("  quality %-34s %s: PSNR %6.2f dB, max %3.0f LSB", label, k ? "exact ref" : "this GPU ",
+             mse ? 10 * log10(255.0 * 255.0 / mse) : 99.0, maxd[k]);
+      if (!k)
+         printf(", %u of %u blocks differ from the reference", diff, nb);
+      printf("\n");
+   }
+   free(gg), free(gr), free(got), free(ref);
+}
+
+
 
 /* Random BC1 blocks (bcn_ref.h's steered generator: every block kind) and
  * blocks of three colours plus black, for the model check.
@@ -1085,8 +1301,21 @@ run_tcbench(void)
    uint8_t *bc = malloc((size_t)n * 8);
    printf("\n== transcoder time\n");
    tc_blocks(bc, n);
+   tc_hist("steered random, BC1_RGB", false, bc, 65536);
+   tc_hist("steered random, BC1_RGBA", true, bc, 65536);
+   {
+      uint8_t *mb = malloc((size_t)65536 * 8);
+      for (unsigned i = 0; i < 65536; i++)
+         make_block(BC1_RGB, i, mb + 8 * i);
+      tc_hist("bcn_upload bench data, BC1_RGB", false, mb, 65536);
+      free(mb);
+   }
    tc_time("steered random, BC1_RGB", false, bc, bw, bh);
    tc_time("steered random, BC1_RGBA", true, bc, bw, bh);
+   if (tc_want_quality()) {
+      tc_quality("steered random, BC1_RGB", false, bc, 256, 256);
+      tc_quality("steered random, BC1_RGBA", true, bc, 256, 256);
+   }
    for (unsigned i = 0; i < n; i++) {
       uint8_t *b = bc + 8 * i;
       uint16_t c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8;
@@ -1136,6 +1365,11 @@ main(int argc, char **argv)
    for (int a = 2; a < argc; a++) {
       if (!strcmp(argv[a], "transcode")) {
          if (run_transcoder())
+            exit_code = 1;
+         continue;
+      }
+      if (!strcmp(argv[a], "sgprobe")) {
+         if (run_sgprobe())
             exit_code = 1;
          continue;
       }

@@ -17,13 +17,15 @@
 #   psnr: D-0017's quality harness (bcn_psnr.c) on PanVK: the GPU BC1 to
 #     ASTC transcoder against its CPU reference, four wallpaper crops
 #     (1024x1024) of the guest, random BC1 blocks; built alone
-#   transcode: only the transcoder check (needs phone-sync.sh first)
-#   tcbench: the transcoder's GPU time on 2048x2048 (random, four-colour, two cut-outs)
+#   transcode: the subgroup probe and the transcoder check, edge sizes too
+#     (needs phone-sync.sh first)
+#   tcbench: the transcoder's GPU time on 2048x2048 (random, four-colour, two
+#     cut-outs) and block histograms; TC_QUALITY=1 adds the PSNR of its output
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 devices=${*:-lvp panvk}
 if [ "$devices" = psnr ] || [ "$devices" = transcode ] || [ "$devices" = tcbench ]; then
-   for f in bcn_ref.h bcn_lowmem_ref.h bcn_psnr.c bcn_psnr_fetch.comp; do
+   for f in bcn_ref.h bcn_lowmem_ref.h bcn_psnr.c bcn_psnr_fetch.comp bcn_psnr_sgprobe.comp; do
       "$root/scripts/phone/guest.sh" "mkdir -p ~/bcn-test && cat >~/bcn-test/$f" <"$root/tools/bcn-test/$f"
    done
    exec "$root/scripts/phone/guest.sh" "
@@ -37,15 +39,16 @@ for e in json.load(open(sys.argv[1])):
         break' \$b/compile_commands.json)
 cd ~/bcn-test
 glslangValidator -V -S comp --quiet --vn bcn_psnr_fetch_spv -o bcn_psnr_fetch_spv.h bcn_psnr_fetch.comp
+glslangValidator -V -S comp --quiet --target-env vulkan1.1 --vn bcn_psnr_sgprobe_spv -o bcn_psnr_sgprobe_spv.h bcn_psnr_sgprobe.comp
 cd \$b && cc -O2 -std=gnu11 -Wall -Wno-unused-function -o ~/bcn-test/bcn_psnr ~/bcn-test/bcn_psnr.c \$flags -I\$HOME/bcn-test -I\$b/src/vulkan/runtime/bcn \
    \$b/src/util/libmesa_util.a -lvulkan -lm -lpthread -lz -lzstd -ldl
 cd ~/bcn-test && mkdir -p img
 if [ $devices = transcode ]; then
-   VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_psnr Mali transcode
+   VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_psnr Mali sgprobe transcode
    exit
 fi
 if [ $devices = tcbench ]; then
-   VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_psnr Mali tcstats tcbench img/f45-night.rgba:1024x1024 img/next-dark.rgba:1024x1024
+   TC_QUALITY=${TC_QUALITY:-} VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_psnr Mali tcstats tcbench img/f45-night.rgba:1024x1024 img/next-dark.rgba:1024x1024
    exit
 fi
 conv() { [ -s img/\$2.rgba ] || ffmpeg -loglevel error -y -i \$1 -vf \"crop=1024:1024:\$3:\$4\" -f rawvideo -pix_fmt rgba img/\$2.rgba; }

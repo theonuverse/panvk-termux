@@ -84,4 +84,5 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0044](patches/0044-panvk-keep-emulated-BC1-as-ASTC-4x4-with-panvk_bcn_l.patch) | panvk: keep emulated BC1 as ASTC 4x4 with panvk_bcn_lowmem |
 | [0045](patches/0045-vulkan-runtime-BC1-to-ASTC-transcoder-the-search-by-.patch) | vulkan/runtime: BC1 to ASTC transcoder, the search by subgroups and pruned |
 | [0046](patches/0046-panvk-keep-emulated-BC4-BC5-as-R8-RG8-with-panvk_bcn.patch) | panvk: keep emulated BC4/BC5 as R8/RG8 with panvk_bcn_lowmem |
+| [0047](patches/0047-vulkan-runtime-BC1-to-ASTC-transcoder-without-shared.patch) | vulkan/runtime: BC1 to ASTC transcoder without shared memory or barriers |
 <!-- /patches -->

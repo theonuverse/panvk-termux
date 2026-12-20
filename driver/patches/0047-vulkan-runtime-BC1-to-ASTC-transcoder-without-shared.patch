@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 14:47:19 +0100
+Subject: [PATCH 47/47] vulkan/runtime: BC1 to ASTC transcoder without shared
+ memory or barriers
+
+What: bcn_bc1_astc.comp with the same output bytes and no shared memory
+and no workgroup barriers: each subgroup searches its own blocks that
+need the pattern search, one at a time; the candidate tables are read
+from constant memory.
+Why: on Mali v14 the 8.6 KB of shared memory and the three workgroup
+barriers cost more than the search itself on most images: 0.3 ms per
+2048x2048 level when no block needs the search (four-colour blocks,
+every opaque BC1 image of a real encoder).
+How:
+- A ballot of the subgroup's blocks that need the search; for each, the
+  block is shuffled to every lane, the lanes split the candidates as
+  before and subgroupMin gives the winner; the block's own invocation
+  keeps it and encodes. The loop is subgroup-uniform, every invocation
+  reaches it (no early return), so the ballot, shuffle and minimum see
+  whole subgroups.
+- try_cand() and cover() read bcn_astc_cand and bcn_astc_cand_cols
+  directly (the compiler places them in constant memory); no table fill.
+- Works for any subgroup size: lanes walk 16 virtual lanes by
+  gl_SubgroupSize, as before. Needs subgroup ballot and shuffle besides
+  arithmetic (vk_texcompress_bcn.h updated); PanVK reports all three in
+  compute on every arch it runs.
+Reference: patch 0045 (the search); the repository's spike/bc1-speed
+branches (the variants measured and dropped: two dispatches, other
+workgroup sizes, tables in constant memory with shared memory kept,
+approximate searches).
+Tested: Mali-G1-Ultra MC12 (v14), Fedora guest.
+- Subgroups: reported size 16, min 16, max 16; a probe with the
+  transcoder's workgroup over 1x1x1 to 128x128x1 workgroups: size 16 in
+  every invocation, no partial subgroup, 16 subgroups per workgroup.
+- Shader against bcn_lowmem_ref.h: 0 wrong blocks in 8 of 8 runs at
+  61x37x3 (whole and a region) and at 1x1x1, 17x1x1, 1x19x2, 16x16x1,
+  17x17x1, 33x65x2 (2D array and 3D, BC1_RGB and BC1_RGBA). Output decoded
+  by the Mali: PSNR equal to the reference on random blocks and two
+  cut-out images.
+- Transcoder alone, 2048x2048, one level, median ms: random RGB 5.9 ->
+  5.0, random RGBA 4.3 -> 3.8, four-colour 0.64 -> 0.38 (best 0.30),
+  cut-out images 2.74 -> 2.43 and 1.06 -> 0.78. 51 / 52 registers, no
+  spills.
+- bcn_upload: default and lowmem 32 images, 0 wrong; upload bench
+  2048x2048 BC1 with mips, lowmem 7.5 -> 6.66 ms.
+- CTS vk-default BC list: default 4659 / 16 / 1714 and lowmem 4515 /
+  160 / 1714, the same failing cases as before.
+No functional change on: the output bytes, the default configuration
+(panvk_bcn_lowmem off), the decoders, GPUs with native BC.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/vulkan/runtime/bcn/bcn_bc1_astc.comp | 90 ++++++++++--------------
+ src/vulkan/runtime/vk_texcompress_bcn.h  |  5 +-
+ 2 files changed, 41 insertions(+), 54 deletions(-)
+
+diff --git a/src/vulkan/runtime/bcn/bcn_bc1_astc.comp b/src/vulkan/runtime/bcn/bcn_bc1_astc.comp
+index bbe5e1a5151..fc9438ee6a6 100644
+--- a/src/vulkan/runtime/bcn/bcn_bc1_astc.comp
++++ b/src/vulkan/runtime/bcn/bcn_bc1_astc.comp
+@@ -28,12 +28,16 @@
+  *
+  * Work: one invocation per block, 16x16 blocks per workgroup. A block that
+  * needs the pattern search (three colours with black texels, not all black,
+- * not pure) is handed to a whole subgroup: its lanes split the candidates
+- * and a subgroup minimum gives the reference's winner; then the block's
+- * own invocation encodes it. Pure blocks are found by a binary search
+- * instead (the candidate sets are distinct, so at most one is the black
+- * set). The search only tries the candidates that can win (see search()).
+- * Needs subgroup arithmetic in compute shaders.
++ * not pure) is searched by its whole subgroup: a ballot lists the subgroup's
++ * blocks that need it, each is shuffled to every lane in turn, the lanes
++ * split the candidates and a subgroup minimum gives the reference's winner;
++ * then the block's own invocation encodes it. Pure blocks are found by a
++ * binary search instead (the candidate sets are distinct, so at most one is
++ * the black set). The search only tries the candidates that can win (see
++ * search()). No shared memory and no workgroup barriers (on Mali they cost
++ * more than the search of most images); the tables are read from constant
++ * memory. Any subgroup size works. Needs subgroup arithmetic, ballot and
++ * shuffle in compute shaders.
+  *
+  * Source: the BC1 image as R32G32_UINT (one texel per block), sampled.
+  * Destination: the ASTC image as R32G32B32A32_UINT (one texel per block),
+@@ -44,8 +48,9 @@
+ #extension GL_EXT_samplerless_texture_functions : require
+ #extension GL_KHR_shader_subgroup_basic : require
+ #extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_shuffle : require
+ 
+-#define WG_SIZE 256u
+ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+ 
+ /* BC1_RGBA: index 3 of a three-colour block is transparent */
+@@ -73,11 +78,6 @@ layout(push_constant) uniform Registers
+ #define EVEN 0x55555555u
+ #define NONE 0xffffffffu
+ 
+-shared uint s_set[NCAND];     /* the black set of candidate i */
+-shared uint s_col[512];       /* bcn_astc_cand_cols: the candidates holding a texel */
+-shared uvec2 s_hard[WG_SIZE]; /* the blocks that need the search */
+-shared uint s_res[WG_SIZE];   /* their winning candidate */
+-shared uint s_nhard;
+ 
+ /* ---- helpers ----------------------------------------------------------- */
+ 
+@@ -525,7 +525,7 @@ struct srch {
+ void
+ try_cand(inout srch q, uint i, bool all)
+ {
+-   uint B = s_set[i];
++   uint B = bcn_astc_cand[i] >> 16u;
+    float n0 = float(bitCount(q.mk0 & B)), n1 = float(bitCount(q.mk1 & B)), n2 = float(bitCount(q.mk2 & B));
+    float base = all ? float(bitCount(q.blk3 & ~B)) * q.fe3l : 0.0;
+    float e0 = fma(n1, q.d10, fma(n2, q.d20, base));
+@@ -555,14 +555,14 @@ cover(uint blk3, uint v, out uvec2 z, out uvec2 o)
+    o = uvec2(~0u, (1u << n1) - 1u);
+    for (uint b = blk3; b != 0u; b &= b - 1u) {
+       uint w = (uint(findLSB(b)) * 16u + v) * 2u;
+-      uvec2 col = uvec2(s_col[w], s_col[w + 1u]);
++      uvec2 col = uvec2(bcn_astc_cand_cols[w], bcn_astc_cand_cols[w + 1u]);
+       o = (o & col) | (z & o);
+       z &= col;
+    }
+ }
+ 
+-/* The pattern search of a hard block, by the whole subgroup; it finds the
+- * reference's winner, the first lowest estimate in candidate order (min
++/* The pattern search of block hb, by the whole subgroup (in uniform control
++ * flow); it returns the reference's winner, the first lowest estimate in candidate order (min
+  * over x is enough: pick_x() finds x again).
+  *
+  * A candidate that leaves m black texels on the line costs at least
+@@ -576,10 +576,10 @@ cover(uint blk3, uint v, out uvec2 z, out uvec2 o)
+  * a few lanes' work when the subgroup is not 16 wide; a lane walks the set
+  * bits of its masks.
+  */
+-void
+-search(uint slot)
++uint
++search(uvec2 hb)
+ {
+-   bc1 s = unpack(s_hard[slot]);
++   bc1 s = unpack(hb);
+    uint e3l, wz, D[3][3];
+    costs(s, e3l, wz, D);
+    srch q;
+@@ -613,26 +613,18 @@ search(uint slot)
+          }
+       }
+    }
+-   uint gi = subgroupMin(q.best) & 1023u;
+-   if (subgroupElect())
+-      s_res[slot] = gi;
++   return subgroupMin(q.best) & 1023u;
+ }
+ 
+ void
+ main()
+ {
+-   uint li = gl_LocalInvocationIndex;
+-   if (li == 0u)
+-      s_nhard = 0u;
+-   memoryBarrierShared();
+-   barrier();
+-
+    ivec2 bc = ivec2(gl_GlobalInvocationID.xy);
+    int z = int(gl_WorkGroupID.z);
+    bool valid = all(lessThan(bc * 4, regs.extent.xy)) && z < regs.extent.z;
+    ivec3 c = ivec3((regs.offset.xy >> 2) + bc, regs.offset.z + z);
+    uvec2 b = uvec2(0u);
+-   uint slot = NONE;
++   bool hard = false;
+    if (valid) {
+       b = texelFetch(u_blocks, c, 0).xy;
+       bc1 s = unpack(b);
+@@ -645,35 +637,29 @@ main()
+             costs(s, e3l, wz, D);
+             imageStore(u_out, c, encode_2p(s, wz, cand & 0x3ffu, (cand >> 10u) & 1u, 0u, true));
+          } else {
+-            slot = atomicAdd(s_nhard, 1u);
+-            s_hard[slot] = b;
++            hard = true;
+          }
+       }
+    }
+-   memoryBarrierShared();
+-   barrier();
+-
+-   /* the same for the whole workgroup: no search, no tables */
+-   uint nh = s_nhard;
+-   if (nh == 0u)
+-      return;
+-   for (uint i = li; i < NCAND; i += WG_SIZE)
+-      s_set[i] = bcn_astc_cand[i] >> 16u;
+-   for (uint i = li; i < 512u; i += WG_SIZE)
+-      s_col[i] = bcn_astc_cand_cols[i];
+-   memoryBarrierShared();
+-   barrier();
+-
+-   for (uint h = gl_SubgroupID; h < nh; h += gl_NumSubgroups)
+-      search(h);
+-   memoryBarrierShared();
+-   barrier();
+-
+-   if (slot != NONE) {
++
++   /* the subgroup's blocks that need the search, one at a time (every
++    * invocation gets here: no early return above)
++    */
++   uvec4 todo = subgroupBallot(hard);
++   uint res = 0u;
++   while (subgroupBallotBitCount(todo) != 0u) {
++      uint l = subgroupBallotFindLSB(todo);
++      uint r = search(subgroupShuffle(b, l));
++      if (gl_SubgroupInvocationID == l)
++         res = r;
++      todo[l >> 5u] &= ~(1u << (l & 31u));
++   }
++
++   if (hard) {
+       bc1 s = unpack(b);
+       uint e3l, wz, D[3][3];
+       costs(s, e3l, wz, D);
+-      uint cand = bcn_astc_cand[s_res[slot]], B = cand >> 16u;
++      uint cand = bcn_astc_cand[res], B = cand >> 16u;
+       uint X = pick_x(s, e3l, D, B);
+       imageStore(u_out, c, encode_2p(s, wz, cand & 0x3ffu, (cand >> 10u) & 1u, X, false));
+    }
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.h b/src/vulkan/runtime/vk_texcompress_bcn.h
+index 711791fcdde..f1eb147bcea 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.h
++++ b/src/vulkan/runtime/vk_texcompress_bcn.h
+@@ -108,8 +108,9 @@ VkResult vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompre
+  *
+  *  - BC1 to ASTC 4x4 (bcn/bcn_bc1_astc.comp), near exact when sampled with
+  *    the R8G8B8A8_UNORM decode mode of VK_EXT_astc_decode_mode. Needs
+- *    subgroup arithmetic in compute shaders, with whole subgroups
+- *    (workgroups of 256 invocations, 64x64 texels).
++ *    subgroup arithmetic, ballot and shuffle in compute shaders, with
++ *    whole subgroups (workgroups of 256 invocations, 64x64 texels); any
++ *    subgroup size.
+  *  - BC4/BC5 to R8/R8G8 UNORM or SNORM (bcn/bcn_rgtc.comp): each value is
+  *    the spec's rounded to 8 bits, half the memory of the exact decode.
+  *

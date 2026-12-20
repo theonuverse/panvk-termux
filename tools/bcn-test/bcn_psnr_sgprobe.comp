@@ -1,0 +1,30 @@
+#version 450
+/* The subgroup assumptions of Mesa's bcn_bc1_astc.comp, checked on the
+ * device: same workgroup (16x16), any dispatch size. Per invocation:
+ * gl_SubgroupSize, whether its subgroup is whole (every lane active),
+ * gl_NumSubgroups * gl_SubgroupSize = 256, and the lane layout.
+ */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 1, std430) buffer Out
+{
+   uint min_size, max_size, partial, bad_count, bad_layout, invocations;
+} o;
+
+void
+main()
+{
+   uint nactive = subgroupBallotBitCount(subgroupBallot(true));
+   atomicMin(o.min_size, gl_SubgroupSize);
+   atomicMax(o.max_size, gl_SubgroupSize);
+   if (nactive != gl_SubgroupSize)
+      atomicAdd(o.partial, 1u);
+   if (gl_NumSubgroups * gl_SubgroupSize != 256u)
+      atomicAdd(o.bad_count, 1u);
+   if (gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID != gl_LocalInvocationIndex)
+      atomicAdd(o.bad_layout, 1u);
+   atomicAdd(o.invocations, 1u);
+}
