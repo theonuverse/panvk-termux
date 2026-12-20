@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:06:20 +0100
+Subject: [PATCH 63/63] panvk/csf: zero the transform feedback offsets on the
+ GPU, refresh all query reports
+
+What: vkCmdBeginTransformFeedbackEXT zeroes the offsets slot with CS stores
+when the pass begins instead of uploading zeros at record time. A GS draw
+with no position still runs while a transform feedback pass is active.
+vkGetQueryPoolResults invalidates all reports of a query, not only the
+first.
+Why: the draws advance the offsets slot, so a command buffer submitted
+again started from the previous run's offsets (draw_indirect_counter_resubmit
+wrote nothing at the continued offset). The CPU read of a transform
+feedback query could use a stale second report.
+How: csf/panvk_vX_cmd_xfb.c (cs_store of 4 zero words and a flush before the
+counter copies), the early return in panvk_cmd_draw_inner(), and
+panvk_priv_mem_readback_array(.., reports_per_query, ..) in
+panvk_vX_query_pool.c.
+Reference: VK_EXT_transform_feedback, the begin and counter buffer rules.
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2, only
+panvk_enable_gs_xfb default. simple.draw_indirect_counter_resubmit passes
+(failed before). transform-feedback 0,40: 1565 pass, 17 fail (as before).
+geometry 0,2: 121 / 2 / 11 (the 2 failures are the old ones; the two extra
+not supported need vertexPipelineStoresAndAtomics, which the earlier runs
+enabled with a knob).
+No functional change on: draws and queries outside a transform feedback pass.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c |  3 +++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c  | 20 +++++++++++++++++---
+ src/panfrost/vulkan/panvk_vX_query_pool.c   |  7 +++++--
+ 3 files changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 1a785bbe2a4..be05b3292e3 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4367,6 +4367,9 @@ panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
+          counting |= cmdbuf->state.xfb.pg_report[i] != 0 ||
+                      cmdbuf->state.xfb.tf_report[i] != 0;
+       }
++      /* An active transform feedback pass counts too: its offsets must
++       * advance like the draw wrote. */
++      counting |= cmdbuf->state.xfb.active;
+       if (!cmdbuf->state.gfx.gs.shader || !counting)
+          return;
+       skip_raster = true;
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c
+index 46c835aaf84..d8a398bf169 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c
+@@ -37,10 +37,12 @@ panvk_per_arch(CmdBeginTransformFeedback2EXT)(
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+    struct panvk_xfb_state *xfb = &cmdbuf->state.xfb;
+ 
+-   /* Buffers without a counter buffer start at offset 0 */
+-   const uint32_t zeros[4] = {0};
++   /* Buffers without a counter buffer start at offset 0. The draws advance
++    * the slot, so it is zeroed by the GPU every time the pass begins: a
++    * command buffer submitted again must not start from the last run's
++    * offsets. */
+    struct pan_ptr offsets =
+-      panvk_cmd_upload_dev_mem(cmdbuf, desc, zeros, sizeof(zeros), 16);
++      panvk_cmd_alloc_dev_mem(cmdbuf, desc, 4 * sizeof(uint32_t), 16);
+    if (!offsets.gpu) {
+       vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+       return;
+@@ -49,6 +51,18 @@ panvk_per_arch(CmdBeginTransformFeedback2EXT)(
+    xfb->offsets_addr = offsets.gpu;
+    xfb->active = true;
+ 
++   {
++      struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
++      struct cs_index addr = cs_scratch_reg64(b, 0);
++      struct cs_index zero = cs_scratch_reg_tuple(b, 2, 4);
++
++      cs_move64_to(b, addr, offsets.gpu);
++      for (unsigned i = 0; i < 4; i++)
++         cs_move32_to(b, cs_reg32(b, zero.reg + i), 0);
++      cs_store(b, zero, addr, BITFIELD_MASK(4), 0);
++      cs_flush_stores(b);
++   }
++
+    for (uint32_t i = 0; pCounterInfos && i < counterBufferCount; i++) {
+       const uint64_t counter = pCounterInfos[i].addressRange.address;
+       if (!counter || firstCounterBuffer + i >= ARRAY_SIZE(xfb->bufs))
+diff --git a/src/panfrost/vulkan/panvk_vX_query_pool.c b/src/panfrost/vulkan/panvk_vX_query_pool.c
+index 30040bf8405..286b162f504 100644
+--- a/src/panfrost/vulkan/panvk_vX_query_pool.c
++++ b/src/panfrost/vulkan/panvk_vX_query_pool.c
+@@ -268,8 +268,11 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
+       assert(i * stride < dataSize);
+       void *dst = (char *)pData + i * stride;
+ 
+-      panvk_priv_mem_readback(pool->mem, panvk_query_offset(pool, query),
+-                              struct panvk_query_report, src) {
++      /* Refresh every report of the query, not just the first: transform
++       * feedback reads two, timestamps and occlusion read one per core. */
++      panvk_priv_mem_readback_array(pool->mem, panvk_query_offset(pool, query),
++                                    struct panvk_query_report,
++                                    pool->reports_per_query, src) {
+          switch (pool->vk.query_type) {
+          case VK_QUERY_TYPE_OCCLUSION: {
+             if (write_results)
