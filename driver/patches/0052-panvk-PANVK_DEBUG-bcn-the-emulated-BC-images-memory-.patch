@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:19:54 +0100
+Subject: [PATCH 52/53] panvk: PANVK_DEBUG=bcn, the emulated BC images' memory
+ by path
+
+What: PANVK_DEBUG=bcn logs (mesa_logi) the memory of the emulated BC
+images alive: their count, the blocks (plane 0) and the hidden plane of
+each path (exact, BC1->ASTC, BC4/5->R8, AFRC), the total, its peak and
+the device memory in use. A line every time the total grew by another
+64 MiB, and one when the device is destroyed.
+Why: D-0017, least memory: a real game's textures, not a bench's, say
+what panvk_bcn_lowmem saves and where the memory goes.
+How: a mutex-guarded counter in panvk_device, updated on CreateImage
+success and DestroyImage from the planes' data_size_B.
+Reference: src/panfrost/vulkan/panvk_bcn.h.
+Tested: Mali-G1-Ultra MC12, Fedora guest. tools/bcn-test bcn_upload bench
+with and without panvk_bcn_lowmem (the lines match the bench's own
+memory figures); 0 A.D. 0.28 (Vulkan renderer, scenarios/arcadia): exact
+peak 682.8 MiB in 329 BC1/BC3 images, panvk_bcn_lowmem 361.7 MiB.
+No functional change on: PANVK_DEBUG without bcn (the default).
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_bcn.h       |  1 +
+ src/panfrost/vulkan/panvk_device.h    | 11 ++++
+ src/panfrost/vulkan/panvk_image.c     | 81 +++++++++++++++++++++++++++
+ src/panfrost/vulkan/panvk_image.h     |  3 +
+ src/panfrost/vulkan/panvk_instance.c  |  1 +
+ src/panfrost/vulkan/panvk_instance.h  |  1 +
+ src/panfrost/vulkan/panvk_vX_device.c |  4 ++
+ 7 files changed, 102 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_bcn.h b/src/panfrost/vulkan/panvk_bcn.h
+index 8bb1316f089..210fcaf7e3f 100644
+--- a/src/panfrost/vulkan/panvk_bcn.h
++++ b/src/panfrost/vulkan/panvk_bcn.h
+@@ -49,6 +49,7 @@ enum panvk_bcn_path {
+     * attachment only to the refill, which renders whole 4x4 blocks.
+     */
+    PANVK_BCN_AFRC,
++   PANVK_BCN_PATH_COUNT,
+ };
+ 
+ #define PANVK_BCN_PLANE 1
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index d0e64daf2cc..25b0f6291c5 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -13,6 +13,7 @@
+ #include "vk_meta.h"
+ #include "vk_texcompress_bcn.h"
+ 
++#include "panvk_bcn.h"
+ #include "panvk_blend.h"
+ #include "panvk_instance.h"
+ #include "panvk_macros.h"
+@@ -81,6 +82,16 @@ struct panvk_device {
+    /* BC emulation's decoder (panvk_bcn.h), pipelines made on first use. */
+    struct vk_texcompress_bcn_state bcn;
+ 
++   /* PANVK_DEBUG=bcn: the emulated BC images alive and their memory, by
++    * path (panvk_image.c), logged as they grow and at device destruction.
++    */
++   struct {
++      simple_mtx_t lock;
++      uint32_t images[PANVK_BCN_PATH_COUNT];
++      uint64_t blocks_B, plane_B[PANVK_BCN_PATH_COUNT];
++      uint64_t peak_B, logged_B;
++   } bcn_stats;
++
+    struct {
+       struct panvk_pool rw;
+       struct panvk_pool rw_nc;
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 8bb09bee643..27050c28982 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -18,6 +18,8 @@
+ 
+ #include "panvk_android.h"
+ #include "panvk_device.h"
++#include "util/log.h"
++#include "vk_memory.h"
+ #include "panvk_device_memory.h"
+ #include "panvk_entrypoints.h"
+ #include "panvk_image.h"
+@@ -909,6 +911,9 @@ enum {
+    STANDARD_SPARSE_BLOCK_SIZE_B = 65536,
+ };
+ 
++static void panvk_bcn_stats_update(struct panvk_device *dev,
++                                   const struct panvk_image *image, bool add);
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ panvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
+                   const VkAllocationCallbacks *pAllocator, VkImage *pImage)
+@@ -1005,6 +1010,8 @@ panvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
+        VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)
+       create_ms_images(dev, image, pCreateInfo, pAllocator);
+ 
++   panvk_bcn_stats_update(dev, image, true);
++
+    *pImage = panvk_image_to_handle(image);
+    return VK_SUCCESS;
+ 
+@@ -1018,6 +1025,78 @@ err_destroy_image:
+    return result;
+ }
+ 
++/* PANVK_DEBUG=bcn: logs the memory of the emulated BC images alive, by
++ * path, whenever it grew by another 64 MiB since the last line, and at
++ * device destruction (panvk_bcn_stats_log()).
++ */
++void
++panvk_bcn_stats_log(struct panvk_device *dev, const char *why)
++{
++   static const char *names[PANVK_BCN_PATH_COUNT] = {
++      [PANVK_BCN_EXACT] = "exact",
++      [PANVK_BCN_BC1_ASTC] = "BC1->ASTC",
++      [PANVK_BCN_BC45_R8] = "BC4/5->R8",
++      [PANVK_BCN_AFRC] = "AFRC",
++   };
++   struct panvk_physical_device *pdev =
++      to_panvk_physical_device(dev->vk.physical);
++   char line[256];
++   int n = 0;
++   uint64_t total = dev->bcn_stats.blocks_B;
++   uint32_t images = 0;
++
++   for (unsigned p = PANVK_BCN_EXACT; p < PANVK_BCN_PATH_COUNT; p++) {
++      total += dev->bcn_stats.plane_B[p];
++      images += dev->bcn_stats.images[p];
++      if (dev->bcn_stats.images[p] && n < (int)sizeof(line))
++         n += snprintf(line + n, sizeof(line) - n, ", %s %u: %.1f MiB",
++                       names[p], dev->bcn_stats.images[p],
++                       dev->bcn_stats.plane_B[p] / 1048576.0);
++   }
++   if (!n)
++      line[0] = 0;
++   mesa_logi("panvk bcn (%s): %u images, blocks %.1f MiB%s; total %.1f MiB, "
++             "peak %.1f MiB; device memory %.1f MiB",
++             why, images, dev->bcn_stats.blocks_B / 1048576.0, line,
++             total / 1048576.0, dev->bcn_stats.peak_B / 1048576.0,
++             vk_memory_budget_used(pdev->memory.budget, 0) / 1048576.0);
++}
++
++static void
++panvk_bcn_stats_update(struct panvk_device *dev,
++                       const struct panvk_image *image, bool add)
++{
++   if (!PANVK_DEBUG(BCN) || image->bcn_path == PANVK_BCN_NONE)
++      return;
++
++   const uint64_t blocks = image->planes[0].plane.layout.data_size_B;
++   const uint64_t plane =
++      image->planes[PANVK_BCN_PLANE].plane.layout.data_size_B;
++
++   simple_mtx_lock(&dev->bcn_stats.lock);
++   if (add) {
++      dev->bcn_stats.images[image->bcn_path]++;
++      dev->bcn_stats.blocks_B += blocks;
++      dev->bcn_stats.plane_B[image->bcn_path] += plane;
++   } else {
++      dev->bcn_stats.images[image->bcn_path]--;
++      dev->bcn_stats.blocks_B -= blocks;
++      dev->bcn_stats.plane_B[image->bcn_path] -= plane;
++   }
++
++   uint64_t total = dev->bcn_stats.blocks_B;
++   for (unsigned p = 0; p < PANVK_BCN_PATH_COUNT; p++)
++      total += dev->bcn_stats.plane_B[p];
++   dev->bcn_stats.peak_B = MAX2(dev->bcn_stats.peak_B, total);
++   if (total >= dev->bcn_stats.logged_B + (64ull << 20)) {
++      dev->bcn_stats.logged_B = total;
++      panvk_bcn_stats_log(dev, "growing");
++   } else if (total < dev->bcn_stats.logged_B) {
++      dev->bcn_stats.logged_B = total;
++   }
++   simple_mtx_unlock(&dev->bcn_stats.lock);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_DestroyImage(VkDevice _device, VkImage _image,
+                    const VkAllocationCallbacks *pAllocator)
+@@ -1028,6 +1107,8 @@ panvk_DestroyImage(VkDevice _device, VkImage _image,
+    if (!image)
+       return;
+ 
++   panvk_bcn_stats_update(device, image, false);
++
+    if (image->vk.create_flags &
+        VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) {
+       for (uint32_t i = 0; i < ARRAY_SIZE(image->ms_imgs); ++i) {
+diff --git a/src/panfrost/vulkan/panvk_image.h b/src/panfrost/vulkan/panvk_image.h
+index 140c696aa2e..e5d4757f68e 100644
+--- a/src/panfrost/vulkan/panvk_image.h
++++ b/src/panfrost/vulkan/panvk_image.h
+@@ -60,6 +60,9 @@ struct panvk_image {
+    bool wsi_swapchain_image;
+ };
+ 
++struct panvk_device;
++void panvk_bcn_stats_log(struct panvk_device *dev, const char *why);
++
+ VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_image, vk.base, VkImage,
+                                VK_OBJECT_TYPE_IMAGE)
+ 
+diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+index ca08921b993..e44256c8883 100644
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -59,6 +59,7 @@ static const struct debug_control panvk_debug_options[] = {
+    {"no_extended_va_range", PANVK_DEBUG_NO_EXTENDED_VA_RANGE},
+    {"hsr_prepass", PANVK_DEBUG_HSR_PREPASS},
+    {"no_crc", PANVK_DEBUG_NO_CRC},
++   {"bcn", PANVK_DEBUG_BCN},
+    {NULL, 0},
+ };
+ 
+diff --git a/src/panfrost/vulkan/panvk_instance.h b/src/panfrost/vulkan/panvk_instance.h
+index 4b9a528519d..62f1d613782 100644
+--- a/src/panfrost/vulkan/panvk_instance.h
++++ b/src/panfrost/vulkan/panvk_instance.h
+@@ -35,6 +35,7 @@ enum panvk_debug_flags {
+    PANVK_DEBUG_NO_EXTENDED_VA_RANGE = 1 << 17,
+    PANVK_DEBUG_HSR_PREPASS = 1 << 18,
+    PANVK_DEBUG_NO_CRC = 1 << 19,
++   PANVK_DEBUG_BCN = 1 << 20,
+ };
+ 
+ extern uint64_t panvk_debug;
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index a981c53d9c7..8a74924c2e2 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -266,6 +266,7 @@ panvk_meta_init(struct panvk_device *device)
+ #ifdef PANVK_HAVE_BCN_DECODER
+    device->bcn.allocator = &device->vk.alloc;
+    vk_texcompress_bcn_init(&device->vk, &device->bcn);
++   simple_mtx_init(&device->bcn_stats.lock, mtx_plain);
+ #endif
+ 
+    return VK_SUCCESS;
+@@ -275,6 +276,9 @@ static void
+ panvk_meta_cleanup(struct panvk_device *device)
+ {
+ #ifdef PANVK_HAVE_BCN_DECODER
++   if (PANVK_DEBUG(BCN))
++      panvk_bcn_stats_log(device, "device destroyed");
++   simple_mtx_destroy(&device->bcn_stats.lock);
+    vk_texcompress_bcn_finish(&device->vk, &device->bcn);
+ #endif
+    vk_meta_device_finish(&device->vk, &device->meta);

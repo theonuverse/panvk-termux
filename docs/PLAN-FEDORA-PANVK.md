@@ -1310,7 +1310,16 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
     - **CTS d0016:** default **4659/16/1714 with the same failing cases**. Lowmem **4299/376/1714**: the 160 failures of before plus **216 BC2/BC3/BC7 cases** (51 UNORM and 21 sRGB for each format, `texture.compressed[_3D]` and `blit_image`) on CTS's random blocks, the known loss; no crash, nothing else.
     - **Memory, 2048x2048 + mips:** BC3/BC7 28.5 -> 14.5 MB at 12 bpp (1024x1024 BC7 image: 5.0 MB exact, 2.0 / 2.5 / 3.0 MB at 8 / 12 / 16 bpp).
     - **Speed, upload bench (2048x2048 + mips, random blocks, ms per image):** BC3 1.18 -> 2.19, BC7 1.62 -> 2.76. The one-texel fragment decode costs about 1-1.2 ms more per texture than the compute decode, as the research pass predicted. This is a one-time cost at upload.
-  - **Next steps:** real games with `panvk_bcn_lowmem=true` (all three low-memory paths are in now). A faster AFRC refill would be a compute decode into a scratch plane plus a fragment copy (about 0.65 + 0.65 ms per 2048x2048 level) but needs transient memory, against the owner's RAM goal: the owner's call if upload time matters in games. BC6H is still exact (no AFRC for half floats).
+  - **First real game, 2026-12-20 (Opus 5.5, high; owner: "Skip the scratch refill, test real games with lowmem", 0 A.D. chosen from Fedora's repos), patches 0052-0053:** 0 A.D. 0.28 with its Vulkan renderer on the dev driver in the Plasma session, map `scenarios/arcadia`, `tools/bcn-test/game-0ad.sh` (timestamped log, system memory and the game's RSS every 5 s). Its textures are BC1 and BC3 (DXT1/DXT5 DDS). `PANVK_DEBUG=bcn` (patch 0052) logs the emulated BC images' memory by path. **It found the blocks plane (plane 0) at 2.5 times the blocks:** compressed images with transfer usage are `BLOCK_TEXEL_VIEW_COMPATIBLE`, so the modifier list gave them 64K interleaved, where every mip level takes whole 64 KiB tiles (218 MiB for 86 MiB of blocks in 361 images). **Patch 0053 makes plane 0 linear** (sparse images keep 64K): same upload speed, CTS and BC tests unchanged.
+
+    | 0 A.D., 75 s on arcadia | exact, 64K blocks | lowmem, 64K blocks | exact, linear | **lowmem, linear** |
+    |---|---|---|---|---|
+    | peak BC memory | 682.8 MiB | 361.7 MiB | 560.1 MiB | **234.1 MiB** |
+    | game RSS (mean) | 1836 MB | 1583 MB | 1596 MB | **1355 MB** |
+    | system memory used (mean) | 8289 MB | 8070 MB | 8015 MB | **7849 MB** |
+
+    The game starts in about 6 s in every mode and shows 60-61 fps (its vsync cap) at the start of the map. Lowmem's loss is not visible: screenshots of exact and lowmem differ less than two exact runs differ from each other (32.3 dB run to run from wind and units, 32.2-39.9 dB exact vs lowmem). Lowmem stays opt-in (owner).
+  - **Next steps:** more games when the owner names them (each game needs the owner's yes). The scratch refill is skipped (owner). BC6H is still exact (no AFRC for half floats).
 - **Done when:** the D-0016 tests still pass with AFBC on. With `astc`, games show textures with minor quality loss, and memory use for a known title drops by about 4×.
 
 #### D-0018: geometry shaders and transform feedback on by default

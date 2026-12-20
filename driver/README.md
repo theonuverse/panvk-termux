@@ -89,4 +89,6 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0049](patches/0049-panvk-PANVK_AFRC_RATE-AFRC-for-render-targets-as-a-t.patch) | panvk: PANVK_AFRC_RATE, AFRC for render targets as a test knob |
 | [0050](patches/0050-vulkan-runtime-BCn-fragment-decoders-vk_texcompress_.patch) | vulkan/runtime: BCn fragment decoders, vk_texcompress_bcn_render() |
 | [0051](patches/0051-panvk-BC2-BC3-BC7-in-AFRC-with-panvk_bcn_lowmem-drir.patch) | panvk: BC2/BC3/BC7 in AFRC with panvk_bcn_lowmem, drirc panvk_bcn_afrc_bpp |
+| [0052](patches/0052-panvk-PANVK_DEBUG-bcn-the-emulated-BC-images-memory-.patch) | panvk: PANVK_DEBUG=bcn, the emulated BC images' memory by path |
+| [0053](patches/0053-panvk-emulated-BC-blocks-in-a-linear-plane-not-64K-i.patch) | panvk: emulated BC blocks in a linear plane, not 64K interleaved |
 <!-- /patches -->

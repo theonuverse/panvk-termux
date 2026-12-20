@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:24:17 +0100
+Subject: [PATCH 53/53] panvk: emulated BC blocks in a linear plane, not 64K
+ interleaved
+
+What: plane 0 of an emulated BC image (the blocks the application
+copies in) is linear instead of 64K interleaved, unless the image is
+sparse. The hidden plane is unchanged.
+Why: D-0017, least memory. Compressed images with transfer usage get
+BLOCK_TEXEL_VIEW_COMPATIBLE, which rules out U-interleaved, and the
+modifier list then gives 64K interleaved, where every mip level takes
+whole 64 KiB tiles. In 0 A.D. the blocks took 2.5 times their own size
+(218 MiB for 86 MiB of BC1/BC3 in 361 images, most of them 64x64 to
+1024x1024 with mips). Only the decoders and copies read the blocks, so
+linear costs nothing in speed.
+How: panvk_image_get_mod() returns LINEAR for emulated BC images that can
+use it (the BC path is now chosen before the modifier); sparse images
+keep the list's choice, their binding needs 64K tiles.
+Reference: src/panfrost/lib/pan_mod.c (pan_mod_interleaved_64k_*).
+Tested: Mali-G1-Ultra MC12, Fedora guest. tools/bcn-test: bcn_upload
+default 32/0; lowmem blocks exact, BC2/BC3/BC7 views lossy as before;
+transcode 0 wrong; afrc-driver 0 texels differ. Upload bench (2048x2048
+with mips): exact BC3 1.06 ms, BC7 1.72 ms; lowmem BC1 6.52 ms, BC3 2.17
+ms, BC7 2.74 ms (6.66, 2.19, 2.76 before); BC3 lowmem 14.5 -> 14.0 MB.
+CTS vk-default/d0016: default 4659 / 16 / 1714, lowmem 4299 / 376 / 1714,
+the same failing cases as before. 0 A.D. 0.28 (Vulkan renderer,
+scenarios/arcadia): peak BC memory exact 682.8 -> 560.1 MiB, lowmem
+361.7 -> 234.1 MiB; the game's RSS exact 1836 -> 1596 MB, lowmem 1583 ->
+1355 MB.
+No functional change on: sparse BC images, GPUs with native BC.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_image.c | 23 ++++++++++++++++++++---
+ 1 file changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 27050c28982..aab94fb5c9a 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -401,6 +401,19 @@ panvk_image_get_mod(struct panvk_image *image,
+    if (afrc != DRM_FORMAT_MOD_INVALID)
+       return afrc;
+ 
++   /* Emulated BC: plane 0 holds the blocks, which only the decoders and
++    * copies read, through views of other formats, so U-interleaved is out
++    * (BLOCK_TEXEL_VIEW_COMPATIBLE) and the list would give 64K interleaved,
++    * where every mip level takes whole 64 KiB tiles: 2.5 times the blocks
++    * in a real game's textures (D-0017). Linear holds them in their own
++    * size. Sparse images keep the list's choice (their binding needs 64K).
++    */
++   if (image->bcn_path != PANVK_BCN_NONE &&
++       !(image->vk.create_flags & (VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR |
++                                   VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR)) &&
++       panvk_image_can_use_mod(image, &iusage, DRM_FORMAT_MOD_LINEAR, false))
++      return DRM_FORMAT_MOD_LINEAR;
++
+    /* Without external dependencies, pick the best modifier that supports the image. */
+    return panvk_image_get_mod_from_list(image, &iusage, NULL, 0);
+ }
+@@ -763,6 +776,13 @@ panvk_image_init(struct panvk_image *image,
+ 
+    image->wsi_swapchain_image = (wsi_info != NULL);
+ 
++   /* Emulated BC (the path only depends on the format): plane 0's modifier
++    * depends on it, the hidden plane is added after the modifier choice.
++    */
++   struct panvk_physical_device *phys_dev =
++      to_panvk_physical_device(image->vk.base.device->physical);
++   image->bcn_path = panvk_bcn_select_path(phys_dev, image->vk.format);
++
+    /* Add any create/usage flags that might be needed for meta operations.
+     * This is run before the modifier selection because some
+     * usage/create_flags influence the modifier selection logic. */
+@@ -780,9 +800,6 @@ panvk_image_init(struct panvk_image *image,
+    /* Emulated BC: the hidden plane comes after the modifier choice, which is
+     * the blocks' alone. It follows plane 0 in the same memory binding.
+     */
+-   struct panvk_physical_device *phys_dev =
+-      to_panvk_physical_device(image->vk.base.device->physical);
+-   image->bcn_path = panvk_bcn_select_path(phys_dev, image->vk.format);
+    if (image->bcn_path != PANVK_BCN_NONE) {
+       assert(image->plane_count == 1);
+       image->plane_count = PANVK_BCN_PLANE + 1;

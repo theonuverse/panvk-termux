@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 18:27:26 +0100
-Subject: [PATCH 10/51] panfrost/kmod: add the kbase CSF primitives
+Subject: [PATCH 10/53] panfrost/kmod: add the kbase CSF primitives
 
 What: kbase gets its pan_kmod_csf_ops: firmware interface info,
 LATEST_FLUSH_ID, queue groups with their rings, tiler heaps, group state
