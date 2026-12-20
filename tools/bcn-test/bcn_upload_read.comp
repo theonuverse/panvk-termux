@@ -1,0 +1,30 @@
+#version 450
+/* bcn_upload.c: read one mip level of a BC image the way an application
+ * does, through a sampled view in a BC format, texel by texel (texelFetch,
+ * no filtering), into a buffer of vec4.
+ */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#ifdef READ_3D
+layout(set = 0, binding = 0) uniform sampler3D u_tex;
+#else
+layout(set = 0, binding = 0) uniform sampler2DArray u_tex;
+#endif
+layout(set = 0, binding = 1, std430) writeonly buffer Out { vec4 o[]; };
+
+layout(push_constant) uniform Regs
+{
+   int mip;
+   int w;
+   int h;
+   int base; /* first vec4 of this level */
+};
+
+void
+main()
+{
+   ivec3 c = ivec3(gl_GlobalInvocationID);
+   if (c.x >= w || c.y >= h)
+      return;
+   o[base + (c.z * h + c.y) * w + c.x] = texelFetch(u_tex, c, mip);
+}

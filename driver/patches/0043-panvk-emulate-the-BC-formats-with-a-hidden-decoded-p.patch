@@ -1,0 +1,813 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 01:25:18 +0100
+Subject: [PATCH 43/43] panvk: emulate the BC formats with a hidden decoded
+ plane
+
+What: textureCompressionBC on Mali GPUs that have no BCn (v10 and up), by
+keeping the blocks in plane 0 and their exact decode in a hidden plane 1
+that every BC view samples. vkCmdCopyBufferToImage, the memory-to-image
+copies and vkCmdCopyImage into a BC image refill the hidden plane over
+the regions written, on the GPU, with vk_texcompress_bcn. On by default
+(drirc panvk_bcn_emulation) where the decoder is built.
+Why: desktop games and DXVK need BC textures; the Mali-G1 samples ASTC,
+ETC2 and AFRC but no BCn. Decoding at upload into an uncompressed plane
+is the bit-exact path; it is also where the smaller paths of the plan
+(BC1 to ASTC, BC4/BC5 to EAC, BC2/BC3/BC7 to AFRC) will plug in.
+How:
+- panvk_bcn.h: the path per format (PANVK_BCN_EXACT, or NONE), the
+  hidden plane's format, which views see it, and the format features
+  and usages an emulated format offers. A later path adds an enum value,
+  a hidden format and a case in cmd_bcn_refill(); the upload hooks stay.
+- Physical device: emulation is on when none of the BC formats is
+  native (pan_query_compressed_formats), arch >= 10 and the drirc option
+  is set. Emulated formats: optimal tiling only, no linear or DRM
+  modifier list, sampled + filter + transfer + blit source, no storage,
+  no 1D, no sparse residency, no block-texel views, no disjoint, no
+  external memory, no host image copy (as RADV restricts its emulated
+  ETC2 and ASTC).
+- Image: plane_count 2; plane 1 has its own modifier (U-interleaved if
+  the decoded format allows sampler and storage use, else linear) and no
+  CRC; it follows plane 0 in the image's one memory binding, so memory
+  requirements, bind and aliasing need no change.
+- View: a BC view samples plane 1 in the hidden format; a view in the
+  decoder's storage format sees plane 1 with its extent in texels.
+- Copies: one internal barrier (COPY write -> compute sampled read),
+  then the decode on the compute subqueue inside the copy command. None
+  after: the application's barrier from COPY waits for the compute
+  subqueue, decode included, and invalidates the texture caches (ANV's
+  ASTC order). Regions are clipped to the level; a 2D image decodes the
+  copy's layers, a 3D image its slices. Copies from a BC image read the
+  blocks.
+Reference: anv_astc_emu.c (decode after the copy, sync), radv_image.c,
+radv_formats.c and radv_image_view.c (hidden plane, view redirection,
+feature limits); Vulkan spec, emulated compressed formats; patch 0042.
+Tested: Xiaomi 17T Pro (Mali-G1-Ultra MC12, kbase uAPI 1.38), Fedora 45
+guest, tools/bcn-test/bcn_upload in the panvk-termux repo: 16 formats
+(BC1-BC7, SRGB included), a 61x45 2D array of 6 levels and 3 layers and
+a 29x21x5 3D image of 5 levels; full upload, partial updates (row
+length, regions at the edge and inside, several layers), BC to BC and
+R32G32(B32A32)_UINT to BC copies; each texel of every level read
+through the view (and the SRGB view) against a CPU reference, the
+blocks read back, mip 1 blitted: 0 wrong of 32 images (lavapipe passes
+it too, with its 8-bit S3TC/RGTC decoders allowed two steps). Memory
+5.1x to 15x the blocks. vkCmdCopyBufferToImage of a 2048x2048 mip
+chain, 8 images per command buffer: BC1 1.14 ms, BC7 1.60 ms per image
+(the copy of the blocks alone 0.15 / 0.29 ms). CTS, every vk-default
+case naming a BC format (1 in 8 of copy_and_blit) plus
+api.info.format_properties and image_format_properties, 6389 cases:
+4659 pass, 1714 not supported (1D, sparse, indirect copies, cubic
+filter, queues), 16 fail, all in
+memory.zero_initialize_device_memory.image_transition.bc1_*: memory
+there is not zeroed in this guest for any format (241 of the 496
+zero_initialize cases fail with or without this patch). tools/bcn-test
+bcn_test: 110 of 110 still bit-exact. Built without warnings.
+No functional change on: GPUs with native BC, and builds without
+glslang (no decoder: BC stays as before).
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/meson.build               |   4 +
+ src/panfrost/vulkan/panvk_bcn.h               |  96 +++++++++
+ src/panfrost/vulkan/panvk_device.h            |   4 +
+ src/panfrost/vulkan/panvk_drirc_gen.py        |   4 +
+ src/panfrost/vulkan/panvk_image.c             |  49 ++++-
+ src/panfrost/vulkan/panvk_image.h             |   7 +
+ src/panfrost/vulkan/panvk_physical_device.c   |  79 ++++++-
+ src/panfrost/vulkan/panvk_physical_device.h   |   5 +
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c       | 196 ++++++++++++++++++
+ src/panfrost/vulkan/panvk_vX_device.c         |   8 +
+ src/panfrost/vulkan/panvk_vX_image_view.c     |  22 ++
+ .../vulkan/panvk_vX_physical_device.c         |   3 +-
+ 12 files changed, 471 insertions(+), 6 deletions(-)
+ create mode 100644 src/panfrost/vulkan/panvk_bcn.h
+
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index 3445401e462..143700c1e9e 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -70,6 +70,10 @@ libpanvk_files += [sha1_h]
+ 
+ panvk_deps = []
+ panvk_flags = []
++# BC emulation decodes with vk_texcompress_bcn, which needs glslang to build.
++if prog_glslang.found()
++  panvk_flags += '-DPANVK_HAVE_BCN_DECODER=1'
++endif
+ panvk_per_arch_libs = []
+ 
+ bifrost_archs = [6, 7]
+diff --git a/src/panfrost/vulkan/panvk_bcn.h b/src/panfrost/vulkan/panvk_bcn.h
+new file mode 100644
+index 00000000000..8260c22702e
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_bcn.h
+@@ -0,0 +1,96 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef PANVK_BCN_H
++#define PANVK_BCN_H
++
++#include "vk_format.h"
++#include "vk_texcompress_bcn.h"
++
++#include "panvk_physical_device.h"
++
++/* BCn on GPUs that cannot sample BC.
++ *
++ * A BC image keeps its blocks in plane 0, so copies into and out of it stay
++ * exact, and gets a hidden plane (PANVK_BCN_PLANE) that every view in a BC
++ * format samples. After each write to the blocks, the command that wrote them
++ * refills the hidden plane over the written region (panvk_vX_cmd_meta.c).
++ *
++ * The path decides the hidden plane's format and how it is filled. Only the
++ * exact path exists (D-0016); the low-RAM paths of D-0017 (BC1 to ASTC 4x4,
++ * BC4/BC5 to EAC or R8/RG8, BC2/BC3/BC7 to AFRC) are new values here, a case
++ * in panvk_bcn_select_path() and panvk_bcn_hidden_format(), and a case where
++ * the hidden plane is refilled.
++ */
++enum panvk_bcn_path {
++   /* Not a BC image, or the GPU samples BC itself. */
++   PANVK_BCN_NONE = 0,
++   /* Decoded by vk_texcompress_bcn into the exact formats, bit-exact. */
++   PANVK_BCN_EXACT,
++};
++
++#define PANVK_BCN_PLANE 1
++
++static inline enum panvk_bcn_path
++panvk_bcn_select_path(const struct panvk_physical_device *pdev,
++                      VkFormat format)
++{
++   if (!pdev->bcn_emulation || !vk_texcompress_bcn_is_bcn(format))
++      return PANVK_BCN_NONE;
++
++   return PANVK_BCN_EXACT;
++}
++
++/* The format of the hidden plane for an image or view in the BC format
++ * format. Views keep the view format's sRGB-ness: a BC1_RGB_UNORM view of a
++ * BC1_RGB_SRGB image samples the R8G8B8A8_SRGB plane as R8G8B8A8_UNORM.
++ */
++static inline VkFormat
++panvk_bcn_hidden_format(enum panvk_bcn_path path, VkFormat format)
++{
++   switch (path) {
++   case PANVK_BCN_EXACT:
++      return vk_texcompress_bcn_emulation_format(format);
++   default:
++      return VK_FORMAT_UNDEFINED;
++   }
++}
++
++/* Whether a view in view_format of a BC image (image_format, path) sees the
++ * hidden plane: every view in a BC format (applications can make no other,
++ * see PANVK_BCN_IMAGE_USAGE and the refused BLOCK_TEXEL_VIEW_COMPATIBLE), and
++ * the driver's own views of the plane in the format it is filled through.
++ * The R32G32(B32A32)_UINT views copies make see the blocks.
++ */
++static inline bool
++panvk_bcn_view_sees_hidden_plane(enum panvk_bcn_path path,
++                                 VkFormat image_format, VkFormat view_format)
++{
++   if (vk_texcompress_bcn_is_bcn(view_format))
++      return true;
++
++   switch (path) {
++   case PANVK_BCN_EXACT:
++      return view_format == vk_texcompress_bcn_store_format(image_format);
++   default:
++      return false;
++   }
++}
++
++/* What an emulated BC format offers: what native BC hardware offers, in
++ * optimal tiling only (the hidden plane is filled on the device, so no host
++ * transfers and no linear or modifier tiling).
++ */
++#define PANVK_BCN_FORMAT_FEATURES                                              \
++   (VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |                                    \
++    VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |                      \
++    VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |                                     \
++    VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_2_BLIT_SRC_BIT)
++
++#define PANVK_BCN_IMAGE_USAGE                                                  \
++   (VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR |                                    \
++    VK_IMAGE_USAGE_2_TRANSFER_DST_BIT_KHR | VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR)
++
++#endif
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index 76ced15a448..d0e64daf2cc 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -11,6 +11,7 @@
+ #include "vk_debug_utils.h"
+ #include "vk_device.h"
+ #include "vk_meta.h"
++#include "vk_texcompress_bcn.h"
+ 
+ #include "panvk_blend.h"
+ #include "panvk_instance.h"
+@@ -77,6 +78,9 @@ struct panvk_device {
+ 
+    struct vk_meta_device meta;
+ 
++   /* BC emulation's decoder (panvk_bcn.h), pipelines made on first use. */
++   struct vk_texcompress_bcn_state bcn;
++
+    struct {
+       struct panvk_pool rw;
+       struct panvk_pool rw_nc;
+diff --git a/src/panfrost/vulkan/panvk_drirc_gen.py b/src/panfrost/vulkan/panvk_drirc_gen.py
+index f2a3d41fe1e..7b2d45c01b8 100644
+--- a/src/panfrost/vulkan/panvk_drirc_gen.py
++++ b/src/panfrost/vulkan/panvk_drirc_gen.py
+@@ -40,6 +40,10 @@ def declare_options():
+           "Advertise experimental support for geometryShader and "
+           "transformFeedback features",
+           c_name="enable_gs_xfb"),
++        B("panvk_bcn_emulation", True,
++          "Expose textureCompressionBC on GPUs without BC by decoding BC images "
++          "into a hidden plane after every write (exact, bit for bit)",
++          c_name="bcn_emulation"),
+     ]
+ 
+     debug_options = []
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 85f31aeed19..278fd58fbdc 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -145,7 +145,10 @@ select_plane_pfmt(struct panvk_image *image, uint64_t mod, unsigned plane)
+    struct panvk_physical_device *phys_dev =
+       to_panvk_physical_device(image->vk.base.device->physical);
+    unsigned arch = pan_arch(phys_dev->kmod.dev->props.gpu_id);
+-   if (panvk_image_is_planar_depth_stencil(image)) {
++   if (image->bcn_path != PANVK_BCN_NONE && plane == PANVK_BCN_PLANE) {
++      return vk_format_to_pipe_format(
++         panvk_bcn_hidden_format(image->bcn_path, image->vk.format));
++   } else if (panvk_image_is_planar_depth_stencil(image)) {
+       return plane > 0 ? select_stencil_plane_pfmt(image)
+                        : select_depth_plane_pfmt(image, mod);
+    } else if (image->vk.format == VK_FORMAT_X8_D24_UNORM_PACK32 && arch >= 9) {
+@@ -443,6 +446,28 @@ panvk_should_checksum(struct panvk_image *image,
+    return bytes_per_pixel <= 4;
+ }
+ 
++/* The hidden BC plane is written by the decode's storage stores and read by
++ * the texture unit: U-interleaved when it can be, linear otherwise.
++ */
++static uint64_t
++panvk_image_bcn_plane_mod(struct panvk_image *image,
++                          const struct pan_image_props *props)
++{
++   struct panvk_physical_device *phys_dev =
++      to_panvk_physical_device(image->vk.base.device->physical);
++   const struct pan_image_usage iusage = {
++      .bind = PAN_BIND_SAMPLER_VIEW | PAN_BIND_STORAGE_IMAGE,
++   };
++   struct pan_image_props tprops = *props;
++
++   tprops.modifier = DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED;
++   if (pan_image_test_props(&phys_dev->kmod.dev->props, &tprops, &iusage) ==
++       PAN_MOD_OPTIMAL)
++      return tprops.modifier;
++
++   return DRM_FORMAT_MOD_LINEAR;
++}
++
+ static VkResult
+ panvk_image_init_layouts(struct panvk_image *image,
+                          const VkImageCreateInfo *pCreateInfo)
+@@ -492,6 +517,17 @@ panvk_image_init_layouts(struct panvk_image *image,
+       }
+    }
+ 
++   /* The hidden BC plane has a modifier of its own: the blocks' plane may
++    * not be U-interleaved (block-texel views), the texels it holds should.
++    */
++   if (image->bcn_path != PANVK_BCN_NONE) {
++      struct pan_image *bcn_img = &image->planes[PANVK_BCN_PLANE].image;
++
++      bcn_img->props.modifier = panvk_image_bcn_plane_mod(image, &bcn_img->props);
++      bcn_img->props.crc = false;
++      bcn_img->mod_handler = pan_mod_get_handler(arch, bcn_img->props.modifier);
++   }
++
+    /* initialize plane layout */
+    const bool use_strict_import = strict_import(image);
+    struct pan_image_layout_constraints plane_layout = {
+@@ -671,6 +707,17 @@ panvk_image_init(struct panvk_image *image,
+     * we apply additional flags here. */
+    panvk_image_post_mod_select_meta_adjustments(image);
+ 
++   /* Emulated BC: the hidden plane comes after the modifier choice, which is
++    * the blocks' alone. It follows plane 0 in the same memory binding.
++    */
++   struct panvk_physical_device *phys_dev =
++      to_panvk_physical_device(image->vk.base.device->physical);
++   image->bcn_path = panvk_bcn_select_path(phys_dev, image->vk.format);
++   if (image->bcn_path != PANVK_BCN_NONE) {
++      assert(image->plane_count == 1);
++      image->plane_count = PANVK_BCN_PLANE + 1;
++   }
++
+    return panvk_image_init_layouts(image, pCreateInfo);
+ }
+ 
+diff --git a/src/panfrost/vulkan/panvk_image.h b/src/panfrost/vulkan/panvk_image.h
+index cbf8f409b5a..140c696aa2e 100644
+--- a/src/panfrost/vulkan/panvk_image.h
++++ b/src/panfrost/vulkan/panvk_image.h
+@@ -14,6 +14,8 @@
+ 
+ #include "pan_image.h"
+ 
++#include "panvk_bcn.h"
++
+ #define PANVK_MAX_PLANES 3
+ 
+ struct panvk_device_memory;
+@@ -42,6 +44,11 @@ struct panvk_image {
+    uint8_t plane_count;
+    struct panvk_image_plane planes[PANVK_MAX_PLANES];
+ 
++   /* Emulated BC: the blocks are plane 0, planes[PANVK_BCN_PLANE] is the
++    * hidden plane views sample (panvk_bcn.h). plane_count counts it.
++    */
++   enum panvk_bcn_path bcn_path;
++
+    /* One image each for 2x 4x 8x 16x. We don't support more than 16x. */
+    VkImage ms_imgs[4];
+ 
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index a2d3eac5466..6ca34133aae 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -27,6 +27,7 @@
+ #include "vk_physical_device.h"
+ #include "vk_util.h"
+ 
++#include "panvk_bcn.h"
+ #include "panvk_device.h"
+ #include "panvk_entrypoints.h"
+ #include "panvk_image.h"
+@@ -387,6 +388,39 @@ panvk_physical_device_finish(struct panvk_physical_device *device)
+ }
+ 
+ /* Everything after the kmod device exists. Destroys it on failure. */
++/* BC is emulated (panvk_bcn.h) when the GPU cannot sample every BC format,
++ * on CSF GPUs (v10+: the arches the decode and its barriers were written and
++ * tested for), when the decoder was built, unless drirc turns it off.
++ */
++static bool
++bcn_needs_emulation(const struct panvk_physical_device *device,
++                    const struct panvk_instance *instance, unsigned arch)
++{
++#ifdef PANVK_HAVE_BCN_DECODER
++   static const enum pipe_format bc_formats[] = {
++      PIPE_FORMAT_DXT1_RGBA,       PIPE_FORMAT_DXT3_RGBA,
++      PIPE_FORMAT_DXT5_RGBA,       PIPE_FORMAT_RGTC1_UNORM,
++      PIPE_FORMAT_RGTC1_SNORM,     PIPE_FORMAT_RGTC2_UNORM,
++      PIPE_FORMAT_RGTC2_SNORM,     PIPE_FORMAT_BPTC_RGB_FLOAT,
++      PIPE_FORMAT_BPTC_RGB_UFLOAT, PIPE_FORMAT_BPTC_RGBA_UNORM,
++   };
++   const uint32_t supported =
++      pan_query_compressed_formats(&device->kmod.dev->props);
++   bool native = true;
++
++   for (unsigned i = 0; i < ARRAY_SIZE(bc_formats); i++) {
++      const struct pan_format fmt = device->formats.all[bc_formats[i]];
++
++      if (!fmt.hw || !(supported & BITFIELD_BIT(fmt.texfeat_bit)))
++         native = false;
++   }
++
++   return !native && arch >= 10 && instance->drirc.misc.bcn_emulation;
++#else
++   return false;
++#endif
++}
++
+ static VkResult
+ init_common(struct panvk_physical_device *device,
+             struct panvk_instance *instance)
+@@ -462,6 +496,8 @@ init_common(struct panvk_physical_device *device,
+    if (arch != 10)
+       vk_warn_non_conformant_implementation("panvk");
+ 
++   device->bcn_emulation = bcn_needs_emulation(device, instance, arch);
++
+    struct vk_device_extension_table supported_extensions;
+    panvk_arch_dispatch(arch, get_physical_device_extensions, instance,
+                        device, &supported_extensions);
+@@ -973,6 +1009,14 @@ get_image_format_features(struct panvk_physical_device *physical_device,
+    const struct vk_format_ycbcr_info *ycbcr_info =
+          vk_format_get_ycbcr_info(format);
+ 
++   if (panvk_bcn_select_path(physical_device, format) != PANVK_BCN_NONE) {
++      /* The hidden plane's format supports min/max filtering like every
++       * sampled format on v10+.
++       */
++      return PANVK_BCN_FORMAT_FEATURES |
++             VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
++   }
++
+    if (ycbcr_info == NULL)
+       return get_image_plane_format_features(physical_device, format);
+ 
+@@ -1166,13 +1210,19 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
+       get_image_format_features(physical_device, format);
+    VkFormatFeatureFlags2 buffer =
+       get_buffer_format_features(physical_device, format);
++   /* Emulated BC is optimal tiling only: no linear, no modifiers
++    * (panvk_bcn.h).
++    */
++   const bool bcn =
++      panvk_bcn_select_path(physical_device, format) != PANVK_BCN_NONE;
++   VkFormatFeatureFlags2 linear = bcn ? 0 : tex;
+ 
+    VkFormatFeatureFlags tex_legacy = vk_format_features2_to_features(tex);
+    VkFormatFeatureFlags buffer_legacy =
+       vk_format_features2_to_features(buffer);
+ 
+    pFormatProperties->formatProperties = (VkFormatProperties){
+-      .linearTilingFeatures = tex_legacy,
++      .linearTilingFeatures = vk_format_features2_to_features(linear),
+       .optimalTilingFeatures = tex_legacy,
+       .bufferFeatures = buffer_legacy,
+    };
+@@ -1180,7 +1230,7 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
+    VkFormatProperties3 *formatProperties3 =
+       vk_find_struct(pFormatProperties->pNext, FORMAT_PROPERTIES_3);
+    if (formatProperties3) {
+-      formatProperties3->linearTilingFeatures = tex;
++      formatProperties3->linearTilingFeatures = linear;
+       formatProperties3->optimalTilingFeatures = tex;
+       formatProperties3->bufferFeatures = buffer;
+    }
+@@ -1196,7 +1246,7 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
+                               list->pDrmFormatModifierProperties,
+                               &list->drmFormatModifierCount);
+ 
+-      if (tex) {
++      if (tex && !bcn) {
+          for (uint32_t mi = 0; mi < ARRAY_SIZE(supported); mi++) {
+             uint64_t mod = supported[mi];
+             uint32_t caps =
+@@ -1230,7 +1280,7 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
+                               list2->pDrmFormatModifierProperties,
+                               &list2->drmFormatModifierCount);
+ 
+-      if (tex) {
++      if (tex && !bcn) {
+          for (uint32_t mi = 0; mi < ARRAY_SIZE(supported); mi++) {
+             uint64_t mod = supported[mi];
+             uint32_t caps =
+@@ -1369,6 +1419,20 @@ get_image_format_properties(struct panvk_physical_device *physical_device,
+    if (format_feature_flags == 0)
+       goto unsupported;
+ 
++   /* Emulated BC: what panvk_bcn.h supports and nothing a view format could
++    * add (EXTENDED_USAGE), as RADV and ANV do for their emulated formats.
++    */
++   if (panvk_bcn_select_path(physical_device, info->format) !=
++       PANVK_BCN_NONE) {
++      if (info->tiling != VK_IMAGE_TILING_OPTIMAL ||
++          info->type == VK_IMAGE_TYPE_1D ||
++          (image_flags & (VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR |
++                          VK_IMAGE_CREATE_2_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT_KHR |
++                          VK_IMAGE_CREATE_2_DISJOINT_BIT_KHR)) ||
++          (all_usage & ~PANVK_BCN_IMAGE_USAGE))
++         goto unsupported;
++   }
++
+    switch (info->tiling) {
+    case VK_IMAGE_TILING_LINEAR:
+    case VK_IMAGE_TILING_OPTIMAL:
+@@ -1550,6 +1614,13 @@ panvk_get_external_image_format_properties(
+    const VkExternalMemoryHandleTypeFlags supported_handle_types =
+       panvk_get_external_memory_handle_types(physical_device);
+ 
++   /* The hidden plane of emulated BC has no place in shared memory. */
++   if (panvk_bcn_select_path(physical_device, pImageFormatInfo->format) !=
++       PANVK_BCN_NONE) {
++      return panvk_errorf(physical_device, VK_ERROR_FORMAT_NOT_SUPPORTED,
++                          "emulated BC formats cannot be external");
++   }
++
+    if (!(handleType & supported_handle_types)) {
+       return panvk_errorf(physical_device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                           "VkExternalMemoryTypeFlagBits(0x%x) unsupported",
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index 402268a26cf..7b4e2667e0f 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -63,6 +63,11 @@ struct panvk_physical_device {
+     */
+    bool linear_shared_images;
+ 
++   /* The GPU cannot sample BC, and BC images are emulated with a hidden
++    * decoded plane (panvk_bcn.h).
++    */
++   bool bcn_emulation;
++
+    struct {
+       const struct pan_blendable_format *blendable;
+       const struct pan_format *all;
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index 04172e9f81c..3bd614b2853 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -254,6 +254,150 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
+ #endif
+ }
+ 
++#ifdef PANVK_HAVE_BCN_DECODER
++/* A region a copy wrote to the blocks of an emulated BC image, in texels.
++ * The extent may run past the mip level's edge; it is clipped here.
++ */
++struct panvk_bcn_region {
++   VkImageSubresourceLayers sub;
++   VkImageLayout layout;
++   VkOffset3D offset;
++   VkExtent3D extent;
++};
++
++static void
++cmd_bcn_decode_exact(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
++                     const struct panvk_bcn_region *r, VkOffset3D offset,
++                     VkExtent3D extent, uint32_t base_layer,
++                     uint32_t layer_count)
++{
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   const VkImageViewType view_type =
++      vk_texcompress_bcn_image_view_type(img->vk.image_type);
++   VkImageViewUsageCreateInfo usage = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
++   };
++   VkImageViewCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++      .pNext = &usage,
++      .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
++      .image = panvk_image_to_handle(img),
++      .viewType = view_type,
++      .subresourceRange = {
++         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++         .baseMipLevel = r->sub.mipLevel,
++         .levelCount = 1,
++         .baseArrayLayer = base_layer,
++         .layerCount = layer_count,
++      },
++   };
++   VkImageView src, dst;
++
++   /* The blocks (plane 0) ... */
++   usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
++   info.format = vk_texcompress_bcn_load_format(img->vk.format);
++   VkResult result =
++      vk_meta_create_image_view(&cmdbuf->vk, &dev->meta, &info, &src);
++   if (result != VK_SUCCESS)
++      goto fail;
++
++   /* ... decoded into the hidden plane through its storage format. */
++   usage.usage = VK_IMAGE_USAGE_STORAGE_BIT;
++   info.format = vk_texcompress_bcn_store_format(img->vk.format);
++   result = vk_meta_create_image_view(&cmdbuf->vk, &dev->meta, &info, &dst);
++   if (result != VK_SUCCESS)
++      goto fail;
++
++   result = vk_texcompress_bcn_decode(
++      &dev->vk, &dev->bcn, panvk_cmd_buffer_to_handle(cmdbuf), img->vk.format,
++      img->vk.image_type, src, r->layout, dst, offset, extent);
++   if (result != VK_SUCCESS)
++      goto fail;
++
++   return;
++
++fail:
++   vk_command_buffer_set_error(&cmdbuf->vk, result);
++}
++
++/* Refill the hidden plane of an emulated BC image (panvk_bcn.h) over the
++ * regions a copy just wrote to its blocks, as part of that copy command.
++ *
++ * Sync: the copy wrote the blocks with compute storage stores (COPY is a
++ * compute-subqueue stage on CSF), the decode reads them on the same
++ * subqueue through the texture unit, so one barrier between them. None
++ * after: the decode is recorded inside the copy command, and the barrier an
++ * application must put between the copy and any read of the image names
++ * COPY as its source, which waits for the compute subqueue (the decode
++ * included) and invalidates the texture caches for a sampled read. This is
++ * how ANV orders its ASTC decode, and it keeps fragment work running.
++ */
++static void
++cmd_bcn_refill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
++               uint32_t region_count, const struct panvk_bcn_region *regions)
++{
++   if (img->bcn_path == PANVK_BCN_NONE || region_count == 0)
++      return;
++
++   const VkMemoryBarrier2 barrier = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
++      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
++      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
++   };
++   const VkDependencyInfo dep_info = {
++      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++      .memoryBarrierCount = 1,
++      .pMemoryBarriers = &barrier,
++   };
++   panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf),
++                                       &dep_info);
++
++   struct panvk_cmd_meta_compute_save_ctx save = {0};
++   const bool is_3d = img->vk.image_type == VK_IMAGE_TYPE_3D;
++
++   meta_compute_start(cmdbuf, &save);
++   for (uint32_t i = 0; i < region_count; i++) {
++      const struct panvk_bcn_region *r = &regions[i];
++      const VkExtent3D mip =
++         vk_image_mip_level_extent(&img->vk, r->sub.mipLevel);
++
++      if (r->offset.x >= (int32_t)mip.width ||
++          r->offset.y >= (int32_t)mip.height ||
++          (is_3d && r->offset.z >= (int32_t)mip.depth))
++         continue;
++
++      /* A 2D image's view covers the copy's layers, a 3D image's the whole
++       * level; z of the decode region is the layer in the view or the slice.
++       */
++      const uint32_t layer_count =
++         is_3d ? 1 : vk_image_subresource_layer_count(&img->vk, &r->sub);
++      const VkOffset3D offset = {
++         .x = r->offset.x,
++         .y = r->offset.y,
++         .z = is_3d ? r->offset.z : 0,
++      };
++      const VkExtent3D extent = {
++         .width = MIN2(r->extent.width, mip.width - r->offset.x),
++         .height = MIN2(r->extent.height, mip.height - r->offset.y),
++         .depth = is_3d ? MIN2(r->extent.depth, mip.depth - r->offset.z)
++                        : layer_count,
++      };
++
++      switch (img->bcn_path) {
++      case PANVK_BCN_EXACT:
++         cmd_bcn_decode_exact(cmdbuf, img, r, offset, extent,
++                              is_3d ? 0 : r->sub.baseArrayLayer, layer_count);
++         break;
++      default:
++         UNREACHABLE("unknown BC emulation path");
++      }
++   }
++   meta_compute_end(cmdbuf, &save);
++}
++#endif /* PANVK_HAVE_BCN_DECODER */
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
+                               const VkBlitImageInfo2 *pBlitImageInfo)
+@@ -495,6 +639,27 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
+                                    VK_PIPELINE_BIND_POINT_COMPUTE);
+       meta_compute_end(cmdbuf, &save);
+    }
++
++#ifdef PANVK_HAVE_BCN_DECODER
++   if (img->bcn_path != PANVK_BCN_NONE) {
++      /* BC blocks are 8 or 16 bytes and never AFBC: always a compute copy. */
++      assert(!use_gfx_pipeline);
++      STACK_ARRAY(struct panvk_bcn_region, regions,
++                  pCopyMemoryInfo->regionCount);
++      for (uint32_t i = 0; i < pCopyMemoryInfo->regionCount; i++) {
++         const VkDeviceMemoryImageCopyKHR *c = &pCopyMemoryInfo->pRegions[i];
++
++         regions[i] = (struct panvk_bcn_region){
++            .sub = c->imageSubresource,
++            .layout = c->imageLayout,
++            .offset = c->imageOffset,
++            .extent = c->imageExtent,
++         };
++      }
++      cmd_bcn_refill(cmdbuf, img, pCopyMemoryInfo->regionCount, regions);
++      STACK_ARRAY_FINISH(regions);
++   }
++#endif
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -699,6 +864,37 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
+                          VK_PIPELINE_BIND_POINT_COMPUTE);
+       meta_compute_end(cmdbuf, &save);
+    }
++
++#ifdef PANVK_HAVE_BCN_DECODER
++   if (dst_img->bcn_path != PANVK_BCN_NONE) {
++      assert(!use_gfx_pipeline);
++      const struct util_format_description *dst_desc =
++         vk_format_description(dst_img->vk.format);
++      STACK_ARRAY(struct panvk_bcn_region, regions,
++                  pCopyImageInfo->regionCount);
++      for (uint32_t i = 0; i < pCopyImageInfo->regionCount; i++) {
++         const VkImageCopy2 *c = &pCopyImageInfo->pRegions[i];
++         /* The extent is in source texels: one block of the destination
++          * per texel of an uncompressed source.
++          */
++         const VkExtent3D blocks =
++            vk_image_extent_to_elements(&src_img->vk, c->extent);
++
++         regions[i] = (struct panvk_bcn_region){
++            .sub = c->dstSubresource,
++            .layout = pCopyImageInfo->dstImageLayout,
++            .offset = c->dstOffset,
++            .extent = {
++               .width = blocks.width * dst_desc->block.width,
++               .height = blocks.height * dst_desc->block.height,
++               .depth = blocks.depth * dst_desc->block.depth,
++            },
++         };
++      }
++      cmd_bcn_refill(cmdbuf, dst_img, pCopyImageInfo->regionCount, regions);
++      STACK_ARRAY_FINISH(regions);
++   }
++#endif
+ }
+ 
+ void
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index 50132e3b506..a981c53d9c7 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -263,12 +263,20 @@ panvk_meta_init(struct panvk_device *device)
+          MIN2(1024 >> i, pdev->properties.maxComputeWorkGroupSize[0]);
+    }
+ 
++#ifdef PANVK_HAVE_BCN_DECODER
++   device->bcn.allocator = &device->vk.alloc;
++   vk_texcompress_bcn_init(&device->vk, &device->bcn);
++#endif
++
+    return VK_SUCCESS;
+ }
+ 
+ static void
+ panvk_meta_cleanup(struct panvk_device *device)
+ {
++#ifdef PANVK_HAVE_BCN_DECODER
++   vk_texcompress_bcn_finish(&device->vk, &device->bcn);
++#endif
+    vk_meta_device_finish(&device->vk, &device->meta);
+ }
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_image_view.c b/src/panfrost/vulkan/panvk_vX_image_view.c
+index 1363ad36716..433193e9369 100644
+--- a/src/panfrost/vulkan/panvk_vX_image_view.c
++++ b/src/panfrost/vulkan/panvk_vX_image_view.c
+@@ -412,6 +412,28 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
+       };
+    }
+ 
++   /* Emulated BC (panvk_bcn.h): views in a BC format sample the hidden
++    * plane in its format, the decode writes it through a view in its storage
++    * format. vk_image_view_init() measured the latter in blocks; the hidden
++    * plane is in texels.
++    */
++   if (image->bcn_path != PANVK_BCN_NONE &&
++       panvk_bcn_view_sees_hidden_plane(image->bcn_path, image->vk.format,
++                                        view->vk.view_format)) {
++      if (vk_texcompress_bcn_is_bcn(view->vk.view_format)) {
++         view->pview.format = vk_format_to_pipe_format(
++            panvk_bcn_hidden_format(image->bcn_path, view->vk.view_format));
++      } else {
++         view->vk.extent =
++            vk_image_mip_level_extent(&image->vk, view->vk.base_mip_level);
++      }
++
++      view->pview.planes[0] = (struct pan_image_plane_ref){
++         .image = &image->planes[PANVK_BCN_PLANE].image,
++         .plane_idx = 0,
++      };
++   }
++
+    /* We need to patch the view format when the image contains both
+     * depth and stencil but the view only contains one of these components, so
+     * we can ignore the component we don't use.
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 4fae4bedcb2..c45bc7f7dbb 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -332,7 +332,8 @@ panvk_per_arch(get_physical_device_features)(
+       .samplerAnisotropy = true,
+       .textureCompressionETC2 = has_texture_compression_etc2(device),
+       .textureCompressionASTC_LDR = has_texture_compression_astc_ldr(device),
+-      .textureCompressionBC = has_texture_compression_bc(device),
++      .textureCompressionBC =
++         has_texture_compression_bc(device) || device->bcn_emulation,
+       .occlusionQueryPrecise = true,
+       .pipelineStatisticsQuery = false,
+       /* On v13+, the hardware isn't speculatively referencing to invalid

@@ -80,4 +80,5 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0040](patches/0040-panvk-csf-PANVK_HANG_WATCH-prints-the-OOM-counter-of.patch) | panvk/csf: PANVK_HANG_WATCH prints the OOM counter of every subqueue |
 | [0041](patches/0041-panvk-csf-refuse-PANVK_TILER_MAX_CHUNKS-below-2-repo.patch) | panvk/csf: refuse PANVK_TILER_MAX_CHUNKS below 2, report tiler heap peak |
 | [0042](patches/0042-vulkan-runtime-add-vk_texcompress_bcn-a-compute-deco.patch) | vulkan/runtime: add vk_texcompress_bcn, a compute decoder for BC1-BC7 |
+| [0043](patches/0043-panvk-emulate-the-BC-formats-with-a-hidden-decoded-p.patch) | panvk: emulate the BC formats with a hidden decoded plane |
 <!-- /patches -->
