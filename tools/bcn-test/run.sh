@@ -9,6 +9,8 @@
 #     RGTC decoders are 8-bit) and on PanVK (exact)
 #   upload-lowmem: bcn_upload on PanVK with panvk_bcn_lowmem=true (D-0017)
 #   upload-bench: copy-into-BC timing against the copy of the blocks alone
+#   upload-bench-lowmem: the same with panvk_bcn_lowmem=true (ASTC, R8/RG8, AFRC at
+#     panvk_bcn_afrc_bpp, default 12)
 #   bench: the timing run on PanVK (bcn_test Mali bench), random blocks
 #   uniform: the same with every BC6H/BC7 block in one mode
 #   coop: BC7's per-texel slot is bc7_coop.comp (research): test, bench,
@@ -24,10 +26,14 @@
 #   afrc: D-0017's AFRC measurement: the exact BC2/BC3/BC7 decode of the four
 #     wallpaper crops rendered into AFRC (PANVK_AFRC_RATE) at 8/12/16 bpp,
 #     PSNR, memory, render-pass time (needs phone-sync.sh first)
+#   afrc-driver: PanVK's AFRC path (panvk_bcn_lowmem=true, the rate of
+#     panvk_bcn_afrc_bpp, default 12) on the same images, crops, partial
+#     updates and an sRGB image, against the measurement's renders: the same
+#     bytes expected
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 devices=${*:-lvp panvk}
-if [ "$devices" = psnr ] || [ "$devices" = transcode ] || [ "$devices" = tcbench ] || [ "$devices" = afrc ]; then
+if [ "$devices" = psnr ] || [ "$devices" = transcode ] || [ "$devices" = tcbench ] || [ "$devices" = afrc ] || [ "$devices" = afrc-driver ]; then
    for f in bcn_ref.h bcn_lowmem_ref.h bcn_psnr.c bcn_psnr_fetch.comp bcn_psnr_sgprobe.comp \
             bcn_psnr_afrc.vert bcn_psnr_afrc.frag; do
       "$root/scripts/phone/guest.sh" "mkdir -p ~/bcn-test && cat >~/bcn-test/$f" <"$root/tools/bcn-test/$f"
@@ -43,6 +49,8 @@ for e in json.load(open(sys.argv[1])):
         break' \$b/compile_commands.json)
 cd ~/bcn-test
 glslangValidator -V -S comp --quiet --vn bcn_psnr_fetch_spv -o bcn_psnr_fetch_spv.h bcn_psnr_fetch.comp
+glslangValidator -V -S comp --quiet -DFETCH_ARRAY --vn bcn_psnr_fetch_arr_spv -o bcn_psnr_fetch_arr_spv.h bcn_psnr_fetch.comp
+glslangValidator -V -S comp --quiet -DFETCH_3D --vn bcn_psnr_fetch_3d_spv -o bcn_psnr_fetch_3d_spv.h bcn_psnr_fetch.comp
 glslangValidator -V -S comp --quiet --target-env vulkan1.1 --vn bcn_psnr_sgprobe_spv -o bcn_psnr_sgprobe_spv.h bcn_psnr_sgprobe.comp
 glslangValidator -V --quiet --vn bcn_psnr_afrc_vert_spv -o bcn_psnr_afrc_vert_spv.h bcn_psnr_afrc.vert
 glslangValidator -V --quiet --vn bcn_psnr_afrc_frag_spv -o bcn_psnr_afrc_frag_spv.h bcn_psnr_afrc.frag
@@ -62,6 +70,12 @@ conv /usr/share/wallpapers/Next/contents/images/5120x2880.png next 2048 928
 conv /usr/share/wallpapers/Next/contents/images_dark/5120x2880.png next-dark 3000 1200
 conv /usr/share/backgrounds/f45/default/f45-01-day.jxl f45-day 1400 600
 conv /usr/share/backgrounds/f45/default/f45-01-night.jxl f45-night 400 300
+if [ $devices = afrc-driver ]; then
+   panvk_bcn_lowmem=true panvk_bcn_afrc_bpp=${panvk_bcn_afrc_bpp:-12} VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json \
+      ./bcn_psnr Mali afrc-driver \
+      img/next.rgba:1024x1024 img/next-dark.rgba:1024x1024 img/f45-day.rgba:1024x1024 img/f45-night.rgba:1024x1024
+   exit
+fi
 if [ $devices = afrc ]; then
    AFRC_WHERE=${AFRC_WHERE:-} VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_psnr Mali afrc \
       img/next.rgba:1024x1024 img/next-dark.rgba:1024x1024 img/f45-day.rgba:1024x1024 img/f45-night.rgba:1024x1024
@@ -130,6 +144,7 @@ for d in $devices; do
    upload-lowmem) panvk_bcn_lowmem=true VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_upload Mali lowmem ;;
    upload-bench) VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_upload Mali bench &&
       panvk_bcn_emulation=false VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_upload Mali bench ;;
+   upload-bench-lowmem) panvk_bcn_lowmem=true panvk_bcn_afrc_bpp=\${panvk_bcn_afrc_bpp:-12} VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_upload Mali bench ;;
    uniform) VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_test Mali bench uniform ;;
    coop) VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_test Mali coop &&
       VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_test Mali bench coop &&

@@ -24,7 +24,7 @@
  * It also prints the format features and the image's memory size against
  * the size of its blocks.
  *
- * "bench": GPU time of vkCmdCopyBufferToImage of a 2048x2048 BC1, BC4, BC5, BC7
+ * "bench": GPU time of vkCmdCopyBufferToImage of a 2048x2048 BC1, BC3, BC4, BC5, BC7
  * mip chain against the same bytes copied into an R32G32(B32A32)_UINT image
  * of the block extent (the copy alone), BOTTOM_OF_PIPE timestamps around 8
  * uploads into 8 images in one command buffer (a loading screen's shape:
@@ -986,8 +986,8 @@ bench(void)
                                .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
    VkQueryPool qp;
    CHECK(vkCreateQueryPool(dev, &qi, NULL, &qp));
-   /* BC1_RGB_UNORM, BC4_UNORM, BC5_UNORM, BC7_UNORM */
-   const struct fmt *which[] = {&fmts[0], &fmts[8], &fmts[10], &fmts[14]};
+   /* BC1_RGB_UNORM, BC3_UNORM, BC4_UNORM, BC5_UNORM, BC7_UNORM */
+   const struct fmt *which[] = {&fmts[0], &fmts[6], &fmts[8], &fmts[10], &fmts[14]};
    printf("bench: vkCmdCopyBufferToImage of a %dx%d mip chain, %d images per command buffer, ms per image, "
           "best of 5\n",
           BENCH_SIZE, BENCH_SIZE, BENCH_IMAGES);

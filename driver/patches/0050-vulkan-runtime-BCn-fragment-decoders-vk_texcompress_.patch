@@ -1,0 +1,575 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:35:57 +0100
+Subject: [PATCH 50/51] vulkan/runtime: BCn fragment decoders,
+ vk_texcompress_bcn_render()
+
+What: the BC1, BC2, BC3 and BC7 decoders also built as fragment shaders
+(BCN_FRAG) and vk_texcompress_bcn_render(), which renders the decode of
+a region into an R8G8B8A8_UNORM colour attachment: the same bytes as
+vk_texcompress_bcn_decode(), for drivers that keep the decoded image
+where only rendering can write it (ARM's fixed-rate compression, AFRC).
+Why: D-0017 keeps emulated BC2/BC3/BC7 images in AFRC on PanVK, and AFRC
+images cannot be storage images.
+How: bcn_common.h's bcn_begin()/bcn_store() get a fragment form (one
+fragment per texel, its block from gl_FragCoord, the texel to output 0
+as byte / 255), so the decoders' sources are unchanged. One instanced
+draw per region: an instance per layer or 3D slice, firstInstance the
+first, gl_Layer from the vertex shader (bcn_render.vert). The render area
+is the region rounded up to whole 4x4 blocks so compressed attachments
+get whole clumps. Own descriptor set and pipeline layouts, pipelines made
+on first use like the compute ones; the driver saves and restores the
+graphics state and records the barriers.
+Reference: src/vulkan/runtime/bcn/bcn_common.h; VK_KHR_dynamic_rendering.
+Tested: Mali-G1-Ultra MC12, Fedora guest, PanVK with panvk_bcn_lowmem
+(next patch): tools/bcn-test "afrc-driver": BC2, BC3 and BC7 images of
+four 1024x1024 photos, crops 1001x777 to 1x1, partial updates, 2D arrays
+and 3D images with mips, sRGB: 0 texels differ from the same exact
+decode rendered into AFRC by the test.
+No functional change on: vk_texcompress_bcn_decode() and _transcode(),
+their shaders (BCN_FRAG unset).
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/vulkan/runtime/bcn/bcn_common.h     |  49 ++++-
+ src/vulkan/runtime/bcn/bcn_render.vert  |  23 +++
+ src/vulkan/runtime/bcn/meson.build      |  32 +++
+ src/vulkan/runtime/vk_texcompress_bcn.c | 264 ++++++++++++++++++++++++
+ src/vulkan/runtime/vk_texcompress_bcn.h |  44 ++++
+ 5 files changed, 410 insertions(+), 2 deletions(-)
+ create mode 100644 src/vulkan/runtime/bcn/bcn_render.vert
+
+diff --git a/src/vulkan/runtime/bcn/bcn_common.h b/src/vulkan/runtime/bcn/bcn_common.h
+index 5aedcc0ba6f..e0c008e1d1e 100644
+--- a/src/vulkan/runtime/bcn/bcn_common.h
++++ b/src/vulkan/runtime/bcn/bcn_common.h
+@@ -25,6 +25,14 @@
+  * exact integer encoding of every texel, so no float to UNORM/SNORM
+  * conversion can round differently on different hardware.
+  *
++ * BCN_FRAG builds a decoder as a fragment shader instead, for destinations
++ * that can only be rendered to (AFRC): one fragment per texel (BCN_TEXELS
++ * 1) over the render area, one instance per layer or slice: the vertex
++ * shader (bcn_render.vert) passes the instance (layer in both views, or
++ * slice) as bcn_layer and writes it to gl_Layer. The texel goes to colour
++ * output 0 of an 8-bit UNORM attachment (byte / 255 converts back to the
++ * same byte). Only for the decoders whose output is 8 bits per channel.
++ *
+  * A shader defines BCN_OUT_FORMAT (the destination's format qualifier),
+  * BCN_3D for 3D images (2D array otherwise) and BCN_TEXELS (16 if not),
+  * then has the shape
+@@ -45,11 +53,18 @@
+ 
+ #extension GL_EXT_samplerless_texture_functions : require
+ 
++#ifdef BCN_FRAG
++#undef BCN_TEXELS
++#define BCN_TEXELS 1
++#endif
++
+ #ifndef BCN_TEXELS
+ #define BCN_TEXELS 16
+ #endif
+ 
+-#if BCN_TEXELS == 16
++#ifdef BCN_FRAG
++/* no workgroup */
++#elif BCN_TEXELS == 16
+ #define BCN_WG_TEXELS 32
+ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+ #elif BCN_TEXELS == 8
+@@ -67,9 +82,15 @@ layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+ 
+ #ifdef BCN_3D
+ layout(set = 0, binding = 0) uniform utexture3D u_blocks;
+-layout(set = 0, binding = 1, BCN_OUT_FORMAT) writeonly uniform uimage3D u_out;
+ #else
+ layout(set = 0, binding = 0) uniform utexture2DArray u_blocks;
++#endif
++#ifdef BCN_FRAG
++layout(location = 0) flat in int bcn_layer;
++layout(location = 0) out vec4 bcn_out;
++#elif defined(BCN_3D)
++layout(set = 0, binding = 1, BCN_OUT_FORMAT) writeonly uniform uimage3D u_out;
++#else
+ layout(set = 0, binding = 1, BCN_OUT_FORMAT) writeonly uniform uimage2DArray u_out;
+ #endif
+ 
+@@ -77,6 +98,7 @@ layout(set = 0, binding = 1, BCN_OUT_FORMAT) writeonly uniform uimage2DArray u_o
+  * are in texels (offset x and y are multiples of 4, as for any copy into a
+  * compressed image); z is the first layer (or slice) and the layer count.
+  */
++#ifndef BCN_FRAG
+ layout(push_constant) uniform Registers
+ {
+    ivec3 offset;
+@@ -84,6 +106,7 @@ layout(push_constant) uniform Registers
+    ivec3 extent;
+    int pad1;
+ } regs;
++#endif
+ 
+ struct bcn_block {
+    uvec4 payload;
+@@ -92,6 +115,27 @@ struct bcn_block {
+    int first;     /* this invocation's first texel */
+ };
+ 
++#ifdef BCN_FRAG
++/* Every fragment decodes its texel: the render area may run past the
++ * level's edge to the block's edge (the blocks cover it), never past it.
++ */
++bool
++bcn_begin(out bcn_block b)
++{
++   ivec2 texel = ivec2(gl_FragCoord.xy);
++   b.first = (texel.y & 3) * 4 + (texel.x & 3);
++   b.limit = ivec2(4);
++   b.origin = ivec3(texel & ~3, bcn_layer);
++   b.payload = texelFetch(u_blocks, ivec3(b.origin.xy >> 2, b.origin.z), 0);
++   return true;
++}
++
++void
++bcn_store(bcn_block b, int t, uvec4 value)
++{
++   bcn_out = vec4(value) * (1.0 / 255.0);
++}
++#else
+ /* False for invocations with nothing to write. */
+ bool
+ bcn_begin(out bcn_block b)
+@@ -133,5 +177,6 @@ bcn_store(bcn_block b, int t, uvec4 value)
+ #endif
+    imageStore(u_out, b.origin + ivec3(xy, 0), value);
+ }
++#endif
+ 
+ #endif
+diff --git a/src/vulkan/runtime/bcn/bcn_render.vert b/src/vulkan/runtime/bcn/bcn_render.vert
+new file mode 100644
+index 00000000000..b2f19af35b1
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_render.vert
+@@ -0,0 +1,23 @@
++#version 450
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* The vertex shader of the fragment decoders (BCN_FRAG, bcn_common.h): one
++ * triangle over the whole viewport (the render area) per instance, which
++ * is the layer (or 3D slice) it renders to and decodes.
++ */
++
++#extension GL_ARB_shader_viewport_layer_array : require
++
++layout(location = 0) flat out int bcn_layer;
++
++void
++main()
++{
++   vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
++   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
++   bcn_layer = gl_InstanceIndex;
++   gl_Layer = gl_InstanceIndex;
++}
+diff --git a/src/vulkan/runtime/bcn/meson.build b/src/vulkan/runtime/bcn/meson.build
+index dac71848b9b..cd4a8be0abb 100644
+--- a/src/vulkan/runtime/bcn/meson.build
++++ b/src/vulkan/runtime/bcn/meson.build
+@@ -53,3 +53,35 @@ foreach s : [
+     )
+   endforeach
+ endforeach
++
++# The decoders as fragment shaders (BCN_FRAG, bcn_common.h), for
++# destinations that can only be rendered to (AFRC), and their vertex shader.
++foreach s : [
++  ['s3tc_frag', 'bcn_s3tc.comp'],
++  ['bc7_frag', 'bcn_bc7.comp'],
++]
++  foreach d : [['2d', []], ['3d', ['-DBCN_3D']]]
++    name = 'bcn_@0@_@1@_spv'.format(s[0], d[0])
++    bcn_spv += custom_target(
++      name + '.h',
++      input : files(s[1]),
++      output : name + '.h',
++      command : [
++        prog_glslang, '-V', '-S', 'frag', '--vn', name, '-DBCN_FRAG', d[1],
++        '-I' + meson.current_build_dir(), '-o', '@OUTPUT@', '@INPUT@', glslang_quiet, glslang_depfile,
++      ],
++      depends : [bcn_bptc_tables],
++      depfile : name + '.h.d',
++    )
++  endforeach
++endforeach
++bcn_spv += custom_target(
++  'bcn_render_vert_spv.h',
++  input : files('bcn_render.vert'),
++  output : 'bcn_render_vert_spv.h',
++  command : [
++    prog_glslang, '-V', '--target-env', 'vulkan1.2', '--vn', 'bcn_render_vert_spv', '-o', '@OUTPUT@', '@INPUT@', glslang_quiet,
++    glslang_depfile,
++  ],
++  depfile : 'bcn_render_vert_spv.h.d',
++)
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.c b/src/vulkan/runtime/vk_texcompress_bcn.c
+index 267196f2380..973c4b33337 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.c
++++ b/src/vulkan/runtime/vk_texcompress_bcn.c
+@@ -25,6 +25,11 @@
+ #include "bcn_bc7_3d_spv.h"
+ #include "bcn_bc1_astc_2d_spv.h"
+ #include "bcn_bc1_astc_3d_spv.h"
++#include "bcn_s3tc_frag_2d_spv.h"
++#include "bcn_s3tc_frag_3d_spv.h"
++#include "bcn_bc7_frag_2d_spv.h"
++#include "bcn_bc7_frag_3d_spv.h"
++#include "bcn_render_vert_spv.h"
+ 
+ struct bcn_shader {
+    const uint32_t *code[2]; /* 2D array, 3D */
+@@ -55,6 +60,10 @@ static const struct bcn_shader bcn_bc1_astc = BCN_SHADER(bc1_astc, 64);
+  * 0 and 1 (see the shaders: USE_ALPHA/BC_VERSION for s3tc, SIGNED for the
+  * others).
+  */
++/* The fragment decoders (vk_texcompress_bcn_render), same spec constants */
++static const struct bcn_shader bcn_s3tc_frag = BCN_SHADER(s3tc_frag, 0);
++static const struct bcn_shader bcn_bc7_frag = BCN_SHADER(bc7_frag, 0);
++
+ static const struct {
+    const struct bcn_shader *shader;
+    uint32_t spec[2];
+@@ -231,8 +240,14 @@ vk_texcompress_bcn_finish(struct vk_device *device, struct vk_texcompress_bcn_st
+       for (unsigned d = 0; d < 2; d++) {
+          if (bcn->pipelines[k][d] != VK_NULL_HANDLE)
+             disp->DestroyPipeline(_device, bcn->pipelines[k][d], bcn->allocator);
++         if (bcn->render_pipelines[k][d] != VK_NULL_HANDLE)
++            disp->DestroyPipeline(_device, bcn->render_pipelines[k][d], bcn->allocator);
+       }
+    }
++   if (bcn->render_pipeline_layout != VK_NULL_HANDLE)
++      disp->DestroyPipelineLayout(_device, bcn->render_pipeline_layout, bcn->allocator);
++   if (bcn->render_ds_layout != VK_NULL_HANDLE)
++      disp->DestroyDescriptorSetLayout(_device, bcn->render_ds_layout, bcn->allocator);
+    if (bcn->pipeline_layout != VK_NULL_HANDLE)
+       disp->DestroyPipelineLayout(_device, bcn->pipeline_layout, bcn->allocator);
+    if (bcn->ds_layout != VK_NULL_HANDLE)
+@@ -363,3 +378,252 @@ vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcompress_bcn
+    }
+    return bcn_record(device, bcn, cmd, kind, image_type, src_view, src_layout, dst_view, offset, extent);
+ }
++
++static VkResult
++bcn_init_render_layouts(struct vk_device *device, struct vk_texcompress_bcn_state *bcn)
++{
++   const struct vk_device_dispatch_table *disp = &device->dispatch_table;
++   VkDevice _device = vk_device_to_handle(device);
++
++   const VkDescriptorSetLayoutCreateInfo ds_layout_info = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
++      .bindingCount = 1,
++      .pBindings =
++         &(VkDescriptorSetLayoutBinding){
++            .binding = 0,
++            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
++            .descriptorCount = 1,
++            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
++         },
++   };
++   VkResult result =
++      disp->CreateDescriptorSetLayout(_device, &ds_layout_info, bcn->allocator, &bcn->render_ds_layout);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const VkPipelineLayoutCreateInfo pipeline_layout_info = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++      .setLayoutCount = 1,
++      .pSetLayouts = &bcn->render_ds_layout,
++   };
++   result = disp->CreatePipelineLayout(_device, &pipeline_layout_info, bcn->allocator, &bcn->render_pipeline_layout);
++   if (result != VK_SUCCESS) {
++      disp->DestroyDescriptorSetLayout(_device, bcn->render_ds_layout, bcn->allocator);
++      bcn->render_ds_layout = VK_NULL_HANDLE;
++   }
++   return result;
++}
++
++static VkResult
++bcn_init_render_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
++                         enum vk_texcompress_bcn_kind kind, unsigned dim, VkPipeline *pipeline)
++{
++   const struct vk_device_dispatch_table *disp = &device->dispatch_table;
++   VkDevice _device = vk_device_to_handle(device);
++   const struct bcn_shader *shader = kind == VK_TEXCOMPRESS_BCN_BC7 ? &bcn_bc7_frag : &bcn_s3tc_frag;
++   VkShaderModule modules[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
++   VkResult result;
++
++   const VkShaderModuleCreateInfo module_info[2] = {
++      {
++         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++         .codeSize = sizeof(bcn_render_vert_spv),
++         .pCode = bcn_render_vert_spv,
++      },
++      {
++         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++         .codeSize = shader->size[dim],
++         .pCode = shader->code[dim],
++      },
++   };
++   for (unsigned i = 0; i < 2; i++) {
++      result = disp->CreateShaderModule(_device, &module_info[i], bcn->allocator, &modules[i]);
++      if (result != VK_SUCCESS)
++         goto out;
++   }
++
++   const VkSpecializationMapEntry spec_entries[] = {
++      {.constantID = 0, .offset = 0, .size = sizeof(uint32_t)},
++      {.constantID = 1, .offset = sizeof(uint32_t), .size = sizeof(uint32_t)},
++   };
++   const VkSpecializationInfo spec_info = {
++      .mapEntryCount = ARRAY_SIZE(spec_entries),
++      .pMapEntries = spec_entries,
++      .dataSize = sizeof(bcn_kinds[kind].spec),
++      .pData = bcn_kinds[kind].spec,
++   };
++   const VkPipelineShaderStageCreateInfo stages[] = {
++      {
++         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++         .stage = VK_SHADER_STAGE_VERTEX_BIT,
++         .module = modules[0],
++         .pName = "main",
++      },
++      {
++         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
++         .module = modules[1],
++         .pName = "main",
++         .pSpecializationInfo = &spec_info,
++      },
++   };
++   const VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
++   const VkPipelineRenderingCreateInfo rendering_info = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
++      .colorAttachmentCount = 1,
++      .pColorAttachmentFormats = &color_format,
++   };
++   const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
++   const VkGraphicsPipelineCreateInfo pipeline_info = {
++      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
++      .pNext = &rendering_info,
++      .stageCount = ARRAY_SIZE(stages),
++      .pStages = stages,
++      .pVertexInputState =
++         &(VkPipelineVertexInputStateCreateInfo){
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
++         },
++      .pInputAssemblyState =
++         &(VkPipelineInputAssemblyStateCreateInfo){
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
++            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
++         },
++      .pViewportState =
++         &(VkPipelineViewportStateCreateInfo){
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
++            .viewportCount = 1,
++            .scissorCount = 1,
++         },
++      .pRasterizationState =
++         &(VkPipelineRasterizationStateCreateInfo){
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
++            .polygonMode = VK_POLYGON_MODE_FILL,
++            .cullMode = VK_CULL_MODE_NONE,
++            .lineWidth = 1.0f,
++         },
++      .pMultisampleState =
++         &(VkPipelineMultisampleStateCreateInfo){
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
++            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
++         },
++      .pColorBlendState =
++         &(VkPipelineColorBlendStateCreateInfo){
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
++            .attachmentCount = 1,
++            .pAttachments =
++               &(VkPipelineColorBlendAttachmentState){
++                  .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
++                                    VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
++               },
++         },
++      .pDynamicState =
++         &(VkPipelineDynamicStateCreateInfo){
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
++            .dynamicStateCount = ARRAY_SIZE(dynamic_states),
++            .pDynamicStates = dynamic_states,
++         },
++      .layout = bcn->render_pipeline_layout,
++   };
++   result = disp->CreateGraphicsPipelines(_device, bcn->pipeline_cache, 1, &pipeline_info, bcn->allocator, pipeline);
++
++out:
++   for (unsigned i = 0; i < 2; i++) {
++      if (modules[i] != VK_NULL_HANDLE)
++         disp->DestroyShaderModule(_device, modules[i], bcn->allocator);
++   }
++   return result;
++}
++
++static VkResult
++bcn_get_render_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
++                        enum vk_texcompress_bcn_kind kind, VkImageType image_type, VkPipeline *pipeline)
++{
++   unsigned dim = image_type == VK_IMAGE_TYPE_3D;
++   VkResult result = VK_SUCCESS;
++
++   simple_mtx_lock(&bcn->mutex);
++
++   if (bcn->render_pipeline_layout == VK_NULL_HANDLE) {
++      result = bcn_init_render_layouts(device, bcn);
++      if (result != VK_SUCCESS)
++         goto out;
++   }
++
++   if (bcn->render_pipelines[kind][dim] == VK_NULL_HANDLE) {
++      result = bcn_init_render_pipeline(device, bcn, kind, dim, &bcn->render_pipelines[kind][dim]);
++      if (result != VK_SUCCESS)
++         goto out;
++   }
++
++   *pipeline = bcn->render_pipelines[kind][dim];
++
++out:
++   simple_mtx_unlock(&bcn->mutex);
++   return result;
++}
++
++VkResult
++vk_texcompress_bcn_render(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCommandBuffer cmd,
++                          VkFormat format, VkImageType image_type, VkImageView src_view, VkImageLayout src_layout,
++                          VkImageView dst_view, VkImageLayout dst_layout, VkOffset3D offset, VkExtent3D extent)
++{
++   const struct vk_device_dispatch_table *disp = &device->dispatch_table;
++   VkPipeline pipeline = VK_NULL_HANDLE;
++
++   assert(vk_texcompress_bcn_can_render(format));
++   assert(offset.x % 4 == 0 && offset.y % 4 == 0);
++
++   VkResult result = bcn_get_render_pipeline(device, bcn, bcn_kind(format), image_type, &pipeline);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const VkRect2D area = {
++      .offset = {offset.x, offset.y},
++      .extent = {ALIGN_POT(extent.width, 4), ALIGN_POT(extent.height, 4)},
++   };
++   const VkRenderingAttachmentInfo att = {
++      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
++      .imageView = dst_view,
++      .imageLayout = dst_layout,
++      .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
++   };
++   const VkRenderingInfo rendering = {
++      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
++      .renderArea = area,
++      .layerCount = offset.z + extent.depth,
++      .colorAttachmentCount = 1,
++      .pColorAttachments = &att,
++   };
++   disp->CmdBeginRendering(cmd, &rendering);
++
++   disp->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
++
++   const VkDescriptorImageInfo src_info = {.imageView = src_view, .imageLayout = src_layout};
++   const VkWriteDescriptorSet write = {
++      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++      .dstBinding = 0,
++      .descriptorCount = 1,
++      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
++      .pImageInfo = &src_info,
++   };
++   disp->CmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, bcn->render_pipeline_layout, 0, 1, &write);
++
++   const VkViewport viewport = {
++      .x = area.offset.x,
++      .y = area.offset.y,
++      .width = area.extent.width,
++      .height = area.extent.height,
++      .minDepth = 0.0f,
++      .maxDepth = 1.0f,
++   };
++   disp->CmdSetViewport(cmd, 0, 1, &viewport);
++   disp->CmdSetScissor(cmd, 0, 1, &area);
++
++   /* an instance per layer: gl_InstanceIndex counts from firstInstance */
++   disp->CmdDraw(cmd, 3, extent.depth, 0, offset.z);
++
++   disp->CmdEndRendering(cmd);
++   return VK_SUCCESS;
++}
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.h b/src/vulkan/runtime/vk_texcompress_bcn.h
+index f1eb147bcea..0d4fb20f678 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.h
++++ b/src/vulkan/runtime/vk_texcompress_bcn.h
+@@ -73,6 +73,11 @@ struct vk_texcompress_bcn_state {
+    VkPipelineLayout pipeline_layout;
+    /* [kind][0 = 2D array, 1 = 3D], made on first use */
+    VkPipeline pipelines[VK_TEXCOMPRESS_BCN_KIND_COUNT][2];
++
++   /* vk_texcompress_bcn_render(), made on first use */
++   VkDescriptorSetLayout render_ds_layout;
++   VkPipelineLayout render_pipeline_layout;
++   VkPipeline render_pipelines[VK_TEXCOMPRESS_BCN_KIND_COUNT][2];
+ };
+ 
+ /* The push constants of the shaders (bcn_common.h): the region in texels;
+@@ -173,6 +178,45 @@ VkResult vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcom
+                                       VkImageView src_view, VkImageLayout src_layout, VkImageView dst_view,
+                                       VkOffset3D offset, VkExtent3D extent);
+ 
++/* The fragment decoders, for drivers that keep the decoded image where only
++ * rendering can write it (ARM's fixed-rate compression, AFRC): the decode of
++ * the formats with 8-bit channels (BC1, BC2, BC3, BC7) to the same bytes as
++ * vk_texcompress_bcn_decode(), rendered into an R8G8B8A8_UNORM attachment
++ * (vk_texcompress_bcn_render_format(); a UNORM view of an sRGB image, so the
++ * bytes are kept). Records a dynamic render pass of its own: the driver
++ * calls it outside one, saves and restores the graphics state it disturbs
++ * (pipeline, set 0, viewport and scissor) and records the barriers.
++ *
++ * Views: the source as for the decode, a fragment shader's sampled image;
++ * the destination of the same type and layers, a colour attachment in
++ * dst_layout. offset.z is the first layer (or 3D slice) in both views,
++ * extent.depth the count: an instance each, layered through gl_Layer
++ * (shaderOutputLayer if more than one layer, or one at z > 0).
++ *
++ * The render area is the region with its extent rounded up to whole 4x4
++ * blocks, so every block at the level's right or bottom edge is rendered
++ * whole: compressed attachments keep 4x4 texels together, and texels the
++ * render left out would be undefined there. The destination view's extent
++ * must cover it (the image's memory always does, see the driver).
++ */
++static inline bool
++vk_texcompress_bcn_can_render(VkFormat format)
++{
++   return (format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_BC3_SRGB_BLOCK) ||
++          format == VK_FORMAT_BC7_UNORM_BLOCK || format == VK_FORMAT_BC7_SRGB_BLOCK;
++}
++
++static inline VkFormat
++vk_texcompress_bcn_render_format(VkFormat format)
++{
++   return vk_texcompress_bcn_can_render(format) ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED;
++}
++
++VkResult vk_texcompress_bcn_render(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
++                                   VkCommandBuffer cmd, VkFormat format, VkImageType image_type,
++                                   VkImageView src_view, VkImageLayout src_layout, VkImageView dst_view,
++                                   VkImageLayout dst_layout, VkOffset3D offset, VkExtent3D extent);
++
+ static inline bool
+ vk_texcompress_bcn_is_bcn(VkFormat format)
+ {
