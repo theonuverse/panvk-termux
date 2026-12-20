@@ -185,7 +185,7 @@ Checked on the phone and in the sources on 2026-12-12 and 2026-12-13. If somethi
 **PanVK features today** (`panvk_vX_physical_device.c`):
 - **Vulkan version:** 1.4 on v10+. Only v10 is marked conformant; every other arch prints the non-conformant warning (`panvk_physical_device.c:453`).
 - **Behind options:**
-  - Geometry shaders and transform feedback come from the shared `src/poly` library, behind the drirc option `panvk_enable_gs_xfb` (off by default).
+  - Geometry shaders and transform feedback come from the shared `src/poly` library, behind the drirc option `panvk_enable_gs_xfb` (on by default on v10+ since patch 0062, 2026-12-20).
   - `vertexPipelineStoresAndAtomics` is on for v13+ only, behind the drirc option `pan_enable_vertex_pipeline_stores_atomics`.
 - **Present:**
   - Sparse binding on v10+, through panthor `VM_BIND`.
@@ -239,7 +239,7 @@ Checked on the phone and in the sources on 2026-12-12 and 2026-12-13. If somethi
 | `fillModeNonSolid` | no | D-0019 |
 | `multiViewport` | no | D-0021 |
 | `shaderCullDistance` | no | D-0020 |
-| `geometryShader` | behind drirc | D-0018: on by default |
+| `geometryShader` | on by default on v10+ (drirc `panvk_enable_gs_xfb`) | D-0018 done 2026-12-20 |
 | `depthBounds` | no | optional in DXVK; D-0023 |
 | `tessellationShader` | no | optional, but needed for FL 11_0: D-0022 |
 
@@ -1337,7 +1337,7 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
     4. ~~Commands: `vkCmdBindTransformFeedbackBuffersEXT`; `vkCmdBegin/EndTransformFeedbackEXT`, which load and store the four byte offsets between the counter buffers and a per-command-buffer slot with CS loads and stores, with the barriers the counters need; `vkCmdDrawIndirectByteCountEXT` through a small `libpan` kernel that writes an indirect draw (vertex count = (counter - offset) / stride).~~ Done 2026-12-20, patch 0059 (also fixed a poly-heap flush bug: intermittent "heap size 0" overflow). Open: 4 `backward_dependency_indirect*` cases (indirect count draws on the GS path lose `gl_DrawID`) and `draw_indirect_counter_resubmit`.
     5. Queries: `VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT` (primitives written and needed per stream, from the poly counters) and `PRIMITIVES_GENERATED` per stream when a GS runs (the non-GS path already exists).
     6. Expose the extension (`transformFeedback`, `geometryStreams`, `transformFeedbackQueries`, `transformFeedbackDraw`, 4 streams, 4 buffers) on CSF v10+ behind `panvk_enable_gs_xfb`. The other limits and `transformFeedbackRasterizationStreamSelect` follow what poly supports, checked against CTS.
-    7. D-0018 proper: default on for v10+ once the done criteria pass; then check Zink's GL and ES versions (3.x expected) and KWin.
+    7. D-0018 proper: default on for v10+ once the done criteria pass; then check Zink's GL and ES versions (3.x expected) and KWin. **Done 2026-12-20, patch 0062:** default on for v10+ (geometry options gated on `PAN_ARCH >= 10`); dev driver with no env or drirc: Zink (`GALLIUM_DRIVER=zink eglinfo -p surfaceless`, since the render-node-less EGL falls back to llvmpipe without it) reports GL 3.3 core and compatibility, ES 3.1 (was 2.1 / 2.0). **KWin not checked:** it needs the installed package and the owner's Pave session; check ES 3.x there. Open from the steps: PG and TF query on one stream with two draws (14 cases), flaky `pgqGenerated == 0` (3), `backward_dependency_indirect*`, `draw_indirect_counter_resubmit`.
   - **Known gaps on the way:** `launch_gs()` asserts on multiview and multi-draw; CTS geometry cases may reach them, so they are either handled or the features that lead there are not exposed (`multiviewGeometryShader`). Tessellation is D-0022, so XFB comes from a VS or GS only for now.
   - **Test loop:** `dEQP-VK.transform_feedback.*` and `dEQP-VK.geometry.*` with GS on, plus the BC list d0016 and the sync groups for regressions.
 - **Done when:** `dEQP-VK.geometry.*` and `dEQP-VK.transform_feedback.*` pass (sample 1/2).

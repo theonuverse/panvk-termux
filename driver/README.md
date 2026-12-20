@@ -99,4 +99,5 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0059](patches/0059-panvk-csf-transform-feedback-counter-buffers-and-vkC.patch) | panvk/csf: transform feedback counter buffers and vkCmdDrawIndirectByteCount |
 | [0060](patches/0060-panvk-csf-transform-feedback-and-primitives-generate.patch) | panvk/csf: transform feedback and primitives generated queries |
 | [0061](patches/0061-panvk-expose-VK_EXT_transform_feedback-and-primitive.patch) | panvk: expose VK_EXT_transform_feedback and primitives generated query |
+| [0062](patches/0062-panvk-geometry-shaders-and-transform-feedback-on-by-.patch) | panvk: geometry shaders and transform feedback on by default for v10+ |
 <!-- /patches -->

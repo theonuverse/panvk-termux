@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:50:09 +0100
+Subject: [PATCH 62/62] panvk: geometry shaders and transform feedback on by
+ default for v10+
+
+What: the drirc option panvk_enable_gs_xfb now defaults to true, and
+geometryShader, shaderTessellationAndGeometryPointSize and the GS limits
+are exposed only on v10+ (the option was not gated by architecture).
+Why: D-0018 step 7. With transform feedback Zink reaches GL 3.3 core and
+GLES 3.1 on PanVK (it was 2.1 and 2.0).
+How: panvk_drirc_gen.py default and description; PAN_ARCH >= 10 checks in
+panvk_vX_physical_device.c.
+Reference: D-0018 in docs/PLAN-FEDORA-PANVK.md.
+Tested: Mali-G1-Ultra MC12, Fedora guest, dev driver, no drirc and no env:
+vulkaninfo lists VK_EXT_transform_feedback and
+VK_EXT_primitives_generated_query, geometryShader and transformFeedback
+true; eglinfo with GALLIUM_DRIVER=zink (surfaceless) reports core 3.3,
+compatibility 3.3, ES 3.1. CTS results as in the previous patch.
+No functional change on: v6/v7 (geometryShader was only exposed with the
+option, now never), or with panvk_enable_gs_xfb=false.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_drirc_gen.py         | 6 +++---
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 6 +++---
+ 2 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_drirc_gen.py b/src/panfrost/vulkan/panvk_drirc_gen.py
+index 10da83a45ae..0ff1f97d812 100644
+--- a/src/panfrost/vulkan/panvk_drirc_gen.py
++++ b/src/panfrost/vulkan/panvk_drirc_gen.py
+@@ -37,9 +37,9 @@ def declare_options():
+           "Enable fragmentStoresAndAtomics and vertexPipelineStoresAndAtomics on any "
+           "architecture. (This may not work reliably and is for debug purposes only!)",
+           c_name="force_enable_shader_atomics"),
+-        B("panvk_enable_gs_xfb", False,
+-          "Advertise experimental support for geometryShader and "
+-          "transformFeedback features",
++        B("panvk_enable_gs_xfb", True,
++          "Advertise geometryShader, transformFeedback and primitives "
++          "generated queries (v10+ only; set to false to turn them off)",
+           c_name="enable_gs_xfb"),
+         B("panvk_bcn_emulation", True,
+           "Expose textureCompressionBC on GPUs without BC by decoding BC images "
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index a654e341763..9bab095b63b 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -318,7 +318,7 @@ panvk_per_arch(get_physical_device_features)(
+       .fullDrawIndexUint32 = true,
+       .imageCubeArray = true,
+       .independentBlend = true,
+-      .geometryShader = instance->drirc.misc.enable_gs_xfb,
++      .geometryShader = PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb,
+       .tessellationShader = false,
+       .sampleRateShading = true,
+       .dualSrcBlend = true,
+@@ -347,7 +347,7 @@ panvk_per_arch(get_physical_device_features)(
+          instance->drirc.misc.force_enable_shader_atomics,
+       .fragmentStoresAndAtomics = true,
+       .shaderTessellationAndGeometryPointSize =
+-        instance->drirc.misc.enable_gs_xfb,
++        PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb,
+       .shaderImageGatherExtended = true,
+       .shaderStorageImageExtendedFormats = true,
+       .shaderStorageImageMultisample = false,
+@@ -1475,7 +1475,7 @@ panvk_per_arch(get_physical_device_properties)(
+       properties->transformFeedbackDraw = true;
+    }
+ 
+-   if (instance->drirc.misc.enable_gs_xfb) {
++   if (PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb) {
+       properties->maxGeometryShaderInvocations = 32;
+       /* These are the same as maxVertexOutputComponents. GS outputs
+        * components is only limited by the HW VS limit. GS input is limited by
