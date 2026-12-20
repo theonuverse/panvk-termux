@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 00:59:11 +0100
-Subject: [PATCH 33/60] panfrost/kmod: kbase sync: fail waits and queries on a
+Subject: [PATCH 33/61] panfrost/kmod: kbase sync: fail waits and queries on a
  dead group
 
 What: with an event handler set, a wait whose objects are not all

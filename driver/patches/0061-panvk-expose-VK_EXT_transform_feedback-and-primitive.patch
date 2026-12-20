@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:46:53 +0100
+Subject: [PATCH 61/61] panvk: expose VK_EXT_transform_feedback and primitives
+ generated query
+
+What: VK_EXT_transform_feedback and VK_EXT_primitives_generated_query, with
+their features and limits, are exposed on v10+ when panvk_enable_gs_xfb is
+set, together with geometryShader. The PANVK_XFB_WIP test knob and the
+compile-test print in the VS compile loop are removed.
+Why: D-0018 step 6. The extensions were only reachable through a test
+environment variable.
+How: panvk_vX_physical_device.c uses instance->drirc.misc.enable_gs_xfb
+and PAN_ARCH >= 10 where it used getenv("PANVK_XFB_WIP");
+panvk_vX_shader.c loses the XFB_WIP_TEST block.
+Reference: VK_EXT_transform_feedback, VK_EXT_primitives_generated_query.
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2, only
+panvk_enable_gs_xfb=true (no PANVK_XFB_WIP, no vertex-stores-atomics knob).
+vulkaninfo lists both extensions with the knob, neither without.
+transform-feedback 0,40: 1565 pass, 17 fail, 1205 not supported (1570/12
+with the old test knob; 14 are the two-draw PG delta, 3 read
+pgqGenerated 0 and vary between runs). dEQP-VK.geometry 0,2: 123 / 2 / 9.
+No functional change on: devices below v10, or with the knob off.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 18 +++++++++++-------
+ src/panfrost/vulkan/panvk_vX_shader.c          | 10 ----------
+ 2 files changed, 11 insertions(+), 17 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 6837108a333..a654e341763 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -204,8 +204,10 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_private_data = true,
+       .EXT_primitive_topology_list_restart = true,
+       .EXT_provoking_vertex = true,
+-      .EXT_transform_feedback = getenv("PANVK_XFB_WIP") != NULL, /* XFB_WIP_TEST */
+-      .EXT_primitives_generated_query = PAN_ARCH >= 10 && getenv("PANVK_XFB_WIP") != NULL, /* XFB_WIP_TEST */
++      .EXT_transform_feedback =
++         PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb,
++      .EXT_primitives_generated_query =
++         PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb,
+       .EXT_queue_family_foreign = true,
+       .EXT_rasterization_order_attachment_access = PAN_ARCH >= 10,
+       .EXT_rgba10x6_formats = PAN_ARCH >= 11,
+@@ -628,11 +630,13 @@ panvk_per_arch(get_physical_device_features)(
+       .primitiveTopologyListRestart = true,
+       .primitiveTopologyPatchListRestart = false,
+ 
+-      .transformFeedback = getenv("PANVK_XFB_WIP") != NULL, /* XFB_WIP_TEST */
+-      .geometryStreams = getenv("PANVK_XFB_WIP") != NULL,
+-      .primitivesGeneratedQuery = PAN_ARCH >= 10 && getenv("PANVK_XFB_WIP") != NULL,
++      .transformFeedback = PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb,
++      .geometryStreams = PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb,
++      .primitivesGeneratedQuery =
++         PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb,
+       .primitivesGeneratedQueryWithRasterizerDiscard = false,
+-      .primitivesGeneratedQueryWithNonZeroStreams = PAN_ARCH >= 10 && getenv("PANVK_XFB_WIP") != NULL,
++      .primitivesGeneratedQueryWithNonZeroStreams =
++         PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb,
+       /* VK_EXT_provoking_vertex */
+       .provokingVertexLast = true,
+       .transformFeedbackPreservesProvokingVertex = false,
+@@ -1458,7 +1462,7 @@ panvk_per_arch(get_physical_device_properties)(
+    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
+             "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
+ 
+-   if (getenv("PANVK_XFB_WIP")) { /* XFB_WIP_TEST */
++   if (PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb) {
+       properties->maxTransformFeedbackStreams = 4;
+       properties->maxTransformFeedbackBuffers = 4;
+       properties->maxTransformFeedbackBufferSize = 1u << 30;
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 1899123a3d7..fa9b9948c1d 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1772,16 +1772,6 @@ panvk_compile_shader(struct panvk_device *dev,
+             return result;
+          }
+ 
+-         /* XFB_WIP_TEST */
+-         if (v == PANVK_VS_VARIANT_SW && shader->xfb.output_count &&
+-             getenv("PANVK_XFB_WIP")) {
+-            struct panvk_shader *t = NULL;
+-            VkResult r = panvk_per_arch(get_xfb_passthrough_gs)(
+-               dev, shader, MESA_PRIM_TRIANGLES, &t);
+-            fprintf(stderr, "XFB passthrough GS: result %d, outputs %u\n", r,
+-                    shader->xfb.output_count);
+-         }
+-
+          /* We dispatch SW VS with 1x1x1 workgroups and rely on workgroup
+           * merging. Nothing an application VS can do should inhibit merging.
+           */
