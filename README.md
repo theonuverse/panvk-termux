@@ -10,8 +10,15 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/theonuverse/panvk-termux?color=424242" alt="License"></a>
 </p>
 
-Run Linux desktop programs on a phone, inside Termux, drawn by the phone's own GPU. A Wayland compositor with windows, a panel, a
-keyboard, touch and clipboard, plus a Vulkan driver (PanVK) for Mali GPUs. No root, no virtual machine, no proot.
+Run Linux desktop programs on a phone, drawn by the phone's own GPU. A Wayland compositor (Pave) with windows, a panel, a
+keyboard, touch and clipboard, plus a Vulkan driver (PanVK) for Mali GPUs that talks to the phone's own `mali_kbase` kernel driver.
+No root and no virtual machine.
+
+There are two ways to use it:
+
+- **In Termux** (released): XFCE and Wayland programs run straight in Termux, no proot. This is what the quick start installs.
+- **KDE Plasma in a Fedora guest** (in development, not released yet): a Fedora 45 `proot-distro` container runs Plasma 6, with
+  KWin nested in Pave, OpenGL through Zink and our driver as a Fedora RPM. See [Status](#status).
 
 ## Quick start
 
@@ -50,8 +57,9 @@ starts a whole XFCE desktop (`pkg install xfce4` first); `pave run <program>` ru
 - The **compositor** (`wayland/core`, Rust) is the Wayland server and the window manager. It renders with Vulkan and shows its picture in
   one Android window.
 - The **Android app** (`wayland/app`, Kotlin) owns that window and forwards touch, keys, the on-screen keyboard and the clipboard.
-- The **driver** (`patches/`, `scripts/build-package.sh`) is PanVK talking to `mali_kbase` directly, packaged for Termux. Its Wayland
-  support passes buffers to the compositor as dma-bufs.
+- The **driver** is PanVK talking to `mali_kbase` directly. For Termux: `patches/` and `scripts/build-package.sh`. For the Fedora
+  guest: a new patch series on upstream Mesa in [`driver/`](driver/README.md), packaged as an RPM. Its Wayland support passes
+  buffers to the compositor as dma-bufs.
 - The **`pave` command** (`wayland/cli`) starts and stops sessions and sets the environment for graphical programs.
 
 ## What a phone needs
@@ -64,9 +72,38 @@ starts a whole XFCE desktop (`pkg install xfce4` first); `pave run <program>` ru
 
 ## Status
 
-The desktop is usable and covered by a suite of 40 tests that run on a real phone: Vulkan and OpenGL programs, GTK 4, Chromium,
-XFCE, X11 programs, input, clipboard, rotation, background and foreground cycles. It is a first release: expect rough edges, and
-please report them. What is known to be missing is in the [user guide](docs/USER-GUIDE.md#known-limits).
+Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 16). Last updated 2026-12-20.
+
+**Works and is tested**
+
+| Area | State |
+|---|---|
+| Termux desktop | XFCE, GTK 4, Chromium, X11 programs, input, clipboard, rotation, background and foreground cycles: a suite of 40 tests on a real phone. |
+| Driver (Fedora series, `driver/`) | PanVK on `mali_kbase` (CSF): Vulkan 1.4. Vulkan CTS 1/16 sample (196 groups): 68,761 pass, 0 fail, 0 crashes. Large render passes work (incremental rendering). |
+| Driver features (Fedora series) | BC1 to BC7 textures (decoded on the GPU, exact; a lower-memory ASTC path is opt-in), geometry shaders, transform feedback, primitives generated queries. CTS transform-feedback sample: 1582 pass, 0 fail. |
+| OpenGL | Zink on our driver: OpenGL 3.3 and OpenGL ES 3.1 for programs (was 2.1 / 2.0 before geometry shaders and transform feedback). |
+| KDE Plasma 6 | Runs nested in Pave on the GPU: wallpaper, panel, windows, Firefox (software-rendered). 30 minutes of glmark2 inside Plasma with no crash. glmark2 and vkmark run inside Plasma. |
+| Packaging | The driver as an RPM (`pave-mesa-vulkan-panvk`) built by CI and on the phone; installs beside Fedora's Mesa without touching it. |
+
+**Known problems**
+
+| Problem | State |
+|---|---|
+| KWin composites about 44 % slower on OpenGL ES 3.1 | KWin is kept on ES 2.0 by a driver setting; cause unknown |
+| KWin's Overview runs at 12 to 29 fps, not the display rate | Performance work (plan Phase 7) |
+| Firefox does not use the GPU | Its GPU probe fails under Android's SELinux |
+| Reboots on a Mali-G615 tablet under long Zink load (Issue #1) | Waiting for the reporter; not reproduced on our phone |
+| 30 transform-feedback CTS cases with adjacency primitives | Not supported yet |
+
+**Coming next** (from the [plan](docs/PLAN-FEDORA-PANVK.md))
+
+1. Driver features for desktops and games: non-solid fill, cull distance, multiple viewports, tessellation, depth bounds,
+   vertex-stage stores (D-0019 to D-0024); Vulkan for X11 programs without DRI3 (D-0030).
+2. Conformance (Vulkan CTS at 99.5 % or better), then performance (Plasma effects at the display rate).
+3. Games: Steam, Proton, FEX, DXVK and vkd3d-proton (DirectX through Vulkan). Nothing DirectX has been run yet.
+4. A release of the Fedora/Plasma path, then the Termux path brought in line with it.
+
+What is known to be missing from the Termux desktop is in the [user guide](docs/USER-GUIDE.md#known-limits).
 
 ## Documentation
 
@@ -75,14 +112,16 @@ please report them. What is known to be missing is in the [user guide](docs/USER
 | [User guide](docs/USER-GUIDE.md) | Windows, keys, touch, troubleshooting |
 | [Compositor](wayland/README.md) | Supported protocols, window management, how the parts talk |
 | [Status](docs/STATUS.md), [plan](docs/PLAN-FEDORA-PANVK.md) | Where the project stands and what comes next |
+| [Driver patches](driver/README.md), [CTS](docs/CTS.md) | The Fedora driver series, its package, and conformance results |
 | [Lessons](docs/LESSONS.md) | What went wrong on the way and why |
 
 ## Building
 
 Releases are built by GitHub Actions ([`release.yml`](.github/workflows/release.yml)); a push builds and tests nothing you have to run
 yourself. To build locally, see [`wayland/README.md`](wayland/README.md) (app, compositor, command); the driver package is built by
-`scripts/build-package.sh` (needs Docker). `scripts/test.sh` runs every test that needs no phone.
+`scripts/build-package.sh` (needs Docker). The Fedora driver RPM is built by CI (`driver-rpm.yml`) or with
+`scripts/driver/rpm.sh` on aarch64 Fedora. `scripts/test.sh` runs every test that needs no phone.
 
 ## License
 
-[MIT](LICENSE). The Mesa patches in `patches/` carry Mesa's licenses.
+[MIT](LICENSE). The Mesa patches in `patches/` and `driver/patches/` carry Mesa's licenses.
