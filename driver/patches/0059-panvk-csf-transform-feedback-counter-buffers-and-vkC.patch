@@ -1,0 +1,327 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:26:39 +0100
+Subject: [PATCH 59/59] panvk/csf: transform feedback counter buffers and
+ vkCmdDrawIndirectByteCount
+
+What: vkCmdBeginTransformFeedback copies the byte offsets from the counter
+buffers into the pass's slot and vkCmdEndTransformFeedback copies them
+back (two tiny libpan kernels); vkCmdDrawIndirectByteCount2EXT turns a
+counter into a VkDrawIndirectCommand with a kernel and draws from it.
+GS draws now split a multi-draw into single draws (with a count buffer, a
+kernel copies the commands and empties those past the count) and wait for
+the previous draw's kernels while a pass is active. The poly heap state
+is flushed after the CPU writes it.
+Why: D-0018 step 4. Without the flush the GPU could read the heap state's
+size as 0 (intermittent "GPU heap overflow, heap size 0" with the first
+indirect GS draw in a command buffer), which the byte-count draws hit.
+How: csf/panvk_vX_cmd_xfb.c (copies, WAIT after the Begin copy, a compute
+barrier before the End copy), CmdDrawIndirectByteCount2EXT and the split in
+panvk_cmd_draw_inner() in panvk_vX_cmd_draw.c, panvk_priv_mem_flush() in
+panvk_device_init_poly_heap_inner().
+Reference: VK_EXT_transform_feedback, the byte-count and counter-buffer
+rules of the spec.
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2, PANVK_XFB_WIP=1.
+transform-feedback 2,8: 234 pass, 0 fail; 3,8: 98 pass, 0 fail (earlier
+1/8 slices 155 and 133 before this patch). simple.draw_indirect_*
+(byte-count draws, counter offset, counter buffer offset, multiview): all
+that the limits allow pass. backward_dependency, _no_offset_array and the
+begin/endqueryindexed variants pass (they hit the heap bug before).
+dEQP-VK.geometry 0,2: 123 / 2 / 9 as before. Still failing:
+backward_dependency_indirect* (4 cases, they draw with
+vkCmdDrawIndirectCount, and the split loses gl_DrawID) and
+draw_indirect_counter_resubmit (the second submission writes nothing at the
+continued offset; cause not found).
+No functional change on: draws without transform feedback except the heap
+flush, panthor.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/libpan/geometry.cl             |  43 ++++++++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 110 ++++++++++++++++++++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c  |  46 +++++++-
+ src/panfrost/vulkan/panvk_vX_device.c       |   5 +
+ 4 files changed, 200 insertions(+), 4 deletions(-)
+
+diff --git a/src/panfrost/libpan/geometry.cl b/src/panfrost/libpan/geometry.cl
+index 790d67a7852..63aa10d6a6b 100644
+--- a/src/panfrost/libpan/geometry.cl
++++ b/src/panfrost/libpan/geometry.cl
+@@ -45,6 +45,49 @@ panlib_gs_setup_indirect(global struct poly_vertex_params *vp /* output */,
+                           is_prefix_summing, max_indices, shape);
+ }
+ 
++/* Transform feedback counter buffers: vkCmdBegin/EndTransformFeedback copy
++ * the byte offsets between the counter buffers and the command buffer's slot
++ * (the pre-GS kernel advances the slot). */
++KERNEL(1)
++panlib_xfb_copy_counter(global uint *dst, global uint *src)
++{
++   *dst = *src;
++}
++
++/* vkCmdDrawIndirectByteCountEXT: a VkDrawIndirectCommand from a counter */
++KERNEL(1)
++panlib_xfb_byte_count_draw(global uint *out, global uint *counter,
++                           uint counter_offset, uint vertex_stride,
++                           uint instance_count, uint first_instance)
++{
++   uint bytes = *counter;
++   out[0] = bytes > counter_offset ? (bytes - counter_offset) / vertex_stride
++                                   : 0;
++   out[1] = instance_count;
++   out[2] = 0;
++   out[3] = first_instance;
++}
++
++/* Indirect draws with a count buffer on the geometry path: copy the first
++ * max_count commands to a packed array and make the ones past the count
++ * draw nothing, so the caller can draw them one by one. */
++KERNEL(1)
++panlib_indirect_count_expand(global uint *out, constant uint *in,
++                             constant uint *count_buf, uint max_count,
++                             uint in_stride_words, uint words)
++{
++   uint i = cl_global_id.x;
++   uint count = min(*count_buf, max_count);
++
++   for (uint w = 0; w < words; w++)
++      out[i * words + w] = in[i * in_stride_words + w];
++
++   if (i >= count) {
++      out[i * words + 0] = 0; /* vertex/index count */
++      out[i * words + 1] = 0; /* instance count */
++   }
++}
++
+ KERNEL(1024)
+ panlib_prefix_sum_geom(constant struct poly_geometry_params *p)
+ {
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 3e91e31cf4c..5b4dacb0e57 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4241,6 +4241,56 @@ panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+    VkResult result;
+ 
++   /* The geometry path (launch_gs) handles one indirect draw at a time:
++    * split a multi-draw into single draws. With a count buffer, a kernel
++    * first copies the commands and empties those past the count. */
++   if (cmdbuf->state.gfx.gs.shader && draw.indirect.buffer_dev_addr &&
++       draw.indirect.count_buffer_dev_addr) {
++      const uint32_t max_count = draw.indirect.draw_count;
++      const uint32_t words = draw.index.index_size ? 5 : 4;
++      struct pan_ptr cmds =
++         panvk_cmd_alloc_dev_mem(cmdbuf, desc, max_count * words * 4, 16);
++      if (!cmds.gpu) {
++         vk_command_buffer_set_error(&cmdbuf->vk,
++                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         return;
++      }
++
++      struct panlib_indirect_count_expand_args args = {
++         .out = cmds.gpu,
++         .in = draw.indirect.buffer_dev_addr,
++         .count_buf = draw.indirect.count_buffer_dev_addr,
++         .max_count = max_count,
++         .in_stride_words = draw.indirect.stride / 4,
++         .words = words,
++      };
++      struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
++      panlib_indirect_count_expand_struct(&ctx, panlib_1d(max_count),
++                                          PANLIB_BARRIER_CSF_WAIT, args);
++
++      for (uint32_t i = 0; i < max_count; i++) {
++         struct panvk_draw_info single = draw;
++         single.indirect.draw_count = 1;
++         single.indirect.count_buffer_dev_addr = 0;
++         single.indirect.buffer_dev_addr = cmds.gpu + i * words * 4;
++         single.indirect.stride = words * 4;
++         panvk_cmd_draw_inner(cmdbuf, single);
++      }
++      return;
++   }
++
++   if (cmdbuf->state.gfx.gs.shader && draw.indirect.buffer_dev_addr &&
++       !draw.indirect.count_buffer_dev_addr && draw.indirect.draw_count > 1) {
++      const uint32_t count = draw.indirect.draw_count;
++      for (uint32_t i = 0; i < count; i++) {
++         struct panvk_draw_info single = draw;
++         single.indirect.draw_count = 1;
++         single.indirect.buffer_dev_addr += (uint64_t)i * draw.indirect.stride;
++         panvk_cmd_draw_inner(cmdbuf, single);
++      }
++      return;
++   }
++
+    /* If there's no hardware vertex shader, then nothing is going to generate
+     * positions so it's all undefined and we can skip the draw.  If we don't,
+     * we can end up in a situation where the IDVS faults.
+@@ -4296,6 +4346,16 @@ panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
+    assert(cmdbuf->state.gfx.tcs.shader == NULL);
+ 
+    if (gs) {
++      /* Transform feedback draws advance the same offsets: the previous
++       * draw's kernels must be done before this draw's read them. */
++      if (cmdbuf->state.xfb.active) {
++         const struct panvk_cs_deps xfb_deps = {
++            .src[PANVK_SUBQUEUE_COMPUTE].wait_sb_mask =
++               dev->csf.sb.all_iters_mask,
++         };
++         panvk_per_arch(emit_barrier)(cmdbuf, xfb_deps);
++      }
++
+       /* The polygon pipeline requires restarts to be unrolled first */
+       if (draw.index.restart_enable)
+          draw = unroll_restart(cmdbuf, draw);
+@@ -4420,6 +4480,56 @@ panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+    panvk_cmd_draw(cmdbuf, draw);
+ }
+ 
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdDrawIndirectByteCount2EXT)(
++   VkCommandBuffer commandBuffer, uint32_t instanceCount,
++   uint32_t firstInstance,
++   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfo,
++   uint32_t counterOffset, uint32_t vertexStride)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++
++   if (instanceCount == 0)
++      return;
++
++   /* Turn the counter into a VkDrawIndirectCommand with a kernel, then draw
++    * from it. */
++   struct pan_ptr cmd = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 16, 16);
++   if (!cmd.gpu) {
++      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      return;
++   }
++
++   struct panlib_xfb_byte_count_draw_args args = {
++      .out = cmd.gpu,
++      .counter = pCounterInfo->addressRange.address,
++      .counter_offset = counterOffset,
++      .vertex_stride = vertexStride,
++      .instance_count = instanceCount,
++      .first_instance = firstInstance,
++   };
++   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
++   panlib_xfb_byte_count_draw_struct(&ctx, panlib_1d(1),
++                                     PANLIB_BARRIER_CSF_SYNC, args);
++
++   const struct panvk_cs_deps deps = {
++      .src[PANVK_SUBQUEUE_COMPUTE].wait_sb_mask = dev->csf.sb.all_iters_mask,
++      .dst[PANVK_SUBQUEUE_VERTEX_TILER].wait_subqueue_mask =
++         BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE),
++   };
++   panvk_per_arch(emit_barrier)(cmdbuf, deps);
++
++   struct panvk_draw_info draw = {
++      .indirect.buffer_dev_addr = cmd.gpu,
++      .indirect.draw_count = 1,
++      .indirect.stride = 16,
++      .prim = panvk_get_client_prim(cmdbuf),
++   };
++
++   panvk_cmd_draw(cmdbuf, draw);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
+                                        VkBuffer _buffer, VkDeviceSize offset,
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c
+index 97806ff42fc..46c835aaf84 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_xfb.c
+@@ -4,6 +4,8 @@
+ 
+ #include "panvk_cmd_alloc.h"
+ #include "panvk_cmd_buffer.h"
++#include "panvk_cmd_precomp.h"
++#include "panvk_device.h"
+ #include "panvk_entrypoints.h"
+ 
+ /* Transform feedback runs on poly's geometry shader path: the draw's
+@@ -35,8 +37,7 @@ panvk_per_arch(CmdBeginTransformFeedback2EXT)(
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+    struct panvk_xfb_state *xfb = &cmdbuf->state.xfb;
+ 
+-   /* TODO (step 4): load the offsets from the counter buffers. Until then
+-    * every pass starts at offset 0. */
++   /* Buffers without a counter buffer start at offset 0 */
+    const uint32_t zeros[4] = {0};
+    struct pan_ptr offsets =
+       panvk_cmd_upload_dev_mem(cmdbuf, desc, zeros, sizeof(zeros), 16);
+@@ -47,6 +48,21 @@ panvk_per_arch(CmdBeginTransformFeedback2EXT)(
+ 
+    xfb->offsets_addr = offsets.gpu;
+    xfb->active = true;
++
++   for (uint32_t i = 0; pCounterInfos && i < counterBufferCount; i++) {
++      const uint64_t counter = pCounterInfos[i].addressRange.address;
++      if (!counter || firstCounterBuffer + i >= ARRAY_SIZE(xfb->bufs))
++         continue;
++
++      struct panlib_xfb_copy_counter_args args = {
++         .dst = offsets.gpu + 4 * (firstCounterBuffer + i),
++         .src = counter,
++      };
++      /* WAIT: the draws that follow read the offsets */
++      struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
++      panlib_xfb_copy_counter_struct(&ctx, panlib_1d(1),
++                                     PANLIB_BARRIER_CSF_WAIT, args);
++   }
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -57,6 +73,28 @@ panvk_per_arch(CmdEndTransformFeedback2EXT)(
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+ 
+-   /* TODO (step 4): store the offsets into the counter buffers. */
+-   cmdbuf->state.xfb.active = false;
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   struct panvk_xfb_state *xfb = &cmdbuf->state.xfb;
++
++   /* The last draw's kernels advance the offsets: let them finish first */
++   const struct panvk_cs_deps deps = {
++      .src[PANVK_SUBQUEUE_COMPUTE].wait_sb_mask = dev->csf.sb.all_iters_mask,
++   };
++   panvk_per_arch(emit_barrier)(cmdbuf, deps);
++
++   for (uint32_t i = 0; pCounterInfos && i < counterBufferCount; i++) {
++      const uint64_t counter = pCounterInfos[i].addressRange.address;
++      if (!counter || firstCounterBuffer + i >= ARRAY_SIZE(xfb->bufs))
++         continue;
++
++      struct panlib_xfb_copy_counter_args args = {
++         .dst = counter,
++         .src = xfb->offsets_addr + 4 * (firstCounterBuffer + i),
++      };
++      struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
++      panlib_xfb_copy_counter_struct(&ctx, panlib_1d(1),
++                                     PANLIB_BARRIER_CSF_SYNC, args);
++   }
++
++   xfb->active = false;
+ }
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index 8a74924c2e2..a90af613640 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -174,6 +174,11 @@ panvk_device_init_poly_heap_inner(struct panvk_device *dev)
+    state_cpu->bottom = 0;
+    state_cpu->size = PANVK_POLY_HEAP_SIZE;
+ 
++   /* The GPU reads these through a mapping the CPU cache may not be coherent
++    * with: without the flush a kernel can see size 0 and report a heap
++    * overflow. */
++   panvk_priv_mem_flush(dev->poly_heap.state, 0, sizeof(*state_cpu));
++
+    return VK_SUCCESS;
+ }
+ 
