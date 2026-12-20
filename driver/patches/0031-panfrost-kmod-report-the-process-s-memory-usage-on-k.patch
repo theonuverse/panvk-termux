@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 00:26:01 +0100
-Subject: [PATCH 31/63] panfrost/kmod: report the process's memory usage on
+Subject: [PATCH 31/64] panfrost/kmod: report the process's memory usage on
  kbase
 
 What: a new optional pan_kmod op, query_process_mem_usage, and the

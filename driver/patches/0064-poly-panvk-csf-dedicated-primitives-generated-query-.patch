@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:13:21 +0100
+Subject: [PATCH 64/64] poly, panvk/csf: dedicated primitives generated query
+ counter
+
+What: struct poly_geometry_params gets pg_query_counter[4] and poly_pre_gs()
+adds the stream's primitive count to it next to prims_generated_counter.
+PanVK points prims_generated_counter at the "needed" word of a transform
+feedback query and pg_query_counter at a primitives generated query. The
+snapshot, delta kernel (panlib_xfb_add_delta) and its extra dispatches in
+launch_gs() are removed.
+Why: with one shared counter, a primitives generated query and a transform
+feedback query on the same stream with two draws lost the second draw's
+primitives (32 instead of 64), and a snapshot in between raced.
+How: poly/geometry.h (field, size assert 79 -> 87 words), poly/cl/geometry.cl,
+init_xfb_params() and launch_gs() in csf/panvk_vX_cmd_draw.c,
+libpan/geometry.cl.
+Reference: VK_EXT_primitives_generated_query, VK_EXT_transform_feedback.
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2, default options.
+transform-feedback 0,40: 1582 pass, 0 fail, 1205 not supported (was 1565 /
+17). query-pool 0,6: 33 / 0. geometry 0,2 (with the vertex stores knob):
+123 / 2 / 9 as before.
+No functional change on: draws without queries.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/libpan/geometry.cl             |  9 ----
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 56 +++------------------
+ src/poly/cl/geometry.cl                     |  1 +
+ src/poly/geometry.h                         |  9 +++-
+ 4 files changed, 16 insertions(+), 59 deletions(-)
+
+diff --git a/src/panfrost/libpan/geometry.cl b/src/panfrost/libpan/geometry.cl
+index b630c2223fd..63aa10d6a6b 100644
+--- a/src/panfrost/libpan/geometry.cl
++++ b/src/panfrost/libpan/geometry.cl
+@@ -54,15 +54,6 @@ panlib_xfb_copy_counter(global uint *dst, global uint *src)
+    *dst = *src;
+ }
+ 
+-/* A primitives generated query and a transform feedback query on the same
+- * stream: the pre-GS kernel has one "needed" counter, so it adds to the
+- * transform feedback one and this adds the difference to the other. */
+-KERNEL(1)
+-panlib_xfb_add_delta(global uint *dst, global uint *now, global uint *before)
+-{
+-   *dst += *now - *before;
+-}
+-
+ /* vkCmdDrawIndirectByteCountEXT: a VkDrawIndirectCommand from a counter */
+ KERNEL(1)
+ panlib_xfb_byte_count_draw(global uint *out, global uint *counter,
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index be05b3292e3..e98db22840a 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -755,14 +755,15 @@ init_xfb_params(struct panvk_cmd_buffer *cmdbuf,
+    const struct panvk_xfb_state *xfb = &cmdbuf->state.xfb;
+ 
+    for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; i++) {
+-      /* "Needed" primitives: what the GS emitted into the stream, counted by
+-       * a primitives generated query or by the "needed" word of a transform
+-       * feedback query (both on one stream: launch_gs() copies the delta
+-       * to the generated one). */
++      /* "Needed" primitives: what the GS emitted into the stream, counted
++       * into the "needed" word of a transform feedback query, and (own
++       * counter, so both queries can run on one stream) into a primitives
++       * generated query. */
+       gp->prims_generated_counter[i] =
+-         xfb->tf_report[i]   ? xfb->tf_report[i] + sizeof(uint64_t)
+-         : xfb->pg_report[i] ? xfb->pg_report[i]
+-                             : PAN_SHADER_OOB_ADDRESS;
++         xfb->tf_report[i] ? xfb->tf_report[i] + sizeof(uint64_t)
++                           : PAN_SHADER_OOB_ADDRESS;
++      gp->pg_query_counter[i] =
++         xfb->pg_report[i] ? xfb->pg_report[i] : PAN_SHADER_OOB_ADDRESS;
+ 
+       /* "Written" primitives: the ones that fit in the buffers */
+       gp->xfb_prims_generated_counter[i] =
+@@ -3759,32 +3760,6 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+                                     barrier, sum);
+    }
+ 
+-   /* Streams with both queries: remember the "needed" counter before the
+-    * pre-GS kernel moves it */
+-   struct pan_ptr snaps = {0};
+-   const struct panvk_xfb_state *xq = &cmdbuf->state.xfb;
+-   if (run_pre) {
+-      for (unsigned i = 0; i < 4; i++) {
+-         if (!xq->pg_report[i] || !xq->tf_report[i])
+-            continue;
+-         if (!snaps.gpu) {
+-            snaps = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 16, 16);
+-            if (!snaps.gpu) {
+-               vk_command_buffer_set_error(&cmdbuf->vk,
+-                                           VK_ERROR_OUT_OF_DEVICE_MEMORY);
+-               return draw;
+-            }
+-         }
+-         struct panlib_xfb_copy_counter_args args = {
+-            .dst = snaps.gpu + 4 * i,
+-            .src = xq->tf_report[i] + sizeof(uint64_t),
+-         };
+-         struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+-         panlib_xfb_copy_counter_struct(&ctx, panlib_1d(1),
+-                                        PANLIB_BARRIER_CSF_WAIT, args);
+-      }
+-   }
+-
+    if (run_pre) {
+       dispatches_left--;
+       struct panvk_dispatch_info pre_disp = {
+@@ -3795,21 +3770,6 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       launch_gfx_cs(cmdbuf, pre, &cmdbuf->state.gfx.gs.desc, 0, &pre_disp);
+    }
+ 
+-   if (snaps.gpu) {
+-      for (unsigned i = 0; i < 4; i++) {
+-         if (!xq->pg_report[i] || !xq->tf_report[i])
+-            continue;
+-         struct panlib_xfb_add_delta_args args = {
+-            .dst = xq->pg_report[i],
+-            .now = xq->tf_report[i] + sizeof(uint64_t),
+-            .before = snaps.gpu + 4 * i,
+-         };
+-         struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+-         panlib_xfb_add_delta_struct(&ctx, panlib_1d(1),
+-                                     PANLIB_BARRIER_CSF_WAIT, args);
+-      }
+-   }
+-
+    if (main->bin_size) {
+       dispatches_left--;
+       struct panvk_dispatch_info gs_disp;
+diff --git a/src/poly/cl/geometry.cl b/src/poly/cl/geometry.cl
+index b7f48d82033..70879fb3989 100644
+--- a/src/poly/cl/geometry.cl
++++ b/src/poly/cl/geometry.cl
+@@ -312,6 +312,7 @@ poly_pre_gs(global struct poly_geometry_params *p, uint streams,
+                                                  prefix_sum, unrolled_in_prims);
+ 
+       *(p->prims_generated_counter[i]) += in_prims[i];
++      *(p->pg_query_counter[i]) += in_prims[i];
+    }
+ 
+    uint4 prims = in_prims;
+diff --git a/src/poly/geometry.h b/src/poly/geometry.h
+index 8c580971b17..59f0f7fd3e9 100644
+--- a/src/poly/geometry.h
++++ b/src/poly/geometry.h
+@@ -258,6 +258,11 @@ struct poly_geometry_params {
+ 
+    /* Address of the primitives generated counters */
+    DEVICE(uint) prims_generated_counter[POLY_MAX_VERTEX_STREAMS];
++
++   /* A second, independent counter of the same count: a primitives generated
++    * query running next to a transform feedback query ("needed" above) on
++    * one stream. */
++   DEVICE(uint) pg_query_counter[POLY_MAX_VERTEX_STREAMS];
+    DEVICE(uint) xfb_prims_generated_counter[POLY_MAX_VERTEX_STREAMS];
+    DEVICE(uint) xfb_overflow[POLY_MAX_VERTEX_STREAMS];
+    DEVICE(uint) xfb_any_overflow;
+@@ -319,8 +324,8 @@ struct poly_geometry_params {
+     */
+    uint32_t input_topology;
+ } PACKED;
+-static_assert(sizeof(struct poly_geometry_params) == 79 * 4,
+-              "struct poly_geometry_params must be 79 words");
++static_assert(sizeof(struct poly_geometry_params) == 87 * 4,
++              "struct poly_geometry_params must be 87 words");
+ 
+ static inline void
+ poly_geometry_params_init(struct poly_geometry_params *p,
