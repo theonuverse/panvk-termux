@@ -1234,6 +1234,33 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
        - BC6H: the worst case (9x). Options: B10G11R11 UFLOAT for BC6H_UFLOAT (5x, lossy: 6/5-bit mantissas), or our own ASTC HDR encoder (2x) as a project of its own. No AFRC.
     3. First D-0017 step: a PSNR harness in `tools/bcn-test` (real BC textures, exact decode as the reference) to put our own numbers in the quality column before any path ships.
   - **Not done in this pass:** no AFRC or repack code; AFRC quality not measured on this GPU; DXVK's queue choice not checked; BC6H cooperative not prototyped.
+- **First step done, 2026-12-20 (Opus 5.5, high): the quality harness, and the numbers for every path that needs no driver code.**
+  - **Tool:** `tools/bcn-test/bcn_psnr.c` with `bcn_lowmem_ref.h` (`PW_SSH=... tools/bcn-test/run.sh psnr`, about 3 minutes in the guest). Four 1024x1024 crops of the guest's wallpapers (`Next` light and dark, Fedora 45 day and night), encoded to BC with Mesa's own util/format encoders. BC4 is their luminance, BC5 a normal map made from it, BC1_RGBA a cut-out (the darker half transparent). Our encoders write the ASTC and EAC blocks. The Mali's texture unit decodes them (`texelFetch` into a float buffer). They are compared with the exact decode (`bcn_ref.h`). `random` adds random BC1 blocks of every kind.
+  - **Our blocks mean what we think:** the GPU's decode equals the encoder's own model on every texel of every image and of the random blocks (1-partition, 2-partition with the spec's partition hash, mixed CEM classes 4+8 and 8+12, dual plane, trit weights). So the encoders are the bit-exact reference for the GPU shaders still to write.
+  - **ASTC decode mode matters:** with the default FP16 decode, the Mali gives C/65536 truncated to 11 significant bits, so an endpoint of 162 samples as 161.49 and rounds to 161. With `VK_EXT_astc_decode_mode` R8G8B8A8_UNORM, which PanVK has (`astc.narrow`), it gives round(C * 255 / 65535), and the endpoints come back exact. **The hidden ASTC plane's views must set the narrow mode** inside the driver.
+  - **BC1 -> ASTC 4x4 repack** (narrow decode, against the exact decode):
+
+    | Image | Four-colour and three-colour blocks | Loss against the source |
+    |---|---|---|
+    | next / next-dark / f45-day / f45-night | 56.8 / 60.8 / 56.8 / 58.7 dB, **max 1 LSB**, 5-14 % of texels 1 off | 37.71 -> 37.67, 39.71 -> 39.66, 35.36 -> 35.16, 40.23 -> 40.17 dB |
+
+    The 1-LSB step is ASTC's 21/64 and 43/64 instead of 1/3 and 2/3; three-colour blocks without black are exact apart from rounding (weights 0, 32, 64 in trits).
+  - **BC1 cut-out blocks (three colours plus transparent black):** 53 to 67 % of the blocks of the cut-out images. Two ways:
+    - **Exact for transparent texels (the spec's rule, the default):** a 2-partition block. When one of the 1024 patterns puts exactly the transparent texels in one partition, it is a constant-black CEM 4 partition next to a CEM 8 line with 7-bit endpoints: **max 1 LSB**. That happens in 44 to 96 % of these blocks (fully transparent blocks included). Otherwise the second partition holds black and one more colour, with 5-bit endpoints: 44.6-46.4 dB on those blocks, **max 9 to 30 LSB** on opaque texels next to transparent ones. Whole images, opaque RGB: 49.2-56.0 dB, max 9-30 LSB; alpha and transparent texels exact.
+    - **Option, not exact:** only the transparent texels' alpha counts, so a dual-plane block wins at cut-out edges. Opaque RGB: 54.1-57.3 dB, **max 4 LSB**. But transparent texels keep a colour of the line instead of black (up to 229 LSB off), which changes the colour fringe that bilinear filtering pulls in at cut-out edges. `BCN_BC1_FRINGE=1` in the harness. The owner decides whether to offer it.
+  - **BC4/BC5 -> EAC R11/RG11 against -> R8/RG8** (errors in steps of 8 bits; R8/RG8 is CPU rounding of the exact 16-bit decode, not a GPU run):
+
+    | Image | BC4 U/S EAC | BC4 R8 | BC5 U/S EAC | BC5 RG8 | Normal angle, EAC mean/max | RG8 mean/max |
+    |---|---|---|---|---|---|---|
+    | next | 63.9/63.8 dB, max 4.3/6.7 | 66.2-66.6 dB, max 0.43 | 60.2/61.6 dB, max 5.4/11.8 | 63.0-65.1 dB | 0.12/3.2 and 0.07/**18.9** deg | 0.10/0.37 deg |
+    | next-dark | 60.1/59.4, max 6.9/18.2 | 68.7-70.5 | 58.9/58.4, max 8.7/17.5 | 64.9-68.1 | 0.11/7.7 and 0.06/**18.8** | 0.08/0.49 |
+    | f45-day | 75.6/75.6, max 0.4 | 73.3 | 69.3/81.1, max 2.0/1.0 | 67.2-79.9 | 0.05/0.9 and 0.01/0.5 | 0.06/0.23 |
+    | f45-night | 53.3/53.8, max 2.5, **30 % of texels off** | 59.7 | 49.2/49.4, max 5.8, **50 % off** | 59.9 | 0.48/2.9 | 0.15/0.28 |
+
+    Our search tries the 16 tables, the multipliers whose span fits the block's range, and a few base values. Trying every multiplier and more bases (`BCN_EAC_FULL=1`) gains only 0.1-0.4 dB and is 17 times slower, so the loss is EAC's own. EAC beats 8 bits only on images with large flat areas (f45-day). It loses 3 to 10 dB on dark, smooth gradients (night: half the texels off), and it has outliers of up to 18 steps and 19 degrees on SNORM normal maps. R8/RG8 is never more than half a step off. Cost: EAC 1 B per texel for BC5 (2x the BC data with the raw blocks kept), RG8 2 B (3x); BC4 half of that. The CPU search takes 0.4-3.7 s per 1024x1024 channel on one core; a GPU version would need the same pruned search.
+  - **Owner's choice needed** (the plan's "or R8/RG8 if EAC loses too much"): **recommended: R8/RG8 for BC4/BC5** (3x instead of 5x, near exact); EAC only if the extra third of RAM matters more than the losses above.
+  - **Not measured yet:** AFRC for BC2/BC3/BC7 (needs AFRC in PanVK first: a render target and texture descriptor path for the hidden plane); BC7 -> ASTC re-encode (the fallback if AFRC loses); BC6H.
+  - **Next steps:** (1) the owner's choice for BC4/BC5 and for the cut-out option; (2) the BC1 -> ASTC path in the driver: a compute shader that writes the ASTC blocks into the hidden plane through a `R32G32B32A32_UINT` view, checked bit for bit against `bcn_lowmem_ref.h`, views with the narrow decode mode, then `bcn_upload` and the CTS BC cases; (3) R8/RG8 or EAC for BC4/BC5 the same way; (4) AFRC in PanVK and its quality measurement.
 - **Done when:** the D-0016 tests still pass with AFBC on. With `astc`, games show textures with minor quality loss, and memory use for a known title drops by about 4×.
 
 #### D-0018: geometry shaders and transform feedback on by default

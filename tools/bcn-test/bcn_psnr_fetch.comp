@@ -1,0 +1,17 @@
+#version 450
+/* bcn_psnr.c: every texel of a compressed image through the texture unit
+ * (the GPU's own ASTC or EAC decoder), stored as floats.
+ */
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D u_tex;
+layout(set = 0, binding = 1, std430) writeonly buffer Out { vec4 v[]; } o;
+layout(push_constant) uniform P { ivec2 extent; } p;
+void
+main()
+{
+   ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+   if (any(greaterThanEqual(c, p.extent)))
+      return;
+   o.v[c.y * p.extent.x + c.x] = texelFetch(u_tex, c, 0);
+}

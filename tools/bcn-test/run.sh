@@ -13,9 +13,38 @@
 #   coop: BC7's per-texel slot is bc7_coop.comp (research): test, bench,
 #     uniform, on PanVK only (it needs a 16-wide subgroup to be one block)
 #   none: build only
+#   psnr: D-0017's quality harness (bcn_psnr.c) on PanVK: four wallpaper
+#     crops (1024x1024) of the guest, plus random BC1 blocks; built alone
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 devices=${*:-lvp panvk}
+if [ "$devices" = psnr ]; then
+   for f in bcn_ref.h bcn_lowmem_ref.h bcn_psnr.c bcn_psnr_fetch.comp; do
+      "$root/scripts/phone/guest.sh" "mkdir -p ~/bcn-test && cat >~/bcn-test/$f" <"$root/tools/bcn-test/$f"
+   done
+   exec "$root/scripts/phone/guest.sh" "
+set -e
+b=\$HOME/build/mesa-dev s=\$HOME/src/mesa
+ninja -C \$b src/util/libmesa_util.a >/dev/null
+flags=\$(python3 -c 'import json,shlex,sys
+for e in json.load(open(sys.argv[1])):
+    if e[\"file\"].endswith(\"u_format_bptc.c\"):
+        print(\" \".join(a for a in shlex.split(e[\"command\"]) if a[:2] in (\"-I\",\"-D\")))
+        break' \$b/compile_commands.json)
+cd ~/bcn-test
+glslangValidator -V -S comp --quiet --vn bcn_psnr_fetch_spv -o bcn_psnr_fetch_spv.h bcn_psnr_fetch.comp
+cd \$b && cc -O2 -std=gnu11 -Wall -Wno-unused-function -o ~/bcn-test/bcn_psnr ~/bcn-test/bcn_psnr.c \$flags -I\$HOME/bcn-test \
+   \$b/src/util/libmesa_util.a -lvulkan -lm -lpthread -lz -lzstd -ldl
+cd ~/bcn-test && mkdir -p img
+conv() { [ -s img/\$2.rgba ] || ffmpeg -loglevel error -y -i \$1 -vf \"crop=1024:1024:\$3:\$4\" -f rawvideo -pix_fmt rgba img/\$2.rgba; }
+conv /usr/share/wallpapers/Next/contents/images/5120x2880.png next 2048 928
+conv /usr/share/wallpapers/Next/contents/images_dark/5120x2880.png next-dark 3000 1200
+conv /usr/share/backgrounds/f45/default/f45-01-day.jxl f45-day 1400 600
+conv /usr/share/backgrounds/f45/default/f45-01-night.jxl f45-night 400 300
+VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_psnr Mali random \
+   img/next.rgba:1024x1024 img/next-dark.rgba:1024x1024 img/f45-day.rgba:1024x1024 img/f45-night.rgba:1024x1024
+"
+fi
 "$root/scripts/phone/guest.sh" 'mkdir -p ~/bcn-test && cat >~/bcn-test/bcn_test.c' <"$root/tools/bcn-test/bcn_test.c"
 "$root/scripts/phone/guest.sh" 'cat >~/bcn-test/bcn_floor.comp' <"$root/tools/bcn-test/bcn_floor.comp"
 "$root/scripts/phone/guest.sh" 'cat >~/bcn-test/bc7_coop.comp' <"$root/tools/bcn-test/bc7_coop.comp"

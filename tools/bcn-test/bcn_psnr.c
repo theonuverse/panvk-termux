@@ -1,0 +1,614 @@
+/*
+ * D-0017 quality harness: how much a low-memory path loses against the
+ * exact decode (D-0016), on real images.
+ *
+ * Source images (raw RGBA8, from run.sh) are encoded to BC with Mesa's own
+ * util/format encoders (the input a game would ship); the exact decode is
+ * bcn_ref.h. Each path's blocks come from bcn_lowmem_ref.h (our encoders)
+ * and are decoded by the GPU's texture unit (texelFetch into a float
+ * buffer), so the numbers are what the Mali really samples:
+ *
+ *   BC1_RGB, BC1_RGBA (cut-out alpha) -> ASTC 4x4 repack
+ *   BC4/BC5 UNORM and SNORM -> EAC R11/RG11, and -> R8/RG8 (rounding, CPU)
+ *
+ * BC4 is the image's luminance, BC5 a normal map made from it. Printed per
+ * image and path: PSNR against the exact decode and against the source,
+ * the largest error, the share of texels that differ, the angular error of
+ * the BC5 normals, and how many texels of the GPU's decode differ from the
+ * encoder's own model (0 means our blocks mean what we think they mean).
+ * "random" adds random BC1 blocks (every block kind) for the model check.
+ *
+ * Environment: BCN_PSNR_FP16=0..5 the ASTC decode model (bcn_lowmem_ref.h;
+ * default 5, the UNORM8 decode mode; 0 is the default FP16 decode),
+ * BCN_EAC_FULL=1 the exhaustive EAC search, BCN_BC1_FRINGE=1 the cut-out
+ * option that ignores the RGB of transparent texels, BCN_PSNR_DUMP=1 the
+ * first texels where the GPU and the model differ.
+ *
+ * Usage: bcn_psnr <device> [random] file.rgba:WxH ...
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+
+#include <vulkan/vulkan.h>
+
+#include "util/format/texcompress_bptc_tmp.h"
+#include "util/format/u_format_s3tc.h"
+#include "util/format/u_format_rgtc.h"
+
+#include "bcn_psnr_fetch_spv.h"
+
+#define CHECK(x)                                                                \
+   do {                                                                         \
+      VkResult r_ = (x);                                                        \
+      if (r_ != VK_SUCCESS) {                                                   \
+         fprintf(stderr, "%s:%d: %s = %d\n", __FILE__, __LINE__, #x, r_);       \
+         exit(2);                                                               \
+      }                                                                         \
+   } while (0)
+
+#include "bcn_ref.h"
+#include "bcn_lowmem_ref.h"
+
+/* ---- Vulkan ---------------------------------------------------------- */
+
+static VkInstance inst;
+static VkDevice dev;
+static VkPhysicalDevice pdev;
+static VkQueue queue;
+static uint32_t qfam;
+static VkCommandPool pool;
+static PFN_vkCmdPushDescriptorSetKHR push_desc;
+static VkPipelineLayout pl;
+static VkPipeline fetch_pipe;
+
+static uint32_t
+mem_type(uint32_t bits, VkMemoryPropertyFlags want)
+{
+   VkPhysicalDeviceMemoryProperties p;
+   vkGetPhysicalDeviceMemoryProperties(pdev, &p);
+   for (uint32_t i = 0; i < p.memoryTypeCount; i++)
+      if ((bits & (1u << i)) && (p.memoryTypes[i].propertyFlags & want) == want)
+         return i;
+   fprintf(stderr, "no memory type\n");
+   exit(2);
+}
+
+static VkDeviceMemory
+alloc_mem(VkMemoryRequirements req, VkMemoryPropertyFlags want)
+{
+   VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, mem_type(req.memoryTypeBits, want)};
+   VkDeviceMemory m;
+   CHECK(vkAllocateMemory(dev, &ai, NULL, &m));
+   return m;
+}
+
+static VkBuffer
+make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkDeviceMemory *mem, void **map)
+{
+   VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage};
+   VkBuffer b;
+   CHECK(vkCreateBuffer(dev, &bi, NULL, &b));
+   VkMemoryRequirements req;
+   vkGetBufferMemoryRequirements(dev, b, &req);
+   *mem = alloc_mem(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+   CHECK(vkBindBufferMemory(dev, b, *mem, 0));
+   CHECK(vkMapMemory(dev, *mem, 0, size, 0, map));
+   return b;
+}
+
+static void
+init_device(const char *want)
+{
+   VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
+   VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+   CHECK(vkCreateInstance(&ici, NULL, &inst));
+   uint32_t n = 8;
+   VkPhysicalDevice pds[8];
+   VkPhysicalDeviceProperties props;
+   CHECK(vkEnumeratePhysicalDevices(inst, &n, pds));
+   for (uint32_t i = 0; i < n; i++) {
+      vkGetPhysicalDeviceProperties(pds[i], &props);
+      if (strstr(props.deviceName, want)) {
+         pdev = pds[i];
+         break;
+      }
+   }
+   if (!pdev) {
+      fprintf(stderr, "no device matching \"%s\"\n", want);
+      exit(2);
+   }
+   printf("device: %s\n", props.deviceName);
+   VkPhysicalDeviceFeatures feat;
+   vkGetPhysicalDeviceFeatures(pdev, &feat);
+   printf("textureCompressionASTC_LDR %u, textureCompressionETC2 %u\n", feat.textureCompressionASTC_LDR,
+          feat.textureCompressionETC2);
+
+   VkQueueFamilyProperties qf[8];
+   uint32_t nq = 8;
+   vkGetPhysicalDeviceQueueFamilyProperties(pdev, &nq, qf);
+   for (qfam = 0; qfam < nq && !(qf[qfam].queueFlags & VK_QUEUE_COMPUTE_BIT); qfam++)
+      ;
+   float prio = 1.0f;
+   VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, qfam, 1, &prio};
+   const char *exts[] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME};
+   VkPhysicalDeviceFeatures enable = {.textureCompressionASTC_LDR = feat.textureCompressionASTC_LDR,
+                                      .textureCompressionETC2 = feat.textureCompressionETC2};
+   VkDeviceCreateInfo dci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .queueCreateInfoCount = 1,
+      .pQueueCreateInfos = &qci,
+      .enabledExtensionCount = 2,
+      .ppEnabledExtensionNames = exts,
+      .pEnabledFeatures = &enable,
+   };
+   CHECK(vkCreateDevice(pdev, &dci, NULL, &dev));
+   vkGetDeviceQueue(dev, qfam, 0, &queue);
+   push_desc = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetKHR");
+   VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, 0, qfam};
+   CHECK(vkCreateCommandPool(dev, &pci, NULL, &pool));
+
+   VkDescriptorSetLayoutBinding binds[2] = {
+      {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+      {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+   };
+   VkDescriptorSetLayoutCreateInfo dslci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL,
+                                            VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, 2, binds};
+   VkDescriptorSetLayout dsl;
+   CHECK(vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl));
+   VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+   VkPipelineLayoutCreateInfo plci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &dsl, 1, &pcr};
+   CHECK(vkCreatePipelineLayout(dev, &plci, NULL, &pl));
+   VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(bcn_psnr_fetch_spv),
+                                  bcn_psnr_fetch_spv};
+   VkShaderModule mod;
+   CHECK(vkCreateShaderModule(dev, &mi, NULL, &mod));
+   VkComputePipelineCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main"},
+      .layout = pl,
+   };
+   CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &fetch_pipe));
+}
+
+/* Uploads blocks of a compressed format, samples every texel with
+ * texelFetch, returns w * h * 4 floats (malloc'd).
+ */
+/* ASTC views: decode mode R8G8B8A8_UNORM (VK_EXT_astc_decode_mode) */
+static bool g_narrow;
+
+static float *
+gpu_decode(VkFormat fmt, const void *blocks, size_t bytes, unsigned w, unsigned h)
+{
+   VkImageViewASTCDecodeModeEXT dm = {VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT, NULL,
+                                      VK_FORMAT_R8G8B8A8_UNORM};
+   VkImageCreateInfo ii = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = fmt,
+      .extent = {w, h, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+   };
+   VkImage img;
+   CHECK(vkCreateImage(dev, &ii, NULL, &img));
+   VkMemoryRequirements req;
+   vkGetImageMemoryRequirements(dev, img, &req);
+   VkDeviceMemory imem = alloc_mem(req, 0);
+   CHECK(vkBindImageMemory(dev, img, imem, 0));
+   VkImageViewCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .pNext = g_narrow && fmt == VK_FORMAT_ASTC_4x4_UNORM_BLOCK ? &dm : NULL,
+      .image = img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = fmt,
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+   };
+   VkImageView view;
+   CHECK(vkCreateImageView(dev, &vi, NULL, &view));
+
+   VkDeviceMemory smem, omem;
+   void *smap, *omap;
+   VkBuffer src = make_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &smem, &smap);
+   memcpy(smap, blocks, bytes);
+   size_t obytes = (size_t)w * h * 16;
+   VkBuffer out = make_buffer(obytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &omem, &omap);
+
+   VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool,
+                                      VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+   VkCommandBuffer cb;
+   CHECK(vkAllocateCommandBuffers(dev, &cai, &cb));
+   VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                  .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+   CHECK(vkBeginCommandBuffer(cb, &bi));
+   VkImageMemoryBarrier b = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = img,
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+   };
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                        &b);
+   VkBufferImageCopy r = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
+   vkCmdCopyBufferToImage(cb, src, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+   b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+   b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+   b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL,
+                        1, &b);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, fetch_pipe);
+   VkDescriptorImageInfo dii = {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+   VkDescriptorBufferInfo dbi = {out, 0, VK_WHOLE_SIZE};
+   VkWriteDescriptorSet wr[2] = {
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &dii},
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi},
+   };
+   push_desc(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 2, wr);
+   int32_t ext[2] = {(int32_t)w, (int32_t)h};
+   vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, ext);
+   vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
+   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0,
+                        NULL);
+   CHECK(vkEndCommandBuffer(cb));
+   VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+   CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+   CHECK(vkQueueWaitIdle(queue));
+   float *res = malloc(obytes);
+   memcpy(res, omap, obytes);
+   vkFreeCommandBuffers(dev, pool, 1, &cb);
+   vkDestroyBuffer(dev, src, NULL);
+   vkDestroyBuffer(dev, out, NULL);
+   vkFreeMemory(dev, smem, NULL);
+   vkFreeMemory(dev, omem, NULL);
+   vkDestroyImageView(dev, view, NULL);
+   vkDestroyImage(dev, img, NULL);
+   vkFreeMemory(dev, imem, NULL);
+   return res;
+}
+
+/* ---- metrics --------------------------------------------------------- */
+
+struct acc {
+   double se, maxe;
+   unsigned long n, diff;
+};
+
+static void
+acc_add(struct acc *a, double ref, double v, double lsb)
+{
+   double e = v - ref;
+   a->se += e * e;
+   a->n++;
+   if (fabs(e) > a->maxe)
+      a->maxe = fabs(e);
+   if (fabs(e) > lsb * 0.5)
+      a->diff++;
+}
+
+/* PSNR with peak 1 (values in [0,1]); inf prints as "exact" */
+static void
+acc_print(const char *what, const struct acc *a, double lsb)
+{
+   double mse = a->se / a->n;
+   if (mse == 0)
+      printf("  %-26s exact\n", what);
+   else
+      printf("  %-26s %6.2f dB  max %5.2f LSB  %5.2f%% texels differ\n", what, 10 * log10(1.0 / mse), a->maxe / lsb,
+             100.0 * a->diff / a->n);
+}
+
+/* ---- images ---------------------------------------------------------- */
+
+struct image {
+   const char *name;
+   unsigned w, h;
+   uint8_t *rgba;
+};
+
+static double
+lum(const uint8_t *p)
+{
+   return (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]) / 255.0;
+}
+
+/* BC1 through ASTC: blocks of a w x h RGBA8 image (exact decode compared). */
+static void
+test_bc1(const char *label, const uint8_t *bc, unsigned w, unsigned h, bool alpha, const uint8_t *src)
+{
+   unsigned bw = w / 4, bh = h / 4, nb = bw * bh;
+   uint8_t *astc = malloc((size_t)nb * 16);
+   uint8_t(*model)[4] = malloc((size_t)w * h * 4);
+   uint8_t(*exact)[4] = malloc((size_t)w * h * 4);
+   uint8_t *kind = malloc((size_t)w * h);
+   struct lm_stats st = {0};
+   for (unsigned by = 0; by < bh; by++)
+      for (unsigned bx = 0; bx < bw; bx++) {
+         unsigned i = by * bw + bx;
+         uint8_t m[16][4];
+         lm_bc1_to_astc(bc + 8 * i, alpha, astc + 16 * i, m, &st);
+         for (unsigned t = 0; t < 16; t++) {
+            unsigned x = bx * 4 + (t & 3), y = by * 4 + (t >> 2);
+            memcpy(model[y * w + x], m[t], 4);
+            kind[y * w + x] = st.last;
+            ref_s3tc_color(bc + 8 * i, t, false, alpha, exact[y * w + x]);
+         }
+      }
+   float *g = gpu_decode(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, astc, (size_t)nb * 16, w, h);
+   struct acc vs_exact = {0}, vs_src = {0}, ex_src = {0}, a_exact = {0}, opq = {0}, trn = {0}, by_kind[5] = {{0}};
+   unsigned long model_bad = 0, model_bad_1 = 0;
+   for (unsigned p = 0; p < w * h; p++) {
+      uint8_t gv[4];
+      for (unsigned c = 0; c < 4; c++)
+         gv[c] = (uint8_t)floor(g[4 * p + c] * 255.0f + 0.5f);
+      bool bad = false, bad1 = false;
+      for (unsigned c = 0; c < 4; c++) {
+         int d = abs(gv[c] - model[p][c]);
+         bad |= d != 0, bad1 |= d > 1;
+      }
+      model_bad += bad, model_bad_1 += bad1;
+      if (bad && getenv("BCN_PSNR_DUMP") && model_bad <= 12) {
+         for (unsigned c = 0; c < 3; c++) {
+            uint32_t bits;
+            memcpy(&bits, &g[4 * p + c], 4);
+            printf("   texel %u ch %u: gpu %08x = %.6f (x65535 %.3f, x255 %.4f) model %u\n", p, c, bits, g[4 * p + c],
+                   g[4 * p + c] * 65535.0, g[4 * p + c] * 255.0, model[p][c]);
+         }
+      }
+      for (unsigned c = 0; c < 3; c++) {
+         acc_add(&vs_exact, exact[p][c] / 255.0, gv[c] / 255.0, 1 / 255.0);
+         acc_add(exact[p][3] ? &opq : &trn, exact[p][c] / 255.0, gv[c] / 255.0, 1 / 255.0);
+         if (exact[p][3])
+            acc_add(&by_kind[kind[p]], exact[p][c] / 255.0, gv[c] / 255.0, 1 / 255.0);
+         if (src) {
+            acc_add(&vs_src, src[4 * p + c] / 255.0, gv[c] / 255.0, 1 / 255.0);
+            acc_add(&ex_src, src[4 * p + c] / 255.0, exact[p][c] / 255.0, 1 / 255.0);
+         }
+      }
+      if (alpha)
+         acc_add(&a_exact, exact[p][3] / 255.0, gv[3] / 255.0, 1 / 255.0);
+   }
+   printf(" %s -> ASTC 4x4: blocks four-colour %lu, three-colour %lu, three+black: 2-partition %lu (black alone %lu), dual-plane %lu\n",
+          label, st.four, st.three, st.black_2p + st.black_cem4, st.black_cem4, st.black_dual);
+   acc_print("RGB vs exact", &vs_exact, 1 / 255.0);
+   if (alpha) {
+      acc_print("alpha vs exact", &a_exact, 1 / 255.0);
+      acc_print("RGB, opaque texels", &opq, 1 / 255.0);
+      if (trn.n)
+         acc_print("RGB, transparent texels", &trn, 1 / 255.0);
+   }
+   if (src) {
+      acc_print("RGB vs source (ASTC)", &vs_src, 1 / 255.0);
+      acc_print("RGB vs source (exact BC1)", &ex_src, 1 / 255.0);
+   }
+   static const char *kn[5] = {"  opaque RGB, four-colour", "  opaque RGB, three-colour", "  opaque RGB, 2-partition",
+                               "  opaque RGB, black alone", "  opaque RGB, dual-plane"};
+   for (unsigned k = 0; k < 5; k++)
+      if (by_kind[k].n)
+         acc_print(kn[k], &by_kind[k], 1 / 255.0);
+   printf("  GPU vs our model: %lu texels differ (%lu by more than 1)\n", model_bad, model_bad_1);
+   free(g);
+   free(astc);
+   free(model);
+   free(exact);
+   free(kind);
+}
+
+/* BC4 (ch 1) or BC5 (ch 2), UNORM or SNORM, through EAC and through 8 bits. */
+static void
+test_rgtc(const char *label, const uint8_t *bc, unsigned w, unsigned h, unsigned ch, bool snorm)
+{
+   unsigned bw = w / 4, bh = h / 4, nb = bw * bh, bb = 8 * ch;
+   struct timespec t0, t1;
+   clock_gettime(CLOCK_MONOTONIC, &t0);
+   uint8_t *eac = malloc((size_t)nb * bb);
+   double *exact = malloc(sizeof(double) * w * h * ch), *model = malloc(sizeof(double) * w * h * ch);
+   for (unsigned by = 0; by < bh; by++)
+      for (unsigned bx = 0; bx < bw; bx++) {
+         unsigned i = by * bw + bx;
+         for (unsigned c = 0; c < ch; c++) {
+            double t[16], m[16];
+            for (unsigned k = 0; k < 16; k++) {
+               /* the exact decode stores 16 bits; compare against that */
+               uint16_t v = ref_rgtc16(bc + bb * i + 8 * c, k, snorm);
+               t[k] = snorm ? fmax((int16_t)v / 32767.0, -1.0) : v / 65535.0;
+            }
+            lm_eac_encode(t, snorm, eac + bb * i + 8 * c, m);
+            for (unsigned k = 0; k < 16; k++) {
+               unsigned x = bx * 4 + (k & 3), y = by * 4 + (k >> 2);
+               exact[(y * w + x) * ch + c] = t[k];
+               model[(y * w + x) * ch + c] = m[k];
+            }
+         }
+      }
+   clock_gettime(CLOCK_MONOTONIC, &t1);
+   double enc_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+   VkFormat f = ch == 1 ? (snorm ? VK_FORMAT_EAC_R11_SNORM_BLOCK : VK_FORMAT_EAC_R11_UNORM_BLOCK)
+                        : (snorm ? VK_FORMAT_EAC_R11G11_SNORM_BLOCK : VK_FORMAT_EAC_R11G11_UNORM_BLOCK);
+   float *g = gpu_decode(f, eac, (size_t)nb * bb, w, h);
+   /* errors on a [0,1] scale (SNORM halved), LSB = one step of 8 bits */
+   double scale = snorm ? 0.5 : 1.0, lsb8 = snorm ? 0.5 / 127 : 1 / 255.0;
+   struct acc e_eac = {0}, e_8 = {0};
+   double model_max = 0, ang_sum[2] = {0}, ang_max[2] = {0};
+   for (unsigned p = 0; p < w * h; p++) {
+      double n_ex[3], n_e[3], n_8[3];
+      for (unsigned c = 0; c < ch; c++) {
+         double ex = exact[p * ch + c], ge = g[4 * p + c];
+         double e8 = snorm ? round(ex * 127) / 127 : round(ex * 255) / 255;
+         acc_add(&e_eac, ex * scale, ge * scale, lsb8);
+         acc_add(&e_8, ex * scale, e8 * scale, lsb8);
+         model_max = fmax(model_max, fabs(ge - model[p * ch + c]));
+         double to_n = snorm ? 1 : 2, off = snorm ? 0 : 1;
+         n_ex[c] = ex * to_n - off, n_e[c] = ge * to_n - off, n_8[c] = e8 * to_n - off;
+      }
+      if (ch == 2) {
+         double *ns[3] = {n_ex, n_e, n_8};
+         for (unsigned k = 0; k < 3; k++) {
+            double z = 1 - ns[k][0] * ns[k][0] - ns[k][1] * ns[k][1];
+            ns[k][2] = z > 0 ? sqrt(z) : 0;
+            double l = sqrt(ns[k][0] * ns[k][0] + ns[k][1] * ns[k][1] + ns[k][2] * ns[k][2]);
+            for (unsigned c = 0; c < 3; c++)
+               ns[k][c] /= l;
+         }
+         for (unsigned k = 0; k < 2; k++) {
+            double *o = ns[k + 1];
+            double dot = fmin(1.0, n_ex[0] * o[0] + n_ex[1] * o[1] + n_ex[2] * o[2]);
+            double a = acos(dot) * 180 / M_PI;
+            ang_sum[k] += a;
+            ang_max[k] = fmax(ang_max[k], a);
+         }
+      }
+   }
+   printf(" %s (EAC encode on the CPU %.0f ms):\n", label, enc_ms);
+   acc_print("-> EAC vs exact", &e_eac, lsb8);
+   acc_print(ch == 1 ? "-> R8 vs exact" : "-> RG8 vs exact", &e_8, lsb8);
+   if (ch == 2)
+      printf("  normal angle: EAC mean %.3f max %.2f deg; RG8 mean %.3f max %.2f deg\n", ang_sum[0] / (w * h),
+             ang_max[0], ang_sum[1] / (w * h), ang_max[1]);
+   printf("  GPU vs our model: max %.2g\n", model_max);
+   free(g);
+   free(eac);
+   free(exact);
+   free(model);
+}
+
+static void
+run_image(const struct image *im)
+{
+   unsigned w = im->w, h = im->h, n = w * h;
+   printf("\n== %s %ux%u\n", im->name, w, h);
+   uint8_t *bc = malloc((size_t)n), *bc2 = malloc((size_t)n);
+   uint8_t *tmp = malloc((size_t)n * 4);
+
+   util_format_dxt1_rgb_pack_rgba_8unorm(bc, w * 2, im->rgba, w * 4, w, h);
+   test_bc1("BC1_RGB", bc, w, h, false, im->rgba);
+
+   /* cut-out alpha: the darker half transparent (median luminance) */
+   unsigned hist[256] = {0}, med = 0;
+   for (unsigned p = 0; p < n; p++)
+      hist[(unsigned)(lum(im->rgba + 4 * p) * 255)]++;
+   for (unsigned acc = 0; med < 255 && (acc += hist[med]) < n / 2; med++)
+      ;
+   memcpy(tmp, im->rgba, (size_t)n * 4);
+   for (unsigned p = 0; p < n; p++)
+      tmp[4 * p + 3] = (unsigned)(lum(im->rgba + 4 * p) * 255) > med ? 255 : 0;
+   util_format_dxt1_rgba_pack_rgba_8unorm(bc, w * 2, tmp, w * 4, w, h);
+   test_bc1("BC1_RGBA cut-out", bc, w, h, true, NULL);
+
+   /* BC4: luminance */
+   float *fl = malloc(sizeof(float) * n * 4);
+   for (unsigned p = 0; p < n; p++) {
+      uint8_t l = (uint8_t)floor(lum(im->rgba + 4 * p) * 255 + 0.5);
+      tmp[4 * p] = tmp[4 * p + 1] = tmp[4 * p + 2] = l, tmp[4 * p + 3] = 255;
+      fl[4 * p] = l / 127.5f - 1.0f, fl[4 * p + 1] = 0, fl[4 * p + 2] = 0, fl[4 * p + 3] = 1;
+   }
+   util_format_rgtc1_unorm_pack_rgba_8unorm(bc, w * 2, tmp, w * 4, w, h);
+   test_rgtc("BC4_UNORM (luminance)", bc, w, h, 1, false);
+   util_format_rgtc1_snorm_pack_rgba_float(bc, w * 2, fl, w * 16, w, h);
+   test_rgtc("BC4_SNORM (luminance)", bc, w, h, 1, true);
+
+   /* BC5: a normal map from the luminance as height */
+   for (unsigned y = 0; y < h; y++)
+      for (unsigned x = 0; x < w; x++) {
+         unsigned xl = x ? x - 1 : x, xr = x + 1 < w ? x + 1 : x, yu = y ? y - 1 : y, yd = y + 1 < h ? y + 1 : y;
+         double dx = (lum(im->rgba + 4 * (y * w + xr)) - lum(im->rgba + 4 * (y * w + xl))) * 4;
+         double dy = (lum(im->rgba + 4 * (yd * w + x)) - lum(im->rgba + 4 * (yu * w + x))) * 4;
+         double l = sqrt(dx * dx + dy * dy + 1), nx = -dx / l, ny = -dy / l;
+         unsigned p = y * w + x;
+         tmp[4 * p] = (uint8_t)floor((nx * 0.5 + 0.5) * 255 + 0.5);
+         tmp[4 * p + 1] = (uint8_t)floor((ny * 0.5 + 0.5) * 255 + 0.5);
+         tmp[4 * p + 2] = 0, tmp[4 * p + 3] = 255;
+         fl[4 * p] = nx, fl[4 * p + 1] = ny, fl[4 * p + 2] = 0, fl[4 * p + 3] = 1;
+      }
+   util_format_rgtc2_unorm_pack_rgba_8unorm(bc2, w * 4, tmp, w * 4, w, h);
+   test_rgtc("BC5_UNORM (normal map)", bc2, w, h, 2, false);
+   util_format_rgtc2_snorm_pack_rgba_float(bc2, w * 4, fl, w * 16, w, h);
+   test_rgtc("BC5_SNORM (normal map)", bc2, w, h, 2, true);
+   free(fl);
+   free(bc);
+   free(bc2);
+   free(tmp);
+}
+
+/* Random BC1 blocks (bcn_ref.h's steered generator: every block kind) and
+ * blocks of three colours plus black, for the model check.
+ */
+static void
+run_random(void)
+{
+   unsigned w = 256, h = 256, nb = w * h / 16;
+   uint8_t *bc = malloc((size_t)nb * 8);
+   for (unsigned i = 0; i < nb; i++) {
+      make_block(BC1_RGBA, i, bc + 8 * i);
+      if (i % 3 == 0) { /* three-colour with index 3 in use */
+         uint16_t c0 = bc[8 * i] | bc[8 * i + 1] << 8, c1 = bc[8 * i + 2] | bc[8 * i + 3] << 8;
+         if (c0 > c1)
+            bc[8 * i] = c1, bc[8 * i + 1] = c1 >> 8, bc[8 * i + 2] = c0, bc[8 * i + 3] = c0 >> 8;
+         bc[8 * i + 4] |= 3;
+      }
+   }
+   printf("\n== random BC1 blocks %ux%u\n", w, h);
+   test_bc1("BC1_RGB random", bc, w, h, false, NULL);
+   test_bc1("BC1_RGBA random", bc, w, h, true, NULL);
+   free(bc);
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc < 2) {
+      fprintf(stderr, "usage: bcn_psnr <device> [random] file.rgba:WxH ...\n");
+      return 2;
+   }
+   lm_init();
+   /* default: the UNORM8 decode mode the driver's hidden plane will use */
+   lm_astc_fp16_mode = getenv("BCN_PSNR_FP16") ? atoi(getenv("BCN_PSNR_FP16")) : 5;
+   g_narrow = lm_astc_fp16_mode >= 4; /* the UNORM8 decode mode */
+   lm_eac_full = getenv("BCN_EAC_FULL") != NULL;
+   lm_bc1_ignore_transparent_rgb = getenv("BCN_BC1_FRINGE") != NULL;
+   init_device(argv[1]);
+   for (int a = 2; a < argc; a++) {
+      if (!strcmp(argv[a], "random")) {
+         run_random();
+         continue;
+      }
+      struct image im = {argv[a]};
+      char *colon = strrchr(argv[a], ':');
+      if (!colon || sscanf(colon + 1, "%ux%u", &im.w, &im.h) != 2) {
+         fprintf(stderr, "bad image argument %s\n", argv[a]);
+         return 2;
+      }
+      *colon = 0;
+      FILE *f = fopen(argv[a], "rb");
+      if (!f) {
+         perror(argv[a]);
+         return 2;
+      }
+      im.rgba = malloc((size_t)im.w * im.h * 4);
+      if (fread(im.rgba, 4, (size_t)im.w * im.h, f) != (size_t)im.w * im.h) {
+         fprintf(stderr, "%s: short file\n", argv[a]);
+         return 2;
+      }
+      fclose(f);
+      const char *base = strrchr(argv[a], '/');
+      im.name = base ? base + 1 : argv[a];
+      run_image(&im);
+      free(im.rgba);
+   }
+   return 0;
+}
