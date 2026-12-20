@@ -102,4 +102,5 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0062](patches/0062-panvk-geometry-shaders-and-transform-feedback-on-by-.patch) | panvk: geometry shaders and transform feedback on by default for v10+ |
 | [0063](patches/0063-panvk-csf-zero-the-transform-feedback-offsets-on-the.patch) | panvk/csf: zero the transform feedback offsets on the GPU, refresh all query reports |
 | [0064](patches/0064-poly-panvk-csf-dedicated-primitives-generated-query-.patch) | poly, panvk/csf: dedicated primitives generated query counter |
+| [0065](patches/0065-panvk-csf-first-vertex-and-first-instance-of-indirec.patch) | panvk/csf: first vertex and first instance of indirect draws on the GS path |
 <!-- /patches -->

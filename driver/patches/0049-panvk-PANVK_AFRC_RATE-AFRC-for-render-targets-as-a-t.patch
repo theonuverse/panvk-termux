@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 15:07:08 +0100
-Subject: [PATCH 49/64] panvk: PANVK_AFRC_RATE, AFRC for render targets as a
+Subject: [PATCH 49/65] panvk: PANVK_AFRC_RATE, AFRC for render targets as a
  test knob
 
 What: with PANVK_AFRC_RATE=<bits per component> set, images used only as

@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:27:50 +0100
+Subject: [PATCH 65/65] panvk/csf: first vertex and first instance of indirect
+ draws on the GS path
+
+What: panlib_gs_setup_indirect writes the indirect command's first vertex
+(vertex offset for indexed draws) and first instance into the push
+uniforms of the software vertex shader; launch_gs() prepares those push
+uniforms before the setup kernel and hands the addresses over. A VS-only
+draw with an adjacency topology is no longer sent through the passthrough
+GS (it has no adjacency inputs and asserted).
+Why: D-0018. The software VS read first_vertex from push uniforms that hold
+the last direct draw's value, so indirect draws with a first vertex, such
+as every draw split out of vkCmdDrawIndirectCount, all used 0
+(backward_dependency_indirect*: "item 1 received:0 expected:1").
+How: libpan/geometry.cl (two destination arguments), launch_gs() in
+csf/panvk_vX_cmd_draw.c, the topology check in panvk_cmd_draw(). A first
+version copied the words with two extra tiny kernels and failed about one
+run in five (item 0 received 64); doing it inside the setup kernel passed
+8 of 8.
+Reference: VkDrawIndirectCommand, VkDrawIndexedIndirectCommand.
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2, default options.
+backward_dependency_indirect* 4 of 4 pass, 8 runs. transform_feedback.simple.*
+(7899 cases): 2049 pass, 30 fail, 5820 not supported; the 30 are all
+winding_*_with_adjacency (a VS-only adjacency draw is not captured, was an
+assertion). transform-feedback 0,40: 1582 / 0. query-pool 0,6: 33 / 0.
+geometry 0,2: 123 / 2 / 9.
+No functional change on: direct draws, draws without a GS or transform
+feedback.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/libpan/geometry.cl             | 12 ++++++-
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 37 ++++++++++++++++++++-
+ 2 files changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/libpan/geometry.cl b/src/panfrost/libpan/geometry.cl
+index 63aa10d6a6b..5729cc1d5dd 100644
+--- a/src/panfrost/libpan/geometry.cl
++++ b/src/panfrost/libpan/geometry.cl
+@@ -38,11 +38,21 @@ panlib_gs_setup_indirect(global struct poly_vertex_params *vp /* output */,
+                          uint prim /* Input primitive type, mesa_prim */,
+                          uint is_prefix_summing,
+                          uint max_indices,
+-                         uint shape /* poly_gs_shape */)
++                         uint shape /* poly_gs_shape */,
++                         uint64_t first_vertex_dst,
++                         uint64_t base_instance_dst)
+ {
+    poly_gs_setup_indirect(index_buffer, draw, vp, gp, heap, vs_outputs,
+                           index_size_B, index_buffer_range_el, prim,
+                           is_prefix_summing, max_indices, shape);
++
++   /* The software VS reads its first vertex and first instance from push
++    * uniforms: give it this draw's. Where the destination is 0 the shader
++    * does not use the value. */
++   if (first_vertex_dst)
++      *(global uint *)first_vertex_dst = draw[index_size_B ? 3 : 2];
++   if (base_instance_dst)
++      *(global uint *)base_instance_dst = draw[index_size_B ? 4 : 3];
+ }
+ 
+ /* Transform feedback counter buffers: vkCmdBegin/EndTransformFeedback copy
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index e98db22840a..5cd4a8498a7 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -3668,6 +3668,27 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    if (run_pre)
+       dispatches_left++;
+ 
++   /* The software VS reads first_vertex and base_instance from its push
++    * uniforms, which hold the values of the last direct draw: the setup
++    * kernel copies the ones of this indirect command. */
++   uint64_t vs_push = 0, first_vertex_dst = 0, base_instance_dst = 0;
++   if (is_indirect && vs->bin_size &&
++       (shader_uses_sysval(vs, graphics, vs.first_vertex) ||
++        shader_uses_sysval(vs, graphics, vs.base_instance))) {
++      struct pan_ptr push;
++      VkResult result =
++         panvk_per_arch(cmd_prepare_gfx_push_uniforms)(cmdbuf, vs, &push, 1);
++      if (result != VK_SUCCESS)
++         return draw;
++      vs_push = push.gpu;
++      if (shader_uses_sysval(vs, graphics, vs.first_vertex))
++         first_vertex_dst = vs_push + shader_remapped_sysval_offset(
++                               vs, sysval_offset(graphics, vs.first_vertex));
++      if (shader_uses_sysval(vs, graphics, vs.base_instance))
++         base_instance_dst = vs_push + shader_remapped_sysval_offset(
++                               vs, sysval_offset(graphics, vs.base_instance));
++   }
++
+    if (is_indirect) {
+       dispatches_left--;
+       struct panlib_gs_setup_indirect_args setup = {
+@@ -3681,6 +3702,8 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+          .is_prefix_summing = gsi->prefix_sum,
+          .max_indices = gsi->max_indices,
+          .shape = gsi->shape,
++         .first_vertex_dst = first_vertex_dst,
++         .base_instance_dst = base_instance_dst,
+       };
+ 
+       if (draw.index.index_size) {
+@@ -3719,7 +3742,7 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+                                            : PANVK_CSF_BARRIER_SYNC,
+          };
+       }
+-      launch_gfx_cs(cmdbuf, vs, &cmdbuf->state.gfx.vs.desc, 0, &vs_disp);
++      launch_gfx_cs(cmdbuf, vs, &cmdbuf->state.gfx.vs.desc, vs_push, &vs_disp);
+    }
+ 
+    /* Count the vertices each GS invocation emits, then (transform feedback)
+@@ -4232,6 +4255,18 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+                           cmdbuf->state.gfx.tes.shader == NULL && vs &&
+                           vs->xfb.output_count > 0;
+ 
++   /* TODO: the passthrough GS has no adjacency inputs yet. A VS-only draw
++    * with an adjacency topology is not captured. */
++   switch (u_decomposed_prim(draw.prim)) {
++   case MESA_PRIM_POINTS:
++   case MESA_PRIM_LINES:
++   case MESA_PRIM_TRIANGLES:
++      break;
++   default:
++      use_passthrough = false;
++      break;
++   }
++
+    if (!use_passthrough) {
+       panvk_cmd_draw_inner(cmdbuf, draw);
+       return;
