@@ -1326,6 +1326,7 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
 - Flip the drirc default `panvk_enable_gs_xfb` to true for v10+.
 - **Amendment 2026-12-18:** this cannot be a flip. PanVK has no `VK_EXT_transform_feedback` in this tree (7.9c's findings: Zink stays at GL 2.1 and ES 2.0), and Mesa needs it for ES 3.0. The step is a driver feature (the extension, and a way for geometry shaders to write streams), **Opus xhigh**, separate from the Fedora-mesa work. KWin and Plasma run on ES 2.0 meanwhile.
 - First fix the GS imageLoad sync failure listed in `docs/CTS.md`, if it still happens on the fresh series.
+  - **Checked 2026-12-20 (dev driver, patch 0053, `panvk_enable_gs_xfb=true pan_enable_vertex_pipeline_stores_atomics=true`; without the second the cases are not supported):** the old failure is gone: all `*_read_image_geometry` cases with `barrier` in `synchronization` and `synchronization2` ran, 1338 pass, 0 fail, the rest not supported (8434 cases). **The next case hung:** `dEQP-VK.synchronization2.op.single_queue.binary_semaphore.write_blit_image_read_image_geometry.image_128_r32_uint` hit deqp's watchdog at 16:31:56 and **the phone rebooted 18 s later** (boot 16:32:14). Reproducing it is a fault test: waits for the owner's yes. 1697 cases of the list did not run (`/tmp/gsimg-all.txt` in the guest, 10131 cases).
 - **Done when:** `dEQP-VK.geometry.*` and `dEQP-VK.transform_feedback.*` pass (sample 1/2).
 
 #### D-0019: `fillModeNonSolid`
@@ -1915,7 +1916,7 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 | 2 | Driver packaging and CI | §6.4, §10 | **G2 (E3):** `dnf install` and `dnf remove` of the RPM are clean. CI produces the RPM. **Met 2026-12-15.** | Sonnet medium. |
 | 3 | Pave: compositor, app, CLI | §7 | **G3 (E12):** the new controls match kvmdroid; `pave` works inside Fedora; no shim in guest sessions. | Sonnet medium; Sonnet high for 7.2 and 7.5. |
 | 4 | KWin patch and the Plasma session | §8, §9 | **G4 (E2, E5, E6, E7):** Plasma on the GPU through Zink, nested in Pave. | Sonnet medium for 7.9 and §9, Sonnet high for 8.x. If a cause stays unconfirmed after two tries, **Opus high**. Issue #1 (§6.11, **Opus xhigh**) must be settled before G4. |
-| 5 | Driver features (Groups B, C) | §6.7, §6.8 | **G5 (E4, E8):** BCn exact; GS, tessellation, non-solid fill, multi-viewport and cull distance exposed and tested; X11 Vulkan works. | **Opus xhigh** for D-0019–D-0024; **Opus high** for D-0015–D-0017; Sonnet high for D-0018 and D-0030. |
+| 5 | Driver features (Groups B, C) | §6.7, §6.8 | **G5 (E4, E8):** BCn exact; GS, tessellation, non-solid fill, multi-viewport and cull distance exposed and tested; X11 Vulkan works. | **Opus xhigh** for D-0019–D-0024; **Opus high** for D-0015–D-0017; Sonnet high for D-0030; **Opus xhigh** for D-0018 (amended 2026-12-18: transform feedback is a new driver feature). |
 | 6 | Conformance | §6.9 | **G6 (E9):** ≥ 99.5 % in the 1/16 sample, with no crashes or device losses. | Opus high. |
 | 7 | Performance | §11 | **G7:** the display rate is held in the reference scenario. Results recorded. | Opus high. |
 | 8 | Games | §12 | **G8 (E10):** one DX11 and one DX12 title; a Steam client runs. | Opus high. |
@@ -2013,11 +2014,11 @@ Copy this block into the first message of an implementation session. It is self-
 | Steps | Kind of work | Suggested |
 |---|---|---|
 | Phase 0; D-BUILD and the RPM; 7.1, 7.3, 7.4, 7.6–7.10; 9.x; 10.x; 13 | Integration with exact instructions | Sonnet, medium effort |
-| D-0001, D-0002, D-0010–D-0013, D-0018, D-0030; 7.2; 7.5; 8.1–8.2 | Moderate code with clear references | Sonnet, high effort |
+| D-0001, D-0002, D-0010–D-0013, D-0030; 7.2; 7.5; 8.1–8.2 (D-0018 moved to Opus xhigh by its 2026-12-18 amendment) | Moderate code with clear references | Sonnet, high effort |
 | D-0003, D-0004 | ioctl work; a working reference runs on this phone | Sonnet high, or Opus |
 | D-0005–D-0009, D-0014 | New sync design and the GPU ring. Hangs are hard to debug. | Opus, high to xhigh |
 | D-0015–D-0017 | Bit-exact decoders, image plumbing | Opus, high |
-| D-0019–D-0024 | Compiler and hardware work; D-0021 needs hardware research | Opus, xhigh |
+| D-0018 (amended), D-0019–D-0024 | Compiler and hardware work; D-0021 needs hardware research | Opus, xhigh |
 | D-0027; issue #1 (§6.11) | GPU command streams, firmware and kernel behaviour | Opus, xhigh |
 | Phase 6 triage, Phase 8 | Long investigations with many unknowns | Opus, high |
 
@@ -2106,7 +2107,7 @@ A weaker model can do the first two rows reliably. The rows from D-0005 down are
 **Phase 5**
 - [x] D-0015 BC decoder (2026-12-19, patch 0042: our own code, 2-4.7x faster than the first version, squashed 2026-12-20; `tools/bcn-test`: 110 of 110 bit-exact on lavapipe and PanVK)
 - [x] D-0016 BC emulation
-- [ ] D-0017 AFBC/ASTC
+- [x] D-0017 AFBC/ASTC (2026-12-20, patches 0044-0053: BC1 -> ASTC, BC4/BC5 -> R8/RG8, BC2/BC3/BC7 -> AFRC at 12 bpp, all opt-in with `panvk_bcn_lowmem`; blocks plane linear; owner: as-is, no more games for now, scratch refill out)
 - [ ] D-0018 GS/XFB default
 - [ ] D-0019 non-solid fill
 - [ ] D-0020 cull distance
