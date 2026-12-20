@@ -24,7 +24,7 @@
  * It also prints the format features and the image's memory size against
  * the size of its blocks.
  *
- * "bench": GPU time of vkCmdCopyBufferToImage of a 2048x2048 BC1 and BC7
+ * "bench": GPU time of vkCmdCopyBufferToImage of a 2048x2048 BC1, BC4, BC5, BC7
  * mip chain against the same bytes copied into an R32G32(B32A32)_UINT image
  * of the block extent (the copy alone), BOTTOM_OF_PIPE timestamps around 8
  * uploads into 8 images in one command buffer (a loading screen's shape:
@@ -40,7 +40,9 @@
  * 4x4 in the hidden plane, so their sampled and blitted texels are compared
  * with the model of lm_bc1_to_astc (bcn_lowmem_ref.h: the transcode as the
  * Mali decodes it, RGBA8 decode mode; sRGB views: the ASTC sRGB decode),
- * exactly; every other format and all blocks stay exact against bcn_ref.h.
+ * and BC4/BC5 keep R8/RG8, compared with the spec's values rounded to 8
+ * bits, both exactly; every other format and all blocks stay exact against
+ * bcn_ref.h.
  *
  * Usage: bcn_upload [device-name-substring [approx|bench|lowmem]]
  */
@@ -457,8 +459,9 @@ encode(enum kind k, const float *v, uint8_t *out)
 static bool g_approx;
 static bool g_lowmem;
 
-/* The expected texel t of a block: the reference, or for BC1 in lowmem
- * the ASTC transcode's model (srgb: the sRGB view's, still encoded)
+/* The expected texel t of a block: the reference, or in lowmem for BC1
+ * the ASTC transcode's model (srgb: the sRGB view's, still encoded) and for
+ * BC4/BC5 the spec's values rounded to R8/RG8 UNORM or SNORM, as sampled
  */
 static void
 expected(enum kind k, const uint8_t *b, int t, bool srgb, uint8_t *out)
@@ -470,6 +473,16 @@ expected(enum kind k, const uint8_t *b, int t, bool srgb, uint8_t *out)
       lm_bc1_to_astc(b, k == BC1_RGBA, astc, model, &st);
       lm_astc_srgb = 0;
       memcpy(out, model[t], 4);
+      return;
+   }
+   if (g_lowmem && (k == BC4U || k == BC4S || k == BC5U || k == BC5S)) {
+      bool s = k == BC4S || k == BC5S;
+      float v[4] = {0};
+      for (unsigned c = 0; c < channels(k); c++) {
+         double r = ref_rgtc(b + 8 * c, t, s);
+         v[c] = s ? round_away(r * 127) / 127.0 : round_half_up(r * 255) / 255.0;
+      }
+      encode(k, v, out);
       return;
    }
    reference(k, b, t, out);
@@ -973,11 +986,12 @@ bench(void)
                                .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
    VkQueryPool qp;
    CHECK(vkCreateQueryPool(dev, &qi, NULL, &qp));
-   const struct fmt *which[] = {&fmts[0], &fmts[14]}; /* BC1_RGB_UNORM, BC7_UNORM */
+   /* BC1_RGB_UNORM, BC4_UNORM, BC5_UNORM, BC7_UNORM */
+   const struct fmt *which[] = {&fmts[0], &fmts[8], &fmts[10], &fmts[14]};
    printf("bench: vkCmdCopyBufferToImage of a %dx%d mip chain, %d images per command buffer, ms per image, "
           "best of 5\n",
           BENCH_SIZE, BENCH_SIZE, BENCH_IMAGES);
-   for (unsigned i = 0; i < 2; i++) {
+   for (unsigned i = 0; i < sizeof(which) / sizeof(which[0]); i++) {
       const struct fmt *f = which[i];
       const uint32_t bb = bcn_ref_block_bytes(f->kind);
       const VkFormat block_uint = bb == 16 ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32_UINT;
