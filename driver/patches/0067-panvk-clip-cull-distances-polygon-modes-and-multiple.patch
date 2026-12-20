@@ -1,0 +1,1188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:13:42 +0100
+Subject: [PATCH 67/67] panvk: clip/cull distances, polygon modes and multiple
+ viewports
+
+What: expose shaderClipDistance, shaderCullDistance (8 each, 8 combined),
+fillModeNonSolid and multiViewport (16 viewports) on v10+; the last two
+with geometry shaders (panvk_enable_gs_xfb). Vertex inputs past location
+15 read (0, 0, 0, 1) instead of asserting.
+
+Why: DXVK requires all four features and found no adapter without them;
+its D3D9/D3D8 fixed-function vertex shader declares an input at
+location 17.
+
+How: Mali has none of these in hardware.
+- Clip distances stay ordinary varyings; cull distances also write a
+  0/1 flag into CULL_DIST0/1. The fragment shader starts with a test that
+  demotes where a clip distance is negative or a cull flag interpolates
+  to 0. Its counts come from the fs.clip_cull sysval, so it works for
+  fragment shaders compiled before their vertex shader (pipeline
+  libraries). The draw only uses the discarding early-ZS table
+  (earlyzs_lut_clip) and forces the fragment shader when the bound
+  vertex stage writes clip or cull distances.
+- Line and point polygon modes: a VS-only triangle draw goes through a
+  polygon-mode GS (built per VS and per culling state) that emits each
+  triangle's edges as a line strip or its vertices as points after face
+  culling. The VS gets its compute variant when its pipeline state has a
+  non-fill polygon mode.
+- Multiple viewports: a GS draw that writes gl_ViewportIndex rasterizes
+  once per viewport with that viewport's transform, box and scissor; the
+  GS rasterization shader makes w NaN for vertices of other viewports.
+- The GS's IO variables are removed after IO lowering, as poly turns
+  clones of it into other stages (per-vertex gl_ClipDistance crashed
+  NIR validation).
+
+Reference: Vulkan spec, clip/cull distances (Primitive Clipping), polygon
+mode and face determination (Basic Polygon Rasterization), viewport index
+(Controlling the Viewport); DXVK adapter checks (dxvk_device_info.cpp).
+
+Tested: DXVK 3.2.1 native accepts the device; tools/dxcube D3D8, D3D9,
+D3D10, D3D11 and D3D12 cubes run (vsync off). CTS list of 256 cases
+(clipping.user_defined without tessellation, rasterization.culling and
+polygon_as_*, draw.renderpass.shader_viewport_index,
+fragment_operations.scissor.multi_viewport) before the cull-flag rework:
+122 pass, 67 fail, 67 not supported, 0 crashed; after it the two
+_fragmentshader_read clip/cull cases checked pass. Open: the 24 _line and
+_point culling cases (wrong rendering) and 15 of 16 scissor.multi_viewport
+cases fail.
+
+No functional change on: draws without clip/cull distances (the test is
+skipped and early ZS kept), filled polygons, single-viewport draws.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/compiler/pan_compiler.h          |  18 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   | 104 +++-
+ src/panfrost/vulkan/panvk_cmd_draw.h          |  29 +
+ src/panfrost/vulkan/panvk_shader.h            |  30 +
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c       |  16 +-
+ .../vulkan/panvk_vX_physical_device.c         |  17 +-
+ src/panfrost/vulkan/panvk_vX_shader.c         | 576 +++++++++++++++++-
+ 7 files changed, 754 insertions(+), 36 deletions(-)
+
+diff --git a/src/panfrost/compiler/pan_compiler.h b/src/panfrost/compiler/pan_compiler.h
+index 58a02bbcf11..9073808b67c 100644
+--- a/src/panfrost/compiler/pan_compiler.h
++++ b/src/panfrost/compiler/pan_compiler.h
+@@ -450,6 +450,12 @@ struct pan_shader_info {
+          bool early_fragment_tests;
+          bool can_early_z, can_fpk;
+          bool untyped_color_outputs;
++         /* panvk: the shader starts with a clip/cull distance test that only
++          * discards when the bound vertex stage writes clip or cull
++          * distances (sysval fs.clip_cull). can_discard, sidefx, can_early_z
++          * and can_fpk above describe the shader without that test.
++          */
++         bool clip_cull_test;
+          struct {
+             bool ld_tile;
+             bool wait_or_tile_access_before_atest_zsemit;
+@@ -463,6 +469,18 @@ struct pan_shader_info {
+       struct {
+          bool writes_point_size;
+ 
++         /* panvk: clip and cull distances this hardware vertex stage writes.
++          * Cull distances are stored after the clip distances, in the
++          * CLIP_DIST0/1 slots, as 1.0 (inside) or 0.0 (outside).
++          */
++         uint8_t clip_distances;
++         uint8_t cull_distances;
++
++         /* panvk: GS rasterization shader that writes gl_ViewportIndex; it
++          * only keeps the primitives of viewport sysval vs.viewport_pass, and
++          * the draw runs once per viewport. */
++         bool viewport_filter;
++
+          /* True if this shader needs the extended FIFO format for
+           * more than just point size.
+           */
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 5cd4a8498a7..8b5fe40e652 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -1200,9 +1200,11 @@ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
+ {
+    struct cs_builder *b =
+       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
++   const uint32_t vp_idx = cmdbuf->state.gfx.viewport_pass;
+    const VkViewport *viewport =
+-      &cmdbuf->vk.dynamic_graphics_state.vp.viewports[0];
+-   const VkRect2D *scissor = &cmdbuf->vk.dynamic_graphics_state.vp.scissors[0];
++      &cmdbuf->vk.dynamic_graphics_state.vp.viewports[vp_idx];
++   const VkRect2D *scissor =
++      &cmdbuf->vk.dynamic_graphics_state.vp.scissors[vp_idx];
+ 
+    /* XXX: Switch scissor_array_enable to true and use array based variant
+     * for future proofness */
+@@ -1282,9 +1284,11 @@ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
+ {
+    struct cs_builder *b =
+       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
++   const uint32_t vp_idx = cmdbuf->state.gfx.viewport_pass;
+    const VkViewport *viewport =
+-      &cmdbuf->vk.dynamic_graphics_state.vp.viewports[0];
+-   const VkRect2D *scissor = &cmdbuf->vk.dynamic_graphics_state.vp.scissors[0];
++      &cmdbuf->vk.dynamic_graphics_state.vp.viewports[vp_idx];
++   const VkRect2D *scissor =
++      &cmdbuf->vk.dynamic_graphics_state.vp.scissors[vp_idx];
+ 
+    if (dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) ||
+        dyn_gfx_state_dirty(cmdbuf, VP_SCISSORS)) {
+@@ -2951,11 +2955,16 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+    uint8_t rt_mask = cmdbuf->state.gfx.render.bound_attachments &
+                      MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
+ 
++   /* The clip/cull test makes the shader discard (info.fs.clip_cull_test) */
++   const bool clip_discard =
++      panvk_fs_clip_cull_active(&cmdbuf->state.gfx, fs);
++
+    if (fs) {
+       out->rt_written = color_attachment_written_mask(fs, &dyns->cal);
+       out->rt_read = color_attachment_read_mask(fs, &dyns->ial, rt_mask);
+       shader_modifies_coverage = fs->info.fs.writes_coverage ||
+-                                 fs->info.fs.can_discard || alpha_to_coverage;
++                                 fs->info.fs.can_discard || clip_discard ||
++                                 alpha_to_coverage;
+    }
+ 
+    bool msaa = dyns->ms.rasterization_samples > 1;
+@@ -2991,7 +3000,8 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+             VK_IMAGE_ASPECT_COLOR_BIT;
+ 
+          cfg.allow_forward_pixel_to_kill =
+-            fs->info.fs.can_fpk && !(rt_mask & ~out->rt_written) &&
++            fs->info.fs.can_fpk && !clip_discard &&
++            !(rt_mask & ~out->rt_written) &&
+             !(out->rt_read & out->rt_written) && !alpha_to_coverage &&
+             !cmdbuf->state.gfx.cb.info.any_dest_read && !roa_color;
+ 
+@@ -3010,7 +3020,9 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+             zs_read = PAN_EARLYZS_ZS_TILEBUF_READ_NO_OPT;
+ 
+          out->earlyzs =
+-            pan_earlyzs_get(fs->fs.earlyzs_lut, writes_zs || oq,
++            pan_earlyzs_get(clip_discard ? fs->fs.earlyzs_lut_clip
++                                         : fs->fs.earlyzs_lut,
++                            writes_zs || oq,
+                             alpha_to_coverage, zs_always_passes, zs_read);
+ 
+          cfg.pixel_kill_operation = (enum mali_pixel_kill)out->earlyzs.kill;
+@@ -3098,7 +3110,7 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+             *   tex_lod operations. */
+          bool late_zs = out->earlyzs.update == MALI_PIXEL_KILL_FORCE_LATE;
+          cfg.hsr_can_be_culled =
+-            !fs->info.fs.sidefx &&
++            !fs->info.fs.sidefx && !clip_discard &&
+             !fs->info.fs.hsr.wait_or_tile_access_before_atest_zsemit &&
+             !fs->info.fs.hsr.rasterizer_coverage_read &&
+             !fs->info.fs.hsr.ld_tile &&
+@@ -4267,14 +4279,37 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       break;
+    }
+ 
+-   if (!use_passthrough) {
++   /* VK_POLYGON_MODE_LINE/POINT: a VS-only triangle draw goes through the
++    * polygon-mode GS. Transform feedback keeps its passthrough GS (filled
++    * polygons). */
++   const struct vk_rasterization_state *rs =
++      &cmdbuf->vk.dynamic_graphics_state.rs;
++   bool use_polygon_gs =
++      !use_passthrough && rs->polygon_mode != VK_POLYGON_MODE_FILL &&
++      cmdbuf->state.gfx.gs.shader == NULL &&
++      cmdbuf->state.gfx.tes.shader == NULL && vs &&
++      u_decomposed_prim(draw.prim) == MESA_PRIM_TRIANGLES &&
++      panvk_sw_vs_variant(vs)->bin_size != 0;
++
++   if (!use_passthrough && !use_polygon_gs) {
+       panvk_cmd_draw_inner(cmdbuf, draw);
+       return;
+    }
+ 
+    struct panvk_shader *gs = NULL;
+-   VkResult result = panvk_per_arch(get_xfb_passthrough_gs)(
+-      dev, vs, u_decomposed_prim(draw.prim), &gs);
++   VkResult result;
++   if (use_polygon_gs) {
++      const struct vk_viewport_state *vp =
++         &cmdbuf->vk.dynamic_graphics_state.vp;
++      unsigned key = panvk_polygon_gs_key(
++         rs->cull_mode, rs->front_face,
++         vp->viewport_count && vp->viewports[0].height < 0);
++      result = panvk_per_arch(get_polygon_mode_gs)(dev, vs, rs->polygon_mode,
++                                                   key, &gs);
++   } else {
++      result = panvk_per_arch(get_xfb_passthrough_gs)(
++         dev, vs, u_decomposed_prim(draw.prim), &gs);
++   }
+    if (result != VK_SUCCESS) {
+       vk_command_buffer_set_error(&cmdbuf->vk, result);
+       return;
+@@ -4446,18 +4481,45 @@ panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
+    if (skip_raster)
+       return;
+ 
+-   result = prepare_draw(cmdbuf, &draw);
+-   if (result != VK_SUCCESS)
+-      return;
++   /* A GS that writes gl_ViewportIndex: one rasterization pass per viewport
++    * (see panvk_nir_lower_viewport_filter). */
++   const struct vk_viewport_state *vps = &cmdbuf->vk.dynamic_graphics_state.vp;
++   const unsigned passes =
++      gs && panvk_rast_gs_variant(gs)->info.vs.viewport_filter &&
++            vps->viewport_count > 1 ? vps->viewport_count : 1;
++
++   for (unsigned pass = 0; pass < passes; pass++) {
++      if (pass > 0) {
++         cmdbuf->state.gfx.viewport_pass = pass;
++         BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_VP_VIEWPORTS);
++         BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_VP_SCISSORS);
++         panvk_per_arch(cmd_prepare_draw_sysvals)(cmdbuf, &draw, fs);
++      }
+ 
+-   /* With a geometry shader the pre-GS kernel counts the primitives */
+-   if (!gs)
+-      update_prims_generated_query(cmdbuf, &draw);
++      result = prepare_draw(cmdbuf, &draw);
++      if (result != VK_SUCCESS)
++         break;
+ 
+-   if (draw.indirect.buffer_dev_addr)
+-      launch_indirect_draw(cmdbuf, &draw);
+-   else
+-      launch_draw(cmdbuf, &draw);
++      /* With a geometry shader the pre-GS kernel counts the primitives */
++      if (!gs)
++         update_prims_generated_query(cmdbuf, &draw);
++
++      if (draw.indirect.buffer_dev_addr)
++         launch_indirect_draw(cmdbuf, &draw);
++      else
++         launch_draw(cmdbuf, &draw);
++   }
++
++   if (passes > 1) {
++      /* Back to viewport 0 for the next draw */
++      cmdbuf->state.gfx.viewport_pass = 0;
++      BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
++                 MESA_VK_DYNAMIC_VP_VIEWPORTS);
++      BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
++                 MESA_VK_DYNAMIC_VP_SCISSORS);
++   }
+ }
+ 
+ VkResult
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index 5e85038cf92..a9524c0e5f5 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -169,6 +169,10 @@ struct panvk_cmd_graphics_state {
+ #endif
+    struct panvk_graphics_sysvals sysvals;
+ 
++   /* Viewport (and scissor) used by the draw being emitted: 0, except while
++    * a GS draw that writes gl_ViewportIndex runs once per viewport. */
++   uint32_t viewport_pass;
++
+ #if PAN_ARCH < 9
+    struct panvk_shader_link link;
+ #endif
+@@ -383,6 +387,24 @@ panvk_gfx_state_get_hw_vs(const struct panvk_cmd_graphics_state *gfx)
+ #define get_hw_vs(__cmdbuf)                                               \
+    panvk_gfx_state_get_hw_vs(&(__cmdbuf)->state.gfx)
+ 
++/* True when the fragment shader's clip/cull test (info.fs.clip_cull_test)
++ * can discard in this draw: the hardware vertex stage writes clip or cull
++ * distances. */
++static inline bool
++panvk_fs_clip_cull_active(const struct panvk_cmd_graphics_state *gfx,
++                          const struct panvk_shader_variant *fs)
++{
++#if PAN_ARCH >= 10
++   if (!fs || !fs->info.fs.clip_cull_test || !gfx->vs.shader)
++      return false;
++
++   const struct panvk_shader_variant *hw_vs = panvk_gfx_state_get_hw_vs(gfx);
++   return hw_vs->info.vs.clip_distances || hw_vs->info.vs.cull_distances;
++#else
++   return false;
++#endif
++}
++
+ static inline bool
+ fs_required(const struct panvk_cmd_graphics_state *state,
+             const struct vk_dynamic_graphics_state *dyn_state)
+@@ -400,6 +422,10 @@ fs_required(const struct panvk_cmd_graphics_state *state,
+    if (fs_info->fs.sidefx)
+       return true;
+ 
++   /* The clip/cull test discards fragments, depth/stencil included */
++   if (panvk_fs_clip_cull_active(state, fs))
++      return true;
++
+    /* If colour is written we need to execute */
+    for (unsigned i = 0; i < cb->attachment_count; ++i) {
+       if ((cb->color_write_enables & BITFIELD_BIT(i)) &&
+@@ -450,6 +476,9 @@ cached_fs_required(ASSERTED const struct panvk_cmd_graphics_state *state,
+ 
+ #define fs_user_dirty(__cmdbuf)                                                \
+    (gfx_state_dirty(cmdbuf, FS) ||                                             \
++    /* fs_required() and the clip/cull test depend on the vertex stage */      \
++    gfx_state_dirty(cmdbuf, VS) || gfx_state_dirty(cmdbuf, GS) ||             \
++    gfx_state_dirty(cmdbuf, TES) ||                                            \
+     dyn_gfx_state_dirty(cmdbuf, RS_RASTERIZER_DISCARD_ENABLE) ||               \
+     dyn_gfx_state_dirty(cmdbuf, CB_ATTACHMENT_COUNT) ||                        \
+     dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||                     \
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index 8da2e6a8057..a7776248054 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -185,10 +185,18 @@ struct panvk_graphics_sysvals {
+       int32_t first_vertex;
+       int32_t base_instance;
+       uint32_t noperspective_varyings;
++
++      /* Viewport drawn by this pass of a multi-viewport GS draw */
++      uint32_t viewport_pass;
+    } vs;
+ 
+    struct {
+       aligned_u64 blend_descs[MAX_RTS];
++
++      /* Clip distances (bits 0-3) and cull distances (bits 4-7) written by
++       * the hardware vertex stage, for the fragment shader's clip/cull test.
++       */
++      uint32_t clip_cull;
+    } fs;
+ 
+    struct panvk_input_attachment_info iam[INPUT_ATTACHMENT_MAP_SIZE];
+@@ -422,6 +430,8 @@ struct panvk_shader_variant {
+ 
+       struct {
+          struct pan_earlyzs_lut earlyzs_lut;
++         /* earlyzs_lut with the clip/cull test discarding (info.fs.clip_cull_test) */
++         struct pan_earlyzs_lut earlyzs_lut_clip;
+          uint32_t input_attachment_read;
+          uint32_t tile_image_color_read;
+          bool tile_image_z_read;
+@@ -528,6 +538,11 @@ struct panvk_shader {
+     * serialized, freed with the VS. */
+    struct panvk_shader *xfb_gs[3];
+ 
++   /* Vertex shaders drawn with VK_POLYGON_MODE_LINE/POINT and no GS: the
++    * polygon-mode GS ([0] lines, [1] points), indexed by
++    * panvk_polygon_gs_key(). Built on first use, freed with the VS. */
++   struct panvk_shader *polygon_gs[2][16];
++
+    struct panvk_shader_variant variants[];
+ };
+ 
+@@ -713,6 +728,21 @@ VkResult panvk_per_arch(get_xfb_passthrough_gs)(
+    struct panvk_device *dev, struct panvk_shader *vs,
+    enum mesa_prim decomposed_prim, struct panvk_shader **gs_out);
+ 
++/* Face culling state baked into a polygon-mode GS: cull mode (bits 0-1,
++ * VkCullModeFlags), counter-clockwise front face (bit 2), negative viewport
++ * height (bit 3). */
++static inline unsigned
++panvk_polygon_gs_key(VkCullModeFlags cull, VkFrontFace front, bool y_flip)
++{
++   return (cull & VK_CULL_MODE_FRONT_AND_BACK) |
++          (front == VK_FRONT_FACE_COUNTER_CLOCKWISE ? 4 : 0) |
++          (y_flip ? 8 : 0);
++}
++
++VkResult panvk_per_arch(get_polygon_mode_gs)(
++   struct panvk_device *dev, struct panvk_shader *vs, VkPolygonMode mode,
++   unsigned key, struct panvk_shader **gs_out);
++
+ VkResult panvk_per_arch(create_internal_shader)(
+    struct panvk_device *dev, nir_shader *nir,
+    struct pan_compile_inputs *compiler_inputs,
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 1f202a8d92c..6d495a00a18 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -868,6 +868,19 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.noperspective_varyings,
+                   noperspective_varyings);
+    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.first_vertex, info->vertex.base);
++
++#if PAN_ARCH >= 10
++   set_gfx_sysval(cmdbuf, dirty_sysvals, vs.viewport_pass,
++                  cmdbuf->state.gfx.viewport_pass);
++
++   uint32_t clip_cull = 0;
++   if (panvk_fs_clip_cull_active(&cmdbuf->state.gfx, fs)) {
++      const struct panvk_shader_variant *hw_vs = get_hw_vs(cmdbuf);
++      clip_cull = hw_vs->info.vs.clip_distances |
++                  (hw_vs->info.vs.cull_distances << 4);
++   }
++   set_gfx_sysval(cmdbuf, dirty_sysvals, fs.clip_cull, clip_cull);
++#endif
+    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.base_instance, info->instance.base);
+ 
+ #if PAN_ARCH < 9
+@@ -896,7 +909,8 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+          &cmdbuf->vk.dynamic_graphics_state.rs;
+       const struct vk_viewport_state *vp =
+          &cmdbuf->vk.dynamic_graphics_state.vp;
+-      const VkViewport *viewport = &vp->viewports[0];
++      const VkViewport *viewport =
++         &vp->viewports[cmdbuf->state.gfx.viewport_pass];
+ 
+       /* Doing the viewport transform in the vertex shader and then depth
+        * clipping with the viewport depth range gets a similar result to
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 9bab095b63b..f84e2c9291c 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -327,12 +327,12 @@ panvk_per_arch(get_physical_device_features)(
+       .drawIndirectFirstInstance = true,
+       .depthClamp = true,
+       .depthBiasClamp = true,
+-      .fillModeNonSolid = false,
++      .fillModeNonSolid = PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb,
+       .depthBounds = false,
+       .wideLines = true,
+       .largePoints = true,
+       .alphaToOne = false,
+-      .multiViewport = false,
++      .multiViewport = PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb,
+       .samplerAnisotropy = true,
+       .textureCompressionETC2 = has_texture_compression_etc2(device),
+       .textureCompressionASTC_LDR = has_texture_compression_astc_ldr(device),
+@@ -357,8 +357,8 @@ panvk_per_arch(get_physical_device_features)(
+       .shaderSampledImageArrayDynamicIndexing = true,
+       .shaderStorageBufferArrayDynamicIndexing = true,
+       .shaderStorageImageArrayDynamicIndexing = true,
+-      .shaderClipDistance = false,
+-      .shaderCullDistance = false,
++      .shaderClipDistance = PAN_ARCH >= 10,
++      .shaderCullDistance = PAN_ARCH >= 10,
+       .shaderFloat64 = false,
+       .shaderInt64 = true,
+       .shaderInt16 = true,
+@@ -1015,7 +1015,8 @@ panvk_per_arch(get_physical_device_properties)(
+       .maxDrawIndirectCount = PAN_ARCH >= 10 ? UINT32_MAX : 1,
+       .maxSamplerLodBias = (float)INT16_MAX / 256.0f,
+       .maxSamplerAnisotropy = 16,
+-      .maxViewports = 1,
++      .maxViewports =
++         PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb ? 16 : 1,
+       .maxViewportDimensions = {MAX_FRAMEBUFFER_DIMENSION, MAX_FRAMEBUFFER_DIMENSION},
+       .viewportBoundsRange = {-2.0f * MAX_FRAMEBUFFER_DIMENSION, 2.0f * MAX_FRAMEBUFFER_DIMENSION - 1.0f},
+       .viewportSubPixelBits = 0,
+@@ -1053,9 +1054,9 @@ panvk_per_arch(get_physical_device_properties)(
+          PAN_ARCH >= 10 && device->kmod.dev->props.gpu_can_query_timestamp,
+       .timestampPeriod =
+          PAN_ARCH >= 10 ? panvk_get_gpu_system_timestamp_period(device) : 0,
+-      .maxClipDistances = 0,
+-      .maxCullDistances = 0,
+-      .maxCombinedClipAndCullDistances = 0,
++      .maxClipDistances = PAN_ARCH >= 10 ? 8 : 0,
++      .maxCullDistances = PAN_ARCH >= 10 ? 8 : 0,
++      .maxCombinedClipAndCullDistances = PAN_ARCH >= 10 ? 8 : 0,
+       .discreteQueuePriorities = 2,
+       .pointSizeRange = {pointSizeRangeMin, pointSizeRangeMax},
+       .lineWidthRange = {0.0, 7.9921875},
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index fa9b9948c1d..e5fc37e399a 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1075,6 +1075,316 @@ panvk_lower_nir_io(nir_shader *nir)
+    NIR_PASS(_, nir, nir_opt_dce);
+ }
+ 
++/* Vertex inputs at a location past maxVertexInputAttributes (16) can never
++ * get an attribute, so their value is undefined: read (0, 0, 0, 1). DXVK's
++ * D3D9 fixed-function vertex shader declares such inputs (blend indices at
++ * location 17) and only reads them when the draw supplies them, which needs
++ * 32 attributes and so never happens here.
++ */
++static bool
++panvk_nir_drop_vs_inputs_past_limit(nir_shader *nir)
++{
++   bool any = false;
++   nir_foreach_shader_in_variable(var, nir) {
++      if (var->data.location > VERT_ATTRIB_GENERIC15)
++         any = true;
++   }
++   if (!any)
++      return false;
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_create(impl);
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_load_deref)
++            continue;
++         nir_variable *var = nir_intrinsic_get_var(intr, 0);
++         if (!var || var->data.mode != nir_var_shader_in ||
++             var->data.location <= VERT_ATTRIB_GENERIC15)
++            continue;
++
++         b.cursor = nir_before_instr(instr);
++         const unsigned n = intr->def.num_components;
++         const unsigned bits = intr->def.bit_size;
++         const bool is_float =
++            glsl_get_base_type(glsl_without_array(var->type)) == GLSL_TYPE_FLOAT ||
++            glsl_get_base_type(glsl_without_array(var->type)) == GLSL_TYPE_FLOAT16;
++         nir_def *comps[4];
++         for (unsigned c = 0; c < n; c++) {
++            comps[c] = c == 3 ? (is_float ? nir_imm_floatN_t(&b, 1.0, bits)
++                                          : nir_imm_intN_t(&b, 1, bits))
++                              : nir_imm_zero(&b, 1, bits);
++         }
++         nir_def_replace(&intr->def, nir_vec(&b, comps, n));
++      }
++   }
++
++   nir_progress(true, impl, nir_metadata_control_flow);
++   NIR_PASS(_, nir, nir_opt_dce);
++   NIR_PASS(_, nir, nir_remove_dead_derefs);
++   nir_foreach_shader_in_variable_safe(var, nir) {
++      if (var->data.location > VERT_ATTRIB_GENERIC15)
++         exec_node_remove(&var->node);
++   }
++   return true;
++}
++
++#if PAN_ARCH >= 10
++/* Mali has no clip or cull distances. The hardware vertex stage writes them
++ * as ordinary varyings and the fragment shader discards (see
++ * panvk_nir_lower_clip_cull_fs()):
++ *
++ *  - clip distance i: the fragment is dropped where the interpolated
++ *    distance is negative, which matches clipping against the plane;
++ *  - cull distance j: besides its value, the vertex writes a flag, 1.0 when
++ *    the distance is >= 0 and 0.0 otherwise, into CULL_DIST0/1 (free: Mesa
++ *    packs gl_CullDistance after gl_ClipDistance in the CLIP_DIST slots).
++ *    Interpolated, the flag is 0 everywhere in a primitive only when all its
++ *    vertices are outside, which is when the primitive is culled.
++ *
++ * This pass writes every clip and cull distance of a hardware vertex stage
++ * in that layout: one store per component, values at CLIP_DIST0 + i / 4,
++ * flags at CULL_DIST0 + j / 4.
++ */
++static bool
++panvk_nir_lower_clip_cull_vs(nir_shader *nir, unsigned clip, unsigned cull)
++{
++   if (!clip && !cull)
++      return false;
++
++   assert(clip + cull <= 8);
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_create(impl);
++   bool progress = false;
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_store_output)
++            continue;
++
++         nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++         bool is_clip = sem.location == VARYING_SLOT_CLIP_DIST0 ||
++                        sem.location == VARYING_SLOT_CLIP_DIST1;
++         bool is_cull = sem.location == VARYING_SLOT_CULL_DIST0 ||
++                        sem.location == VARYING_SLOT_CULL_DIST1;
++         if (!is_clip && !is_cull)
++            continue;
++
++         nir_src *offset_src = nir_get_io_offset_src(intr);
++         assert(nir_src_is_const(*offset_src));
++         unsigned first = (sem.location - (is_clip ? VARYING_SLOT_CLIP_DIST0
++                                                   : VARYING_SLOT_CULL_DIST0) +
++                           nir_src_as_uint(*offset_src)) * 4 +
++                          nir_intrinsic_component(intr);
++         unsigned wrmask = nir_intrinsic_write_mask(intr);
++         nir_def *value = intr->src[0].ssa;
++
++         b.cursor = nir_before_instr(instr);
++         u_foreach_bit(c, wrmask) {
++            /* Combined index: cull distances follow the clip distances */
++            unsigned idx = first + c + (is_cull ? clip : 0);
++            if (idx >= clip + cull)
++               continue;
++
++            nir_def *v = nir_channel(&b, value, c);
++            nir_store_output(&b, v, nir_imm_int(&b, 0), .base = 0,
++                             .component = idx % 4,
++                             .src_type = nir_type_float32,
++                             .io_semantics.location =
++                                VARYING_SLOT_CLIP_DIST0 + idx / 4,
++                             .io_semantics.num_slots = 1);
++
++            if (idx >= clip) {
++               unsigned j = idx - clip;
++               nir_store_output(&b, nir_b2f32(&b, nir_fge_imm(&b, v, 0.0)),
++                                nir_imm_int(&b, 0), .base = 0,
++                                .component = j % 4,
++                                .src_type = nir_type_float32,
++                                .io_semantics.location =
++                                   VARYING_SLOT_CULL_DIST0 + j / 4,
++                                .io_semantics.num_slots = 1);
++            }
++         }
++
++         nir_instr_remove(instr);
++         progress = true;
++      }
++   }
++
++   nir->info.outputs_written &=
++      ~(VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1 |
++        VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1);
++   nir->info.outputs_written |= VARYING_BIT_CLIP_DIST0;
++   if (clip + cull > 4)
++      nir->info.outputs_written |= VARYING_BIT_CLIP_DIST1;
++   if (cull)
++      nir->info.outputs_written |= VARYING_BIT_CULL_DIST0;
++   if (cull > 4)
++      nir->info.outputs_written |= VARYING_BIT_CULL_DIST1;
++
++   NIR_PASS(_, nir, nir_recompute_io_bases, nir_var_shader_out);
++   return nir_progress(progress, impl, nir_metadata_control_flow);
++}
++
++/* The CLIP_DIST0/1 and CULL_DIST0/1 slots of the clip/cull emulation, in the
++ * order of the slots mask of panvk_nir_lower_clip_cull_fs(). */
++static const gl_varying_slot panvk_clip_cull_slots[4] = {
++   VARYING_SLOT_CLIP_DIST0, VARYING_SLOT_CLIP_DIST1,
++   VARYING_SLOT_CULL_DIST0, VARYING_SLOT_CULL_DIST1,
++};
++
++/* The fragment half of the clip/cull emulation. slots says which of
++ * panvk_clip_cull_slots the vertex stage can write. The counts come from the
++ * fs.clip_cull sysval, so a fragment shader compiled without its vertex
++ * shader (pipeline libraries) works with any of them; with 0 the test is
++ * skipped and the draw keeps early depth/stencil (see
++ * info.fs.clip_cull_test).
++ */
++static void
++panvk_nir_lower_clip_cull_fs(nir_shader *nir, unsigned slots)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++
++   /* Reuse the bases of inputs the shader reads itself (gl_ClipDistance,
++    * gl_CullDistance) */
++   int base[4] = {-1, -1, -1, -1};
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_load_input &&
++             intr->intrinsic != nir_intrinsic_load_interpolated_input)
++            continue;
++         nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++         for (unsigned s = 0; s < MAX2(sem.num_slots, 1); s++) {
++            for (unsigned k = 0; k < 4; k++) {
++               if (sem.location + s == panvk_clip_cull_slots[k])
++                  base[k] = nir_intrinsic_base(intr) + s;
++            }
++         }
++      }
++   }
++   for (unsigned k = 0; k < 4; k++) {
++      if ((slots & BITFIELD_BIT(k)) && base[k] < 0)
++         base[k] = nir->num_inputs++;
++   }
++
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++   nir_def *counts = load_sysval(&b, graphics, 32, fs.clip_cull);
++   nir_def *clip = nir_iand_imm(&b, counts, 0xf);
++   nir_def *cull = nir_ushr_imm(&b, counts, 4);
++
++   nir_push_if(&b, nir_ine_imm(&b, counts, 0));
++   {
++      nir_def *bary = nir_load_barycentric_pixel(
++         &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
++      nir_def *kill = nir_imm_false(&b);
++
++      for (unsigned k = 0; k < 4; k++) {
++         if (!(slots & BITFIELD_BIT(k)))
++            continue;
++
++         nir_def *d = nir_load_interpolated_input(
++            &b, 4, 32, bary, nir_imm_int(&b, 0), .base = base[k],
++            .component = 0, .dest_type = nir_type_float32,
++            .io_semantics.location = panvk_clip_cull_slots[k],
++            .io_semantics.num_slots = 1);
++
++         for (unsigned c = 0; c < 4; c++) {
++            nir_def *v = nir_channel(&b, d, c);
++            unsigned i = (k % 2) * 4 + c;
++            /* clip: i < clip and v < 0; cull flag: i < cull and v <= 0 */
++            nir_def *active = nir_ult_imm(&b, k < 2 ? clip : cull, i + 1);
++            nir_def *out = k < 2 ? nir_flt_imm(&b, v, 0.0)
++                                 : nir_fle_imm(&b, v, 0.0);
++            kill = nir_ior(&b, kill, nir_iand(&b, nir_inot(&b, active), out));
++         }
++      }
++
++      nir_demote_if(&b, kill);
++   }
++   nir_pop_if(&b, NULL);
++
++   for (unsigned k = 0; k < 4; k++) {
++      if (slots & BITFIELD_BIT(k))
++         nir->info.inputs_read |= BITFIELD64_BIT(panvk_clip_cull_slots[k]);
++   }
++   nir->info.fs.uses_discard = true;
++   nir_progress(true, impl, nir_metadata_none);
++}
++
++/* The FS info as it is when the clip/cull test discards. */
++static struct pan_shader_info
++panvk_fs_info_with_clip_discard(const struct pan_shader_info *info)
++{
++   struct pan_shader_info full = *info;
++   full.fs.can_discard = true;
++   full.fs.sidefx = true;
++   full.fs.can_early_z = false;
++   full.fs.can_fpk = false;
++   return full;
++}
++
++/* Multiple viewports: Mali has one viewport transform, viewport box and
++ * scissor per draw. A GS draw that writes gl_ViewportIndex runs once per
++ * viewport (sysval vs.viewport_pass, with that viewport's transform and
++ * scissor); the GS rasterization shader kills the vertices of other
++ * viewports by making w NaN, so their primitives are dropped. poly's rast
++ * shader stores all outputs in one block at its end.
++ */
++static bool
++panvk_nir_lower_viewport_filter(nir_shader *nir)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_intrinsic_instr *pos_store = NULL, *vp_store = NULL;
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_store_output)
++            continue;
++         unsigned loc = nir_intrinsic_io_semantics(intr).location;
++         if (loc == VARYING_SLOT_POS)
++            pos_store = intr;
++         else if (loc == VARYING_SLOT_VIEWPORT)
++            vp_store = intr;
++      }
++   }
++
++   if (!pos_store || !vp_store ||
++       pos_store->instr.block != vp_store->instr.block) {
++      assert(!vp_store || !pos_store);
++      return false;
++   }
++
++   /* Put the position store after the viewport index store */
++   nir_instr_move(nir_after_instr(&vp_store->instr), &pos_store->instr);
++
++   nir_builder b = nir_builder_at(nir_before_instr(&pos_store->instr));
++   nir_def *vp = nir_channel(&b, vp_store->src[0].ssa, 0);
++   if (vp->bit_size != 32)
++      vp = nir_u2u32(&b, vp);
++   nir_def *pass = load_sysval(&b, graphics, 32, vs.viewport_pass);
++   nir_def *pos = pos_store->src[0].ssa;
++   nir_def *killed = nir_vector_insert_imm(&b, pos, nir_imm_float(&b, NAN),
++                                           pos->num_components - 1);
++   nir_src_rewrite(&pos_store->src[0],
++                   nir_bcsel(&b, nir_ieq(&b, vp, pass), pos, killed));
++   return nir_progress(true, impl, nir_metadata_control_flow);
++}
++
++#endif
++
+ static VkResult
+ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
+                   VkShaderCreateFlagsMESA internal_flags,
+@@ -1479,6 +1789,13 @@ panvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
+    panvk_pool_free_mem(&shader->desc_info.others.map);
+ #endif
+ 
++   for (unsigned m = 0; m < ARRAY_SIZE(shader->polygon_gs); m++) {
++      for (unsigned i = 0; i < ARRAY_SIZE(shader->polygon_gs[m]); i++) {
++         if (shader->polygon_gs[m][i])
++            panvk_shader_destroy(vk_dev, &shader->polygon_gs[m][i]->vk,
++                                 pAllocator);
++      }
++   }
+    for (unsigned i = 0; i < ARRAY_SIZE(shader->xfb_gs); i++) {
+       if (shader->xfb_gs[i])
+          panvk_shader_destroy(vk_dev, &shader->xfb_gs[i]->vk, pAllocator);
+@@ -1582,9 +1899,7 @@ gather_vs_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ static void
+ panvk_shader_gather_vs_outputs(struct panvk_shader *shader, nir_shader *nir)
+ {
+-   if (shader->xfb.output_count == 0)
+-      return;
+-
++   /* Also for VS without XFB: the polygon-mode GS copies these outputs */
+    nir_shader_intrinsics_pass(nir, gather_vs_output, nir_metadata_all,
+                               &shader->xfb);
+    shader->xfb.clip_distance_array_size = nir->info.clip_distance_array_size;
+@@ -1673,6 +1988,15 @@ panvk_compile_shader(struct panvk_device *dev,
+       if (info->nir->xfb_info != NULL)
+          next_stage_mask |= VK_SHADER_STAGE_GEOMETRY_BIT;
+ 
++      /* Line and point polygon modes draw through a GS as well
++       * (get_polygon_mode_gs). Polygon mode is static state, part of the
++       * pre-rasterization state the VS is compiled with. */
++#if PAN_ARCH >= 10
++      if (state && state->rs &&
++          state->rs->polygon_mode != VK_POLYGON_MODE_FILL)
++         next_stage_mask |= VK_SHADER_STAGE_GEOMETRY_BIT;
++#endif
++
+       /* If this VS might get paired with a geometry or tessellation shader
+        * then we'll use the compute version in that case.
+        */
+@@ -1680,6 +2004,8 @@ panvk_compile_shader(struct panvk_device *dev,
+          (next_stage_mask & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                              VK_SHADER_STAGE_GEOMETRY_BIT));
+ 
++      NIR_PASS(_, info->nir, panvk_nir_drop_vs_inputs_past_limit);
++
+       panvk_lower_nir(dev, info->nir, info->set_layout_count,
+                       info->set_layouts, info->robustness,
+                       state, &shader->desc_info);
+@@ -1739,6 +2065,13 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+          panvk_lower_nir_io(nir);
+ 
++#if PAN_ARCH >= 10
++         const unsigned clip_dists = nir->info.clip_distance_array_size;
++         const unsigned cull_dists = nir->info.cull_distance_array_size;
++         if (v == PANVK_VS_VARIANT_HW)
++            panvk_nir_lower_clip_cull_vs(nir, clip_dists, cull_dists);
++#endif
++
+          /* TODO: mediump IO with SW VS and libpoly */
+          if (v == PANVK_VS_VARIANT_HW)
+             pan_nir_lower_mediump_io(nir);
+@@ -1777,6 +2110,13 @@ panvk_compile_shader(struct panvk_device *dev,
+           */
+          if (v == PANVK_VS_VARIANT_SW)
+             assert(variant->info.cs.allow_merging_workgroups);
++
++#if PAN_ARCH >= 10
++         if (v == PANVK_VS_VARIANT_HW) {
++            variant->info.vs.clip_distances = clip_dists;
++            variant->info.vs.cull_distances = cull_dists;
++         }
++#endif
+       }
+       break;
+    }
+@@ -1786,6 +2126,10 @@ panvk_compile_shader(struct panvk_device *dev,
+       assert(inputs.view_mask == 0);
+ 
+       nir_shader *main = info->nir;
++      const unsigned clip_dists = main->info.clip_distance_array_size;
++      const unsigned cull_dists = main->info.cull_distance_array_size;
++      const bool writes_viewport =
++         main->info.outputs_written & VARYING_BIT_VIEWPORT;
+ 
+       panvk_lower_nir(dev, main, info->set_layout_count,
+                       info->set_layouts, info->robustness,
+@@ -1795,6 +2139,14 @@ panvk_compile_shader(struct panvk_device *dev,
+       nir_assign_io_var_locations(main, nir_var_shader_out);
+       panvk_lower_nir_io(main);
+ 
++      /* IO is intrinsics from here on. poly turns clones of this GS into
++       * other stages, where per-vertex compact inputs such as
++       * gl_in[].gl_ClipDistance would no longer be valid variables. */
++      nir_foreach_variable_with_modes_safe(var, main,
++                                           nir_var_shader_in |
++                                           nir_var_shader_out)
++         exec_node_remove(&var->node);
++
+       nir_shader *count = NULL, *rast = NULL, *pre = NULL;
+       NIR_PASS(_, main, poly_nir_lower_gs, &count, &rast, &pre,
+                &shader->gs_info);
+@@ -1805,6 +2157,11 @@ panvk_compile_shader(struct panvk_device *dev,
+       assert(rast->info.stage == MESA_SHADER_VERTEX);
+ 
+       if (rast) {
++#if PAN_ARCH >= 10
++         panvk_nir_lower_clip_cull_vs(rast, clip_dists, cull_dists);
++         if (writes_viewport)
++            NIR_PASS(_, rast, panvk_nir_lower_viewport_filter);
++#endif
+          pan_nir_lower_mediump_io(rast);
+ 
+          /* The GS rasterization needs proper bases later on */
+@@ -1856,6 +2213,14 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+          if (result != VK_SUCCESS)
+             break;
++
++#if PAN_ARCH >= 10
++         if (variant - shader->variants == PANVK_GS_VARIANT_RAST) {
++            variant->info.vs.clip_distances = clip_dists;
++            variant->info.vs.cull_distances = cull_dists;
++            variant->info.vs.viewport_filter = writes_viewport;
++         }
++#endif
+       }
+ 
+       /* All of the variants except MAIN are cloned shaders, so we are
+@@ -1905,6 +2270,28 @@ panvk_compile_shader(struct panvk_device *dev,
+       panvk_lower_nir_io(nir);
+       pan_nir_lower_mediump_io(nir);
+ 
++#if PAN_ARCH >= 10
++      /* Clip/cull test: always when the vertex stage is not known (pipeline
++       * libraries), else only when it writes clip or cull distances.
++       */
++      unsigned clip_slots = 0xf;
++      if (vs_varying_layout) {
++         clip_slots = 0;
++         for (unsigned k = 0; k < 4; k++) {
++            if (pan_varying_layout_find_slot(vs_varying_layout,
++                                             panvk_clip_cull_slots[k]))
++               clip_slots |= BITFIELD_BIT(k);
++         }
++      }
++      bool fs_orig_discard = false, fs_writes_memory = false;
++      if (clip_slots) {
++         nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++         fs_orig_discard = nir->info.fs.uses_discard;
++         fs_writes_memory = nir->info.writes_memory;
++         panvk_nir_lower_clip_cull_fs(nir, clip_slots);
++      }
++#endif
++
+       /* Lower FS outputs now so that we can lower load_blend_descriptor_pan
+        * to a driver-provided FAU instead of using the blend descriptors
+        * uploaded by the hardware.  See panvk_vX_blend.c for details.
+@@ -1932,6 +2319,28 @@ panvk_compile_shader(struct panvk_device *dev,
+          variant->info.bifrost.uses_ld_var ? nir->num_inputs : 0;
+       #endif
+ 
++#if PAN_ARCH >= 10
++      if (clip_slots) {
++         /* Describe the shader without the clip/cull test; the draw uses
++          * earlyzs_lut_clip when the test can discard.
++          */
++         struct pan_shader_info *fi = &variant->info;
++         fi->fs.clip_cull_test = true;
++         fi->fs.can_discard = fs_orig_discard;
++         fi->fs.sidefx = fs_writes_memory || fs_orig_discard;
++         fi->fs.can_early_z = !fi->fs.sidefx && !fi->fs.writes_depth &&
++                              !fi->fs.writes_stencil && !fi->fs.writes_coverage;
++         fi->fs.can_fpk = !fi->fs.writes_depth && !fi->fs.writes_stencil &&
++                          !fi->fs.writes_coverage && !fi->fs.can_discard &&
++                          !fi->fs.outputs_read;
++         variant->fs.earlyzs_lut = pan_earlyzs_analyze(fi, PAN_ARCH);
++         struct pan_shader_info full = panvk_fs_info_with_clip_discard(fi);
++         variant->fs.earlyzs_lut_clip = pan_earlyzs_analyze(&full, PAN_ARCH);
++      } else {
++         variant->fs.earlyzs_lut_clip = variant->fs.earlyzs_lut;
++      }
++#endif
++
+       break;
+    }
+ 
+@@ -2215,6 +2624,14 @@ panvk_deserialize_shader_variant(struct vk_device *vk_dev,
+ 
+    case MESA_SHADER_FRAGMENT:
+       shader->fs.earlyzs_lut = pan_earlyzs_analyze(&shader->info, PAN_ARCH);
++      shader->fs.earlyzs_lut_clip = shader->fs.earlyzs_lut;
++#if PAN_ARCH >= 10
++      if (shader->info.fs.clip_cull_test) {
++         struct pan_shader_info full =
++            panvk_fs_info_with_clip_discard(&shader->info);
++         shader->fs.earlyzs_lut_clip = pan_earlyzs_analyze(&full, PAN_ARCH);
++      }
++#endif
+       blob_copy_bytes(blob, &shader->fs.input_attachment_read,
+                       sizeof(shader->fs.input_attachment_read));
+       blob_copy_bytes(blob, &shader->fs.tile_image_color_read,
+@@ -2729,7 +3146,11 @@ emit_varying_attrs(struct panvk_pool *desc_pool,
+             gl_varying_slot loc = slot->location;
+ 
+             enum pipe_format pfmt = PIPE_FORMAT_NONE;
+-            bool is_hw = loc < VARYING_SLOT_VAR0;
++            bool is_hw = loc < VARYING_SLOT_VAR0 &&
++                         loc != VARYING_SLOT_CLIP_DIST0 &&
++                         loc != VARYING_SLOT_CLIP_DIST1 &&
++                         loc != VARYING_SLOT_CULL_DIST0 &&
++                         loc != VARYING_SLOT_CULL_DIST1;
+             bool is_present = is_hw || bit_sizes[loc] != 0;
+ 
+             if (is_present && !is_hw) {
+@@ -2805,8 +3226,11 @@ panvk_per_arch(link_shaders)(struct panvk_pool *desc_pool,
+          continue;
+ 
+       const gl_varying_slot pos = fs_var->location;
+-      /* Skip special varyings. */
+-      if (pos < VARYING_SLOT_VAR0)
++      /* Skip special varyings. Clip distances (clip/cull emulation) are
++       * ordinary varyings in the general buffer. */
++      if (pos < VARYING_SLOT_VAR0 && pos != VARYING_SLOT_CLIP_DIST0 &&
++          pos != VARYING_SLOT_CLIP_DIST1 && pos != VARYING_SLOT_CULL_DIST0 &&
++          pos != VARYING_SLOT_CULL_DIST1)
+          continue;
+ 
+       /* Special buffers are handled explicitly before this loop, everything
+@@ -3103,3 +3527,143 @@ VkResult panvk_per_arch(get_xfb_passthrough_gs)(
+    *gs_out = gs;
+    return VK_SUCCESS;
+ }
++
++#if PAN_ARCH >= 10
++/* VK_POLYGON_MODE_LINE/POINT: Mali rasterizes no polygon modes, so a VS-only
++ * triangle draw goes through this GS, which takes each triangle and emits its
++ * edges as one line strip (0, 1, 2, 0) or its three vertices as points,
++ * copying every VS output. Lines and points are never face-culled by the
++ * hardware, so the GS culls the triangle first with the state in the key
++ * (panvk_polygon_gs_key). */
++static nir_shader *
++build_polygon_mode_gs(const struct panvk_xfb_info *xfb, VkPolygonMode mode,
++                      unsigned key)
++{
++   nir_builder b_ = nir_builder_init_simple_shader(
++      MESA_SHADER_GEOMETRY,
++      pan_get_nir_shader_compiler_options(PAN_ARCH, MESA_SHADER_GEOMETRY,
++                                          false),
++      "polygon mode GS");
++   nir_builder *b = &b_;
++   nir_shader *s = b->shader;
++   const bool lines = mode == VK_POLYGON_MODE_LINE;
++   const uint64_t outputs = xfb->vs_outputs;
++
++   s->info.outputs_written = s->info.inputs_read = outputs;
++   s->info.clip_distance_array_size = xfb->clip_distance_array_size;
++   s->info.cull_distance_array_size = xfb->cull_distance_array_size;
++   s->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
++   s->info.gs.output_primitive = lines ? MESA_PRIM_LINE_STRIP : MESA_PRIM_POINTS;
++   s->info.gs.vertices_in = 3;
++   s->info.gs.vertices_out = lines ? 4 : 3;
++   s->info.gs.invocations = 1;
++   s->info.gs.active_stream_mask = 1;
++
++   const unsigned cull = key & VK_CULL_MODE_FRONT_AND_BACK;
++   if (cull && (outputs & VARYING_BIT_POS)) {
++      nir_io_semantics pos_sem = {.location = VARYING_SLOT_POS, .num_slots = 1};
++      nir_def *p[3];
++      for (unsigned i = 0; i < 3; i++) {
++         p[i] = nir_load_per_vertex_input(b, 4, 32, nir_imm_int(b, i),
++                                          nir_imm_int(b, 0),
++                                          .io_semantics = pos_sem,
++                                          .dest_type = nir_type_float32);
++      }
++      /* Orientation of the projected triangle: the determinant of the
++       * (x, y, w) rows, whose sign does not need the divide by w. */
++      nir_def *x[3], *y[3], *w[3];
++      for (unsigned i = 0; i < 3; i++) {
++         x[i] = nir_channel(b, p[i], 0);
++         y[i] = nir_channel(b, p[i], 1);
++         w[i] = nir_channel(b, p[i], 3);
++      }
++      nir_def *det = nir_fadd(
++         b,
++         nir_fsub(b,
++                  nir_fmul(b, x[0], nir_fsub(b, nir_fmul(b, y[1], w[2]),
++                                             nir_fmul(b, w[1], y[2]))),
++                  nir_fmul(b, y[0], nir_fsub(b, nir_fmul(b, x[1], w[2]),
++                                             nir_fmul(b, w[1], x[2])))),
++         nir_fmul(b, w[0], nir_fsub(b, nir_fmul(b, x[1], y[2]),
++                                    nir_fmul(b, y[1], x[2]))));
++      /* Vulkan's area is -1/2 sum(x_i y_i+1 - x_i+1 y_i) in framebuffer
++       * coordinates: the opposite sign of det, unless the viewport flips y. */
++      nir_def *area = (key & 8) ? det : nir_fneg(b, det);
++      nir_def *front = (key & 4) ? nir_flt_imm(b, nir_fneg(b, area), 0.0)
++                                 : nir_flt_imm(b, area, 0.0);
++      nir_def *culled = nir_imm_false(b);
++      if (cull & VK_CULL_MODE_FRONT_BIT)
++         culled = nir_ior(b, culled, front);
++      if (cull & VK_CULL_MODE_BACK_BIT)
++         culled = nir_ior(b, culled, nir_inot(b, front));
++      nir_push_if(b, nir_inot(b, culled));
++   }
++
++   static const unsigned line_order[] = {0, 1, 2, 0};
++   static const unsigned point_order[] = {0, 1, 2};
++   const unsigned *order = lines ? line_order : point_order;
++
++   for (unsigned v = 0; v < s->info.gs.vertices_out; v++) {
++      nir_def *vertex = nir_imm_int(b, order[v]);
++
++      u_foreach_bit64(loc, outputs) {
++         unsigned comps = xfb->vs_output_components[loc];
++         if (!comps)
++            continue;
++
++         nir_alu_type type = xfb->vs_output_types[loc];
++         nir_io_semantics sem = {.location = loc, .num_slots = 1};
++         nir_def *val = nir_load_per_vertex_input(
++            b, comps, nir_alu_type_get_type_size(type), vertex,
++            nir_imm_int(b, 0), .io_semantics = sem, .dest_type = type);
++
++         for (unsigned c = 0; c < comps; c++) {
++            nir_store_output(b, nir_channel(b, val, c), nir_imm_int(b, 0),
++                             .io_semantics = sem, .src_type = type,
++                             .component = c);
++         }
++      }
++
++      nir_emit_vertex(b, 0);
++   }
++
++   if (cull && (outputs & VARYING_BIT_POS))
++      nir_pop_if(b, NULL);
++
++   return s;
++}
++
++VkResult panvk_per_arch(get_polygon_mode_gs)(
++   struct panvk_device *dev, struct panvk_shader *vs, VkPolygonMode mode,
++   unsigned key, struct panvk_shader **gs_out)
++{
++   assert(vs->vk.stage == MESA_SHADER_VERTEX);
++   assert(mode == VK_POLYGON_MODE_LINE || mode == VK_POLYGON_MODE_POINT);
++   assert(key < ARRAY_SIZE(vs->polygon_gs[0]));
++
++   struct panvk_shader **slot =
++      &vs->polygon_gs[mode == VK_POLYGON_MODE_POINT][key];
++   struct panvk_shader *cached = p_atomic_read(slot);
++   if (cached) {
++      *gs_out = cached;
++      return VK_SUCCESS;
++   }
++
++   nir_shader *nir = build_polygon_mode_gs(&vs->xfb, mode, key);
++   struct panvk_shader *gs = NULL;
++   VkResult result = panvk_per_arch(create_shader)(dev, nir, &gs);
++   ralloc_free(nir);
++   if (result != VK_SUCCESS)
++      return result;
++
++   struct panvk_shader *old = p_atomic_cmpxchg(slot, NULL, gs);
++   if (old != NULL) {
++      /* Another thread was first */
++      panvk_shader_destroy(&dev->vk, &gs->vk, NULL);
++      gs = old;
++   }
++
++   *gs_out = gs;
++   return VK_SUCCESS;
++}
++#endif

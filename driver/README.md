@@ -104,4 +104,5 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0064](patches/0064-poly-panvk-csf-dedicated-primitives-generated-query-.patch) | poly, panvk/csf: dedicated primitives generated query counter |
 | [0065](patches/0065-panvk-csf-first-vertex-and-first-instance-of-indirec.patch) | panvk/csf: first vertex and first instance of indirect draws on the GS path |
 | [0066](patches/0066-panvk-keep-KWin-on-OpenGL-ES-2.0-through-drirc.patch) | panvk: keep KWin on OpenGL ES 2.0 through drirc |
+| [0067](patches/0067-panvk-clip-cull-distances-polygon-modes-and-multiple.patch) | panvk: clip/cull distances, polygon modes and multiple viewports |
 <!-- /patches -->

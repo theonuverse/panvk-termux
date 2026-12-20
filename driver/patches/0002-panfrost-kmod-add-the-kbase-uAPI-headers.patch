@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 03:33:49 +0100
-Subject: [PATCH 02/66] panfrost/kmod: add the kbase uAPI headers
+Subject: [PATCH 02/67] panfrost/kmod: add the kbase uAPI headers
 
 What: the userspace headers of Arm's kbase kernel driver (CSF flavour),
 copied unmodified into lib/kmod/kbase/, with a README (source, licence,
