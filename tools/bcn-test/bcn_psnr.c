@@ -20,11 +20,14 @@
  *
  * Environment: BCN_PSNR_FP16=0..5 the ASTC decode model (bcn_lowmem_ref.h;
  * default 5, the UNORM8 decode mode; 0 is the default FP16 decode),
- * BCN_EAC_FULL=1 the exhaustive EAC search, BCN_BC1_FRINGE=1 the cut-out
- * option that ignores the RGB of transparent texels, BCN_PSNR_DUMP=1 the
+ * BCN_EAC_FULL=1 the exhaustive EAC search, BCN_PSNR_DUMP=1 the
  * first texels where the GPU and the model differ.
  *
- * Usage: bcn_psnr <device> [random] file.rgba:WxH ...
+ * "transcode" runs the GPU transcoder of the Mesa build (bcn_bc1_astc.comp,
+ * vk_texcompress_bcn's layout) on steered random BC1 blocks and compares
+ * every output block with lm_bc1_to_astc, byte for byte.
+ *
+ * Usage: bcn_psnr <device> [transcode] [random] file.rgba:WxH ...
  */
 
 #include <stdbool.h>
@@ -42,6 +45,9 @@
 #include "util/format/u_format_rgtc.h"
 
 #include "bcn_psnr_fetch_spv.h"
+/* the transcoder as the Mesa build embeds it (src/vulkan/runtime/bcn) */
+#include "bcn_bc1_astc_2d_spv.h"
+#include "bcn_bc1_astc_3d_spv.h"
 
 #define CHECK(x)                                                                \
    do {                                                                         \
@@ -64,7 +70,8 @@ static VkQueue queue;
 static uint32_t qfam;
 static VkCommandPool pool;
 static PFN_vkCmdPushDescriptorSetKHR push_desc;
-static VkPipelineLayout pl;
+static VkPipelineLayout pl, tc_pl;
+static VkPipeline tc_pipe[2][2]; /* [alpha][3D] */
 static VkPipeline fetch_pipe;
 
 static uint32_t
@@ -174,6 +181,41 @@ init_device(const char *want)
       .layout = pl,
    };
    CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &fetch_pipe));
+
+   /* the transcoder: vk_texcompress_bcn's layout (blocks sampled, output
+    * storage image, 32 bytes of push constants, spec constants 0 and 1)
+    */
+   VkDescriptorSetLayoutBinding tb[2] = {
+      {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+      {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+   };
+   VkDescriptorSetLayoutCreateInfo tdsl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL,
+                                           VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, 2, tb};
+   VkDescriptorSetLayout tdl;
+   CHECK(vkCreateDescriptorSetLayout(dev, &tdsl, NULL, &tdl));
+   VkPushConstantRange tpcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
+   VkPipelineLayoutCreateInfo tplci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &tdl, 1, &tpcr};
+   CHECK(vkCreatePipelineLayout(dev, &tplci, NULL, &tc_pl));
+   for (unsigned d3 = 0; d3 < 2; d3++) {
+      VkShaderModuleCreateInfo tmi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0,
+                                      d3 ? sizeof(bcn_bc1_astc_3d_spv) : sizeof(bcn_bc1_astc_2d_spv),
+                                      d3 ? bcn_bc1_astc_3d_spv : bcn_bc1_astc_2d_spv};
+      VkShaderModule tm;
+      CHECK(vkCreateShaderModule(dev, &tmi, NULL, &tm));
+      for (unsigned al = 0; al < 2; al++) {
+         uint32_t spec[2] = {al, 0};
+         VkSpecializationMapEntry me[2] = {{0, 0, 4}, {1, 4, 4}};
+         VkSpecializationInfo si = {2, me, 8, spec};
+         VkComputePipelineCreateInfo tci = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, tm,
+                      "main", &si},
+            .layout = tc_pl,
+         };
+         CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &tci, NULL, &tc_pipe[al][d3]));
+      }
+      vkDestroyShaderModule(dev, tm, NULL);
+   }
 }
 
 /* Uploads blocks of a compressed format, samples every texel with
@@ -383,8 +425,8 @@ test_bc1(const char *label, const uint8_t *bc, unsigned w, unsigned h, bool alph
       if (alpha)
          acc_add(&a_exact, exact[p][3] / 255.0, gv[3] / 255.0, 1 / 255.0);
    }
-   printf(" %s -> ASTC 4x4: blocks four-colour %lu, three-colour %lu, three+black: 2-partition %lu (black alone %lu), dual-plane %lu\n",
-          label, st.four, st.three, st.black_2p + st.black_cem4, st.black_cem4, st.black_dual);
+   printf(" %s -> ASTC 4x4: blocks four-colour %lu, three-colour %lu, three+black: 2-partition %lu (black alone %lu), all black %lu\n",
+          label, st.four, st.three, st.black_2p + st.black_cem4, st.black_cem4, st.black_all);
    acc_print("RGB vs exact", &vs_exact, 1 / 255.0);
    if (alpha) {
       acc_print("alpha vs exact", &a_exact, 1 / 255.0);
@@ -397,7 +439,7 @@ test_bc1(const char *label, const uint8_t *bc, unsigned w, unsigned h, bool alph
       acc_print("RGB vs source (exact BC1)", &ex_src, 1 / 255.0);
    }
    static const char *kn[5] = {"  opaque RGB, four-colour", "  opaque RGB, three-colour", "  opaque RGB, 2-partition",
-                               "  opaque RGB, black alone", "  opaque RGB, dual-plane"};
+                               "  opaque RGB, black alone", "  opaque RGB, all black"};
    for (unsigned k = 0; k < 5; k++)
       if (by_kind[k].n)
          acc_print(kn[k], &by_kind[k], 1 / 255.0);
@@ -545,6 +587,234 @@ run_image(const struct image *im)
    free(tmp);
 }
 
+/* ---- the GPU transcoder against lm_bc1_to_astc ------------------------ */
+
+static VkImage
+tc_image(bool is3d, VkFormat fmt, unsigned w, unsigned h, unsigned d, VkImageUsageFlags usage, VkDeviceMemory *mem,
+         VkImageView *view)
+{
+   VkImageCreateInfo ii = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = is3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+      .format = fmt,
+      .extent = {w, h, is3d ? d : 1},
+      .mipLevels = 1,
+      .arrayLayers = is3d ? 1 : d,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = usage,
+   };
+   VkImage img;
+   CHECK(vkCreateImage(dev, &ii, NULL, &img));
+   VkMemoryRequirements req;
+   vkGetImageMemoryRequirements(dev, img, &req);
+   *mem = alloc_mem(req, 0);
+   CHECK(vkBindImageMemory(dev, img, *mem, 0));
+   VkImageViewCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = img,
+      .viewType = is3d ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+      .format = fmt,
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, is3d ? 1 : d},
+   };
+   CHECK(vkCreateImageView(dev, &vi, NULL, view));
+   return img;
+}
+
+static void
+tc_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to, VkAccessFlags sa, VkAccessFlags da,
+           VkPipelineStageFlags ss, VkPipelineStageFlags ds)
+{
+   VkImageMemoryBarrier b = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      .srcAccessMask = sa,
+      .dstAccessMask = da,
+      .oldLayout = from,
+      .newLayout = to,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = img,
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS},
+   };
+   vkCmdPipelineBarrier(cb, ss, ds, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+/* Runs the transcoder over the region (in blocks; z: layers or slices) of
+ * bw x bh x bd blocks; returns the output image's blocks (16 bytes each),
+ * zero outside the region.
+ */
+static uint8_t *
+tc_run(bool is3d, bool alpha, const uint8_t *blocks, unsigned bw, unsigned bh, unsigned bd, const int off[3],
+       const int ext[3])
+{
+   VkDeviceMemory sm, dm, ub_m, rb_m;
+   VkImageView sv, dv;
+   VkImage src = tc_image(is3d, VK_FORMAT_R32G32_UINT, bw, bh, bd,
+                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &sm, &sv);
+   VkImage dst = tc_image(is3d, VK_FORMAT_R32G32B32A32_UINT, bw, bh, bd,
+                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                             VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          &dm, &dv);
+   size_t n = (size_t)bw * bh * bd;
+   void *um, *rm;
+   VkBuffer ub = make_buffer(n * 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &ub_m, &um);
+   VkBuffer rb = make_buffer(n * 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_m, &rm);
+   memcpy(um, blocks, n * 8);
+
+   VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool,
+                                      VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+   VkCommandBuffer cb;
+   CHECK(vkAllocateCommandBuffers(dev, &cai, &cb));
+   VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+   CHECK(vkBeginCommandBuffer(cb, &bi));
+   tc_barrier(cb, src, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+              VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+   tc_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+   VkBufferImageCopy r = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, is3d ? 1 : bd},
+                          .imageExtent = {bw, bh, is3d ? bd : 1}};
+   vkCmdCopyBufferToImage(cb, ub, src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+   VkClearColorValue zero = {{0}};
+   VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+   vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
+   tc_barrier(cb, src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+   tc_barrier(cb, dst, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, tc_pipe[alpha][is3d]);
+   VkDescriptorImageInfo si = {VK_NULL_HANDLE, sv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+   VkDescriptorImageInfo di = {VK_NULL_HANDLE, dv, VK_IMAGE_LAYOUT_GENERAL};
+   VkWriteDescriptorSet w[2] = {
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &si},
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di},
+   };
+   push_desc(cb, VK_PIPELINE_BIND_POINT_COMPUTE, tc_pl, 0, 2, w);
+   /* texels, as vk_texcompress_bcn pushes them */
+   int32_t regs[8] = {off[0] * 4, off[1] * 4, off[2], 0, ext[0] * 4, ext[1] * 4, ext[2], 0};
+   vkCmdPushConstants(cb, tc_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, regs);
+   vkCmdDispatch(cb, (regs[4] + 31) / 32, (regs[5] + 31) / 32, ext[2]);
+   tc_barrier(cb, dst, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+   vkCmdCopyImageToBuffer(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &r);
+   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+   CHECK(vkEndCommandBuffer(cb));
+   VkSubmitInfo sub = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+   CHECK(vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE));
+   CHECK(vkQueueWaitIdle(queue));
+   uint8_t *out = malloc(n * 16);
+   memcpy(out, rm, n * 16);
+   vkFreeCommandBuffers(dev, pool, 1, &cb);
+   vkDestroyBuffer(dev, ub, NULL);
+   vkDestroyBuffer(dev, rb, NULL);
+   vkFreeMemory(dev, ub_m, NULL);
+   vkFreeMemory(dev, rb_m, NULL);
+   vkDestroyImageView(dev, sv, NULL);
+   vkDestroyImageView(dev, dv, NULL);
+   vkDestroyImage(dev, src, NULL);
+   vkDestroyImage(dev, dst, NULL);
+   vkFreeMemory(dev, sm, NULL);
+   vkFreeMemory(dev, dm, NULL);
+   return out;
+}
+
+/* Random BC1 blocks steered at every case of the transcoder: four-colour,
+ * three-colour, three-colour with black texels where a pattern isolates
+ * them (and its complement), where none does, and all black.
+ */
+static void
+tc_blocks(uint8_t *bc, unsigned n)
+{
+   for (unsigned i = 0; i < n; i++) {
+      uint8_t *b = bc + 8 * i;
+      make_block(BC1_RGBA, i, b);
+      unsigned sel = i % 6;
+      if (sel < 2)
+         continue; /* as generated (both modes, ties, c0 == c1) */
+      uint16_t c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8;
+      if (c0 > c1) /* three-colour mode */
+         b[0] = c1, b[1] = c1 >> 8, b[2] = c0, b[3] = c0 >> 8;
+      uint32_t ind = b[4] | b[5] << 8 | b[6] << 16 | (uint32_t)b[7] << 24, black;
+      if (sel == 2) {
+         black = lm_part_mask[(rnd8() << 2 | rnd8() >> 6) & 1023];
+         if (rnd8() & 1)
+            black = ~black & 0xffff;
+      } else if (sel == 3) {
+         black = 0xffff;
+      } else {
+         black = (rnd8() | rnd8() << 8) & (sel == 4 ? 0xffff : rnd8() | rnd8() << 8);
+      }
+      for (unsigned t = 0; t < 16; t++) {
+         unsigned v = (ind >> (2 * t)) & 3;
+         if (black >> t & 1)
+            v = 3;
+         else if (v == 3)
+            v = rnd8() % 3;
+         ind = (ind & ~(3u << (2 * t))) | v << (2 * t);
+      }
+      b[4] = ind, b[5] = ind >> 8, b[6] = ind >> 16, b[7] = ind >> 24;
+   }
+}
+
+/* Every output block of the GPU transcoder against the CPU reference, both
+ * BC1 kinds, 2D array and 3D, the whole image and a region at an offset.
+ */
+static unsigned
+run_transcoder(void)
+{
+   const unsigned bw = 61, bh = 37, bd = 3, n = bw * bh * bd;
+   uint8_t *bc = malloc((size_t)n * 8);
+   unsigned bad_total = 0;
+   tc_blocks(bc, n);
+   printf("\n== GPU transcoder (Mesa's bcn_bc1_astc) against lm_bc1_to_astc, %ux%ux%u blocks\n", bw, bh, bd);
+   for (unsigned alpha = 0; alpha < 2; alpha++)
+      for (unsigned is3d = 0; is3d < 2; is3d++)
+         for (unsigned part = 0; part < 2; part++) {
+            int off[3] = {0, 0, 0}, ext[3] = {bw, bh, bd};
+            if (part) {
+               off[0] = 5, off[1] = 9, off[2] = 1, ext[0] = 40, ext[1] = bh - 9, ext[2] = 2;
+            }
+            uint8_t *got = tc_run(is3d, alpha, bc, bw, bh, bd, off, ext);
+            struct lm_stats st = {0};
+            unsigned bad = 0, checked = 0;
+            for (unsigned z = 0; z < bd; z++)
+               for (unsigned y = 0; y < bh; y++)
+                  for (unsigned x = 0; x < bw; x++) {
+                     size_t i = ((size_t)z * bh + y) * bw + x;
+                     bool in = (int)x >= off[0] && (int)x < off[0] + ext[0] && (int)y >= off[1] &&
+                               (int)y < off[1] + ext[1] && (int)z >= off[2] && (int)z < off[2] + ext[2];
+                     uint8_t want[16] = {0}, model[16][4];
+                     if (in) {
+                        lm_bc1_to_astc(bc + 8 * i, alpha, want, model, &st);
+                        checked++;
+                     }
+                     if (memcmp(got + 16 * i, want, 16)) {
+                        if (++bad <= 3) {
+                           printf("   block (%u,%u,%u) %s: got", x, y, z, in ? "in" : "outside");
+                           for (unsigned k = 0; k < 16; k++)
+                              printf(" %02x", got[16 * i + k]);
+                           printf("\n                      want");
+                           for (unsigned k = 0; k < 16; k++)
+                              printf(" %02x", want[k]);
+                           printf("\n");
+                        }
+                     }
+                  }
+            printf(" %s %s %s: %u wrong of %u blocks (four %lu, three %lu, 2-partition %lu, black alone %lu, "
+                   "all black %lu)\n",
+                   alpha ? "BC1_RGBA" : "BC1_RGB", is3d ? "3D" : "2D array", part ? "region" : "whole", bad,
+                   bw * bh * bd, st.four, st.three, st.black_2p, st.black_cem4, st.black_all);
+            (void)checked;
+            bad_total += bad;
+            free(got);
+         }
+   free(bc);
+   return bad_total;
+}
+
 /* Random BC1 blocks (bcn_ref.h's steered generator: every block kind) and
  * blocks of three colours plus black, for the model check.
  */
@@ -575,14 +845,19 @@ main(int argc, char **argv)
       fprintf(stderr, "usage: bcn_psnr <device> [random] file.rgba:WxH ...\n");
       return 2;
    }
+   int exit_code = 0;
    lm_init();
    /* default: the UNORM8 decode mode the driver's hidden plane will use */
    lm_astc_fp16_mode = getenv("BCN_PSNR_FP16") ? atoi(getenv("BCN_PSNR_FP16")) : 5;
    g_narrow = lm_astc_fp16_mode >= 4; /* the UNORM8 decode mode */
    lm_eac_full = getenv("BCN_EAC_FULL") != NULL;
-   lm_bc1_ignore_transparent_rgb = getenv("BCN_BC1_FRINGE") != NULL;
    init_device(argv[1]);
    for (int a = 2; a < argc; a++) {
+      if (!strcmp(argv[a], "transcode")) {
+         if (run_transcoder())
+            exit_code = 1;
+         continue;
+      }
       if (!strcmp(argv[a], "random")) {
          run_random();
          continue;
@@ -610,5 +885,5 @@ main(int argc, char **argv)
       run_image(&im);
       free(im.rgba);
    }
-   return 0;
+   return exit_code;
 }

@@ -8,11 +8,9 @@
  *     three-colour blocks without index 3: weights in trits (0, 32, 64),
  *       exact;
  *     three-colour blocks with index 3 (black, opaque in BC1_RGB, transparent
- *       in BC1_RGBA): the best of a 2-partition block (the 1024 partition
- *       patterns searched: one partition on the c0-c1 line, one holding black
- *       and one more colour) and, for BC1_RGBA, a dual-plane block (alpha on
- *       its own weights; the RGB of the transparent texels is then the line
- *       colour nearest black).
+ *       in BC1_RGBA): a 2-partition block, one partition on the c0-c1 line,
+ *       the other black alone when a pattern fits, else black and one more
+ *       colour (see lm_bc1_to_astc).
  *   BC4/BC5 -> EAC R11/RG11: a search over the 16 tables, the multipliers
  *     that fit the block's range and a few base values, on the exact BC4
  *     values.
@@ -78,6 +76,7 @@ lm_color_range(unsigned avail_bits, unsigned nvals)
  * encoder is its inverse, built once from it.
  */
 static uint8_t lm_trit_T[243];
+static void lm_init_masks(void);
 
 static void
 lm_trit_decode(unsigned T, unsigned t[5])
@@ -126,6 +125,7 @@ lm_init(void)
    for (unsigned i = 0; i < 243; i++)
       if (!seen[i])
          abort();
+   lm_init_masks();
 }
 
 /* Writes n values of range r as an ISE stream into out (bit 0 up), returns
@@ -247,19 +247,31 @@ lm_unq_weight(unsigned levels, unsigned w)
  * decoder's bit replication), returns the code; *unq gets what decodes.
  */
 static unsigned
+lm_rep(const struct lm_range *r, unsigned c)
+{
+   unsigned u = 0;
+   for (int sh = 8 - (int)r->bits; sh > -(int)r->bits; sh -= r->bits)
+      u |= sh >= 0 ? c << sh : c >> -sh;
+   return u & 0xff;
+}
+
+/* Quantizes an 8-bit endpoint value to a bit-only range: the nearest of
+ * the codes v >> (8 - bits) - 1, + 0, + 1 after the decoder's bit
+ * replication, the lowest on ties; *unq gets what decodes.
+ */
+static unsigned
 lm_q_color(const struct lm_range *r, unsigned v, unsigned *unq)
 {
-   unsigned best = 0, bd = ~0u;
    if (r->trit || r->quint)
       abort(); /* none of our layouts lands on one */
-   for (unsigned c = 0; c < r->levels; c++) {
-      unsigned u = 0;
-      for (int sh = 8 - (int)r->bits; sh > -(int)r->bits; sh -= r->bits)
-         u |= sh >= 0 ? c << sh : c >> -sh;
-      u &= 0xff;
-      unsigned d = u > v ? u - v : v - u;
-      if (d < bd)
-         bd = d, best = c, *unq = u;
+   int c0 = (int)(v >> (8 - r->bits));
+   unsigned best = 0, bd = ~0u;
+   for (int c = c0 - 1; c <= c0 + 1; c++) {
+      if (c < 0 || c >= (int)r->levels)
+         continue;
+      unsigned u = lm_rep(r, c), dd = u > v ? u - v : v - u;
+      if (dd < bd)
+         bd = dd, best = c, *unq = u;
    }
    return best;
 }
@@ -273,6 +285,11 @@ lm_q_color(const struct lm_range *r, unsigned v, unsigned *unq)
  * 4 C >> 8, 5 C * 255 / 65535 rounded.
  */
 static int lm_astc_fp16_mode;
+
+/* 1: the model of an ASTC sRGB view: endpoints expand to e << 8 | 0x80 and
+ * the texel is the top 8 bits of C (still sRGB-encoded; the caller converts)
+ */
+static int lm_astc_srgb;
 
 static double
 lm_astc_fp16(unsigned c, int mode)
@@ -420,9 +437,11 @@ lm_astc_write(struct lm_astc_desc *d, uint8_t blk[16], uint8_t model[16][4])
       unsigned p = d->parts == 1 ? 0 : lm_partition(d->seed, i & 3, i >> 2, 2);
       for (unsigned ch = 0; ch < 4; ch++) {
          unsigned w = lm_unq_weight(d->wlevels, d->dual && ch == 3 ? d->w2[i] : d->w[i]);
-         unsigned c0 = ed[p][0][ch] * 257, c1 = ed[p][1][ch] * 257;
+         bool s8 = lm_astc_srgb && ch < 3;
+         unsigned c0 = s8 ? ed[p][0][ch] << 8 | 0x80 : ed[p][0][ch] * 257;
+         unsigned c1 = s8 ? ed[p][1][ch] << 8 | 0x80 : ed[p][1][ch] * 257;
          unsigned c = (c0 * (64 - w) + c1 * w + 32) >> 6;
-         model[i][ch] = lm_astc_unorm8(c);
+         model[i][ch] = s8 ? c >> 8 : lm_astc_unorm8(c);
       }
    }
    return true;
@@ -456,206 +475,178 @@ lm_err4(const uint8_t a[4], const uint8_t b[4])
    return e;
 }
 
-/* 1: for BC1_RGBA, the RGB of transparent texels does not count (only their
- * alpha), so the dual-plane block wins at cut-out edges; not exact for the
- * spec (BC1 says transparent black), measured as an option
- */
-static int lm_bc1_ignore_transparent_rgb;
-
-static unsigned
-lm_cand_err(const uint8_t m[4], const uint8_t pal[4][4], unsigned idx, bool alpha)
-{
-   if (alpha && idx == 3 && lm_bc1_ignore_transparent_rgb && pal[3][3] == 0)
-      return (unsigned)m[3] * m[3] * 16;
-   return lm_err4(m, pal[idx]);
-}
-
 struct lm_stats {
-   unsigned long four, three, black_2p, black_cem4, black_dual;
-   unsigned last; /* the last block's kind: 0 four, 1 three, 2 2-partition, 3 black alone, 4 dual */
+   unsigned long four, three, black_2p, black_cem4, black_all;
+   unsigned last; /* the last block's kind: 0 four, 1 three, 2 2-partition, 3 black alone, 4 all black */
 };
 
-/* BC1 (8 bytes) -> ASTC 4x4 (16 bytes); model gets the expected decode. */
+/* The 2-partition patterns of 4x4 blocks as masks (bit t: texel t is in
+ * partition 1), what the shader gets as a table (bcn_astc_tables.py).
+ */
+static uint16_t lm_part_mask[1024];
+
+static void
+lm_init_masks(void)
+{
+   for (unsigned s = 0; s < 1024; s++) {
+      unsigned m = 0;
+      for (unsigned t = 0; t < 16; t++)
+         m |= lm_partition(s, t & 3, t >> 2, 2) << t;
+      lm_part_mask[s] = m;
+   }
+}
+
+/* BC1 (8 bytes) -> ASTC 4x4 (16 bytes); model gets the expected decode.
+ * This is the specification of the GPU transcoder (bcn_bc1_astc.comp in
+ * Mesa): both must give the same bytes for every block.
+ *
+ * Blocks with three colours and black (index 3 of a three-colour block:
+ * transparent black in BC1_RGBA, opaque black in BC1_RGB):
+ *  - all 16 texels black: one partition, CEM 4 (luminance-alpha), constant;
+ *  - else, the first pattern (seed 0..1023; for each seed partition 1 as the
+ *    black one first, then partition 0) whose black partition holds exactly
+ *    the black texels: that partition is a constant-black CEM 4, the other
+ *    the c0-c1 line in CEM 8, colours in 7 bits;
+ *  - else the pattern and colour X (0, 1 or 2 of the palette) with the
+ *    smallest estimate: black texels in the line partition cost the line's
+ *    nearest colour, the black partition holds black, X and their middle;
+ *    ties go to the first (seed, black partition 1 then 0, X 0..2). The line
+ *    partition is CEM 8, the black one CEM 8 (RGB, colours in 6 bits) or
+ *    CEM 12 (RGBA, colours in 5 bits).
+ * The estimate is on the palette in 8 bits: c0 and c1 as the BC1 decode,
+ * colour 2 their rounded-up middle, colour 3 black.
+ */
 static void
 lm_bc1_to_astc(const uint8_t *b, bool alpha, uint8_t out[16], uint8_t model[16][4], struct lm_stats *st)
 {
+   unsigned c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8;
+   uint32_t bits = b[4] | b[5] << 8 | b[6] << 16 | (uint32_t)b[7] << 24;
+   bool four = c0 > c1;
    uint8_t pal[4][4];
-   unsigned idx[16];
-   bool four, has3 = false;
-   lm_bc1_palette(b, alpha, pal, idx, &four);
-   for (unsigned t = 0; t < 16; t++)
-      has3 |= !four && idx[t] == 3;
+   unsigned idx[16], blk = 0, mk[3] = {0};
+   for (unsigned k = 0; k < 2; k++) {
+      unsigned c = k ? c1 : c0, r = c >> 11, g = (c >> 5) & 63, bl = c & 31;
+      /* the spec's x * 255 / 31 (or 63), rounded: no ties (odd divisors) */
+      pal[k][0] = (r * 255 + 15) / 31, pal[k][1] = (g * 255 + 31) / 63, pal[k][2] = (bl * 255 + 15) / 31;
+      pal[k][3] = 255;
+   }
+   for (unsigned ch = 0; ch < 4; ch++)
+      pal[2][ch] = (pal[0][ch] + pal[1][ch] + 1) >> 1, pal[3][ch] = 0;
+   pal[3][3] = alpha ? 0 : 255;
+   for (unsigned t = 0; t < 16; t++) {
+      idx[t] = (bits >> (2 * t)) & 3;
+      if (!four && idx[t] == 3)
+         blk |= 1u << t;
+      else if (idx[t] < 3)
+         mk[idx[t]] |= 1u << t;
+   }
 
    struct lm_astc_desc d = {.parts = 1};
-   d.p[0].cem = 8;
-   memcpy(d.p[0].e[0], pal[0], 4);
-   memcpy(d.p[0].e[1], pal[1], 4);
-   if (four || !has3) {
-      static const uint8_t map4[4] = {0, 3, 1, 2}, map3[4] = {0, 2, 1, 0};
+   static const uint8_t map4[4] = {0, 3, 1, 2}, map3[4] = {0, 2, 1, 1};
+   if (four || !blk) {
+      d.p[0].cem = 8;
+      memcpy(d.p[0].e[0], pal[0], 4);
+      memcpy(d.p[0].e[1], pal[1], 4);
       d.wlevels = four ? 4 : 3;
       for (unsigned t = 0; t < 16; t++)
          d.w[t] = four ? map4[idx[t]] : map3[idx[t]];
-      if (!lm_astc_write(&d, out, model))
-         abort();
       if (four)
          st->four++, st->last = 0;
       else
          st->three++, st->last = 1;
-      return;
-   }
-
-   /* Three colours and black: search the 2-partition patterns. Partition L
-    * holds the c0-c1 line (indices 0, 2, 1 -> weights 0, 1, 2 of 3); B holds
-    * black and one colour X (weights 0, 1, 2 from black to X).
-    */
-   unsigned best_err = ~0u;
-   uint8_t best_blk[16] = {0}, best_model[16][4] = {{0}};
-   bool best_dual = false, best_cem4 = false;
-   for (unsigned seed = 0; seed < 1024; seed++) {
-      for (unsigned bpart = 0; bpart < 2; bpart++) {
-         unsigned part[16], cnt[2] = {0};
-         for (unsigned t = 0; t < 16; t++)
-            part[t] = lm_partition(seed, t & 3, t >> 2, 2), cnt[part[t]]++;
-         /* black texels in the line partition: cheap reject first */
-         unsigned err = 0;
-         for (unsigned t = 0; t < 16 && err < best_err; t++)
-            if (part[t] != bpart && idx[t] == 3) {
-               unsigned e = ~0u;
-               for (unsigned k = 0; k < 3; k++)
-                  if (lm_err4(pal[k], pal[3]) < e)
-                     e = lm_err4(pal[k], pal[3]);
-               err += e;
-            }
-         if (err >= best_err)
-            continue;
-         /* B holds only black texels: a constant-black CEM 4 partition
-          * leaves more bits to the line's endpoints (7 instead of 5 or 6)
-          */
-         bool pure = true;
-         for (unsigned t = 0; t < 16; t++)
-            pure &= part[t] != bpart || idx[t] == 3;
-         if (pure) {
-            struct lm_astc_desc dd = {.parts = 2, .seed = seed, .wlevels = 3};
-            struct lm_astc_part *L = &dd.p[bpart ^ 1], *B = &dd.p[bpart];
-            L->cem = 8;
-            memcpy(L->e[0], pal[0], 4);
-            memcpy(L->e[1], pal[1], 4);
-            B->cem = 4;
-            memset(B->e, 0, sizeof(B->e));
-            B->e[0][3] = B->e[1][3] = pal[3][3];
-            static const uint8_t map3[4] = {0, 2, 1, 1};
-            unsigned e0 = lm_err4(pal[0], pal[3]), e1 = lm_err4(pal[1], pal[3]), e2 = lm_err4(pal[2], pal[3]);
-            unsigned wz = e0 <= e1 && e0 <= e2 ? 0 : e1 <= e2 ? 2 : 1;
-            for (unsigned t = 0; t < 16; t++)
-               dd.w[t] = part[t] == bpart ? 0 : idx[t] == 3 ? wz : map3[idx[t]];
-            uint8_t blk[16], mdl[16][4];
-            if (!lm_astc_write(&dd, blk, mdl))
-               abort();
-            unsigned real = 0;
-            for (unsigned t = 0; t < 16; t++)
-               real += lm_cand_err(mdl[t], pal, idx[t], alpha);
-            if (real < best_err) {
-               best_err = real, best_dual = false, best_cem4 = true;
-               memcpy(best_blk, blk, 16);
-               memcpy(best_model, mdl, sizeof(mdl));
-            }
-            if (!best_err)
-               goto done;
-         }
-         /* X: the colour that serves B's other texels best */
-         unsigned bx = 0, bxe = ~0u;
+   } else if (blk == 0xffff) {
+      d.p[0].cem = 4;
+      d.wlevels = 3;
+      memset(d.p[0].e, 0, sizeof(d.p[0].e));
+      d.p[0].e[0][3] = d.p[0].e[1][3] = pal[3][3];
+      st->black_all++, st->last = 4;
+   } else {
+      /* the nearest line colour for a black texel on the line: weight 0
+       * (c0), 2 (c1) or 1 (the middle), in that order on ties
+       */
+      unsigned e0 = lm_err4(pal[0], pal[3]), e1 = lm_err4(pal[1], pal[3]), e2 = lm_err4(pal[2], pal[3]);
+      unsigned wz = e0 <= e1 && e0 <= e2 ? 0 : e1 <= e2 ? 2 : 1, e3l = MIN2(e0, MIN2(e1, e2));
+      /* a transparent texel on the line costs more than any colour error
+       * of the block (16 * 4 * 255^2 < 2^22): a pattern that keeps every
+       * transparent texel in the black partition wins whenever one exists
+       */
+      if (alpha)
+         e3l = 1u << 22;
+      unsigned seed = 0, bpart = 0, X = 0;
+      bool pure = false;
+      for (unsigned s = 0; s < 1024 && !pure; s++) {
+         unsigned m = lm_part_mask[s];
+         if (m == blk)
+            seed = s, bpart = 1, pure = true;
+         else if ((~m & 0xffff) == blk)
+            seed = s, bpart = 0, pure = true;
+      }
+      d.parts = 2;
+      d.wlevels = 3;
+      if (pure) {
+         st->black_cem4++, st->last = 3;
+      } else {
+         /* D[k][x]: texel of colour k in the black partition with X = x */
+         unsigned D[3][3];
          for (unsigned x = 0; x < 3; x++) {
             uint8_t mid[4];
-            for (unsigned c = 0; c < 4; c++)
-               mid[c] = (pal[3][c] + pal[x][c] + 1) / 2;
-            unsigned e = 0;
-            for (unsigned t = 0; t < 16; t++)
-               if (part[t] == bpart && idx[t] != 3) {
-                  unsigned a = lm_err4(pal[idx[t]], pal[x]), m = lm_err4(pal[idx[t]], mid), z = lm_err4(pal[idx[t]], pal[3]);
-                  e += a < m ? (a < z ? a : z) : (m < z ? m : z);
-               }
-            if (e < bxe)
-               bxe = e, bx = x;
+            for (unsigned ch = 0; ch < 4; ch++)
+               mid[ch] = (pal[3][ch] + pal[x][ch] + 1) >> 1;
+            /* opaque texels in the black partition: X alone keeps alpha exact */
+            for (unsigned k = 0; k < 3; k++)
+               D[k][x] = alpha ? lm_err4(pal[k], pal[x])
+                               : MIN2(lm_err4(pal[k], pal[x]), MIN2(lm_err4(pal[k], mid), lm_err4(pal[k], pal[3])));
          }
-         err += bxe;
-         if (err >= best_err)
-            continue;
-         struct lm_astc_desc dd = {.parts = 2, .seed = seed, .wlevels = 3};
-         struct lm_astc_part *L = &dd.p[bpart ^ 1], *B = &dd.p[bpart];
-         L->cem = 8;
-         memcpy(L->e[0], pal[0], 4);
-         memcpy(L->e[1], pal[1], 4);
-         B->cem = alpha ? 12 : 8;
-         memcpy(B->e[0], pal[3], 4);
-         memcpy(B->e[1], pal[bx], 4);
-         uint8_t mid[4];
-         for (unsigned c = 0; c < 4; c++)
-            mid[c] = (pal[3][c] + pal[bx][c] + 1) / 2;
-         for (unsigned t = 0; t < 16; t++) {
-            if (part[t] != bpart) {
-               static const uint8_t map3[4] = {0, 2, 1, 1};
-               unsigned w = map3[idx[t]];
-               if (idx[t] == 3) { /* nearest line colour */
-                  unsigned e0 = lm_err4(pal[0], pal[3]), e1 = lm_err4(pal[1], pal[3]), e2 = lm_err4(pal[2], pal[3]);
-                  w = e0 <= e1 && e0 <= e2 ? 0 : e1 <= e2 ? 2 : 1;
+         unsigned best = ~0u;
+         for (unsigned s = 0; s < 1024; s++)
+            for (unsigned bp = 2; bp-- > 0;) {
+               unsigned B = bp ? lm_part_mask[s] : ~lm_part_mask[s] & 0xffff, L = ~B & 0xffff;
+               unsigned base = __builtin_popcount(blk & L) * e3l;
+               unsigned n[3];
+               for (unsigned k = 0; k < 3; k++)
+                  n[k] = __builtin_popcount(mk[k] & B);
+               for (unsigned x = 0; x < 3; x++) {
+                  unsigned e = base + n[0] * D[0][x] + n[1] * D[1][x] + n[2] * D[2][x];
+                  if (e < best)
+                     best = e, seed = s, bpart = bp, X = x;
                }
-               dd.w[t] = w;
-            } else {
-               unsigned z = lm_err4(pal[idx[t]], pal[3]), m = lm_err4(pal[idx[t]], mid), a = lm_err4(pal[idx[t]], pal[bx]);
-               dd.w[t] = z <= m && z <= a ? 0 : m <= a ? 1 : 2;
             }
-         }
-         uint8_t blk[16], mdl[16][4];
-         if (!lm_astc_write(&dd, blk, mdl))
-            abort();
-         unsigned real = 0;
-         for (unsigned t = 0; t < 16; t++)
-            real += lm_cand_err(mdl[t], pal, idx[t], alpha);
-         if (real < best_err) {
-            best_err = real, best_dual = false, best_cem4 = false;
-            memcpy(best_blk, blk, 16);
-            memcpy(best_model, mdl, sizeof(mdl));
-         }
-         if (!best_err)
-            goto done;
+         st->black_2p++, st->last = 2;
       }
-   }
-   if (alpha) {
-      /* dual plane: RGB on the line, alpha 0 or 1 on its own weights */
-      struct lm_astc_desc dd = {.parts = 1, .dual = true, .wlevels = 3};
-      dd.p[0].cem = 12;
-      memcpy(dd.p[0].e[0], pal[0], 4);
-      memcpy(dd.p[0].e[1], pal[1], 4);
-      dd.p[0].e[0][3] = 0;
-      dd.p[0].e[1][3] = 255;
-      static const uint8_t map3[4] = {0, 2, 1, 1};
-      unsigned e0 = lm_err4(pal[0], pal[3]), e1 = lm_err4(pal[1], pal[3]), e2 = lm_err4(pal[2], pal[3]);
-      unsigned wz = e0 <= e1 && e0 <= e2 ? 0 : e1 <= e2 ? 2 : 1;
+      d.seed = seed;
+      struct lm_astc_part *Lp = &d.p[bpart ^ 1], *Bp = &d.p[bpart];
+      Lp->cem = 8;
+      memcpy(Lp->e[0], pal[0], 4);
+      memcpy(Lp->e[1], pal[1], 4);
+      uint8_t mid[4];
+      for (unsigned ch = 0; ch < 4; ch++)
+         mid[ch] = (pal[3][ch] + pal[X][ch] + 1) >> 1;
+      if (pure) {
+         Bp->cem = 4;
+         memset(Bp->e, 0, sizeof(Bp->e));
+         Bp->e[0][3] = Bp->e[1][3] = pal[3][3];
+      } else {
+         Bp->cem = alpha ? 12 : 8;
+         memcpy(Bp->e[0], pal[3], 4);
+         memcpy(Bp->e[1], pal[X], 4);
+      }
+      unsigned bmask = bpart ? lm_part_mask[seed] : ~lm_part_mask[seed] & 0xffff;
       for (unsigned t = 0; t < 16; t++) {
-         dd.w[t] = idx[t] == 3 ? wz : map3[idx[t]];
-         dd.w2[t] = idx[t] == 3 ? 0 : 2;
-      }
-      uint8_t blk[16], mdl[16][4];
-      if (lm_astc_write(&dd, blk, mdl)) {
-         unsigned real = 0;
-         for (unsigned t = 0; t < 16; t++)
-            real += lm_cand_err(mdl[t], pal, idx[t], alpha);
-         if (real < best_err) {
-            best_err = real, best_dual = true, best_cem4 = false;
-            memcpy(best_blk, blk, 16);
-            memcpy(best_model, mdl, sizeof(mdl));
+         if (!(bmask >> t & 1)) {
+            d.w[t] = idx[t] == 3 ? wz : map3[idx[t]];
+         } else if (pure || idx[t] == 3) {
+            d.w[t] = 0;
+         } else if (alpha) {
+            d.w[t] = 2;
+         } else {
+            unsigned z = lm_err4(pal[idx[t]], pal[3]), m = lm_err4(pal[idx[t]], mid),
+                     a = lm_err4(pal[idx[t]], pal[X]);
+            d.w[t] = z <= m && z <= a ? 0 : m <= a ? 1 : 2;
          }
       }
    }
-done:
-   memcpy(out, best_blk, 16);
-   memcpy(model, best_model, sizeof(best_model));
-   if (best_dual)
-      st->black_dual++, st->last = 4;
-   else if (best_cem4)
-      st->black_cem4++, st->last = 3;
-   else
-      st->black_2p++, st->last = 2;
+   if (!lm_astc_write(&d, out, model))
+      abort();
 }
 
 /* ---- EAC R11 ----------------------------------------------------------- */

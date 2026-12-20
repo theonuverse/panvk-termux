@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 16:47:18 +0100
-Subject: [PATCH 39/43] panvk/csf: add PANVK_HANG_WATCH and say which kbase
+Subject: [PATCH 39/44] panvk/csf: add PANVK_HANG_WATCH and say which kbase
  error a group died of
 
 What: PANVK_HANG_WATCH=<seconds> starts a read-only thread per queue that,

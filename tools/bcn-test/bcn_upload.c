@@ -36,7 +36,13 @@
  * "approx" (for lavapipe, whose S3TC and RGTC decoders work in 8 bits):
  * sampled and blitted texels may be two 8-bit steps off; blocks stay exact.
  *
- * Usage: bcn_upload [device-name-substring [approx|bench]]
+ * "lowmem" (D-0017, PanVK with panvk_bcn_lowmem=true): BC1 images keep ASTC
+ * 4x4 in the hidden plane, so their sampled and blitted texels are compared
+ * with the model of lm_bc1_to_astc (bcn_lowmem_ref.h: the transcode as the
+ * Mali decodes it, RGBA8 decode mode; sRGB views: the ASTC sRGB decode),
+ * exactly; every other format and all blocks stay exact against bcn_ref.h.
+ *
+ * Usage: bcn_upload [device-name-substring [approx|bench|lowmem]]
  */
 
 #include <stdbool.h>
@@ -51,6 +57,7 @@
 #include "util/format/texcompress_bptc_tmp.h"
 
 #include "bcn_ref.h"
+#include "bcn_lowmem_ref.h"
 #include "bcn_upload_read_2d_spv.h"
 #include "bcn_upload_read_3d_spv.h"
 
@@ -448,6 +455,25 @@ encode(enum kind k, const float *v, uint8_t *out)
  * be exact.
  */
 static bool g_approx;
+static bool g_lowmem;
+
+/* The expected texel t of a block: the reference, or for BC1 in lowmem
+ * the ASTC transcode's model (srgb: the sRGB view's, still encoded)
+ */
+static void
+expected(enum kind k, const uint8_t *b, int t, bool srgb, uint8_t *out)
+{
+   if (g_lowmem && (k == BC1_RGB || k == BC1_RGBA)) {
+      uint8_t astc[16], model[16][4];
+      struct lm_stats st = {0};
+      lm_astc_srgb = srgb;
+      lm_bc1_to_astc(b, k == BC1_RGBA, astc, model, &st);
+      lm_astc_srgb = 0;
+      memcpy(out, model[t], 4);
+      return;
+   }
+   reference(k, b, t, out);
+}
 
 enum check { CHECK_VIEW, CHECK_BLOCKS, CHECK_BLIT, CHECKS };
 static const char *check_name[CHECKS] = {"view", "blocks", "blit"};
@@ -537,7 +563,7 @@ check_texels(const struct model *md, enum kind k, const float *texels, bool srgb
             for (uint32_t x = 0; x < w; x++) {
                const float *v = texels + 4 * (base + ((size_t)z * h + y) * w + x);
                uint8_t want[8], got[8];
-               reference(k, model_block(md, m, x / 4, y / 4, z), (y % 4) * 4 + x % 4, want);
+               expected(k, model_block(md, m, x / 4, y / 4, z), (y % 4) * 4 + x % 4, srgb, want);
                t->checked++;
                if (srgb) {
                   /* exact: in linear, as sampled; approx: in sRGB steps */
@@ -860,7 +886,7 @@ test_image(const struct fmt *f, VkImageType type)
             for (uint32_t x = 0; x < w; x++) {
                uint8_t want[8];
                const uint8_t *got = (uint8_t *)out.p + ((size_t)y * w + x) * tb;
-               reference(k, model_block(&md, 1, x / 4, y / 4, 0), (y % 4) * 4 + x % 4, want);
+               expected(k, model_block(&md, 1, x / 4, y / 4, 0), (y % 4) * 4 + x % 4, false, want);
                t.checked++;
                if (memcmp(got, want, tb))
                   report(&t, CHECK_BLIT, k, 1, 0, x, y, got, want, tb);
@@ -1004,6 +1030,9 @@ main(int argc, char **argv)
    g_bench_raw_bc = argc > 2 && !strcmp(argv[2], "bench") && !strcmp(getenv("panvk_bcn_emulation") ?: "", "false");
    init_device(argc > 1 ? argv[1] : "");
    g_approx = argc > 2 && !strcmp(argv[2], "approx");
+   g_lowmem = argc > 2 && !strcmp(argv[2], "lowmem");
+   lm_init();
+   lm_astc_fp16_mode = 5; /* the RGBA8 decode mode PanVK sets */
 
    if (argc > 2 && !strcmp(argv[2], "bench")) {
       bench();
