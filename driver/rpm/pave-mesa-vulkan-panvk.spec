@@ -62,7 +62,11 @@ meson install -C redhat-linux-build --destdir %{buildroot} --no-rebuild
 # Mesa's ICD file is replaced by one with our name, in the loader's own directory.
 api=$(sed -n 's/.*"api_version": *"\([^"]*\)".*/\1/p' %{buildroot}%{_datadir}/pave-mesa/vulkan/icd.d/panfrost_icd.%{_arch}.json)
 test -n "$api"
-rm -rf %{buildroot}%{_datadir}/pave-mesa %{buildroot}%{_includedir}
+# Keep Mesa's drirc files: the driver reads its per-program defaults from
+# %{_datadir}/pave-mesa/drirc.d (DATADIR), not from Fedora's directory.
+rm -rf %{buildroot}%{_datadir}/pave-mesa/vulkan %{buildroot}%{_includedir}
+test -f %{buildroot}%{_datadir}/pave-mesa/drirc.d/00-mesa-defaults.conf
+test -f %{buildroot}%{_datadir}/pave-mesa/drirc.d/00-panvk-defaults.conf
 mkdir -p %{buildroot}%{_datadir}/vulkan/icd.d
 printf '{\n  "file_format_version": "1.0.1",\n  "ICD": { "library_path": "%%s", "api_version": "%%s" }\n}\n' \
   %{_libdir}/pave-mesa/libvulkan_panfrost.so "$api" >%{buildroot}%{_datadir}/vulkan/icd.d/pave_panvk.%{_arch}.json
@@ -72,4 +76,6 @@ printf '{\n  "file_format_version": "1.0.1",\n  "ICD": { "library_path": "%%s", 
 %doc README.md patches.txt
 %dir %{_libdir}/pave-mesa
 %{_libdir}/pave-mesa/libvulkan_panfrost.so
+%dir %{_datadir}/pave-mesa
+%{_datadir}/pave-mesa/drirc.d
 %{_datadir}/vulkan/icd.d/pave_panvk.%{_arch}.json

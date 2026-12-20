@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 04:11:30 +0100
-Subject: [PATCH 04/65] panfrost/kmod: let back-ends unmap BOs
+Subject: [PATCH 04/66] panfrost/kmod: let back-ends unmap BOs
 
 What: an optional pan_kmod_ops.bo_munmap, a pan_kmod_bo_munmap() helper,
 and PanVK using it for every BO mapping.

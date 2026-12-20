@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 19:46:53 +0100
-Subject: [PATCH 61/65] panvk: expose VK_EXT_transform_feedback and primitives
+Subject: [PATCH 61/66] panvk: expose VK_EXT_transform_feedback and primitives
  generated query
 
 What: VK_EXT_transform_feedback and VK_EXT_primitives_generated_query, with
