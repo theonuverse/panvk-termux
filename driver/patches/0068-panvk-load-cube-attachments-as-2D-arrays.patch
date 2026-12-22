@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:48:43 +0100
+Subject: [PATCH 68/80] panvk: load cube attachments as 2D arrays
+
+What: the preload shader's texture descriptor of a cube view is a 2D one.
+
+Why: loading a cube or cube array attachment that keeps its contents read
+the wrong layers. dEQP-VK.geometry.layered.cube*.readback failed since
+geometry shaders were first run.
+
+How: the shader declares a 2D array and takes the layer as an index
+(mali_to_glsl_dim()); with a cube descriptor the hardware took that index
+for a cube, six faces at a time.
+
+Reference: mali_to_glsl_dim() and fill_textures() in
+panvk_vX_cmd_frame_shaders.c.
+
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2, geometry sample of
+200 cases: 189 pass, 0 fail, 11 not supported (4 failed before).
+
+No functional change on: attachments that are not cube views.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c b/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c
+index 26018ab2cf4..be789df648c 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c
+@@ -365,6 +365,14 @@ fill_textures(struct panvk_cmd_buffer *cmdbuf,
+       }
+ 
+       struct pan_image_view pview = *iview;
++
++      /* The load shader reads cube attachments as 2D arrays, a layer per
++       * face (mali_to_glsl_dim()). A cube descriptor would make the layer
++       * index count whole cubes, and every layer but the first read wrong.
++       */
++      if (pview.dim == MALI_TEXTURE_DIMENSION_CUBE)
++         pview.dim = MALI_TEXTURE_DIMENSION_2D;
++
+       if (loc == FRAG_RESULT_DEPTH)
+          pview.format = util_format_get_depth_only(pview.format);
+       else if (loc == FRAG_RESULT_STENCIL)

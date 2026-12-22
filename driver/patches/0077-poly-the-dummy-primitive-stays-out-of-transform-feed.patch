@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:48:46 +0100
+Subject: [PATCH 77/80] poly: the dummy primitive stays out of transform
+ feedback
+
+What: a vertex is written to the transform feedback buffers only if it is
+part of a full primitive the geometry shader emitted itself, and the dummy
+primitive for invocations that emit nothing is only made for shaders with
+side effects of their own.
+
+Why: such an invocation outputs one primitive so that its side effects
+happen. info.writes_memory is also set for transform feedback, so every
+empty invocation of a capturing shader made one, and it was captured: to
+the place of the next invocation's first vertex, in a race with it. With 0
+to 3 points per primitive about one vertex in 150 was wrong.
+
+How: the dummy primitive has an XFB base no other has, and the
+rasterization shader checks for it. The check also covers vertices of
+incomplete strips. The flag is separate from the strip length, so that
+this stays a constant where it is one and the unneeded copies still fold
+away. has_side_effects() looks for real memory writes.
+
+Reference: create_gs_rast_shader(), lower_gs_intrinsics().
+
+Tested: Mali-G1-Ultra MC12, Fedora guest. tools/gs-test check (see the
+previous patch): 595 of 3,040 draws wrong before, 0 after. CTS 1.4.7.2:
+half of transform_feedback (66,859 cases) 34,362 pass, 0 fail; geometry
+189 / 0; pipeline query pool 473 / 0; all BC cases (6,389) 4,675 / 0;
+zero-initialize 472 / 0.
+
+No functional change on: geometry shaders without transform feedback.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/poly/nir/poly_nir_lower_gs.c | 47 ++++++++++++++++++++++++++++++--
+ 1 file changed, 45 insertions(+), 2 deletions(-)
+
+diff --git a/src/poly/nir/poly_nir_lower_gs.c b/src/poly/nir/poly_nir_lower_gs.c
+index 06ad3d0e40f..5529089de26 100644
+--- a/src/poly/nir/poly_nir_lower_gs.c
++++ b/src/poly/nir/poly_nir_lower_gs.c
+@@ -84,6 +84,26 @@ rewrite_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *state_)
+    return true;
+ }
+ 
++/* The XFB base of the dummy primitive below, which is not captured */
++#define DUMMY_XFB_BASE (~0u)
++
++/* Whether the geometry shader itself writes memory. info.writes_memory is also
++ * set for transform feedback.
++ */
++static bool
++has_side_effects(nir_function_impl *impl)
++{
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type == nir_instr_type_intrinsic &&
++             nir_intrinsic_writes_external_memory(nir_instr_as_intrinsic(instr)))
++            return true;
++      }
++   }
++
++   return false;
++}
++
+ static bool
+ lower_gs_intrinsics(nir_shader *shader)
+ {
+@@ -127,7 +147,7 @@ lower_gs_intrinsics(nir_shader *shader)
+    /* If we have side effects, make sure we run the geometry shader at least
+     * once by outputting a dummy primitive if we wouldn't output anything.
+     */
+-   if (shader->info.writes_memory) {
++   if (shader->info.writes_memory && has_side_effects(impl)) {
+       unsigned n = nir_verts_in_output_prim(shader);
+       shader->info.gs.vertices_out = MAX2(shader->info.gs.vertices_out, n);
+ 
+@@ -143,7 +163,8 @@ lower_gs_intrinsics(nir_shader *shader)
+                              .component = i,
+                              .io_semantics.location = VARYING_SLOT_POS);
+          nir_select_vertex_poly(&b, zero);
+-         nir_emit_primitive_poly(&b, zero, zero, n_, zero);
++         nir_emit_primitive_poly(&b, zero, zero, n_,
++                                 nir_imm_int(&b, DUMMY_XFB_BASE));
+          nir_store_var(&b, state.indices, nir_iadd_imm(&b, n_, restart), 1);
+       }
+       nir_pop_if(&b, NULL);
+@@ -534,8 +555,12 @@ struct lower_gs_rast_state {
+    nir_def *instance_id, *primitive_id, *output_id, *stream;
+    struct lower_output_to_var_slot outputs[NUM_TOTAL_VARYING_SLOTS];
+    bool points;
++   unsigned verts_per_prim;
+ 
+    nir_variable *output_strip_length, *output_strip_base, *id_in_strip;
++
++   /* Whether the vertex is part of a primitive the geometry shader emitted */
++   nir_variable *emitted;
+ };
+ 
+ static void
+@@ -618,6 +643,13 @@ lower_to_gs_rast(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+       value = nir_bcsel(b, us, id_in_strip, orig);
+       nir_store_var(b, state->id_in_strip, value, nir_component_mask(1));
+ 
++      nir_def *captured =
++         nir_iand(b, nir_uge_imm(b, length, state->verts_per_prim),
++                  nir_ine_imm(b, base, DUMMY_XFB_BASE));
++      orig = nir_load_var(b, state->emitted);
++      value = nir_ior(b, orig, nir_iand(b, us, captured));
++      nir_store_var(b, state->emitted, value, nir_component_mask(1));
++
+       nir_instr_remove(&intr->instr);
+       return true;
+    }
+@@ -715,11 +747,14 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
+    struct lower_gs_rast_state rs = {
+       .raw_instance_id = nir_load_instance_id(b),
+       .points = gs->info.gs.output_primitive == MESA_PRIM_POINTS,
++      .verts_per_prim = nir_verts_in_output_prim(gs),
+       .stream = nir_umod_imm(b, raw_vertex_id, stream_multiplier(gs)),
+       .output_strip_length = nir_local_variable_create(b->impl, T, NULL),
+       .output_strip_base = nir_local_variable_create(b->impl, T, NULL),
+       .id_in_strip = nir_local_variable_create(b->impl, T, NULL),
++      .emitted = nir_local_variable_create(b->impl, glsl_bool_type(), NULL),
+    };
++   nir_store_var(b, rs.emitted, nir_imm_false(b), 0x1);
+ 
+    raw_vertex_id = nir_udiv_imm(b, raw_vertex_id, stream_multiplier(gs));
+ 
+@@ -801,6 +836,12 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
+ 
+       nir_def *n = nir_imm_int(b, n_);
+ 
++      /* Neither the dummy primitive nor vertices that are shaded without being
++       * part of a primitive (Mali shades groups of consecutive ones) have a
++       * place in the buffer: it belongs to a vertex of the next invocation.
++       */
++      nir_push_if(b, nir_load_var(b, rs.emitted));
++
+       for (unsigned p_ = 0; p_ < n_; ++p_) {
+          nir_def *p = nir_imm_int(b, p_);
+          nir_push_if(b, poly_xfb_vertex_copy_in_strip(b, n, id_in_strip,
+@@ -858,6 +899,8 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
+          }
+          nir_pop_if(b, NULL);
+       }
++
++      nir_pop_if(b, NULL);
+    }
+ 
+    /* Forward each selected output to the rasterizer */

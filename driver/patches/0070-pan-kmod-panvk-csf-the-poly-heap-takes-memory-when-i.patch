@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:48:44 +0100
+Subject: [PATCH 70/80] pan/kmod, panvk/csf: the poly heap takes memory when it
+ is used
+
+What: the kbase back-end supports PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT, and the
+CSF driver uses it for the poly heap where the kernel has it. The heap has
+a range of 128 MiB per queue.
+
+Why: the first geometry shader draw that needs the heap took 128 MiB, most
+of which is never touched.
+
+How: BASE_MEM_GROW_ON_GPF with no page committed and 2 MiB steps. The CPU
+cannot map such memory (it gets SIGBUS), so the flag needs NO_MMAP and
+UNINITIALIZED, and shared, executable and CS_SYNC memory is refused. The
+memory budget asks the kernel for the committed size of these buffers
+(KBASE_IOCTL_MEM_QUERY) instead of counting them in full. The ranges are
+for the patch that gives each queue its own.
+
+Reference: kbase_mem_alloc() and page_fault_worker() in
+mali_kbase_mem_linux.c and mali_kbase_mmu.c.
+
+Tested: Mali-G1-Ultra MC12, Fedora guest: tools/gs-test, 256 indirect draws
+of 64 triangles with a geometry shader, 3 frames in flight: 13.4 MB of GPU
+memory, 140.3 MB before (with the patches up to "poly heap per queue").
+
+No functional change on: panthor, whose kernel does not have the flag.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c    | 81 +++++++++++++++++++++++----
+ src/panfrost/vulkan/panvk_vX_device.c | 26 +++++++--
+ 2 files changed, 92 insertions(+), 15 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index e10cba087d0..3412981b8ee 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -20,6 +20,7 @@
+ #include "drm-uapi/dma-buf.h"
+ 
+ #include "util/detect_arch.h"
++#include "util/list.h"
+ #include "util/timespec.h"
+ #include "util/u_debug.h"
+ #include "util/u_dynarray.h"
+@@ -60,6 +61,12 @@
+  */
+ static alignas(8) uint64_t kbase_process_bo_bytes;
+ 
++/* The process's ALLOC_ON_FAULT buffer objects, whose size says nothing about
++ * the memory they take.
++ */
++static struct list_head kbase_fault_bos = {&kbase_fault_bos, &kbase_fault_bos};
++static simple_mtx_t kbase_fault_bos_lock = SIMPLE_MTX_INITIALIZER;
++
+ struct kbase_group;
+ 
+ const struct pan_kmod_ops kbase_kmod_ops;
+@@ -149,6 +156,9 @@ struct kbase_kmod_bo {
+ 
+    /* The region goes away with its mapping, not with MEM_FREE. */
+    bool same_va;
++
++   /* In kbase_fault_bos, for ALLOC_ON_FAULT memory. */
++   struct list_head fault_link;
+ };
+ 
+ /* The properties kbase reports, indexed by KBASE_GPUPROP_*. */
+@@ -256,8 +266,8 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
+        */
+       .is_io_coherent = coherency == COHERENCY_ACE,
+ 
+-      /* No ALLOC_ON_FAULT: PanVK does not use it on CSF hardware. */
+       .supported_bo_flags = PAN_KMOD_BO_FLAG_EXECUTABLE |
++                            PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
+                             PAN_KMOD_BO_FLAG_NO_MMAP |
+                             PAN_KMOD_BO_FLAG_GPU_UNCACHED |
+                             PAN_KMOD_BO_FLAG_WB_MMAP |
+@@ -584,7 +594,23 @@ kbase_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
+ static uint64_t
+ kbase_kmod_query_process_mem_usage(const struct pan_kmod_dev *dev)
+ {
+-   return p_atomic_read(&kbase_process_bo_bytes);
++   uint64_t bytes = p_atomic_read(&kbase_process_bo_bytes);
++
++   simple_mtx_lock(&kbase_fault_bos_lock);
++   list_for_each_entry(struct kbase_kmod_bo, bo, &kbase_fault_bos,
++                       fault_link) {
++      union kbase_ioctl_mem_query req = {
++         .in = {
++            .gpu_addr = bo->gpu_va,
++            .query = KBASE_MEM_QUERY_COMMIT_SIZE,
++         },
++      };
++      if (!pan_kmod_ioctl(bo->base.dev->fd, KBASE_IOCTL_MEM_QUERY, &req))
++         bytes += req.out.value * 4096;
++   }
++   simple_mtx_unlock(&kbase_fault_bos_lock);
++
++   return bytes;
+ }
+ 
+ /* Maps a region through the kbase fd. `offset` is the cookie MEM_ALLOC or
+@@ -641,7 +667,14 @@ kbase_bo_init(struct kbase_kmod_bo *bo, struct pan_kmod_dev *dev,
+    simple_mtx_unlock(&kbase_dev->handles_lock);
+ 
+    pan_kmod_bo_init(&bo->base, dev, exclusive_vm, size, flags, handle);
+-   p_atomic_add(&kbase_process_bo_bytes, size);
++
++   if (flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT) {
++      simple_mtx_lock(&kbase_fault_bos_lock);
++      list_addtail(&bo->fault_link, &kbase_fault_bos);
++      simple_mtx_unlock(&kbase_fault_bos_lock);
++   } else {
++      p_atomic_add(&kbase_process_bo_bytes, size);
++   }
+ }
+ 
+ /* The kbase flags that private and shareable memory have in common.
+@@ -754,6 +787,26 @@ kbase_bo_alloc_native(struct pan_kmod_dev *dev,
+    if (flags & PAN_KMOD_BO_FLAG_WB_MMAP)
+       mem_flags |= BASE_MEM_CACHED_CPU;
+ 
++   uint64_t commit_pages = pages, grow_pages = 0;
++
++   if (flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT) {
++      /* The CPU gets SIGBUS on pages the GPU has not faulted in, and nothing
++       * can clear the ones it does fault in.
++       */
++      if (!(flags & PAN_KMOD_BO_FLAG_NO_MMAP) ||
++          !(flags & PAN_KMOD_BO_FLAG_UNINITIALIZED) ||
++          (flags & (PAN_KMOD_BO_FLAG_EXECUTABLE | PAN_KMOD_BO_FLAG_CS_SYNC))) {
++         mesa_loge("kbase: memory allocated on fault is plain, uninitialized "
++                   "and not for the CPU");
++         return NULL;
++      }
++
++      mem_flags |= BASE_MEM_GROW_ON_GPF;
++      commit_pages = 0;
++      grow_pages = KBASE_GROW_PAGES;
++      pages = align64(pages, grow_pages);
++   }
++
+    struct kbase_kmod_bo *bo = kbase_bo_new(dev);
+    if (!bo)
+       return NULL;
+@@ -761,7 +814,8 @@ kbase_bo_alloc_native(struct pan_kmod_dev *dev,
+    union kbase_ioctl_mem_alloc req = {
+       .in = {
+          .va_pages = pages,
+-         .commit_pages = pages,
++         .commit_pages = commit_pages,
++         .extension = grow_pages,
+          .flags = mem_flags,
+       },
+    };
+@@ -942,11 +996,6 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+    struct kbase_kmod_dev *kbase_dev =
+       container_of(dev, struct kbase_kmod_dev, base);
+ 
+-   if (flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT) {
+-      mesa_loge("kbase: PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT is not supported");
+-      return NULL;
+-   }
+-
+    /* Private memory is never exported, so kbase can allocate it. */
+    if (exclusive_vm)
+       return kbase_bo_alloc_native(dev, exclusive_vm, size, flags);
+@@ -964,6 +1013,11 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+       return NULL;
+    }
+ 
++   if (flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT) {
++      mesa_loge("kbase: memory allocated on fault cannot be shared");
++      return NULL;
++   }
++
+    struct dma_heap_allocation_data heap = {
+       .len = ALIGN_POT(size, 4096),
+       .fd_flags = O_RDWR | O_CLOEXEC,
+@@ -1013,7 +1067,14 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
+       container_of(bo->dev, struct kbase_kmod_dev, base);
+ 
+    pan_kmod_bo_cleanup(bo);
+-   p_atomic_add(&kbase_process_bo_bytes, -(int64_t)bo->size);
++
++   if (bo->flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT) {
++      simple_mtx_lock(&kbase_fault_bos_lock);
++      list_del(&kbase_bo->fault_link);
++      simple_mtx_unlock(&kbase_fault_bos_lock);
++   } else {
++      p_atomic_add(&kbase_process_bo_bytes, -(int64_t)bo->size);
++   }
+ 
+    kbase_free_region(bo->dev->fd, kbase_bo->gpu_va, kbase_bo->region_map,
+                      bo->size, kbase_bo->same_va);
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index a90af613640..f070901d8d4 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -140,19 +140,35 @@ panvk_device_cleanup_mempools(struct panvk_device *dev)
+ /* On JM, this is called during device initialization. On CSF, panthor doesn't
+  * support alloc-on-fault, so we initialize the heap the first time it is used
+  * in a command buffer to avoid wasting memory on the heap buffer on
+- * applications that don't use it */
++ * applications that don't use it. kbase does support it, and then the heap
++ * only ever takes the memory its draws need. */
+ static VkResult
+ panvk_device_init_poly_heap_inner(struct panvk_device *dev)
+ {
++   uint32_t flags = PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_UNINITIALIZED;
++
+ #if PAN_ARCH >= 10
+-   uint32_t flags = PAN_KMOD_BO_FLAG_NO_MMAP;
++   flags |= dev->kmod.dev->props.supported_bo_flags &
++            PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT;
+ #else
+-   uint32_t flags = PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT;
++   flags |= PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT;
++#endif
++
++   uint64_t size = PANVK_POLY_HEAP_SIZE;
++
++#if PAN_ARCH >= 10
++   /* A range per queue, see cmd_init_poly_heap(). */
++   vk_foreach_queue(queue, &dev->vk) {
++      if (queue->queue_family_index == PANVK_QUEUE_FAMILY_GPU) {
++         size = MAX2(size, (queue->index_in_family + 1ull) *
++                              PANVK_POLY_HEAP_SIZE);
++      }
++   }
+ #endif
+ 
+    VkResult result = panvk_priv_bo_create(
+-      dev, PANVK_POLY_HEAP_SIZE, flags, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
+-      "Poly heap", &dev->poly_heap.buffer);
++      dev, size, flags, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, "Poly heap",
++      &dev->poly_heap.buffer);
+    if (result != VK_SUCCESS) {
+       return result;
+    }

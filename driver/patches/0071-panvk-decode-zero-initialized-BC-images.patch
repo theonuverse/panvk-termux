@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:48:44 +0100
+Subject: [PATCH 71/80] panvk: decode zero-initialized BC images
+
+What: a layout transition out of VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT
+decodes the blocks of an emulated BC image where zeroed memory does not
+already show what zeroed blocks decode to.
+
+Why: zeroed blocks of BC1 are opaque black, of BC6H half floats with their
+own alpha; the zeroed hidden plane samples as transparent black. ASTC and
+AFRC planes do not even decode from zeros. 16 zero-initialize cases with
+BC1 failed.
+
+How: panvk_bcn_zeros_need_fill() names the paths;
+cmd_bcn_zero_init(), at the end of vkCmdPipelineBarrier2 and
+vkCmdWaitEvents2, runs the same decode as an upload over the transition's
+range. The barrier after it is for all commands: the application's own
+barrier may name only the stage it knows of.
+
+Reference: VK_EXT_zero_initialize_device_memory.
+
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2,
+memory zero-initialize list, 496 cases: 472 pass, 0 fail, 24 not
+supported; its BC1 cases five more times, 0 fail.
+
+No functional change on: other formats and transitions.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c |  3 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_event.c  |  2 +
+ src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c  |  3 +
+ src/panfrost/vulkan/panvk_bcn.h               | 31 +++++++
+ src/panfrost/vulkan/panvk_cmd_meta.h          |  3 +
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c       | 84 ++++++++++++++++++-
+ 6 files changed, 122 insertions(+), 4 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 22098c0ab32..5e26a5fefa3 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -23,6 +23,7 @@
+ #include "panvk_entrypoints.h"
+ #include "panvk_instance.h"
+ #include "panvk_instr.h"
++#include "panvk_cmd_meta.h"
+ #include "panvk_meta.h"
+ #include "panvk_physical_device.h"
+ #include "panvk_priv_bo.h"
+@@ -761,6 +762,8 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+    panvk_per_arch(emit_barrier)(cmdbuf, deps);
+ 
+    STACK_ARRAY_FINISH(crc_addrs);
++
++   panvk_per_arch(cmd_bcn_zero_init)(cmdbuf, pDependencyInfo);
+ }
+ 
+ VkResult
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
+index 77a2e43389e..daba1fcbe33 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "panvk_cmd_buffer.h"
++#include "panvk_cmd_meta.h"
+ #include "panvk_entrypoints.h"
+ #include "panvk_event.h"
+ #include "panvk_instr.h"
+@@ -269,5 +270,6 @@ panvk_per_arch(CmdWaitEvents2)(VkCommandBuffer commandBuffer,
+       const VkDependencyInfo *info = &pDependencyInfos[i];
+ 
+       cmd_wait_event(cmdbuf, event, info);
++      panvk_per_arch(cmd_bcn_zero_init)(cmdbuf, info);
+    }
+ }
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+index e0b551f91ef..2e1889a6034 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+@@ -17,6 +17,7 @@
+ #include "panvk_cmd_desc_state.h"
+ #include "panvk_cmd_draw.h"
+ #include "panvk_cmd_frame_shaders.h"
++#include "panvk_cmd_meta.h"
+ #include "panvk_cmd_pool.h"
+ #include "panvk_cmd_push_constant.h"
+ #include "panvk_device.h"
+@@ -395,6 +396,8 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+       panvk_per_arch(cmd_close_batch)(cmdbuf);
+       panvk_per_arch(cmd_open_batch)(cmdbuf);
+    }
++
++   panvk_per_arch(cmd_bcn_zero_init)(cmdbuf, pDependencyInfo);
+ }
+ 
+ static void
+diff --git a/src/panfrost/vulkan/panvk_bcn.h b/src/panfrost/vulkan/panvk_bcn.h
+index 210fcaf7e3f..815b20268d3 100644
+--- a/src/panfrost/vulkan/panvk_bcn.h
++++ b/src/panfrost/vulkan/panvk_bcn.h
+@@ -149,6 +149,37 @@ panvk_bcn_view_sees_hidden_plane(enum panvk_bcn_path path,
+           view_format == panvk_bcn_store_format(path, image_format);
+ }
+ 
++/* Whether zeroed memory shows the wrong texels in the hidden plane, so an
++ * image that starts out in VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT needs a
++ * decode of its zeroed blocks first. A zero block of BC1 and BC6H is opaque
++ * black, which is not zero in RGBA8 and RGBA16F, and zeros are no ASTC or
++ * AFRC encoding to rely on. The zero blocks of BC2, BC3, BC4, BC5 and BC7
++ * decode to zeros.
++ */
++static inline bool
++panvk_bcn_zeros_need_fill(enum panvk_bcn_path path, VkFormat format)
++{
++   switch (path) {
++   case PANVK_BCN_EXACT:
++      switch (format) {
++      case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
++      case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
++      case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
++      case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
++      case VK_FORMAT_BC6H_UFLOAT_BLOCK:
++      case VK_FORMAT_BC6H_SFLOAT_BLOCK:
++         return true;
++      default:
++         return false;
++      }
++   case PANVK_BCN_BC1_ASTC:
++   case PANVK_BCN_AFRC:
++      return true;
++   default:
++      return false;
++   }
++}
++
+ /* What an emulated BC format offers: what native BC hardware offers, in
+  * optimal tiling only (the hidden plane is filled on the device, so no host
+  * transfers and no linear or modifier tiling).
+diff --git a/src/panfrost/vulkan/panvk_cmd_meta.h b/src/panfrost/vulkan/panvk_cmd_meta.h
+index c06d0910f5a..e1f69e0d210 100644
+--- a/src/panfrost/vulkan/panvk_cmd_meta.h
++++ b/src/panfrost/vulkan/panvk_cmd_meta.h
+@@ -77,4 +77,7 @@ struct panvk_cmd_meta_graphics_save_ctx {
+ void panvk_per_arch(cmd_meta_resolve_attachments)(
+    struct panvk_cmd_buffer *cmdbuf);
+ 
++void panvk_per_arch(cmd_bcn_zero_init)(struct panvk_cmd_buffer *cmdbuf,
++                                       const VkDependencyInfo *info);
++
+ #endif
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index 13e45c11721..f4fe7bcaafa 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -362,9 +362,12 @@ fail:
+  * subqueue: the barrier waits for the compute subqueue's copy there, and
+  * the application's barriers name COPY, a stage of both subqueues, so they
+  * wait for and invalidate around the render as they do for the copy.
++ *
++ * src_stages and src_access name what wrote the blocks.
+  */
+ static void
+ cmd_bcn_refill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
++               VkPipelineStageFlags2 src_stages, VkAccessFlags2 src_access,
+                uint32_t region_count, const struct panvk_bcn_region *regions)
+ {
+    if (img->bcn_path == PANVK_BCN_NONE || region_count == 0)
+@@ -373,8 +376,8 @@ cmd_bcn_refill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+    const bool render = img->bcn_path == PANVK_BCN_AFRC;
+    const VkMemoryBarrier2 barrier = {
+       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+-      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+-      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
++      .srcStageMask = src_stages,
++      .srcAccessMask = src_access,
+       .dstStageMask = render ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                              : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+       .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+@@ -432,6 +435,75 @@ cmd_bcn_refill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+ }
+ #endif /* PANVK_HAVE_BCN_DECODER */
+ 
++/* The layout transitions out of VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT: the
++ * memory of an emulated BC image was zeroed as a whole, hidden plane
++ * included, which is not always what its zeroed blocks decode to.
++ */
++void
++panvk_per_arch(cmd_bcn_zero_init)(struct panvk_cmd_buffer *cmdbuf,
++                                  const VkDependencyInfo *info)
++{
++#ifdef PANVK_HAVE_BCN_DECODER
++   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
++      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
++
++      if (b->oldLayout != VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
++          b->newLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT)
++         continue;
++
++      VK_FROM_HANDLE(panvk_image, img, b->image);
++      if (!panvk_bcn_zeros_need_fill(img->bcn_path, img->vk.format))
++         continue;
++
++      const VkImageSubresourceRange *range = &b->subresourceRange;
++      const uint32_t level_count =
++         vk_image_subresource_level_count(&img->vk, range);
++
++      STACK_ARRAY(struct panvk_bcn_region, regions, level_count);
++      for (uint32_t l = 0; l < level_count; l++) {
++         regions[l] = (struct panvk_bcn_region){
++            .sub = {
++               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++               .mipLevel = range->baseMipLevel + l,
++               .baseArrayLayer = range->baseArrayLayer,
++               .layerCount = range->layerCount,
++            },
++            .layout = b->newLayout,
++            .extent = vk_image_mip_level_extent(&img->vk,
++                                                range->baseMipLevel + l),
++         };
++      }
++      cmd_bcn_refill(cmdbuf, img, b->srcStageMask, b->srcAccessMask,
++                     level_count, regions);
++      STACK_ARRAY_FINISH(regions);
++
++      /* The application's barrier does not name the fill. It happens once in
++       * the life of an image, so everything after it waits: where the
++       * transition costs nothing, a barrier that names the wrong stage works,
++       * and dEQP-VK.memory.zero_initialize_device_memory has one.
++       */
++      const bool render = img->bcn_path == PANVK_BCN_AFRC;
++      const VkMemoryBarrier2 barrier = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++         .srcStageMask = render
++                            ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
++                            : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++         .srcAccessMask = render ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
++                                 : VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
++      };
++      const VkDependencyInfo dep_info = {
++         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++         .memoryBarrierCount = 1,
++         .pMemoryBarriers = &barrier,
++      };
++      panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf),
++                                          &dep_info);
++   }
++#endif
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
+                               const VkBlitImageInfo2 *pBlitImageInfo)
+@@ -690,7 +762,9 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
+             .extent = c->imageExtent,
+          };
+       }
+-      cmd_bcn_refill(cmdbuf, img, pCopyMemoryInfo->regionCount, regions);
++      cmd_bcn_refill(cmdbuf, img, VK_PIPELINE_STAGE_2_COPY_BIT,
++                     VK_ACCESS_2_TRANSFER_WRITE_BIT,
++                     pCopyMemoryInfo->regionCount, regions);
+       STACK_ARRAY_FINISH(regions);
+    }
+ #endif
+@@ -925,7 +999,9 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
+             },
+          };
+       }
+-      cmd_bcn_refill(cmdbuf, dst_img, pCopyImageInfo->regionCount, regions);
++      cmd_bcn_refill(cmdbuf, dst_img, VK_PIPELINE_STAGE_2_COPY_BIT,
++                     VK_ACCESS_2_TRANSFER_WRITE_BIT,
++                     pCopyImageInfo->regionCount, regions);
+       STACK_ARRAY_FINISH(regions);
+    }
+ #endif

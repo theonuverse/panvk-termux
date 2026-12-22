@@ -80,7 +80,7 @@ Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 16). Last updat
 |---|---|
 | Termux desktop | XFCE, GTK 4, Chromium, X11 programs, input, clipboard, rotation, background and foreground cycles: a suite of 40 tests on a real phone. |
 | Driver (Fedora series, `driver/`) | PanVK on `mali_kbase` (CSF): Vulkan 1.4. Vulkan CTS 1/16 sample (196 groups): 68,761 pass, 0 fail, 0 crashes. Large render passes work (incremental rendering). |
-| Driver features (Fedora series) | BC1 to BC7 textures (decoded on the GPU, exact; a lower-memory ASTC path is opt-in), geometry shaders, transform feedback, primitives generated queries. CTS transform-feedback sample: 1582 pass, 0 fail. |
+| Driver features (Fedora series) | BC1 to BC7 textures (decoded on the GPU, exact; a lower-memory ASTC path is opt-in), geometry shaders, transform feedback, primitives generated queries. CTS: half of all transform-feedback cases (34,362 pass), all geometry (189) and all BC cases (4,675) with 0 failures. |
 | OpenGL | Zink on our driver: OpenGL 3.3 and OpenGL ES 3.1 for programs (was 2.1 / 2.0 before geometry shaders and transform feedback). |
 | KDE Plasma 6 | Runs nested in Pave on the GPU: wallpaper, panel, windows, Firefox (software-rendered). 30 minutes of glmark2 inside Plasma with no crash. glmark2 and vkmark run inside Plasma. |
 | Packaging | The driver as an RPM (`pave-mesa-vulkan-panvk`) built by CI and on the phone; installs beside Fedora's Mesa without touching it. |
@@ -93,14 +93,13 @@ Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 16). Last updat
 | KWin's Overview runs at 12 to 29 fps, not the display rate | Performance work (plan Phase 7) |
 | Firefox does not use the GPU | Its GPU probe fails under Android's SELinux |
 | Reboots on a Mali-G615 tablet under long Zink load (Issue #1) | Waiting for the reporter; not reproduced on our phone |
-| 30 transform-feedback CTS cases with adjacency primitives | Not supported yet |
 
 **Coming next** (from the [plan](docs/PLAN-FEDORA-PANVK.md))
 
 1. Driver features for desktops and games: non-solid fill, cull distance, multiple viewports, tessellation, depth bounds,
    vertex-stage stores (D-0019 to D-0024); Vulkan for X11 programs without DRI3 (D-0030).
 2. Conformance (Vulkan CTS at 99.5 % or better), then performance (Plasma effects at the display rate).
-3. Games: Steam, Proton, FEX, DXVK and vkd3d-proton (DirectX through Vulkan). Nothing DirectX has been run yet.
+3. Games: Steam, Proton, FEX, DXVK and vkd3d-proton (DirectX through Vulkan). So far our own D3D8 to D3D12 test cubes run (`tools/dxcube`); no game yet.
 4. A release of the Fedora/Plasma path, then the Termux path brought in line with it.
 
 What is known to be missing from the Termux desktop is in the [user guide](docs/USER-GUIDE.md#known-limits).

@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:48:47 +0100
+Subject: [PATCH 80/80] panvk: the vertex shader's viewport index takes effect
+
+What: vertices of other viewports are really dropped in each viewport's
+pass, and gl_ViewportIndex is recognized in every shader that writes it.
+
+Why:
+- Whether a shader writes VARYING_SLOT_VIEWPORT was read before the I/O was
+  lowered, which is what collects it. So the filter was never added and
+  every viewport showed all primitives.
+- The filter made only w a NaN. nir_lower_viewport_transform() clamps 1/w,
+  which turned it into a number again.
+- With more than one position store only the last was filtered.
+
+How: read the mask after the lowering; move the position stores behind the
+viewport store and replace all components by NaN when the index is not the
+one of the pass.
+
+Reference: Vulkan specification, "Controlling the Viewport";
+panvk_nir_lower_viewport_filter().
+
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2: the 15
+multi_viewport cases that failed since patch 0067 pass, and nine more with
+viewports and scissors from a sample of the whole suite. With the whole
+series half of transform_feedback has 34,362 pass, 0 fail, geometry 189 / 0,
+the pipeline query pool 473 / 0, all BC cases 4,675 / 0, zero-initialize
+472 / 0.
+
+No functional change on: shaders that do not write gl_ViewportIndex.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 55 +++++++++++++++++----------
+ 1 file changed, 34 insertions(+), 21 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 1696650e83a..64c879f535d 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1344,14 +1344,16 @@ panvk_fs_info_with_clip_discard(const struct pan_shader_info *info)
+  * scissor per draw. A GS draw that writes gl_ViewportIndex runs once per
+  * viewport (sysval vs.viewport_pass, with that viewport's transform and
+  * scissor); the GS rasterization shader kills the vertices of other
+- * viewports by making w NaN, so their primitives are dropped. poly's rast
++ * viewports by making x and y NaN, so their primitives are dropped. (w alone
++ * is not enough: the viewport transform clamps 1/w to a number.) poly's rast
+  * shader stores all outputs in one block at its end.
+  */
+ static bool
+ panvk_nir_lower_viewport_filter(nir_shader *nir)
+ {
+    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+-   nir_intrinsic_instr *pos_store = NULL, *vp_store = NULL;
++   nir_intrinsic_instr *pos_stores[4], *vp_store = NULL;
++   unsigned num_pos_stores = 0;
+ 
+    nir_foreach_block(block, impl) {
+       nir_foreach_instr(instr, block) {
+@@ -1361,32 +1363,41 @@ panvk_nir_lower_viewport_filter(nir_shader *nir)
+          if (intr->intrinsic != nir_intrinsic_store_output)
+             continue;
+          unsigned loc = nir_intrinsic_io_semantics(intr).location;
+-         if (loc == VARYING_SLOT_POS)
+-            pos_store = intr;
+-         else if (loc == VARYING_SLOT_VIEWPORT)
++         if (loc == VARYING_SLOT_POS) {
++            assert(num_pos_stores < ARRAY_SIZE(pos_stores));
++            pos_stores[num_pos_stores++] = intr;
++         } else if (loc == VARYING_SLOT_VIEWPORT) {
++            assert(!vp_store);
+             vp_store = intr;
++         }
+       }
+    }
+ 
+-   if (!pos_store || !vp_store ||
+-       pos_store->instr.block != vp_store->instr.block) {
+-      assert(!vp_store || !pos_store);
++   if (!num_pos_stores || !vp_store)
+       return false;
+-   }
+ 
+-   /* Put the position store after the viewport index store */
+-   nir_instr_move(nir_after_instr(&vp_store->instr), &pos_store->instr);
+-
+-   nir_builder b = nir_builder_at(nir_before_instr(&pos_store->instr));
++   nir_builder b = nir_builder_at(nir_after_instr(&vp_store->instr));
+    nir_def *vp = nir_channel(&b, vp_store->src[0].ssa, 0);
+    if (vp->bit_size != 32)
+       vp = nir_u2u32(&b, vp);
+-   nir_def *pass = load_sysval(&b, graphics, 32, vs.viewport_pass);
+-   nir_def *pos = pos_store->src[0].ssa;
+-   nir_def *killed = nir_vector_insert_imm(&b, pos, nir_imm_float(&b, NAN),
+-                                           pos->num_components - 1);
+-   nir_src_rewrite(&pos_store->src[0],
+-                   nir_bcsel(&b, nir_ieq(&b, vp, pass), pos, killed));
++   nir_def *drawn = nir_ieq(&b, vp, load_sysval(&b, graphics, 32,
++                                                vs.viewport_pass));
++
++   for (unsigned i = 0; i < num_pos_stores; i++) {
++      nir_intrinsic_instr *store = pos_stores[i];
++      assert(store->instr.block == vp_store->instr.block);
++
++      /* The viewport index has to be known before */
++      nir_instr_move(b.cursor, &store->instr);
++      b.cursor = nir_before_instr(&store->instr);
++
++      nir_def *pos = store->src[0].ssa;
++      nir_src_rewrite(&store->src[0],
++                      nir_bcsel(&b, drawn, pos,
++                                nir_imm_floatN_t(&b, NAN, pos->bit_size)));
++      b.cursor = nir_after_instr(&store->instr);
++   }
++
+    return nir_progress(true, impl, nir_metadata_control_flow);
+ }
+ 
+@@ -2135,8 +2146,6 @@ panvk_compile_shader(struct panvk_device *dev,
+       nir_shader *main = info->nir;
+       const unsigned clip_dists = main->info.clip_distance_array_size;
+       const unsigned cull_dists = main->info.cull_distance_array_size;
+-      const bool writes_viewport =
+-         main->info.outputs_written & VARYING_BIT_VIEWPORT;
+ 
+       panvk_lower_nir(dev, main, info->set_layout_count,
+                       info->set_layouts, info->robustness,
+@@ -2146,6 +2155,10 @@ panvk_compile_shader(struct panvk_device *dev,
+       nir_assign_io_var_locations(main, nir_var_shader_out);
+       panvk_lower_nir_io(main);
+ 
++      /* Only known now: lowering the IO collects it */
++      const bool writes_viewport =
++         main->info.outputs_written & VARYING_BIT_VIEWPORT;
++
+       /* IO is intrinsics from here on. poly turns clones of this GS into
+        * other stages, where per-vertex compact inputs such as
+        * gl_in[].gl_ClipDistance would no longer be valid variables. */

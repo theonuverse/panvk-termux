@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:48:43 +0100
+Subject: [PATCH 69/80] pan/kmod, panvk: zeroed memory from kbase unless nobody
+ needs it
+
+What: kbase buffer objects are cleared when they are made, except those
+with the new PAN_KMOD_BO_FLAG_UNINITIALIZED: application memory without
+VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT, and the command buffer pools.
+
+Why: PanVK exposes VK_EXT_zero_initialize_device_memory and has code that
+counts on zeros, as the DRM drivers give them. kbase hands out the pages
+its context freed as they are: a probe that freed and allocated regions of
+64 KiB to 64 MiB found the old contents in every page. 241 of 496
+zero-initialize cases failed.
+
+How: kbase_bo_clear() writes the mapping and cleans the CPU cache for
+cached memory, before anyone knows of the buffer. That is 2.8 ms for
+64 MiB, so it is left out where the contents do not matter. The slabs of
+the command buffer pools are recycled dirty anyway, so nothing there may
+count on zeros.
+
+Reference: kbase mali_kbase_mem_pool.c (no zeroing on reuse);
+VK_EXT_zero_initialize_device_memory.
+
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2,
+memory zero-initialize list, 496 cases: 456 pass, 16 fail (all BC1, next
+patches), 24 not supported; before 231 / 241 / 24.
+
+No functional change on: panfrost, panthor (they ignore the flag).
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c            | 43 +++++++++++++++++++
+ src/panfrost/lib/kmod/pan_kmod.h              |  6 +++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c | 15 +++++--
+ src/panfrost/vulkan/panvk_device_memory.c     |  4 ++
+ 4 files changed, 65 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 2d9a45e0698..e10cba087d0 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -677,6 +677,41 @@ kbase_base_mem_flags(const struct pan_kmod_dev *dev, uint32_t flags)
+    return mem_flags;
+ }
+ 
++/* kbase keeps the pages a context frees in pools and hands them out again as
++ * they are, so new memory holds whatever the last user left there.
++ */
++static int
++kbase_bo_clear(struct pan_kmod_dev *dev, struct kbase_kmod_bo *bo,
++               uint64_t size, uint32_t flags)
++{
++   memset(bo->region_map, 0, size);
++
++   /* Only WB_MMAP memory is cached behind the GPU's back, see
++    * kbase_base_mem_flags().
++    */
++   if (dev->props.is_io_coherent || !(flags & PAN_KMOD_BO_FLAG_WB_MMAP))
++      return 0;
++
++   if (util_has_cache_ops()) {
++      util_flush_range(bo->region_map, size);
++      return 0;
++   }
++
++   struct kbase_ioctl_mem_sync req = {
++      .handle = bo->gpu_va,
++      .user_addr = (uintptr_t)bo->region_map,
++      .size = size,
++      .type = BASE_SYNCSET_OP_MSYNC,
++   };
++   return pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_SYNC, &req);
++}
++
++/* How much an ALLOC_ON_FAULT buffer object grows by when the GPU runs out of
++ * it. Every step costs a page fault the kernel handles in a work queue, and
++ * 2M is also what kbase can map as one block.
++ */
++#define KBASE_GROW_PAGES (2 * 1024 * 1024 / 4096)
++
+ /* Private memory, allocated by kbase itself. */
+ static struct pan_kmod_bo *
+ kbase_bo_alloc_native(struct pan_kmod_dev *dev,
+@@ -749,6 +784,14 @@ kbase_bo_alloc_native(struct pan_kmod_dev *dev,
+    }
+    bo->gpu_va = bo->same_va ? (uintptr_t)bo->region_map : req.out.gpu_va;
+ 
++   if (!(flags & PAN_KMOD_BO_FLAG_UNINITIALIZED) &&
++       kbase_bo_clear(dev, bo, pages * 4096, flags)) {
++      mesa_loge("kbase: clearing a new region failed (err=%d)", errno);
++      kbase_free_region(dev->fd, bo->gpu_va, bo->region_map, pages * 4096,
++                        bo->same_va);
++      goto err_free_bo;
++   }
++
+    kbase_bo_init(bo, dev, exclusive_vm, pages * 4096, flags);
+    return &bo->base;
+ 
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index bd129fd4f96..25029a4c354 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -139,6 +139,12 @@ enum pan_kmod_bo_flags {
+     * memory.
+     */
+    PAN_KMOD_BO_FLAG_CS_SYNC = BITFIELD_BIT(8),
++
++   /* The caller does not care what the buffer object holds at first. Without
++    * this flag it reads as zeros, which the DRM drivers guarantee anyway; a
++    * back-end whose kernel hands out used pages has to clear them.
++    */
++   PAN_KMOD_BO_FLAG_UNINITIALIZED = BITFIELD_BIT(9),
+ };
+ 
+ /* Allowed group priority flags. */
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 52e4a2fa3c8..22098c0ab32 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -954,9 +954,14 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
+    cmdbuf->vk.dynamic_graphics_state.ms.sample_locations =
+       &cmdbuf->state.gfx.dynamic.sl;
+ 
++   /* The slabs of a pool are recycled without clearing them, so nothing can
++    * count on zeros in new ones either.
++    */
+    struct panvk_pool_properties cs_pool_props = {
+       .create_flags =
+-         panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
++         panvk_device_adjust_bo_flags(device,
++                                      PAN_KMOD_BO_FLAG_WB_MMAP |
++                                         PAN_KMOD_BO_FLAG_UNINITIALIZED),
+       .slab_size = 64 * 1024,
+       .label = "Command buffer CS pool",
+       .prealloc = false,
+@@ -967,7 +972,9 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
+ 
+    struct panvk_pool_properties desc_pool_props = {
+       .create_flags =
+-         panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
++         panvk_device_adjust_bo_flags(device,
++                                      PAN_KMOD_BO_FLAG_WB_MMAP |
++                                         PAN_KMOD_BO_FLAG_UNINITIALIZED),
+       .slab_size = 64 * 1024,
+       .label = "Command buffer descriptor pool",
+       .prealloc = false,
+@@ -979,7 +986,9 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
+ 
+    struct panvk_pool_properties tls_pool_props = {
+       .create_flags =
+-         panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_NO_MMAP),
++         panvk_device_adjust_bo_flags(device,
++                                      PAN_KMOD_BO_FLAG_NO_MMAP |
++                                         PAN_KMOD_BO_FLAG_UNINITIALIZED),
+       .slab_size = 64 * 1024,
+       .label = "TLS pool",
+       .prealloc = false,
+diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+index 4afce762fce..da0d8f6ac5b 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -115,6 +115,10 @@ panvk_AllocateMemory(VkDevice _device,
+           (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+          bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
+ 
++      /* Clearing costs time the application only pays when it asks for it. */
++      if (!(mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT))
++         bo_flags |= PAN_KMOD_BO_FLAG_UNINITIALIZED;
++
+       bo_flags = panvk_device_adjust_bo_flags(device, bo_flags);
+       mem->bo = pan_kmod_bo_alloc(device->kmod.dev,
+                                   can_be_exported ? NULL : device->kmod.vm,

@@ -105,4 +105,17 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0065](patches/0065-panvk-csf-first-vertex-and-first-instance-of-indirec.patch) | panvk/csf: first vertex and first instance of indirect draws on the GS path |
 | [0066](patches/0066-panvk-keep-KWin-on-OpenGL-ES-2.0-through-drirc.patch) | panvk: keep KWin on OpenGL ES 2.0 through drirc |
 | [0067](patches/0067-panvk-clip-cull-distances-polygon-modes-and-multiple.patch) | panvk: clip/cull distances, polygon modes and multiple viewports |
+| [0068](patches/0068-panvk-load-cube-attachments-as-2D-arrays.patch) | panvk: load cube attachments as 2D arrays |
+| [0069](patches/0069-pan-kmod-panvk-zeroed-memory-from-kbase-unless-nobod.patch) | pan/kmod, panvk: zeroed memory from kbase unless nobody needs it |
+| [0070](patches/0070-pan-kmod-panvk-csf-the-poly-heap-takes-memory-when-i.patch) | pan/kmod, panvk/csf: the poly heap takes memory when it is used |
+| [0071](patches/0071-panvk-decode-zero-initialized-BC-images.patch) | panvk: decode zero-initialized BC images |
+| [0072](patches/0072-panvk-transform-feedback-of-adjacency-draws-without-.patch) | panvk: transform feedback of adjacency draws without a geometry shader |
+| [0073](patches/0073-panvk-csf-a-short-setup-kernel-for-indirect-geometry.patch) | panvk/csf: a short setup kernel for indirect geometry shader draws |
+| [0074](patches/0074-panvk-csf-poly-heap-per-queue-and-for-large-direct-d.patch) | panvk/csf: poly heap per queue, and for large direct draws |
+| [0075](patches/0075-panvk-csf-barriers-for-the-transform-feedback-stage.patch) | panvk/csf: barriers for the transform feedback stage |
+| [0076](patches/0076-panvk-csf-geometry-path-kernels-for-16-wide-warps.patch) | panvk/csf: geometry path kernels for 16-wide warps |
+| [0077](patches/0077-poly-the-dummy-primitive-stays-out-of-transform-feed.patch) | poly: the dummy primitive stays out of transform feedback |
+| [0078](patches/0078-panvk-csf-cull-by-the-primitive-that-is-rasterized.patch) | panvk/csf: cull by the primitive that is rasterized |
+| [0079](patches/0079-panvk-the-polygon-mode-belongs-in-the-shader-cache-k.patch) | panvk: the polygon mode belongs in the shader cache key |
+| [0080](patches/0080-panvk-the-vertex-shader-s-viewport-index-takes-effec.patch) | panvk: the vertex shader's viewport index takes effect |
 <!-- /patches -->

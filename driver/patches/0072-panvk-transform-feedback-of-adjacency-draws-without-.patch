@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:48:44 +0100
+Subject: [PATCH 72/80] panvk: transform feedback of adjacency draws without a
+ geometry shader
+
+What: the passthrough geometry shader for transform feedback also exists
+for lines and triangles with adjacency.
+
+Why: such draws were not captured at all; the winding_*_with_adjacency
+cases failed.
+
+How: poly_nir_passthrough_gs() already drops the adjacent vertices. Only
+the two cache slots and the topology were missing.
+
+Reference: VK_EXT_transform_feedback, "Primitive Topologies" in the Vulkan
+specification.
+
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2, all transform
+feedback cases with adjacency (45,136): 23,344 pass, 0 fail, 21,792 not
+supported.
+
+No functional change on: draws with a geometry shader or another topology.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 12 ------------
+ src/panfrost/vulkan/panvk_shader.h          |  8 ++++----
+ src/panfrost/vulkan/panvk_vX_shader.c       |  4 +++-
+ 3 files changed, 7 insertions(+), 17 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 8b5fe40e652..ce04cc389a6 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4267,18 +4267,6 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+                           cmdbuf->state.gfx.tes.shader == NULL && vs &&
+                           vs->xfb.output_count > 0;
+ 
+-   /* TODO: the passthrough GS has no adjacency inputs yet. A VS-only draw
+-    * with an adjacency topology is not captured. */
+-   switch (u_decomposed_prim(draw.prim)) {
+-   case MESA_PRIM_POINTS:
+-   case MESA_PRIM_LINES:
+-   case MESA_PRIM_TRIANGLES:
+-      break;
+-   default:
+-      use_passthrough = false;
+-      break;
+-   }
+-
+    /* VK_POLYGON_MODE_LINE/POINT: a VS-only triangle draw goes through the
+     * polygon-mode GS. Transform feedback keeps its passthrough GS (filled
+     * polygons). */
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index a7776248054..c603e4b36ed 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -533,10 +533,10 @@ struct panvk_shader {
+    struct panvk_xfb_info xfb;
+ 
+    /* Vertex shaders with XFB and no GS in the pipeline: the passthrough GS
+-    * for points, lines and triangles (indexed by u_reduced_prim - 1 order:
+-    * PANVK_XFB_GS_POINTS/LINES/TRIANGLES). Built on first use, not
+-    * serialized, freed with the VS. */
+-   struct panvk_shader *xfb_gs[3];
++    * for points, lines, triangles and the last two with adjacency (see
++    * get_xfb_passthrough_gs()). Built on first use, not serialized, freed
++    * with the VS. */
++   struct panvk_shader *xfb_gs[5];
+ 
+    /* Vertex shaders drawn with VK_POLYGON_MODE_LINE/POINT and no GS: the
+     * polygon-mode GS ([0] lines, [1] points), indexed by
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index e5fc37e399a..a2bad36ac06 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -3467,8 +3467,10 @@ VkResult panvk_per_arch(get_xfb_passthrough_gs)(
+    case MESA_PRIM_POINTS: slot = 0; break;
+    case MESA_PRIM_LINES: slot = 1; break;
+    case MESA_PRIM_TRIANGLES: slot = 2; break;
++   case MESA_PRIM_LINES_ADJACENCY: slot = 3; break;
++   case MESA_PRIM_TRIANGLES_ADJACENCY: slot = 4; break;
+    default:
+-      assert(!"passthrough GS needs a decomposed primitive without adjacency");
++      assert(!"passthrough GS needs a decomposed primitive");
+       return panvk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+    }
+ 

@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:48:45 +0100
+Subject: [PATCH 75/80] panvk/csf: barriers for the transform feedback stage
+
+What: VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT belongs to the compute
+subqueue.
+
+Why: a barrier that named only this stage did nothing. A
+vkCmdBeginTransformFeedbackEXT behind it read its counter before the copy
+of the previous vkCmdEndTransformFeedbackEXT had written it; the
+backward_dependency cases failed at random ("item 0 received 64").
+
+How: transform feedback is written by the geometry path's compute kernels,
+and Begin and End copy the counters on the compute stream.
+
+Reference: VK_EXT_transform_feedback, synchronization scopes.
+
+Tested: Mali-G1-Ultra MC12, Fedora guest, CTS 1.4.7.2, the 30
+backward_dependency cases, ten runs each: 0 failures; before, with the
+installed 1.pave3, 1 to 6 of 24 in every run.
+
+No functional change on: barriers without the stage.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index 8d0bbbedb84..94f78d7a22b 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -1081,8 +1081,12 @@ panvk_get_subqueue_stages(struct panvk_device *dev,
+              VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT |
+              VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
+    case PANVK_SUBQUEUE_COMPUTE: {
++      /* Transform feedback is written by the compute kernels of the geometry
++       * path, and vkCmdBegin/EndTransformFeedback copy its counters here.
++       */
+       VkPipelineStageFlags2 stages =
+          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++         VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
+          VK_PIPELINE_STAGE_2_COPY_BIT |
+          VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |
+          VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |

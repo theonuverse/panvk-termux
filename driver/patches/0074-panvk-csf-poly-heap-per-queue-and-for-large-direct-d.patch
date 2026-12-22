@@ -1,0 +1,454 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:48:45 +0100
+Subject: [PATCH 74/80] panvk/csf: poly heap per queue, and for large direct
+ draws
+
+What: every queue has its own range of the poly heap and every command
+buffer its own allocator state. Direct geometry shader draws that need more
+than 32 KiB between their kernels take it from the heap as well.
+
+Why: all command buffers shared one heap bottom and reset it at their first
+draw, while the vertex/tiler stream could still read what an earlier one
+had put there. And a direct draw allocated its vertex outputs, counts and
+indices from the command buffer, which keeps them until it is reset: 294 MiB
+for 64 draws of 4096 triangles with 3 frames in flight, and half of the
+frame time to allocate them.
+
+How: the command buffer uploads a struct poly_heap with the base; the
+compute stream fills in the range from its subqueue context, after waiting
+for all earlier vertex/tiler and compute work. When its draws have taken
+8 MiB it starts over the same way, a draw whose size only the GPU knows
+counting as 256 KiB: the pages stay allocated once they are touched, so
+this is what bounds the memory. A large direct draw becomes an indirect one
+with the same parameters, as restart unrolling already did.
+
+Reference: launch_gs() and panlib_gs_setup_indirect().
+
+Tested: Mali-G1-Ultra MC12, Fedora guest. tools/gs-test bench, 64 direct
+draws of 4096 triangles, 3 frames in flight, release builds, same image:
+18.1 MB of GPU memory and 7.0 ms per frame; 1.pave3: 293.9 MB and 14.2 to
+15.4 ms. 256 indirect draws of 64 triangles: 13.4 MB and 8.9 ms, 1.pave3
+140.3 MB and 9.3 ms.
+
+No functional change on: draws without a geometry shader.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h    |  35 ++++-
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c |  67 ++++++----
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   | 120 +++++++++++++++---
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c  |   4 +
+ src/panfrost/vulkan/panvk_cmd_draw.h          |   4 +
+ src/panfrost/vulkan/panvk_device.h            |   5 +-
+ src/panfrost/vulkan/panvk_vX_device.c         |   2 +
+ 7 files changed, 191 insertions(+), 46 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index 864a0c43446..8d0bbbedb84 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -180,6 +180,23 @@ static_assert(PANVK_HEAP_RANGE_COUNT >=
+                  DIV_ROUND_UP(MAX_FRAMEBUFFER_LAYERS, MAX_LAYERS_PER_TILER_DESC),
+               "the FIFO holds the tiler descriptors of any render pass");
+ 
++/* A command buffer starts over at the bottom of the poly heap when its draws
++ * have taken this much. More means fewer waits between the vertex/tiler and
++ * the compute stream, less a smaller heap. One draw can take all of it.
++ */
++#define PANVK_POLY_HEAP_RESET_SIZE (8 * 1024 * 1024)
++
++/* What a draw whose size only the GPU knows counts as: the heap starts over
++ * after 32 of them. Until then they can take all of it, 4 MiB each; what does
++ * not fit is not drawn.
++ */
++#define PANVK_POLY_HEAP_UNKNOWN_SIZE (256 * 1024)
++
++/* Geometry shader draws up to this size keep their data in the command
++ * buffer.
++ */
++#define PANVK_POLY_DIRECT_DRAW_MAX_SIZE (32 * 1024)
++
+ struct panvk_cs_subqueue_context {
+    uint64_t syncobjs;
+ #if PAN_ARCH == 10
+@@ -190,6 +207,12 @@ struct panvk_cs_subqueue_context {
+ #endif
+    uint32_t last_error;
+    uint64_t reg_dump_addr;
++   /* Compute stream: the queue's range of the poly heap. In the order of
++    * struct poly_heap, copied as one 64-bit word.
++    */
++   struct {
++      uint32_t bottom, size;
++   } poly_heap;
+    struct {
+       struct panvk_cs_desc_ringbuf desc_ringbuf;
+       uint64_t tiler_heap;
+@@ -643,7 +666,14 @@ struct panvk_cmd_buffer {
+       struct panvk_cs_state cs[PANVK_SUBQUEUE_COUNT];
+       struct panvk_tls_state tls;
+       bool contains_timestamp_queries;
+-      bool uses_poly_heap;
++
++      /* See cmd_init_poly_heap(). */
++      struct {
++         /* Address of the struct poly_heap the next draw allocates from. */
++         uint64_t state;
++         /* What the draws took since the heap last started over. */
++         uint32_t used;
++      } poly_heap;
+ 
+       struct panvk_cond_render_state cond_render;
+       struct panvk_xfb_state xfb;
+@@ -1120,7 +1150,8 @@ vk_stages_to_subqueue_mask(struct panvk_device *dev,
+ void panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
+                                   struct panvk_cs_deps deps);
+ 
+-VkResult panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf);
++VkResult panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf,
++                                            uint32_t draw_size);
+ 
+ #if PAN_ARCH >= 14
+ static inline void
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 5e26a5fefa3..0e2129d2394 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -767,21 +767,26 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+ }
+ 
+ VkResult
+-panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf)
++panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf,
++                                   uint32_t draw_size)
+ {
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+ 
+-   /* The first time poly_heap is used in a primary command buffer, we need to
+-    * reset the heap bottom position.
++   /* Every queue has its own range of the heap, and the command buffer starts
++    * over at the bottom of the range of the queue it runs on. What it finds
++    * there may still be in use: the vertex/tiler stream reads vertices and
++    * indices from the heap, and it can be a command buffer behind the compute
++    * stream. So the reset waits for all earlier work on both.
+     *
+-    * For secondary command buffers, the heap may already have been
+-    * initialized in the primary, so we don't want to reset it again. If not,
+-    * it will be initialized in the primary before executing the secondary. */
+-   if (cmdbuf->state.uses_poly_heap)
+-      return VK_SUCCESS;
++    * Starting over now and then within the command buffer keeps the heap from
++    * growing without bounds.
++    */
++   if (!draw_size)
++      draw_size = PANVK_POLY_HEAP_UNKNOWN_SIZE;
+ 
+-   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+-      cmdbuf->state.uses_poly_heap = true;
++   if (cmdbuf->state.poly_heap.state &&
++       cmdbuf->state.poly_heap.used + draw_size <= PANVK_POLY_HEAP_RESET_SIZE) {
++      cmdbuf->state.poly_heap.used += draw_size;
+       return VK_SUCCESS;
+    }
+ 
+@@ -789,17 +794,35 @@ panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf)
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
++   /* bottom and size come from the queue, at execution */
++   const struct poly_heap heap = {
++      .base = dev->poly_heap.buffer->addr.dev,
++   };
++   struct pan_ptr state =
++      panvk_cmd_upload_dev_mem(cmdbuf, desc, &heap, sizeof(heap), 8);
++   if (!state.gpu)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   struct panvk_cs_deps deps = {0};
++   deps.src[PANVK_SUBQUEUE_VERTEX_TILER].wait_sb_mask =
++      dev->csf.sb.all_iters_mask;
++   deps.src[PANVK_SUBQUEUE_COMPUTE].wait_sb_mask = dev->csf.sb.all_iters_mask;
++   deps.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask =
++      BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
++   panvk_per_arch(emit_barrier)(cmdbuf, deps);
+ 
++   struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+    struct cs_index addr = cs_scratch_reg64(b, 0);
+-   struct cs_index zero = cs_scratch_reg32(b, 2);
++   struct cs_index range = cs_scratch_reg64(b, 2);
+ 
+-   cs_move64_to(b, addr, panvk_priv_mem_dev_addr(dev->poly_heap.state));
+-   cs_move32_to(b, zero, 0);
+-   cs_store32(b, zero, addr, offsetof(struct poly_heap, bottom));
++   cs_load64_to(b, range, cs_subqueue_ctx_reg(b),
++                offsetof(struct panvk_cs_subqueue_context, poly_heap));
++   cs_move64_to(b, addr, state.gpu);
++   cs_store64(b, range, addr, offsetof(struct poly_heap, bottom));
+    cs_flush_stores(b);
+ 
+-   cmdbuf->state.uses_poly_heap = true;
++   cmdbuf->state.poly_heap.state = state.gpu;
++   cmdbuf->state.poly_heap.used = draw_size;
+ 
+    return VK_SUCCESS;
+ }
+@@ -1085,13 +1108,11 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
+    for (uint32_t i = 0; i < commandBufferCount; i++) {
+       VK_FROM_HANDLE(panvk_cmd_buffer, secondary, pCommandBuffers[i]);
+ 
+-      if (secondary->state.uses_poly_heap) {
+-         VkResult result = panvk_per_arch(cmd_init_poly_heap)(primary);
+-         if (result != VK_SUCCESS) {
+-            vk_command_buffer_set_error(&primary->vk, result);
+-            break;
+-         }
+-      }
++      /* The secondary took the heap over from the start, see
++       * cmd_init_poly_heap().
++       */
++      if (secondary->state.poly_heap.state)
++         primary->state.poly_heap.state = 0;
+ 
+       /* make sure the CS context is setup properly
+        * to inherit the primary command buffer state
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 3f15f590cb7..d62f561ad9f 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -852,8 +852,9 @@ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+    const bool indirect_draw = draw->indirect.buffer_dev_addr ||
+                               draw->index.restart_enable || tes;
+ 
+-   if (indirect_draw || gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+-      VkResult result = panvk_per_arch(cmd_init_poly_heap)(cmdbuf);
++   if (indirect_draw) {
++      VkResult result = panvk_per_arch(cmd_init_poly_heap)(
++         cmdbuf, draw->indirect.heap_size);
+       if (result != VK_SUCCESS) {
+          vk_command_buffer_set_error(&cmdbuf->vk, result);
+          return result;
+@@ -3569,27 +3570,92 @@ launch_gfx_cs(struct panvk_cmd_buffer *cmdbuf,
+    compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+ }
+ 
++/* The memory a direct geometry shader draw needs between its kernels, as
++ * panlib_gs_setup_indirect() allocates it: an upper bound, more than the poly
++ * heap has when it cannot come from there.
++ */
++static uint64_t
++gs_draw_heap_size(const struct panvk_cmd_buffer *cmdbuf,
++                  const struct panvk_draw_info *draw)
++{
++   const struct panvk_shader_variant *vs =
++      panvk_sw_vs_variant(cmdbuf->state.gfx.vs.shader);
++   const struct poly_gs_info *gsi = &cmdbuf->state.gfx.gs.shader->gs_info;
++   enum mesa_prim prim = draw->prim;
++   uint64_t count = draw->vertex.count;
++   uint64_t size = 4 * 64; /* alignment */
++
++   if (draw->index.restart_enable) {
++      /* unroll_restart(): no strip has more primitives than vertices */
++      prim = u_decomposed_prim(prim);
++      count *= mesa_vertices_per_prim(prim);
++      size += count * sizeof(uint32_t);
++   }
++
++   const uint64_t vertices = count * draw->instance.count;
++   if (vertices > PANVK_POLY_HEAP_SIZE)
++      return UINT64_MAX;
++
++   const uint64_t prims =
++      (uint64_t)u_decomposed_prims_for_vertices(prim, count) *
++      draw->instance.count;
++
++   size += vertices * util_bitcount64(vs->info.outputs_written) * 16;
++   if (gsi->prefix_sum)
++      size += prims * gsi->count_words * 4;
++   if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED)
++      size += prims * gsi->max_indices * 4;
++
++   return size;
++}
++
++/* Turn a direct draw into an indirect one with the same parameters. */
++static bool
++make_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
++                   struct panvk_draw_info *draw, uint64_t heap_size)
++{
++   uint64_t addr;
++
++   if (draw->index.index_size) {
++      const VkDrawIndexedIndirectCommand cmd = {
++         .indexCount = draw->vertex.count,
++         .instanceCount = draw->instance.count,
++         .firstIndex = draw->index.offset,
++         .vertexOffset = draw->vertex.base,
++         .firstInstance = draw->instance.base,
++      };
++      addr = panvk_cmd_upload_dev_mem(cmdbuf, desc, &cmd, sizeof(cmd), 4).gpu;
++   } else {
++      const VkDrawIndirectCommand cmd = {
++         .vertexCount = draw->vertex.count,
++         .instanceCount = draw->instance.count,
++         .firstVertex = draw->vertex.base,
++         .firstInstance = draw->instance.base,
++      };
++      addr = panvk_cmd_upload_dev_mem(cmdbuf, desc, &cmd, sizeof(cmd), 4).gpu;
++   }
++
++   if (!addr)
++      return false;
++
++   *draw = (struct panvk_draw_info){
++      .index = draw->index,
++      .indirect.buffer_dev_addr = addr,
++      .indirect.draw_count = 1,
++      .indirect.heap_size = MIN2(heap_size, PANVK_POLY_HEAP_SIZE),
++      .prim = draw->prim,
++   };
++   draw->index.offset = 0;
++   return true;
++}
++
+ static struct panvk_draw_info
+ unroll_restart(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+ {
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+ 
+    assert(draw.index.index_size);
+-   if (!draw.indirect.buffer_dev_addr) {
+-      /* If it's not indirect yet, make it indirect */
+-      const VkDrawIndexedIndirectCommand cmd = {
+-         .indexCount = draw.vertex.count,
+-         .instanceCount = draw.instance.count,
+-         .firstIndex = draw.index.offset,
+-         .vertexOffset = draw.vertex.base,
+-         .firstInstance = draw.instance.base,
+-      };
+-
+-      draw.indirect.buffer_dev_addr =
+-         panvk_cmd_upload_dev_mem(cmdbuf, desc, &cmd, sizeof(cmd), 4).gpu;
+-      draw.indirect.draw_count = 1;
+-      draw.indirect.stride = 0;
+-   }
++   assert(draw.indirect.buffer_dev_addr);
+ 
+    struct pan_ptr indirect = panvk_cmd_alloc_dev_mem(
+       cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 4);
+@@ -3601,7 +3667,7 @@ unroll_restart(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+ 
+    struct panlib_unroll_restart_args unroll = {
+       .out_draw = indirect.gpu,
+-      .heap = panvk_priv_mem_dev_addr(dev->poly_heap.state),
++      .heap = cmdbuf->state.poly_heap.state,
+       .in_draw = draw.indirect.buffer_dev_addr,
+       .index_buffer = draw.index.buffer_dev_addr,
+       .index_buffer_range_el =
+@@ -3738,7 +3804,7 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       struct panlib_gs_setup_indirect_args setup = {
+          .vp = cmdbuf->state.gfx.poly.vp_addr,
+          .gp = cmdbuf->state.gfx.poly.gp_addr,
+-         .heap = panvk_priv_mem_dev_addr(dev->poly_heap.state),
++         .heap = cmdbuf->state.poly_heap.state,
+          .draw = draw.indirect.buffer_dev_addr,
+          .vertex_size_B = util_bitcount64(vs_outputs) * 16,
+          .count_size_B = gsi->prefix_sum ? gsi->count_words * 4 : 0,
+@@ -4416,6 +4482,22 @@ panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
+       return;
+    }
+ 
++   /* What the kernels of a direct draw hand to each other can come from the
++    * command buffer, which keeps it until it is reset: for every draw of every
++    * frame in flight. Only small draws do that. The others go through the poly
++    * heap, whose memory is used over and over; that costs them one more
++    * kernel. So do draws whose restart indices have to be unrolled.
++    */
++   if (cmdbuf->state.gfx.gs.shader && !draw.indirect.buffer_dev_addr) {
++      const uint64_t heap_size = gs_draw_heap_size(cmdbuf, &draw);
++
++      if ((draw.index.restart_enable ||
++           (heap_size > PANVK_POLY_DIRECT_DRAW_MAX_SIZE &&
++            heap_size <= PANVK_POLY_HEAP_SIZE)) &&
++          !make_draw_indirect(cmdbuf, &draw, heap_size))
++         return;
++   }
++
+    /* If there's no hardware vertex shader, then nothing is going to generate
+     * positions so it's all undefined and we can skip the draw.  If we don't,
+     * we can end up in a situation where the IDVS faults.
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index e9ecf1c39e8..3e350e9074d 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -488,6 +488,10 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+          .iter_sb = SB_ITER(0),
+ #endif
+          .reg_dump_addr = panvk_priv_mem_dev_addr(subq->regs_save),
++         .poly_heap = {
++            .bottom = queue->vk.index_in_family * PANVK_POLY_HEAP_SIZE,
++            .size = (queue->vk.index_in_family + 1) * PANVK_POLY_HEAP_SIZE,
++         },
+       };
+ 
+       if (subqueue != PANVK_SUBQUEUE_COMPUTE) {
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index a9524c0e5f5..2f1ede5f9c4 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -544,6 +544,10 @@ struct panvk_draw_info {
+       uint64_t count_buffer_dev_addr;
+       uint32_t draw_count;
+       uint32_t stride;
++      /* What a geometry shader draw takes from the poly heap, 0 when only the
++       * GPU knows.
++       */
++      uint32_t heap_size;
+    } indirect;
+ 
+    enum mesa_prim prim;
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index 25b0f6291c5..4ee65d1cb6a 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -29,7 +29,7 @@
+ #include "util/u_printf.h"
+ #include "util/vma.h"
+ 
+-/* 128 MiB */
++/* 128 MiB per queue */
+ #define PANVK_POLY_HEAP_SIZE (1 << 27)
+ 
+ struct panvk_precomp_cache;
+@@ -143,7 +143,8 @@ struct panvk_device {
+ 
+       struct panvk_priv_bo *buffer;
+ 
+-      /* 'struct poly_heap' allocation */
++      /* 'struct poly_heap' allocation. JM only: command buffers have their
++       * own on CSF. */
+       struct panvk_priv_mem state;
+    } poly_heap;
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index f070901d8d4..e3f7356c2d4 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -173,6 +173,7 @@ panvk_device_init_poly_heap_inner(struct panvk_device *dev)
+       return result;
+    }
+ 
++#if PAN_ARCH < 10
+    struct panvk_pool_alloc_info alloc_info = {
+       .size = sizeof(struct poly_heap),
+       .alignment = 8,
+@@ -194,6 +195,7 @@ panvk_device_init_poly_heap_inner(struct panvk_device *dev)
+     * with: without the flush a kernel can see size 0 and report a heap
+     * overflow. */
+    panvk_priv_mem_flush(dev->poly_heap.state, 0, sizeof(*state_cpu));
++#endif
+ 
+    return VK_SUCCESS;
+ }

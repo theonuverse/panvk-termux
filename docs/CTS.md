@@ -11,6 +11,15 @@ Goal: PanVK on the Dimensity 9500 (Mali-G1-Ultra, arch v14, kbase) passes the Vu
 ## Patches made from CTS results (patches/mesa)
 0191 BC emulation exact by default (lossy modes opt-in), 0192 memory budget is per process, 0193 no `bufferDeviceAddressCaptureReplay` on kbase.
 
+## Current state (Fedora series, 2026-12-22, patches 0001 to 0080)
+- Run it in the guest: `sh run_all.sh --guest`; a caselist on the dev driver: `~/cts/one.sh <name> <list>` (several at the same time work: 4 parts of the transform-feedback half took 80 s).
+- D-0015 to D-0018 lists, pass / fail / not supported: all BC cases (`d0016.txt`) 4,675 / 0 / 1,714; `geometry` 189 / 0 / 11; half of `transform_feedback` 34,362 / 0 / 32,497; `query-pool` 473 / 0 / 18,803; `memory` 5,471 / 2 / 891; `memory` zero-initialize 472 / 0 / 24.
+- Open: `memory.dma_heap_memory.shader_access` and `shader_access_offset` (fail with 1.pave3 too, not looked at). The 39 cases of patch 0067 (culling of lines and points, `scissor.multi_viewport`) pass: the 256 cases of `dxfeat.txt` have 189 / 0 / 67.
+- Sample of all groups, every 16th case from the 5th on (another set than `CTS_FRACTION=0,16`): 53,027 pass, 32 fail, 9 died, 147,841 not supported (8 minutes in four parts). All 41 fail with 1.pave3 too: 26 cases of multisampled rendering (`emulate_msrtss`, `input_attachments`, `multisampled_render_to_single_sampled`), 4 with 16 samples (`sampled_image`, `standardsampleposition`, `min_sample_shading`), 2 `descriptor_limits`; the 9 are `spirv_assembly.constant_data` cases that run into the GPU watchdog.
+- CTS draws are small. The geometry path had bugs that only showed with more than a few dozen primitives; `tools/gs-test/run.sh check` compares 3,040 draws of up to 60,000 indices with a CPU reference, and `run.sh raster` 2,376 images.
+
+The sections below are the older Termux series (2026-12-11).
+
 ## Results
 - Full `api` group (267 k cases) on the 0191 build: 1 failure, `api.driver_properties.conformance_version` (conformance version stays 0.0.0.0; left failing on purpose).
 - 1/16 sample over all 196 groups on the 0193 build: pass 77,763, fail 339, not supported 146,187, crashed 1. No GPU hang or DeviceLost in any run.

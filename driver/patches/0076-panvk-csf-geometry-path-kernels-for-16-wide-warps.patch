@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:48:46 +0100
+Subject: [PATCH 76/80] panvk/csf: geometry path kernels for 16-wide warps
+
+What: new kernels for primitive restart and for the running totals of the
+transform feedback counts, and a count buffer for direct draws without
+primitives.
+
+Why:
+- The prefix sum was started with 1024 workgroups per counter instead of
+  one. They raced over the counts and wrote past them, and poly's version
+  assumes 32 lanes per subgroup. A geometry shader with a dynamic number
+  of vertices under transform feedback captured garbage or lost the device.
+- A direct draw without primitives read the last count at address 0 and
+  lost the device.
+- Restart unrolling handled one strip after the other: 12 ms for 16,384
+  indices in strips of three.
+
+How: both kernels work on blocks of 256 elements with a two-level scan of
+16 x 16. For restart, a maximum scan finds the start of each index's strip
+and a sum scan the place of the primitive it completes, so the time
+depends on the number of indices only. Indices that do not fit in the heap
+are not drawn.
+
+Reference: Vulkan specification, "Primitive Topologies" and
+"Programmable Primitive Shading"; poly_prefix_sum() and
+poly_unroll_geometry() for what the kernels replace.
+
+Tested: Mali-G1-Ultra MC12, Fedora guest. tools/gs-test check compares the
+primitives a geometry shader receives with a CPU reference, for every
+topology, with and without restart, 1 to 60,000 indices, direct and
+indirect: 3,040 draws, 0 wrong with the next patch; 1.pave3 loses the
+device in it.
+tools/gs-test bench, 64 draws of 4096 one-triangle strips: 39.5 ms per frame,
+812 ms before.
+
+No functional change on: direct draws without restart or transform feedback.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/libpan/geometry.cl             | 189 +++++++++++++++++++-
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c |  10 +-
+ 2 files changed, 188 insertions(+), 11 deletions(-)
+
+diff --git a/src/panfrost/libpan/geometry.cl b/src/panfrost/libpan/geometry.cl
+index c101e4d8a26..5225c9508c3 100644
+--- a/src/panfrost/libpan/geometry.cl
++++ b/src/panfrost/libpan/geometry.cl
+@@ -8,7 +8,89 @@
+ #include "poly/geometry.h"
+ 
+ #if PAN_ARCH >= 10
+-KERNEL(16)
++/* The kernels below work on blocks of 256 elements, one per thread. A warp has
++ * 16 threads, so a value per warp can be read back by the threads of one warp,
++ * which is what makes a scan over the workgroup two scans over a warp.
++ */
++#define WARP      16
++#define BLOCK     (WARP * WARP)
++#define LAST_LANE (WARP - 1)
++
++/* The sum of x over the threads up to this one, and over all threads. The
++ * caller must not use sums again before the workgroup has passed another
++ * barrier.
++ */
++static inline uint2
++block_scan_add(uint x, local uint *sums)
++{
++   const uint warp = get_sub_group_id();
++   const uint lane = get_sub_group_local_id();
++
++   const uint in_warp = sub_group_scan_inclusive_add(x);
++   if (lane == LAST_LANE)
++      sums[warp] = in_warp;
++   barrier(CLK_LOCAL_MEM_FENCE);
++
++   const uint warp_sum = sums[lane];
++   const uint before = sub_group_scan_exclusive_add(warp_sum);
++
++   return (uint2)(sub_group_broadcast(before, warp) + in_warp,
++                  sub_group_broadcast(before + warp_sum, LAST_LANE));
++}
++
++/* The same with the maximum. */
++static inline uint2
++block_scan_max(uint x, local uint *maxima)
++{
++   const uint warp = get_sub_group_id();
++   const uint lane = get_sub_group_local_id();
++
++   const uint in_warp = sub_group_scan_inclusive_max(x);
++   if (lane == LAST_LANE)
++      maxima[warp] = in_warp;
++   barrier(CLK_LOCAL_MEM_FENCE);
++
++   const uint upto = sub_group_scan_inclusive_max(maxima[lane]);
++   const uint before = warp ? sub_group_broadcast(upto, warp - 1) : 0;
++
++   return (uint2)(max(before, in_warp),
++                  sub_group_broadcast(upto, LAST_LANE));
++}
++
++/* Whether the vertex at `pos` in its strip (or list) completes a primitive,
++ * and which one of the strip that is.
++ */
++static inline bool
++completes_prim(enum mesa_prim mode, uint pos, uint *prim)
++{
++   const uint per_prim = mesa_vertices_per_prim(mode);
++
++   switch (mode) {
++   case MESA_PRIM_POINTS:
++   case MESA_PRIM_LINES:
++   case MESA_PRIM_TRIANGLES:
++   case MESA_PRIM_LINES_ADJACENCY:
++   case MESA_PRIM_TRIANGLES_ADJACENCY:
++      *prim = pos / per_prim;
++      return pos % per_prim == per_prim - 1;
++
++   case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY:
++      /* Two vertices per primitive, after the first four */
++      *prim = (pos - 5) / 2;
++      return pos >= 5 && (pos & 1);
++
++   default:
++      /* Strips and fans: every vertex after the first ones */
++      *prim = pos - (per_prim - 1);
++      return pos >= per_prim - 1;
++   }
++}
++
++/* Turn the draw of an index buffer with restart indices into one of a list
++ * without. The primitives keep their order. How long this takes depends on the
++ * number of indices, not on the number of strips.
++ */
++KERNEL(BLOCK)
+ panlib_unroll_restart(global uint32_t *out_draw,
+                       global struct poly_heap *heap,
+                       constant uint *in_draw,
+@@ -19,12 +101,86 @@ panlib_unroll_restart(global uint32_t *out_draw,
+                       uint32_t flatshade_first,
+                       uint mode__11)
+ {
++   local uint starts[WARP], counts[WARP], out_offset, out_fits;
+    const uint32_t index_size_B = 1 << index_size_log2;
+    const enum mesa_prim mode = poly_uncompact_prim(mode__11);
++   const uint per_prim = mesa_vertices_per_prim(mode);
++   const uint tid = cl_local_id.x;
++
++   if (tid == 0) {
++      /* No strip has more primitives than vertices */
++      const ulong size = (ulong)in_draw[0] * per_prim * index_size_B;
++
++      out_fits = in_draw[1] && size + 16 < heap->size - heap->bottom;
++      if (out_fits) {
++         out_offset = (uintptr_t)poly_setup_unroll_for_draw(
++                         heap, in_draw, out_draw, mode, index_size_B,
++                         index_size_B) -
++                      (uintptr_t)heap->base;
++      } else {
++         for (uint i = 0; i < 5; i++)
++            out_draw[i] = 0;
++      }
++   }
++   barrier(CLK_LOCAL_MEM_FENCE);
++
++   if (!out_fits)
++      return;
++
++   const uintptr_t out_ptr = (uintptr_t)heap->base + out_offset;
++   const uintptr_t in_ptr = (uintptr_t)poly_index_buffer(
++      index_buffer, index_buffer_range_el, in_draw[2], index_size_B,
++      nir_load_ro_sink_address_poly());
++   const uint in_range_el =
++      poly_index_buffer_range_el(index_buffer_range_el, in_draw[2]);
++   const uint count = in_draw[0];
++
++   uint block_start = 0; /* where the strip starts that enters the block */
++   uint out_prims = 0;
++
++   for (uint block = 0; block < count; block += BLOCK) {
++      const uint i = block + tid;
++      const bool valid = i < count;
++      const bool cut = valid && poly_load_index(in_ptr, in_range_el, i,
++                                                index_size_B) == restart_index;
++
++      /* A strip starts behind the last restart index */
++      const uint2 start = block_scan_max(cut ? i + 1 : 0, starts);
++      const uint strip = max(block_start, start.x);
++      block_start = max(block_start, start.y);
++
++      uint prim = 0;
++      const bool emit = valid && !cut && completes_prim(mode, i - strip, &prim);
++      const uint2 prims = block_scan_add(emit ? 1 : 0, counts);
+ 
+-   poly_unroll_restart(out_draw, heap, in_draw, index_buffer,
+-                       index_buffer_range_el, index_size_B, restart_index,
+-                       flatshade_first, mode, NULL);
++      if (emit) {
++         uint strip_prims = prim + 2;
++
++         /* The last triangle of a strip has another adjacent vertex */
++         if (mode == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) {
++            for (uint next = i + 1; next <= i + 2; next++) {
++               if (next >= count || poly_load_index(in_ptr, in_range_el, next,
++                                                    index_size_B) ==
++                                       restart_index)
++                  strip_prims = prim + 1;
++            }
++         }
++
++         const uint out = (out_prims + prims.x - 1) * per_prim;
++         for (uint v = 0; v < per_prim; v++) {
++            const uint id = poly_vertex_id_for_topology(mode, flatshade_first,
++                                                        prim, v, strip_prims);
++            poly_store_index(out_ptr, index_size_B, out + v,
++                             poly_load_index(in_ptr, in_range_el, strip + id,
++                                             index_size_B));
++         }
++      }
++
++      out_prims += prims.y;
++   }
++
++   if (tid == 0)
++      out_draw[0] = out_prims * per_prim;
+ }
+ 
+ /* What poly_gs_setup_indirect() does, for a draw whose parameters are in memory:
+@@ -192,11 +348,28 @@ panlib_indirect_count_expand(global uint *out, constant uint *in,
+    }
+ }
+ 
+-KERNEL(1024)
++/* Turn the vertex and primitive counts of the geometry shader's invocations
++ * into running totals. One workgroup per counter.
++ */
++KERNEL(BLOCK)
+ panlib_prefix_sum_geom(constant struct poly_geometry_params *p)
+ {
+-   local uint scratch[32];
+-   poly_prefix_sum(scratch, p->count_buffer, p->input_primitives,
+-                   p->count_buffer_stride / 4, cl_group_id.x, 1024);
++   local uint sums[WARP];
++   const uint stride = p->count_buffer_stride / 4;
++   const uint len = p->input_primitives;
++   global uint *counts = p->count_buffer + cl_group_id.x;
++   uint total = 0;
++
++   for (uint block = 0; block < len; block += BLOCK) {
++      const uint i = block + cl_local_id.x;
++      const uint2 sum = block_scan_add(i < len ? counts[i * stride] : 0, sums);
++
++      if (i < len)
++         counts[i * stride] = total + sum.x;
++      total += sum.y;
++
++      /* All have read sums before the next block writes it */
++      barrier(CLK_LOCAL_MEM_FENCE);
++   }
+ }
+ #endif
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index d62f561ad9f..cea364ebef0 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -897,9 +897,13 @@ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+ 
+       const uint32_t counts_size =
+          gp->input_primitives * gp->count_buffer_stride;
+-      if (counts_size && gsi->prefix_sum) {
++      if (gsi->prefix_sum) {
++         /* The pre-GS reads the last count even when there is none */
++         const uint32_t zeros[4] = {0};
+          struct pan_ptr counts =
+-            panvk_cmd_alloc_dev_mem(cmdbuf, desc, counts_size, 4);
++            counts_size
++               ? panvk_cmd_alloc_dev_mem(cmdbuf, desc, counts_size, 4)
++               : panvk_cmd_upload_dev_mem(cmdbuf, desc, zeros, sizeof(zeros), 4);
+          if (!counts.gpu)
+             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+          gp->count_buffer = counts.gpu;
+@@ -3902,7 +3906,7 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       enum panlib_barrier barrier = dispatches_left > 0 ?
+          PANLIB_BARRIER_CSF_WAIT : PANLIB_BARRIER_CSF_SYNC;
+       struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+-      panlib_prefix_sum_geom_struct(&ctx, panlib_1d(1024 * gsi->count_words),
++      panlib_prefix_sum_geom_struct(&ctx, panlib_1d(gsi->count_words),
+                                     barrier, sum);
+    }
+ 

@@ -1,0 +1,307 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:48:45 +0100
+Subject: [PATCH 73/80] panvk/csf: a short setup kernel for indirect geometry
+ shader draws
+
+What: panlib_gs_setup_indirect() does the work itself instead of calling
+poly_gs_setup_indirect(), makes one allocation instead of three, draws
+nothing when the heap has no room, and applies the first instance to the
+per-instance attributes. The index count of a direct draw is reduced by the
+first index, like that of an indirect one.
+
+Why:
+- The kernel runs before every indirect draw with a geometry shader, one
+  thread with cold caches, and a barrier waits for it: with small draws it
+  is most of the time. poly's version works out the primitive count for all
+  14 topologies and selects one, and touches the heap four times.
+- It had no check: a draw that needs more than the heap wrote past its end.
+- The descriptors of per-instance attributes were patched by the
+  vertex/tiler stream, but with a geometry shader the vertex shader runs on
+  the compute stream, which did not wait for it. It also took the CPU
+  about 17 us per draw to write these commands (debug build).
+- A draw whose restart indices leave no primitive read the last count at
+  address 0 and lost the device.
+
+How: the driver turns the topology into three numbers, vertices to
+subtract, a shift, and whether to divide by three, and passes sizes in
+bytes. A float estimate rules out overflow before the exact sizes are
+computed. What does not fit is given back and drawn with zero vertices. The
+attributes' offsets and strides are uploaded with the draw.
+
+Reference: poly_gs_setup_indirect(), u_decomposed_prims_for_vertices().
+
+Tested: Mali-G1-Ultra MC12, Fedora guest, with the whole series.
+tools/gs-test check: 3,040 draws with all topologies, first vertex, first
+instance, first index and attribute divisors, 5 seeds, 0 wrong. tools/gs-test
+bench, 256 indirect draws of 64 triangles, one frame in flight, release
+builds: 13.7 ms per frame, 1.pave3 16.0 ms, same image. The kernel has 160
+instructions instead of 339. A draw of 3,000,000 triangles draws nothing and
+keeps the device.
+
+No functional change on: draws without a geometry shader.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/libpan/geometry.cl             | 134 +++++++++++++++++---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c |  60 ++++++++-
+ 2 files changed, 167 insertions(+), 27 deletions(-)
+
+diff --git a/src/panfrost/libpan/geometry.cl b/src/panfrost/libpan/geometry.cl
+index 5729cc1d5dd..c101e4d8a26 100644
+--- a/src/panfrost/libpan/geometry.cl
++++ b/src/panfrost/libpan/geometry.cl
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "genxml/gen_macros.h"
+ #include "poly/cl/restart.h"
+ #include "poly/geometry.h"
+ 
+@@ -26,33 +27,126 @@ panlib_unroll_restart(global uint32_t *out_draw,
+                        flatshade_first, mode, NULL);
+ }
+ 
++/* What poly_gs_setup_indirect() does, for a draw whose parameters are in memory:
++ * the sizes of the dispatches and of the draw at the end, and the memory in
++ * between. This runs before every indirect draw with a geometry shader, as a
++ * single thread that finds nothing in the caches. So it is kept short: the
++ * driver works out all it knows beforehand, and the memory is one allocation.
++ *
++ * The primitives of n vertices are max(n - prim_overlap, 0) / d, where d is
++ * 1 << prim_shift, times three with prim_by_3.
++ */
+ KERNEL(1)
+-panlib_gs_setup_indirect(global struct poly_vertex_params *vp /* output */,
+-                         global struct poly_geometry_params *gp /* output */,
+-                         global struct poly_heap *heap,
+-                         uint64_t index_buffer,
+-                         uint32_t index_size_B /* 0 if no index bffer */,
+-                         uint32_t index_buffer_range_el,
+-                         constant uint *draw,
+-                         uint64_t vs_outputs /* Vertex (TES) output mask */,
+-                         uint prim /* Input primitive type, mesa_prim */,
+-                         uint is_prefix_summing,
+-                         uint max_indices,
+-                         uint shape /* poly_gs_shape */,
+-                         uint64_t first_vertex_dst,
+-                         uint64_t base_instance_dst)
++panlib_gs_setup_indirect(global struct poly_vertex_params *vp,
++                         global struct poly_geometry_params *gp,
++                         global struct poly_heap *heap, constant uint *draw,
++                         uint64_t index_buffer, uint32_t index_buffer_range_el,
++                         uint32_t index_size_B /* 0 if not indexed */,
++                         uint32_t vertex_size_B /* of the VS outputs */,
++                         uint32_t count_size_B /* per primitive, or 0 */,
++                         uint32_t max_indices, uint16_t shape,
++                         uint8_t prim_overlap, uint8_t prim_shift,
++                         uint32_t prim_by_3, uint32_t instance_attrib_mask,
++                         constant uint2 *instance_attribs /* offset, stride */,
++                         global struct mali_attribute_packed *attribs,
++                         global uint *first_vertex_dst,
++                         global uint *base_instance_dst)
+ {
+-   poly_gs_setup_indirect(index_buffer, draw, vp, gp, heap, vs_outputs,
+-                          index_size_B, index_buffer_range_el, prim,
+-                          is_prefix_summing, max_indices, shape);
++   const bool dynamic = shape == POLY_GS_SHAPE_DYNAMIC_INDEXED;
++   uint vertices = draw[0], instances = draw[1];
++   global uchar *base = heap->base;
++   const uint heap_size = heap->size;
++
++   uint prims = sub_sat(vertices, (uint)prim_overlap) >> prim_shift;
++   if (prim_by_3)
++      prims = mul_hi(prims, 0xaaaaaaabu) >> 1;
++
++   /* A draw that needs more memory than there is draws nothing: writing past
++    * the end would lose the device, or hit what another queue has in the heap.
++    * The first test is there to have no overflow in the exact one.
++    */
++   const uint prim_size_B = count_size_B + (dynamic ? max_indices * 4 : 0);
++   const float estimate = (float)instances * ((float)vertices * vertex_size_B +
++                                              (float)prims * prim_size_B);
++   if (estimate > (float)(1u << 30))
++      vertices = instances = prims = 0;
++
++   uint all_prims = prims * instances;
++   const uint counts_B = align(all_prims * count_size_B, 16);
++   const uint vertices_B = vertices * instances * vertex_size_B;
++   const uint indices_B = dynamic ? all_prims * max_indices * 4 : 0;
++
++   /* The bottom of the heap need not be aligned */
++   const uint size_B = align(counts_B + vertices_B + indices_B, 16) + 16;
++   const uint counts_offs =
++      align(atomic_fetch_add((volatile atomic_uint *)&heap->bottom, size_B),
++            16);
++   if (counts_offs + size_B > heap_size) {
++      atomic_fetch_add((volatile atomic_uint *)&heap->bottom, -size_B);
++      vertices = instances = prims = all_prims = 0;
++   }
++   const uint vertices_offs = counts_offs + counts_B;
++   const uint indices_offs = vertices_offs + vertices_B;
++
++   vp->verts_per_instance = vertices;
++   vp->grid[0] = vertices;
++   vp->grid[1] = instances;
++   vp->output_buffer = (uintptr_t)(base + vertices_offs);
++
++   /* Software input assembly starts at the first index itself */
++   const uint first = draw[2];
++   if (index_size_B) {
++      const bool valid = first < index_buffer_range_el;
++
++      vp->index_buffer = valid ? index_buffer + first * index_size_B
++                               : nir_load_ro_sink_address_poly();
++      vp->index_buffer_range_el = valid ? index_buffer_range_el - first : 0;
++   }
++
++   gp->grid[0] = prims;
++   gp->grid[1] = instances;
++   gp->input_primitives = all_prims;
++   gp->primitives_log2 = util_logbase2_ceil(prims);
++
++   if (count_size_B) {
++      /* The pre-GS reads the last count even when there is none */
++      gp->count_buffer =
++         (global uint *)(all_prims ? (uintptr_t)(base + counts_offs)
++                                   : nir_load_ro_sink_address_poly());
++   }
++
++   if (dynamic) {
++      gp->draw.index_count = all_prims * max_indices;
++      gp->draw.instance_count = 1;
++      gp->draw.first_index = indices_offs / 4;
++      gp->output_index_buffer = (global uint *)(base + indices_offs);
++   } else if (shape == POLY_GS_SHAPE_STATIC_PER_INSTANCE) {
++      gp->draw.index_count = prims * max_indices;
++      gp->draw.instance_count = instances;
++   } else {
++      /* index_count is max_indices, from the driver */
++      gp->draw.instance_count = all_prims;
++   }
+ 
+    /* The software VS reads its first vertex and first instance from push
+     * uniforms: give it this draw's. Where the destination is 0 the shader
+-    * does not use the value. */
++    * does not use the value.
++    */
++   const uint first_instance = draw[index_size_B ? 4 : 3];
+    if (first_vertex_dst)
+-      *(global uint *)first_vertex_dst = draw[index_size_B ? 3 : 2];
++      *first_vertex_dst = index_size_B ? draw[3] : first;
+    if (base_instance_dst)
+-      *(global uint *)base_instance_dst = draw[index_size_B ? 4 : 3];
++      *base_instance_dst = first_instance;
++
++   /* Per-instance attributes start at the first instance. The driver wrote
++    * their descriptors for instance 0; the offset is the third word.
++    */
++   if (first_instance) {
++      u_foreach_bit(i, instance_attrib_mask) {
++         const uint2 attrib = instance_attribs[i];
++         attribs[i].opaque[2] = attrib.x + first_instance * attrib.y;
++      }
++   }
+ }
+ 
+ /* Transform feedback counter buffers: vkCmdBegin/EndTransformFeedback copy
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index ce04cc389a6..3f15f590cb7 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -815,7 +815,8 @@ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+                                            range_el, draw->index.offset,
+                                            draw->index.index_size,
+                                            PAN_SHADER_OOB_ADDRESS);
+-      vp->index_buffer_range_el = range_el;
++      vp->index_buffer_range_el =
++         poly_index_buffer_range_el(range_el, draw->index.offset);
+    }
+ 
+    if (!draw->indirect.buffer_dev_addr) {
+@@ -3701,23 +3702,67 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+                                vs, sysval_offset(graphics, vs.base_instance));
+    }
+ 
++   /* Per-instance attributes start at the first instance, which is part of
++    * the offset in their descriptors: the setup kernel puts it there. */
++   const uint32_t instance_attribs =
++      is_indirect && vs->bin_size
++         ? cmdbuf->state.gfx.vi.attribs_changing_on_base_instance
++         : 0;
++   uint64_t instance_attribs_addr = 0;
++   if (instance_attribs) {
++      const struct vk_dynamic_graphics_state *dyns =
++         &cmdbuf->vk.dynamic_graphics_state;
++      struct {
++         uint32_t offset, stride;
++      } attribs[MAX_VS_ATTRIBS] = {0};
++
++      u_foreach_bit(i, instance_attribs) {
++         const struct vk_vertex_attribute_state *attrib =
++            &dyns->vi->attributes[i];
++         attribs[i].offset = attrib->offset;
++         attribs[i].stride = dyns->vi_binding_strides[attrib->binding];
++      }
++
++      instance_attribs_addr =
++         panvk_cmd_upload_dev_mem(
++            cmdbuf, desc, attribs,
++            util_last_bit(instance_attribs) * sizeof(attribs[0]), 8).gpu;
++      if (!instance_attribs_addr)
++         return draw;
++   }
++
+    if (is_indirect) {
+       dispatches_left--;
++      const uint64_t vs_outputs =
++         tes ? tes->info.outputs_written : vs->info.outputs_written;
+       struct panlib_gs_setup_indirect_args setup = {
+          .vp = cmdbuf->state.gfx.poly.vp_addr,
+          .gp = cmdbuf->state.gfx.poly.gp_addr,
+          .heap = panvk_priv_mem_dev_addr(dev->poly_heap.state),
+          .draw = draw.indirect.buffer_dev_addr,
+-         .vs_outputs = tes ? tes->info.outputs_written
+-                           : vs->info.outputs_written,
+-         .prim = draw.prim,
+-         .is_prefix_summing = gsi->prefix_sum,
++         .vertex_size_B = util_bitcount64(vs_outputs) * 16,
++         .count_size_B = gsi->prefix_sum ? gsi->count_words * 4 : 0,
+          .max_indices = gsi->max_indices,
+          .shape = gsi->shape,
++         .instance_attrib_mask = instance_attribs,
++         .instance_attribs = instance_attribs_addr,
++         .attribs = cmdbuf->state.gfx.vs.desc.driver_set.dev_addr,
+          .first_vertex_dst = first_vertex_dst,
+          .base_instance_dst = base_instance_dst,
+       };
+ 
++      /* u_decomposed_prims_for_vertices() */
++      const enum mesa_prim list = u_decomposed_prim(draw.prim);
++      const uint32_t per_prim = mesa_vertices_per_prim(list);
++      uint32_t verts_per_step = per_prim;
++      if (draw.prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY)
++         verts_per_step = 2;
++      else if (draw.prim != list)
++         verts_per_step = 1;
++      setup.prim_overlap = per_prim - verts_per_step;
++      setup.prim_shift = ffs(verts_per_step) - 1;
++      setup.prim_by_3 = verts_per_step % 3 == 0;
++
+       if (draw.index.index_size) {
+          setup.index_buffer = draw.index.buffer_dev_addr;
+          setup.index_size_B = draw.index.index_size;
+@@ -4433,8 +4478,9 @@ panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
+ 
+    panvk_per_arch(cmd_prepare_draw_sysvals)(cmdbuf, &draw, fs);
+ 
+-   /* For indirect draws, we need to patch the descriptors we just emitted */
+-   if (draw.indirect.buffer_dev_addr)
++   /* For indirect draws, we need to patch the descriptors we just emitted.
++    * With a geometry shader the setup kernel does, see launch_gs(). */
++   if (draw.indirect.buffer_dev_addr && !cmdbuf->state.gfx.gs.shader)
+       patch_vs_attribs(cmdbuf, &draw);
+ 
+    const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
