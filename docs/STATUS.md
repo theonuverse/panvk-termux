@@ -7,7 +7,7 @@ The plan is in [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md); older session notes
 
 **DX cubes (2026-12-20 night, Opus 5.5):** `tools/dxcube` (our own D3D8 to D3D12 cubes, vsync off by default) all run on the dev driver with patch 0067: D3D8 about 600-700 fps, D3D9 about 480-590, D3D10 about 500, D3D11 about 530-590 (feature level 10_1: no tessellation), D3D12 600-900 (vkd3d); the owner was using the phone at the same time, so the numbers are rough. DXVK native is built in the guest (`~/dxvk-native`, Wayland only). The installed package has these patches now, so the cubes need no `VK_DRIVER_FILES`. The bugs of 0067 are fixed (0078 to 0080).
 
-**BCn work of 2026-12-22 (patches 0081 to 0083, item 31) is committed locally on top of the installed package.**
+**BCn work of 2026-12-22 (patches 0081 to 0083, item 31) is committed locally on top of the installed package.** The next BCn session follows [PROMPT-BCN-2X.md](PROMPT-BCN-2X.md): lowmem at 2x for DirectX games, then the exact mode with as little memory and time as possible.
 
 **Next, in the plan's order:** the "Done when" lists of D-0019 to D-0021 (coded in 0067, fixed in 0078 to 0080; Sonnet medium), D-0022 to D-0024 (**Opus xhigh**, plan says; owner is on Sonnet medium since 2026-12-20, so split them into small tested steps), D-0030 (Sonnet high); D-0027b before Phase 8 (Opus xhigh); Phase 6 (Opus high). Open from D-0018: KWin composites about 44 % slower when it gets OpenGL ES 3.1 (item 28; worked around by drirc, cause unknown, Phase 7). The adjacency cases and the "tiny precomp kernel" flakes are solved (item 29).
 
