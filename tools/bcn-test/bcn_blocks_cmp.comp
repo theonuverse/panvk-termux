@@ -1,0 +1,23 @@
+#version 450
+/* bcn_blocks.c: compares two compressed images texel by texel, bit by bit,
+ * as the texture unit returns them.
+ */
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D u_a;
+layout(set = 0, binding = 1) uniform texture2D u_b;
+layout(set = 0, binding = 2, std430) buffer Out { uint texels, differ, first; } o;
+layout(push_constant) uniform P { ivec2 extent; } p;
+void
+main()
+{
+   ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+   if (any(greaterThanEqual(c, p.extent)))
+      return;
+   uvec4 a = floatBitsToUint(texelFetch(u_a, c, 0)), b = floatBitsToUint(texelFetch(u_b, c, 0));
+   atomicAdd(o.texels, 1u);
+   if (a != b) {
+      atomicAdd(o.differ, 1u);
+      atomicMin(o.first, uint(c.y * p.extent.x + c.x));
+   }
+}
