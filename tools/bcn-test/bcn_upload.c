@@ -44,7 +44,20 @@
  * bits, both exactly; every other format and all blocks stay exact against
  * bcn_ref.h.
  *
- * Usage: bcn_upload [device-name-substring [approx|bench|lowmem]]
+ * "noread" as the last argument (after bench, lowmem or exact): the images
+ * have no TRANSFER_SRC usage, so PanVK keeps no blocks and decodes straight
+ * from the upload buffer; nothing is copied or blitted out of them.
+ *
+ * "quality <file.dds> ...": what a driver's BC images look like against the
+ * exact decode, on real textures (DDS files with BC1 or BC3 blocks, all
+ * their mips): the file's own blocks, and made from its decode BC4 (BC3's
+ * alpha blocks), BC5 (red and green, for *_norm* files), BC6H (rgb^2.2 * 8)
+ * and BC7 with Mesa's encoders. Prints for each format the PSNR over all
+ * textures (BC6H: of v / (1 + v)), the worst texture's, the largest error
+ * and the share of texels more than 2/255 and 8/255 off.
+ *
+ * Usage: bcn_upload [device-name-substring [exact|approx|bench|lowmem [noread]]]
+ *        bcn_upload device-name-substring quality <file.dds> ...
  */
 
 #include <stdbool.h>
@@ -53,10 +66,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 
 #include <vulkan/vulkan.h>
 
 #include "util/format/texcompress_bptc_tmp.h"
+#include "util/format/u_format_bptc.h"
+#include "util/format/u_format_rgtc.h"
 
 #include "bcn_ref.h"
 #include "bcn_lowmem_ref.h"
@@ -458,6 +474,7 @@ encode(enum kind k, const float *v, uint8_t *out)
  */
 static bool g_approx;
 static bool g_lowmem;
+static bool g_noread;
 
 /* The expected texel t of a block: the reference, or in lowmem for BC1
  * the ASTC transcode's model (srgb: the sRGB view's, still encoded) and for
@@ -691,7 +708,8 @@ test_image(const struct fmt *f, VkImageType type)
 
    const VkImageUsageFlags usage =
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-   struct img a = make_image(f->format, type, md.extent, md.mips, md.layers, usage,
+   struct img a = make_image(f->format, type, md.extent, md.mips, md.layers,
+                             g_noread ? usage & ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT : usage,
                              f->unorm ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0);
    /* step 3's source, and step 4's: one uint texel per block of mip 2 */
    struct img b = make_image(f->format, type, (VkExtent3D){16, 16, 1}, 1, 1, usage, 0);
@@ -835,6 +853,10 @@ test_image(const struct fmt *f, VkImageType type)
    }
    free_buffer(&texels);
 
+   bool blitted = false;
+   if (g_noread)
+      goto done;
+
    /* the blocks, copied out */
    struct buf down = make_buffer(raw_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
    memset(down.p, 0xcd, raw_size);
@@ -868,7 +890,6 @@ test_image(const struct fmt *f, VkImageType type)
    free_buffer(&down);
 
    /* blit of mip 1, layer 0 into the emulation format */
-   bool blitted = false;
    if (!is3d && f->emu) {
       VkFormatProperties fp;
       vkGetPhysicalDeviceFormatProperties(pdev, f->emu, &fp);
@@ -910,6 +931,7 @@ test_image(const struct fmt *f, VkImageType type)
       }
    }
 
+done:;
    const unsigned wrong = t.wrong[CHECK_VIEW] + t.wrong[CHECK_BLOCKS] + t.wrong[CHECK_BLIT];
    printf("  %-14s %s: %6u checked, wrong: view %u, blocks %u, ", f->name, is3d ? "3D      " : "2D array",
           t.checked, t.wrong[CHECK_VIEW], t.wrong[CHECK_BLOCKS]);
@@ -962,13 +984,15 @@ time_copies(const VkImage *imgs, VkBuffer src, bool bc, uint32_t bb, VkQueryPool
       };
       off += (size_t)blocks * blocks * bb;
    }
+   /* BENCH_LEVELS=<n>: only the first n levels of the BC images */
+   const uint32_t levels = getenv("BENCH_LEVELS") ? atoi(getenv("BENCH_LEVELS")) : BENCH_MIPS;
    double best = 1e9;
    for (int rep = 0; rep < 5; rep++) {
       VkCommandBuffer cb = begin();
       vkCmdResetQueryPool(cb, qp, 0, 2);
       vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qp, 0);
       for (int i = 0; i < BENCH_IMAGES; i++)
-         vkCmdCopyBufferToImage(cb, src, imgs[i], VK_IMAGE_LAYOUT_GENERAL, bc ? BENCH_MIPS : BENCH_RAW_MIPS, r);
+         vkCmdCopyBufferToImage(cb, src, imgs[i], VK_IMAGE_LAYOUT_GENERAL, bc ? levels : BENCH_RAW_MIPS, r);
       vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qp, 1);
       submit(cb);
       uint64_t ts[2];
@@ -986,8 +1010,8 @@ bench(void)
                                .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
    VkQueryPool qp;
    CHECK(vkCreateQueryPool(dev, &qi, NULL, &qp));
-   /* BC1_RGB_UNORM, BC3_UNORM, BC4_UNORM, BC5_UNORM, BC7_UNORM */
-   const struct fmt *which[] = {&fmts[0], &fmts[6], &fmts[8], &fmts[10], &fmts[14]};
+   /* BC1_RGB_UNORM, BC3_UNORM, BC4_UNORM, BC5_UNORM, BC6H_UFLOAT, BC7_UNORM */
+   const struct fmt *which[] = {&fmts[0], &fmts[6], &fmts[8], &fmts[10], &fmts[12], &fmts[14]};
    printf("bench: vkCmdCopyBufferToImage of a %dx%d mip chain, %d images per command buffer, ms per image, "
           "best of 5\n",
           BENCH_SIZE, BENCH_SIZE, BENCH_IMAGES);
@@ -1004,6 +1028,21 @@ bench(void)
       g_block_n = 0;
       for (size_t o = 0; o < bytes; o += bb)
          make_block(f->kind, g_block_n++, (uint8_t *)src.p + o);
+      /* BENCH_DDS=<file.dds>: BC1 or BC3 blocks of a real texture, repeated */
+      FILE *dds = getenv("BENCH_DDS") ? fopen(getenv("BENCH_DDS"), "rb") : NULL;
+      if (dds) {
+         uint8_t hd[128];
+         size_t got = 0, n;
+         if (fread(hd, 1, 128, dds) == 128 && !memcmp(hd + 84, bb == 8 ? "DXT1" : "DXT5", 4) &&
+             (f->kind == BC1_RGB || f->kind == BC3)) {
+            while (got < bytes && (n = fread((uint8_t *)src.p + got, 1, bytes - got, dds)) > 0)
+               got += n;
+            const size_t have = got / bb * bb;
+            for (size_t o = have; have && o < bytes; o += bb)
+               memcpy((uint8_t *)src.p + o, (uint8_t *)src.p + (o - have), bb);
+         }
+         fclose(dds);
+      }
       const VkImageUsageFlags usage =
          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
       struct img bc[BENCH_IMAGES], raw[BENCH_IMAGES];
@@ -1011,7 +1050,7 @@ bench(void)
       VkCommandBuffer cb = begin();
       for (int n = 0; n < BENCH_IMAGES; n++) {
          bc[n] = make_image(f->format, VK_IMAGE_TYPE_2D, (VkExtent3D){BENCH_SIZE, BENCH_SIZE, 1}, BENCH_MIPS, 1,
-                            usage, 0);
+                            g_noread ? usage & ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT : usage, 0);
          raw[n] = make_image(block_uint, VK_IMAGE_TYPE_2D, (VkExtent3D){BENCH_SIZE / 4, BENCH_SIZE / 4, 1},
                              BENCH_RAW_MIPS, 1, usage, 0);
          bci[n] = bc[n].i;
@@ -1022,7 +1061,20 @@ bench(void)
                        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
       }
       submit(cb);
-      /* warm up: pipelines are made on first use, and the GPU clock rises */
+      /* the CPU time to record the first upload: it makes the pipelines */
+      {
+         VkBufferImageCopy one = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                  .imageExtent = {BENCH_SIZE, BENCH_SIZE, 1}};
+         struct timespec c0, c1;
+         VkCommandBuffer first = begin();
+         clock_gettime(CLOCK_MONOTONIC, &c0);
+         vkCmdCopyBufferToImage(first, src.b, bci[0], VK_IMAGE_LAYOUT_GENERAL, 1, &one);
+         clock_gettime(CLOCK_MONOTONIC, &c1);
+         submit(first);
+         printf("  %-14s first copy recorded in %.1f ms\n", f->name,
+                (c1.tv_sec - c0.tv_sec) * 1e3 + (c1.tv_nsec - c0.tv_nsec) / 1e6);
+      }
+      /* warm up: the GPU clock rises */
       time_copies(bci, src.b, true, bb, qp);
       double t_bc = time_copies(bci, src.b, true, bb, qp);
       double t_raw = time_copies(rawi, src.b, false, bb, qp);
@@ -1038,6 +1090,224 @@ bench(void)
    vkDestroyQueryPool(dev, qp, NULL);
 }
 
+/* ---- quality ------------------------------------------------------------ */
+
+struct quality {
+   double se, n, worst_psnr, max;
+   double over2, over8, texels;
+   char worst[256];
+   unsigned images;
+};
+
+static double
+psnr(double se, double n)
+{
+   return se > 0 ? 10 * log10(n / se) : 99.0;
+}
+
+/* QUALITY_PIECES: every level in pieces of 33x35 blocks in one command, so
+ * that their edges cut whatever a fixed-rate format compresses together: a
+ * piece that damages its neighbour shows in the PSNR.
+ */
+static void
+upload_pieces(VkCommandBuffer cb, const struct model *md, VkBuffer src, VkImage dst, const VkBufferImageCopy *levels)
+{
+   VkBufferImageCopy *r = NULL;
+   uint32_t n = 0;
+
+   for (uint32_t m = 0; m < md->mips; m++) {
+      uint32_t bw, bh, bz;
+      mip_blocks(md, m, &bw, &bh, &bz);
+      for (uint32_t y = 0; y < bh; y += 35) {
+         for (uint32_t x = 0; x < bw; x += 33) {
+            const VkExtent3D full = levels[m].imageExtent;
+            r = realloc(r, (n + 1) * sizeof(*r));
+            r[n] = levels[m];
+            r[n].bufferOffset += (VkDeviceSize)(y * bw + x) * md->bb;
+            r[n].bufferRowLength = bw * 4;
+            r[n].bufferImageHeight = bh * 4;
+            r[n].imageOffset = (VkOffset3D){x * 4, y * 4, 0};
+            r[n].imageExtent = (VkExtent3D){full.width - x * 4 < 132 ? full.width - x * 4 : 132,
+                                            full.height - y * 4 < 140 ? full.height - y * 4 : 140, 1};
+            n++;
+         }
+      }
+   }
+   vkCmdCopyBufferToImage(cb, src, dst, VK_IMAGE_LAYOUT_GENERAL, n, r);
+   free(r);
+}
+
+/* Uploads the blocks (all mips, tightly packed), samples every texel and
+ * adds the differences from the exact decode to q.
+ */
+static void
+quality_image(const struct fmt *f, uint32_t w, uint32_t h, uint32_t mips, const uint8_t *blocks, const char *name,
+              struct quality *q)
+{
+   const enum kind k = f->kind;
+   const uint32_t bb = bcn_ref_block_bytes(k);
+   struct model md = {.type = VK_IMAGE_TYPE_2D, .extent = {w, h, 1}, .mips = mips, .layers = 1, .bb = bb};
+   VkBufferImageCopy regions[MAX_MIPS + 4];
+   size_t off = 0;
+   for (uint32_t m = 0; m < mips; m++) {
+      uint32_t bw, bh, bz;
+      mip_blocks(&md, m, &bw, &bh, &bz);
+      md.blocks[m] = (uint8_t *)blocks + off;
+      regions[m] = (VkBufferImageCopy){.bufferOffset = off,
+                                       .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1},
+                                       .imageExtent = {mip_dim(w, m), mip_dim(h, m), 1}};
+      off += (size_t)bw * bh * bb;
+   }
+   struct buf up = make_buffer(off, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+   memcpy(up.p, blocks, off);
+   struct img a = make_image(f->format, VK_IMAGE_TYPE_2D, md.extent, mips, 1,
+                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                VK_IMAGE_USAGE_SAMPLED_BIT, 0);
+   VkCommandBuffer cb = begin();
+   image_barrier(cb, a.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_NONE, 0,
+                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+   if (getenv("QUALITY_PIECES"))
+      upload_pieces(cb, &md, up.b, a.i, regions);
+   else
+      vkCmdCopyBufferToImage(cb, up.b, a.i, VK_IMAGE_LAYOUT_GENERAL, mips, regions);
+   image_barrier(cb, a.i, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                 VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+   submit(cb);
+   const size_t ntexels = texel_count(&md);
+   struct buf texels = make_buffer(ntexels * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   read_view(&md, a.i, f->format, &texels);
+
+   const float *v = texels.p;
+   const bool hdr = k == BC6U || k == BC6S;
+   const unsigned nc = hdr || k == BC1_RGB ? 3 : channels(k);
+   double se = 0;
+   for (uint32_t m = 0; m < mips; m++) {
+      for (uint32_t y = 0; y < mip_dim(h, m); y++) {
+         for (uint32_t x = 0; x < mip_dim(w, m); x++, v += 4) {
+            uint8_t want[8];
+            double d[4], err = 0, peak = 1e-3;
+            reference(k, model_block(&md, m, x / 4, y / 4, 0), (y % 4) * 4 + x % 4, want);
+            decode_texel(k, want, d);
+            for (unsigned c = 0; c < nc; c++)
+               peak = fmax(peak, d[c]);
+            for (unsigned c = 0; c < nc; c++) {
+               double e = hdr ? v[c] / (1.0 + v[c]) - d[c] / (1.0 + d[c]) : v[c] - d[c];
+               se += e * e;
+               err = fmax(err, hdr ? fabs(v[c] - d[c]) / peak : fabs(e));
+            }
+            q->max = fmax(q->max, err);
+            q->over2 += err > 2.5 / 255;
+            q->over8 += err > 8.5 / 255;
+         }
+      }
+   }
+   q->se += se;
+   q->n += (double)ntexels * nc;
+   q->texels += ntexels;
+   double p = psnr(se, (double)ntexels * nc);
+   if (!q->images++ || p < q->worst_psnr) {
+      q->worst_psnr = p;
+      snprintf(q->worst, sizeof(q->worst), "%s", name);
+   }
+   free_buffer(&texels);
+   free_buffer(&up);
+   free_image(&a);
+}
+
+static int
+quality(int n, char **files)
+{
+   struct quality q[sizeof(fmts) / sizeof(fmts[0])] = {0};
+   struct lm_stats blocks = {0};
+
+   for (int i = 0; i < n; i++) {
+      FILE *f = fopen(files[i], "rb");
+      uint8_t hd[128];
+      const char *name = strrchr(files[i], '/') ? strrchr(files[i], '/') + 1 : files[i];
+      if (!f || fread(hd, 1, 128, f) != 128 || (memcmp(hd + 84, "DXT1", 4) && memcmp(hd + 84, "DXT5", 4))) {
+         if (f)
+            fclose(f);
+         continue;
+      }
+      const bool bc3 = !memcmp(hd + 84, "DXT5", 4);
+      const uint32_t h = *(uint32_t *)(hd + 12), w = *(uint32_t *)(hd + 16);
+      uint32_t mips = *(uint32_t *)(hd + 28);
+      mips = mips ? mips : 1;
+      mips = mips > MAX_MIPS ? MAX_MIPS : mips;
+      const uint32_t bb = bc3 ? 16 : 8;
+      size_t nb = 0;
+      for (uint32_t m = 0; m < mips; m++)
+         nb += (size_t)((mip_dim(w, m) + 3) / 4) * ((mip_dim(h, m) + 3) / 4);
+      uint8_t *b = malloc(nb * bb), *b16 = malloc(nb * 16), *b4 = malloc(nb * 8);
+      if (fread(b, bb, nb, f) != nb) {
+         printf("%s: short\n", name);
+         fclose(f);
+         continue;
+      }
+      fclose(f);
+      for (size_t j = 0; !bc3 && j < nb; j++) {
+         uint8_t astc[16], model[16][4];
+         lm_bc1_to_astc(b + 8 * j, true, astc, model, &blocks);
+      }
+      /* BC1: as BC1_RGBA, whose transparent texels count too */
+      quality_image(&fmts[bc3 ? 6 : 2], w, h, mips, b, name, &q[bc3 ? 6 : 2]);
+
+      if (bc3) {
+         for (size_t j = 0; j < nb; j++)
+            memcpy(b4 + 8 * j, b + 16 * j, 8);
+         quality_image(&fmts[8], w, h, mips, b4, name, &q[8]);
+      }
+      const bool norm = strstr(name, "_norm") != NULL;
+      /* the encoders are slow: the others from the first few files */
+      const bool bptc = i % 8 == 0;
+      if (norm || bptc) {
+         uint8_t *b7 = malloc(nb * 16), *b6 = malloc(nb * 16);
+         for (size_t j = 0; j < nb; j++) {
+            uint8_t px[64];
+            float hdr[64];
+            for (int t = 0; t < 16; t++) {
+               reference(bc3 ? BC3 : BC1_RGBA, b + bb * j, t, px + 4 * t);
+               for (int c = 0; c < 4; c++)
+                  hdr[4 * t + c] = powf(px[4 * t + c] / 255.0f, 2.2f) * 8.0f;
+            }
+            if (norm)
+               util_format_rgtc2_unorm_pack_rgba_8unorm(b16 + 16 * j, 16, px, 16, 4, 4);
+            if (bptc) {
+               util_format_bptc_rgba_unorm_pack_rgba_8unorm(b7 + 16 * j, 16, px, 16, 4, 4);
+               util_format_bptc_rgb_ufloat_pack_rgba_float(b6 + 16 * j, 16, hdr, 64, 4, 4);
+            }
+         }
+         if (norm)
+            quality_image(&fmts[10], w, h, mips, b16, name, &q[10]);
+         if (bptc) {
+            quality_image(&fmts[12], w, h, mips, b6, name, &q[12]);
+            quality_image(&fmts[14], w, h, mips, b7, name, &q[14]);
+         }
+         free(b7);
+         free(b6);
+      }
+      free(b);
+      free(b16);
+      free(b4);
+   }
+   const double nblocks = blocks.four + blocks.three + blocks.black_all + blocks.black_cem4 + blocks.black_2p;
+   if (nblocks)
+      printf("BC1 blocks: %.0f; four colours %.3f %%, three %.3f %%, all black %.3f %%, black in a pattern %.3f %%, "
+             "black in no pattern (lossy) %.3f %%\n", nblocks, 100 * blocks.four / nblocks,
+             100 * blocks.three / nblocks, 100 * blocks.black_all / nblocks, 100 * blocks.black_cem4 / nblocks,
+             100 * blocks.black_2p / nblocks);
+   for (unsigned i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {
+      if (!q[i].images)
+         continue;
+      printf("quality %-14s %3u images: PSNR %.2f dB, worst %.2f dB (%s), max error %.1f/255, texels > 2/255 off "
+             "%.4f %%, > 8/255 off %.4f %%\n",
+             fmts[i].name, q[i].images, psnr(q[i].se, q[i].n), q[i].worst_psnr, q[i].worst, q[i].max * 255,
+             100 * q[i].over2 / q[i].texels, 100 * q[i].over8 / q[i].texels);
+   }
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1045,6 +1315,7 @@ main(int argc, char **argv)
    init_device(argc > 1 ? argv[1] : "");
    g_approx = argc > 2 && !strcmp(argv[2], "approx");
    g_lowmem = argc > 2 && !strcmp(argv[2], "lowmem");
+   g_noread = argc > 3 && !strcmp(argv[3], "noread");
    lm_init();
    lm_astc_fp16_mode = 5; /* the RGBA8 decode mode PanVK sets */
 
@@ -1052,6 +1323,9 @@ main(int argc, char **argv)
       bench();
       return 0;
    }
+
+   if (argc > 3 && !strcmp(argv[2], "quality"))
+      return quality(argc - 3, argv + 3);
 
    unsigned wrong = 0, tested = 0;
    for (unsigned i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {

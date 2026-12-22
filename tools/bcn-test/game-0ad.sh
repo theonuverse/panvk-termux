@@ -6,6 +6,9 @@
 #   bash game-0ad.sh <label> <seconds> [VAR=value ...]
 #   e.g. bash game-0ad.sh exact 150
 #        bash game-0ad.sh lowmem 150 panvk_bcn_lowmem=true
+# GAME_ARGS="-conf=adaptivefps.session:1000" lifts the game's own 60 fps limit;
+# FRAMETIME=1 logs every present to ~/logs/0ad-<label>.ft (frametime_layer.c,
+# built into ~/bcn-test/layer).
 # Writes ~/logs/0ad-<label>.log (the game's and the driver's output, each
 # line after the seconds since start) and
 # ~/logs/0ad-<label>.mem (every 5 s: seconds since start, MB used by the
@@ -21,11 +24,16 @@ shell=$(pgrep -x plasmashell | head -1)
 eval "$(tr '\0' '\n' </proc/"$shell"/environ | grep -E '^(XDG_RUNTIME_DIR|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS)=' | sed 's/^/export /')"
 export SDL_VIDEODRIVER=wayland PANVK_DEBUG=bcn
 export VK_DRIVER_FILES=${VK_DRIVER_FILES:-$HOME/.local/share/pave-dev/icd.json}
+if [ -n "${FRAMETIME:-}" ]; then
+   export VK_ADD_LAYER_PATH=$HOME/bcn-test/layer VK_INSTANCE_LAYERS=VK_LAYER_PAVE_frametime
+   export FRAMETIME_LOG=$HOME/logs/0ad-$label.ft
+   rm -f "$FRAMETIME_LOG"
+fi
 : >"$mem"
 t0=$(date +%s)
 t0us=${EPOCHREALTIME/./}
 env "$@" timeout "$secs" stdbuf -oL -eL 0ad -quickstart -conf=rendererbackend:vulkan -conf=overlay.fps:true \
-   -conf=windowed:false -autostart="$map" 2>&1 |
+   -conf=windowed:false ${GAME_ARGS:-} -autostart="$map" 2>&1 |
    while IFS= read -r l; do
       cs=$(( (${EPOCHREALTIME/./} - t0us) / 10000 ))
       printf '%d.%02d %s\n' $((cs / 100)) $((cs % 100)) "$l"

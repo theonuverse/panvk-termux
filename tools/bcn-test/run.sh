@@ -6,7 +6,11 @@
 # partial updates, copies, sampled views, blits; built here too.
 # Usage: PW_SSH=<from the owner> tools/bcn-test/run.sh [lvp|panvk|bench ...]
 #   upload-lvp, upload-panvk: bcn_upload on lavapipe (approx: its S3TC and
-#     RGTC decoders are 8-bit) and on PanVK (exact)
+#     RGTC decoders are 8-bit) and on PanVK (exact; also images without
+#     TRANSFER_SRC, which do not keep their blocks)
+#   upload-quality: PSNR and errors of panvk_bcn_lowmem against the exact
+#     decode on the DXT1/DXT5 files in ~/bcn-test/dds (0 A.D.'s, from its
+#     public.zip; QUALITY_PIECES=1 uploads them in pieces)
 #   upload-lowmem: bcn_upload on PanVK with panvk_bcn_lowmem=true (D-0017)
 #   upload-bench: copy-into-BC timing against the copy of the blocks alone
 #   upload-bench-lowmem: the same with panvk_bcn_lowmem=true (ASTC, R8/RG8, AFRC at
@@ -140,7 +144,9 @@ for d in $devices; do
    panvk) VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_test Mali ;;
    bench) VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_test Mali bench ;;
    upload-lvp) VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.aarch64.json ./bcn_upload llvmpipe approx ;;
-   upload-panvk) VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_upload Mali ;;
+   upload-panvk) export VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json
+      ./bcn_upload Mali && ./bcn_upload Mali exact noread ;;
+   upload-quality) panvk_bcn_lowmem=true panvk_bcn_afrc_bpp=\${panvk_bcn_afrc_bpp:-12} VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_upload Mali quality dds/*.dds ;;
    upload-lowmem) panvk_bcn_lowmem=true VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_upload Mali lowmem ;;
    upload-bench) VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_upload Mali bench &&
       panvk_bcn_emulation=false VK_DRIVER_FILES=\$HOME/.local/share/pave-dev/icd.json ./bcn_upload Mali bench ;;

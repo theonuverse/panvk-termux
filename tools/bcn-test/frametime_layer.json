@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_PAVE_frametime",
+    "type": "GLOBAL",
+    "library_path": "./libframetime.so",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "Writes the time of every present (tools/bcn-test)"
+  }
+}
