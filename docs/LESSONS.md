@@ -219,3 +219,12 @@ Measured on the phone (Plasma, 23 processes), before and after:
 - A NaN in `gl_Position.w` alone does not drop a vertex: the lowered viewport transform clamps 1/w to a number. Make x, y and z NaN too.
 - Culling, line modes and the like depend on the primitive that is rasterized, not on the input topology, once there is a geometry shader.
 - After `phone-sync.sh` everything patched is rebuilt (6 minutes), because it resets the tree. Copying single files into the guest's `~/src/mesa` rebuilds only what they touch (7 s for one file of `src/poly`).
+
+## BCn emulation: what an hour of measuring showed (2026-12-22)
+- Whether an emulated texture needs its original blocks depends on one usage bit, TRANSFER_SRC. DXVK and vkd3d-proton always set it. A saving that depends on its absence does not reach DirectX games.
+- AFRC at 4 bits per component looks harmless on colours and costs 20 dB on normal maps. Measure each kind of content, not only photos.
+- A fragment shader that fetches the same block for each of its 16 texels is faster through the texture unit than through a buffer address (BC7 2.86 against 3.04 ms). A compute shader that fetches it once does not care.
+- The upload bench swings by about 10 % from run to run and more next to a build. Compare in turns (old, new, old, new), at least three times, with nothing else running.
+- 0 A.D. limits itself to 60 fps (`adaptivefps.session`), whatever vsync says. Lift it before comparing drivers.
+- Wait for ninja's link step before copying a driver out of the build tree, and check with `cmp` that the copy differs from the last one. Once the old driver was measured as the new one.
+- `~/build/mesa-rel` needs `~/build/reltools` first in PATH (`mesa_clc not found` otherwise). With the compile helpers (`farm.sh start`, `~/kwin/farm/bin` in PATH) a full build takes under 4 minutes; copying one changed file into `~/src/mesa` instead of `phone-sync.sh` takes 15 seconds.

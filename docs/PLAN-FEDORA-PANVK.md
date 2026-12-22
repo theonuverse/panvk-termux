@@ -1319,7 +1319,25 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
     | system memory used (mean) | 8289 MB | 8070 MB | 8015 MB | **7849 MB** |
 
     The game starts in about 6 s in every mode and shows 60-61 fps (its vsync cap) at the start of the map. Lowmem's loss is not visible: screenshots of exact and lowmem differ less than two exact runs differ from each other (32.3 dB run to run from wind and units, 32.2-39.9 dB exact vs lowmem). Lowmem stays opt-in (owner).
-  - **Next steps:** more games when the owner names them (each game needs the owner's yes). The scratch refill is skipped (owner). BC6H is still exact (no AFRC for half floats).
+  - **Straight from memory, no unread blocks, BC6H, 2026-12-22 (Opus 5.6), patches 0081-0083:**
+    - **0081:** `CmdCopyMemoryToImageKHR` decodes from the address range it copies (`BCN_BUFFER` shader variants), without a barrier. An image without TRANSFER_SRC has no plane 0 (`panvk_bcn_keeps_blocks()`, `bcn_no_blocks`); sparse images keep it. AFRC images that keep their blocks still decode from them: the fragment decoders fetch a block per texel, and from memory BC7 took 3.04 ms instead of 2.86.
+    - **0082:** BC4/BC5 UNORM in AFRC (R8, RG8 at 4 bits per component). On real normal maps it loses 20 dB against R8/RG8, so it only acts at `panvk_bcn_afrc_bpp=8`.
+    - **0083:** BC6H UFLOAT as E5B9G9R9. SFLOAT stays exact, RGB9E5 has no sign.
+    - **Quality against the exact decode** (`bcn_upload Mali quality`, 60 DDS files of 0 A.D.; BC5, BC6H and BC7 encoded from them):
+
+      | Format (images) | lowmem | worst image | texels over 2/255 off |
+      |---|---|---|---|
+      | BC1 (31) | 57.6 dB | 54.0 dB | 0.03 % |
+      | BC3 (27), 8 / 12 / 16 bpp | 37.9 / 45.5 / 52.2 dB | 29.5 / 36.4 / 43.0 dB | 37.7 / 13.5 / 3.3 % |
+      | BC4 (27), R8 / AFRC | 69.9 / 46.8 dB | 61.7 / 36.7 dB | 0 / 2.7 % |
+      | BC5 (7), RG8 / AFRC | 62.1 / 42.8 dB | 61.6 / 35.3 dB | 0 / 17.9 % |
+      | BC6H UFLOAT (7), on v/(1+v) | 71.8 dB | 70.2 dB | 0 % |
+      | BC7 (7), 8 / 12 / 16 bpp | 46.5 / 54.8 / 64.9 dB | 33.1 / 40.2 / 47.0 dB | 13.3 / 1.1 / 0.07 % |
+
+    - **Upload, 2048x2048 + mips, ms per image, old to new without TRANSFER_SRC:** exact BC1 1.01 to 0.59, BC3 1.08 to 0.64, BC4 1.10 to 0.54, BC5 1.05 to 0.61, BC7 1.60 to 1.34. With TRANSFER_SRC the exact path is unchanged. Lowmem's BC1 transcode stays at about 6.5 ms.
+    - **Why 2x is out of reach for BC1 with TRANSFER_SRC today:** the blocks must stay readable bit for bit (1x), and the smallest format that holds BC1 without a visible loss is ASTC 4x4, 8 bits per texel against BC1's 4 (2x). Together 3x.
+    - **Design for 2x, not built:** an ASTC block from which the BC1 block can be computed back, then plane 0 can go. The 565 endpoints come back from the 7- or 8-bit ones, the indices from the weights, the flags from spare bits. It works for 99.86 % of the 2.1 million BC1 blocks measured. The 0.14 % whose black texels fit no partition pattern need an encoding of their own (coarse weights, the raw indices in the spare bits), which looks worse there. It also needs a read-back shader in every copy out of a BC1 image.
+  - **Next steps:** more games when the owner names them (each game needs the owner's yes). The scratch refill is skipped (owner). BC6H SFLOAT is still exact (no AFRC for half floats).
 - **Done when:** the D-0016 tests still pass with AFBC on. With `astc`, games show textures with minor quality loss, and memory use for a known title drops by about 4×.
 
 #### D-0018: geometry shaders and transform feedback on by default
