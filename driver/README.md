@@ -118,4 +118,7 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0078](patches/0078-panvk-csf-cull-by-the-primitive-that-is-rasterized.patch) | panvk/csf: cull by the primitive that is rasterized |
 | [0079](patches/0079-panvk-the-polygon-mode-belongs-in-the-shader-cache-k.patch) | panvk: the polygon mode belongs in the shader cache key |
 | [0080](patches/0080-panvk-the-vertex-shader-s-viewport-index-takes-effec.patch) | panvk: the vertex shader's viewport index takes effect |
+| [0081](patches/0081-panvk-decode-BC-uploads-straight-from-memory-drop-un.patch) | panvk: decode BC uploads straight from memory, drop unread blocks |
+| [0082](patches/0082-panvk-emulated-BC4-BC5-UNORM-in-AFRC-at-panvk_bcn_af.patch) | panvk: emulated BC4/BC5 UNORM in AFRC at panvk_bcn_afrc_bpp=8 |
+| [0083](patches/0083-panvk-emulated-BC6H-UFLOAT-in-RGB9E5-with-panvk_bcn_.patch) | panvk: emulated BC6H UFLOAT in RGB9E5 with panvk_bcn_lowmem |
 <!-- /patches -->

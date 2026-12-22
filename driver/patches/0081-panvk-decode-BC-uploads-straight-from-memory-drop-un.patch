@@ -1,0 +1,1310 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:04:29 +0100
+Subject: [PATCH 81/83] panvk: decode BC uploads straight from memory, drop
+ unread blocks
+
+What: A copy from a buffer into an emulated BC image decodes (or
+ transcodes) from the memory the copy reads instead of from plane 0, and an
+ image without VK_IMAGE_USAGE_TRANSFER_SRC_BIT no longer has plane 0.
+Why: The blocks were written to plane 0, waited for and read back for every
+ upload, and kept for the life of the image although only a copy out of it
+ can read them. That was one time the BC data in memory (BC1 9x to 8x, BC3
+ and BC7 5x to 4x; with panvk_bcn_lowmem 3x to 2x and 2.5x to 1.5x) and
+ about half of an upload's GPU time.
+How: BCN_BUFFER variants of the shaders of vk_texcompress_bcn read the blocks
+ by device address (row and slice pitch as push constants), and the helper
+ takes a source that is a view or memory. PanVK fills the hidden plane from
+ the copy's address range, without a barrier: the application's barrier
+ before the copy covers the read. Images that keep their blocks get them
+ from the ordinary copy next to the decode; AFRC's fragment decoders then
+ still read them from there, which is faster for one fetch per texel than
+ memory (BC7 2.86 against 3.04 ms). For images without: copies
+ between images go through memory of the command buffer, and the zero-init
+ transition decodes one zero block with a pitch of 0. Sparse images keep
+ their blocks. The exact path stays bit-exact.
+Reference: docs/PLAN-FEDORA-PANVK.md D-0016 and D-0017; Vulkan spec, valid
+ usage of vkCmdCopyImage2, vkCmdCopyImageToBuffer2 and vkCmdBlitImage2
+ (TRANSFER_SRC on the source image).
+Tested: Mali-G1-Ultra MC12, Fedora guest, release build: all BC cases of
+ the CTS (6,389) 4,675 pass, 0 fail, as before; tools/bcn-test bcn_upload
+ 32 images 0 wrong, with and without TRANSFER_SRC (uploads, partial updates,
+ BC-to-BC and uint-to-BC copies, 2D array and 3D). 2048x2048 with mips, no
+ TRANSFER_SRC, ms per image: BC1 1.01 to 0.59, BC3 1.08 to 0.64, BC4 1.10 to
+ 0.54, BC5 1.05 to 0.61, BC7 1.60 to 1.34. With TRANSFER_SRC the exact
+ path takes as long as before; panvk_bcn_lowmem's BC3 and BC7 take 5 % and
+ 3 % longer (2.16 to 2.27 and 2.79 to 2.86 ms). 0 A.D. (arcadia, 62 s): peak
+ memory of the BC images 552 to 466 MiB, with panvk_bcn_lowmem 231 to 145.
+No functional change on: GPUs that sample BC, and v9 and older (no
+ emulation there).
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_bcn.h          |  24 ++-
+ src/panfrost/vulkan/panvk_image.c        |  17 +-
+ src/panfrost/vulkan/panvk_image.h        |   6 +
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c  | 233 ++++++++++++++++++-----
+ src/vulkan/runtime/bcn/bcn_bc1_astc.comp |  29 ++-
+ src/vulkan/runtime/bcn/bcn_bc6.comp      |   1 +
+ src/vulkan/runtime/bcn/bcn_bc7.comp      |   1 +
+ src/vulkan/runtime/bcn/bcn_common.h      |  50 ++++-
+ src/vulkan/runtime/bcn/bcn_rgtc.comp     |   5 +
+ src/vulkan/runtime/bcn/bcn_s3tc.comp     |   7 +-
+ src/vulkan/runtime/bcn/meson.build       |  13 +-
+ src/vulkan/runtime/vk_texcompress_bcn.c  | 152 ++++++++++-----
+ src/vulkan/runtime/vk_texcompress_bcn.h  |  61 ++++--
+ 13 files changed, 461 insertions(+), 138 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_bcn.h b/src/panfrost/vulkan/panvk_bcn.h
+index 815b20268d3..772cd0f8a9a 100644
+--- a/src/panfrost/vulkan/panvk_bcn.h
++++ b/src/panfrost/vulkan/panvk_bcn.h
+@@ -13,10 +13,12 @@
+ 
+ /* BCn on GPUs that cannot sample BC.
+  *
+- * A BC image keeps its blocks in plane 0, so copies into and out of it stay
+- * exact, and gets a hidden plane (PANVK_BCN_PLANE) that every view in a BC
+- * format samples. After each write to the blocks, the command that wrote them
+- * refills the hidden plane over the written region (panvk_vX_cmd_meta.c).
++ * A BC image gets a hidden plane (PANVK_BCN_PLANE) that every view in a BC
++ * format samples. A copy into the image fills it over the written region,
++ * from the memory the copy reads (panvk_vX_cmd_meta.c). An image the
++ * application may copy out of also keeps its blocks, in plane 0, so that
++ * those copies are exact; one without TRANSFER_SRC usage does not have them
++ * (panvk_bcn_keeps_blocks()).
+  *
+  * The path decides the hidden plane's format and how it is filled: exact
+  * (D-0016, the default), or one of the low-memory paths of D-0017 (drirc
+@@ -92,6 +94,20 @@ panvk_bcn_select_path(const struct panvk_physical_device *pdev,
+    return PANVK_BCN_EXACT;
+ }
+ 
++/* Whether an emulated image has its blocks (plane 0). Only a command that
++ * needs VK_IMAGE_USAGE_TRANSFER_SRC_BIT reads them, so without it they would
++ * be memory nobody looks at. Sparse images keep them: their binding is laid
++ * out for both planes.
++ */
++static inline bool
++panvk_bcn_keeps_blocks(VkImageUsageFlags2KHR usage,
++                       VkImageCreateFlags2KHR create_flags)
++{
++   return (usage & VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR) ||
++          (create_flags & (VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR |
++                           VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR));
++}
++
+ /* The format of the hidden plane for an image or view in the BC format
+  * format. Views keep the view format's sRGB-ness: a BC1_RGB_UNORM view of a
+  * BC1_RGB_SRGB image samples the R8G8B8A8_SRGB plane as R8G8B8A8_UNORM.
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index aab94fb5c9a..cba0147e7ff 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -635,6 +635,10 @@ panvk_image_init_layouts(struct panvk_image *image,
+                             VK_ERROR_INITIALIZATION_FAILED);
+       }
+ 
++      /* Emulated BC without the blocks: the hidden plane takes their place */
++      if (image->bcn_no_blocks && plane != PANVK_BCN_PLANE)
++         continue;
++
+       if (!is_disjoint(image) && !explicit_info)
+          plane_layout.offset_B += image->planes[plane].plane.layout.data_size_B;
+    }
+@@ -726,6 +730,10 @@ static uint64_t
+ panvk_image_get_total_size(const struct panvk_image *image)
+ {
+    uint64_t size = 0;
++
++   if (image->bcn_no_blocks)
++      return panvk_image_plane_size(image, PANVK_BCN_PLANE);
++
+    for (uint8_t plane = 0; plane < image->plane_count; plane++)
+       size = MAX2(size, panvk_image_plane_size(image, plane));
+    return size;
+@@ -782,6 +790,9 @@ panvk_image_init(struct panvk_image *image,
+    struct panvk_physical_device *phys_dev =
+       to_panvk_physical_device(image->vk.base.device->physical);
+    image->bcn_path = panvk_bcn_select_path(phys_dev, image->vk.format);
++   image->bcn_no_blocks =
++      image->bcn_path != PANVK_BCN_NONE &&
++      !panvk_bcn_keeps_blocks(image->vk.usage, image->vk.create_flags);
+ 
+    /* Add any create/usage flags that might be needed for meta operations.
+     * This is run before the modifier selection because some
+@@ -798,7 +809,8 @@ panvk_image_init(struct panvk_image *image,
+    panvk_image_post_mod_select_meta_adjustments(image);
+ 
+    /* Emulated BC: the hidden plane comes after the modifier choice, which is
+-    * the blocks' alone. It follows plane 0 in the same memory binding.
++    * the blocks' alone. It follows plane 0 in the same memory binding, or
++    * starts it when the image does not keep its blocks.
+     */
+    if (image->bcn_path != PANVK_BCN_NONE) {
+       assert(image->plane_count == 1);
+@@ -1086,7 +1098,8 @@ panvk_bcn_stats_update(struct panvk_device *dev,
+    if (!PANVK_DEBUG(BCN) || image->bcn_path == PANVK_BCN_NONE)
+       return;
+ 
+-   const uint64_t blocks = image->planes[0].plane.layout.data_size_B;
++   const uint64_t blocks =
++      image->bcn_no_blocks ? 0 : image->planes[0].plane.layout.data_size_B;
+    const uint64_t plane =
+       image->planes[PANVK_BCN_PLANE].plane.layout.data_size_B;
+ 
+diff --git a/src/panfrost/vulkan/panvk_image.h b/src/panfrost/vulkan/panvk_image.h
+index e5d4757f68e..964455ad69b 100644
+--- a/src/panfrost/vulkan/panvk_image.h
++++ b/src/panfrost/vulkan/panvk_image.h
+@@ -49,6 +49,12 @@ struct panvk_image {
+     */
+    enum panvk_bcn_path bcn_path;
+ 
++   /* Emulated BC without the blocks: planes[0] has no memory (its layout is
++    * there, its addresses are not valid) and the hidden plane is the image.
++    * Nothing may read or write the blocks (panvk_bcn_keeps_blocks()).
++    */
++   bool bcn_no_blocks;
++
+    /* One image each for 2x 4x 8x 16x. We don't support more than 16x. */
+    VkImage ms_imgs[4];
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index f4fe7bcaafa..b950502de35 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "panvk_buffer.h"
++#include "panvk_cmd_alloc.h"
+ #include "panvk_cmd_meta.h"
+ #include "panvk_entrypoints.h"
+ #include "panvk_meta.h"
+@@ -255,14 +256,19 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
+ }
+ 
+ #ifdef PANVK_HAVE_BCN_DECODER
+-/* A region a copy wrote to the blocks of an emulated BC image, in texels.
+- * The extent may run past the mip level's edge; it is clipped here.
++/* A region a copy writes to an emulated BC image, in texels. The extent may
++ * run past the mip level's edge; it is clipped here. The blocks are read
++ * from memory at address, row_blocks and slice_blocks from one row and layer
++ * (or slice) to the next, or if address is 0 from the image's plane 0.
+  */
+ struct panvk_bcn_region {
+    VkImageSubresourceLayers sub;
+    VkImageLayout layout;
+    VkOffset3D offset;
+    VkExtent3D extent;
++   VkDeviceAddress address;
++   uint32_t row_blocks;
++   uint32_t slice_blocks;
+ };
+ 
+ /* Decode (exact, AFRC) or transcode (ASTC, R8/RG8) one region into the
+@@ -293,15 +299,25 @@ cmd_bcn_fill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+          .layerCount = layer_count,
+       },
+    };
+-   VkImageView src, dst;
+-
+-   /* The blocks (plane 0) ... */
+-   usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+-   info.format = vk_texcompress_bcn_load_format(img->vk.format);
+-   VkResult result =
+-      vk_meta_create_image_view(&cmdbuf->vk, &dev->meta, &info, &src);
+-   if (result != VK_SUCCESS)
+-      goto fail;
++   struct vk_texcompress_bcn_source src = {
++      .layout = r->layout,
++      .address = r->address,
++      .row_blocks = r->row_blocks,
++      .slice_blocks = r->slice_blocks,
++   };
++   VkImageView dst;
++   VkResult result;
++
++   /* The blocks (in memory, or plane 0) ... */
++   if (!r->address) {
++      assert(!img->bcn_no_blocks);
++      usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
++      info.format = vk_texcompress_bcn_load_format(img->vk.format);
++      result =
++         vk_meta_create_image_view(&cmdbuf->vk, &dev->meta, &info, &src.view);
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
+ 
+    /* ... into the hidden plane through its store format, AFRC's a colour
+     * attachment.
+@@ -318,20 +334,18 @@ cmd_bcn_fill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+    case PANVK_BCN_EXACT:
+       result = vk_texcompress_bcn_decode(
+          &dev->vk, &dev->bcn, panvk_cmd_buffer_to_handle(cmdbuf),
+-         img->vk.format, img->vk.image_type, src, r->layout, dst, offset,
+-         extent);
++         img->vk.format, img->vk.image_type, &src, dst, offset, extent);
+       break;
+    case PANVK_BCN_BC1_ASTC:
+    case PANVK_BCN_BC45_R8:
+       result = vk_texcompress_bcn_transcode(
+          &dev->vk, &dev->bcn, panvk_cmd_buffer_to_handle(cmdbuf),
+-         img->vk.format, img->vk.image_type, src, r->layout, dst, offset,
+-         extent);
++         img->vk.format, img->vk.image_type, &src, dst, offset, extent);
+       break;
+    case PANVK_BCN_AFRC:
+       result = vk_texcompress_bcn_render(
+          &dev->vk, &dev->bcn, panvk_cmd_buffer_to_handle(cmdbuf),
+-         img->vk.format, img->vk.image_type, src, r->layout, dst,
++         img->vk.format, img->vk.image_type, &src, dst,
+          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offset, extent);
+       break;
+    default:
+@@ -346,13 +360,16 @@ fail:
+    vk_command_buffer_set_error(&cmdbuf->vk, result);
+ }
+ 
+-/* Refill the hidden plane of an emulated BC image (panvk_bcn.h) over the
+- * regions a copy just wrote to its blocks, as part of that copy command.
++/* Fill the hidden plane of an emulated BC image (panvk_bcn.h) over the
++ * regions of a copy, as part of that copy command.
+  *
+- * Sync: the copy wrote the blocks with compute storage stores (COPY is a
+- * compute-subqueue stage on CSF), the decode reads them on the same
+- * subqueue through the texture unit, so one barrier between them. None
+- * after: the decode is recorded inside the copy command, and the barrier an
++ * Sync: a decode from the memory the copy reads needs no barrier: the
++ * application's barrier before the copy made it visible to COPY, and what
++ * the copy writes to plane 0 is not read here. A decode from plane 0 comes
++ * after compute storage stores (COPY is a compute-subqueue stage on CSF) and
++ * reads through the texture unit on the same subqueue, so one barrier
++ * between them; likewise for memory this command wrote. None after either:
++ * the decode is recorded inside the copy command, and the barrier an
+  * application must put between the copy and any read of the image names
+  * COPY as its source, which waits for the compute subqueue (the decode
+  * included) and invalidates the texture caches for a sampled read. This is
+@@ -363,7 +380,8 @@ fail:
+  * the application's barriers name COPY, a stage of both subqueues, so they
+  * wait for and invalidate around the render as they do for the copy.
+  *
+- * src_stages and src_access name what wrote the blocks.
++ * src_stages and src_access name what wrote the blocks, 0 if nothing in
++ * this command did.
+  */
+ static void
+ cmd_bcn_refill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+@@ -380,15 +398,17 @@ cmd_bcn_refill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+       .srcAccessMask = src_access,
+       .dstStageMask = render ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                              : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+-      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
++      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
++                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+    };
+    const VkDependencyInfo dep_info = {
+       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+       .memoryBarrierCount = 1,
+       .pMemoryBarriers = &barrier,
+    };
+-   panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf),
+-                                       &dep_info);
++   if (src_stages)
++      panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf),
++                                          &dep_info);
+ 
+    struct panvk_cmd_meta_compute_save_ctx save = {0};
+    struct panvk_cmd_meta_graphics_save_ctx gfx_save = {0};
+@@ -433,6 +453,118 @@ cmd_bcn_refill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+    else
+       meta_compute_end(cmdbuf, &save);
+ }
++
++/* Whether a copy from memory decodes from the blocks it wrote rather than
++ * from what it reads. AFRC's fragment decoders fetch a block per texel, which
++ * is faster through the texture unit; the compute decoders fetch it once.
++ */
++static bool
++bcn_fill_from_blocks(const struct panvk_image *img)
++{
++   return img->bcn_path == PANVK_BCN_AFRC && !img->bcn_no_blocks;
++}
++
++/* A copy from memory: decode straight from what the copy reads, or after it
++ * from the blocks (bcn_fill_from_blocks()).
++ */
++static void
++cmd_bcn_fill_from_memory(struct panvk_cmd_buffer *cmdbuf,
++                         struct panvk_image *img,
++                         const VkCopyDeviceMemoryImageInfoKHR *copy)
++{
++   const bool from_blocks = bcn_fill_from_blocks(img);
++   STACK_ARRAY(struct panvk_bcn_region, regions, copy->regionCount);
++
++   for (uint32_t i = 0; i < copy->regionCount; i++) {
++      const VkDeviceMemoryImageCopyKHR *c = &copy->pRegions[i];
++      const uint32_t row =
++         c->addressRowLength ? c->addressRowLength : c->imageExtent.width;
++      const uint32_t height = c->addressImageHeight ? c->addressImageHeight
++                                                    : c->imageExtent.height;
++      const uint32_t row_blocks = DIV_ROUND_UP(row, 4);
++
++      regions[i] = (struct panvk_bcn_region){
++         .sub = c->imageSubresource,
++         .layout = c->imageLayout,
++         .offset = c->imageOffset,
++         .extent = c->imageExtent,
++         .address = from_blocks ? 0 : c->addressRange.address,
++         .row_blocks = row_blocks,
++         .slice_blocks = row_blocks * DIV_ROUND_UP(height, 4),
++      };
++   }
++   cmd_bcn_refill(cmdbuf, img, from_blocks ? VK_PIPELINE_STAGE_2_COPY_BIT : 0,
++                  from_blocks ? VK_ACCESS_2_TRANSFER_WRITE_BIT : 0,
++                  copy->regionCount, regions);
++   STACK_ARRAY_FINISH(regions);
++}
++
++/* A copy between images into one that does not keep its blocks: through
++ * memory of the command buffer. Sources are BC images with their blocks (the
++ * usage a copy source needs keeps them) and images with one texel per block.
++ */
++static void
++cmd_bcn_copy_through_memory(struct panvk_cmd_buffer *cmdbuf,
++                            const struct panvk_image *src_img,
++                            struct panvk_image *dst_img,
++                            const VkCopyImageInfo2 *copy)
++{
++   const uint32_t block_B = vk_format_get_blocksize(dst_img->vk.format);
++   STACK_ARRAY(struct panvk_bcn_region, regions, copy->regionCount);
++   STACK_ARRAY(VkDeviceMemoryImageCopyKHR, reads, copy->regionCount);
++
++   for (uint32_t i = 0; i < copy->regionCount; i++) {
++      const VkImageCopy2 *c = &copy->pRegions[i];
++      const bool src_3d = src_img->vk.image_type == VK_IMAGE_TYPE_3D;
++      const VkExtent3D blocks =
++         vk_image_extent_to_elements(&src_img->vk, c->extent);
++      const uint32_t slices =
++         src_3d ? blocks.depth
++                : vk_image_subresource_layer_count(&src_img->vk,
++                                                   &c->srcSubresource);
++      const uint64_t size_B =
++         (uint64_t)blocks.width * blocks.height * slices * block_B;
++      const struct pan_ptr mem =
++         panvk_cmd_alloc_dev_mem(cmdbuf, desc, size_B, 64);
++
++      if (!mem.gpu)
++         goto out;
++
++      reads[i] = (VkDeviceMemoryImageCopyKHR){
++         .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR,
++         .addressRange = {.address = mem.gpu, .size = size_B},
++         .imageSubresource = c->srcSubresource,
++         .imageLayout = copy->srcImageLayout,
++         .imageOffset = c->srcOffset,
++         .imageExtent = {c->extent.width, c->extent.height,
++                         src_3d ? c->extent.depth : 1},
++      };
++      regions[i] = (struct panvk_bcn_region){
++         .sub = c->dstSubresource,
++         .layout = copy->dstImageLayout,
++         .offset = c->dstOffset,
++         .extent = {blocks.width * 4, blocks.height * 4, slices},
++         .address = mem.gpu,
++         .row_blocks = blocks.width,
++         .slice_blocks = blocks.width * blocks.height,
++      };
++   }
++
++   const VkCopyDeviceMemoryImageInfoKHR read_info = {
++      .sType = VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO_KHR,
++      .image = copy->srcImage,
++      .regionCount = copy->regionCount,
++      .pRegions = reads,
++   };
++   panvk_per_arch(CmdCopyImageToMemoryKHR)(panvk_cmd_buffer_to_handle(cmdbuf),
++                                           &read_info);
++   cmd_bcn_refill(cmdbuf, dst_img, VK_PIPELINE_STAGE_2_COPY_BIT,
++                  VK_ACCESS_2_TRANSFER_WRITE_BIT, copy->regionCount, regions);
++
++out:
++   STACK_ARRAY_FINISH(reads);
++   STACK_ARRAY_FINISH(regions);
++}
+ #endif /* PANVK_HAVE_BCN_DECODER */
+ 
+ /* The layout transitions out of VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT: the
+@@ -459,6 +591,17 @@ panvk_per_arch(cmd_bcn_zero_init)(struct panvk_cmd_buffer *cmdbuf,
+       const uint32_t level_count =
+          vk_image_subresource_level_count(&img->vk, range);
+ 
++      /* without the blocks: one zero block, for all of them */
++      VkDeviceAddress zero_block = 0;
++      if (img->bcn_no_blocks) {
++         const struct pan_ptr mem = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 16, 16);
++
++         if (!mem.gpu)
++            continue;
++         memset(mem.cpu, 0, 16);
++         zero_block = mem.gpu;
++      }
++
+       STACK_ARRAY(struct panvk_bcn_region, regions, level_count);
+       for (uint32_t l = 0; l < level_count; l++) {
+          regions[l] = (struct panvk_bcn_region){
+@@ -471,6 +614,7 @@ panvk_per_arch(cmd_bcn_zero_init)(struct panvk_cmd_buffer *cmdbuf,
+             .layout = b->newLayout,
+             .extent = vk_image_mip_level_extent(&img->vk,
+                                                 range->baseMipLevel + l),
++            .address = zero_block,
+          };
+       }
+       cmd_bcn_refill(cmdbuf, img, b->srcStageMask, b->srcAccessMask,
+@@ -715,6 +859,14 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
+    if (lower_copy_memory_to_image(commandBuffer, pCopyMemoryInfo))
+       return;
+ 
++#ifdef PANVK_HAVE_BCN_DECODER
++   if (img->bcn_path != PANVK_BCN_NONE && !bcn_fill_from_blocks(img)) {
++      cmd_bcn_fill_from_memory(cmdbuf, img, pCopyMemoryInfo);
++      if (img->bcn_no_blocks)
++         return;
++   }
++#endif
++
+    const bool use_gfx_pipeline = copy_to_image_use_gfx_pipeline(img);
+    struct vk_meta_copy_image_properties img_props =
+       panvk_meta_copy_get_image_properties(img, use_gfx_pipeline, true);
+@@ -747,26 +899,8 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
+    }
+ 
+ #ifdef PANVK_HAVE_BCN_DECODER
+-   if (img->bcn_path != PANVK_BCN_NONE) {
+-      /* BC blocks are 8 or 16 bytes and never AFBC: always a compute copy. */
+-      assert(!use_gfx_pipeline);
+-      STACK_ARRAY(struct panvk_bcn_region, regions,
+-                  pCopyMemoryInfo->regionCount);
+-      for (uint32_t i = 0; i < pCopyMemoryInfo->regionCount; i++) {
+-         const VkDeviceMemoryImageCopyKHR *c = &pCopyMemoryInfo->pRegions[i];
+-
+-         regions[i] = (struct panvk_bcn_region){
+-            .sub = c->imageSubresource,
+-            .layout = c->imageLayout,
+-            .offset = c->imageOffset,
+-            .extent = c->imageExtent,
+-         };
+-      }
+-      cmd_bcn_refill(cmdbuf, img, VK_PIPELINE_STAGE_2_COPY_BIT,
+-                     VK_ACCESS_2_TRANSFER_WRITE_BIT,
+-                     pCopyMemoryInfo->regionCount, regions);
+-      STACK_ARRAY_FINISH(regions);
+-   }
++   if (bcn_fill_from_blocks(img))
++      cmd_bcn_fill_from_memory(cmdbuf, img, pCopyMemoryInfo);
+ #endif
+ }
+ 
+@@ -940,6 +1074,13 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
+    if (lower_copy_image(commandBuffer, pCopyImageInfo))
+       return;
+ 
++#ifdef PANVK_HAVE_BCN_DECODER
++   if (dst_img->bcn_no_blocks) {
++      cmd_bcn_copy_through_memory(cmdbuf, src_img, dst_img, pCopyImageInfo);
++      return;
++   }
++#endif
++
+    const bool use_gfx_pipeline = copy_to_image_use_gfx_pipeline(dst_img);
+    struct vk_meta_copy_image_properties dst_img_props =
+       panvk_meta_copy_get_image_properties(dst_img, use_gfx_pipeline, true);
+diff --git a/src/vulkan/runtime/bcn/bcn_bc1_astc.comp b/src/vulkan/runtime/bcn/bcn_bc1_astc.comp
+index fc9438ee6a6..dc4ba226066 100644
+--- a/src/vulkan/runtime/bcn/bcn_bc1_astc.comp
++++ b/src/vulkan/runtime/bcn/bcn_bc1_astc.comp
+@@ -39,7 +39,8 @@
+  * memory. Any subgroup size works. Needs subgroup arithmetic, ballot and
+  * shuffle in compute shaders.
+  *
+- * Source: the BC1 image as R32G32_UINT (one texel per block), sampled.
++ * Source: the BC1 image as R32G32_UINT (one texel per block), sampled, or
++ * with BCN_BUFFER the blocks in memory (bcn_common.h).
+  * Destination: the ASTC image as R32G32B32A32_UINT (one texel per block),
+  * storage. Push constants as vk_texcompress_bcn's decoders (texels).
+  */
+@@ -50,26 +51,38 @@
+ #extension GL_KHR_shader_subgroup_arithmetic : require
+ #extension GL_KHR_shader_subgroup_ballot : require
+ #extension GL_KHR_shader_subgroup_shuffle : require
++#ifdef BCN_BUFFER
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#endif
+ 
+ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+ 
+ /* BC1_RGBA: index 3 of a three-colour block is transparent */
+ layout(constant_id = 0) const bool BCN_ALPHA = false;
+ 
+-#ifdef BCN_3D
++#ifdef BCN_BUFFER
++layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer bcn_mem8 { uvec2 v; };
++#elif defined(BCN_3D)
+ layout(set = 0, binding = 0) uniform utexture3D u_blocks;
+-layout(set = 0, binding = 1, rgba32ui) writeonly uniform uimage3D u_out;
+ #else
+ layout(set = 0, binding = 0) uniform utexture2DArray u_blocks;
++#endif
++#ifdef BCN_3D
++layout(set = 0, binding = 1, rgba32ui) writeonly uniform uimage3D u_out;
++#else
+ layout(set = 0, binding = 1, rgba32ui) writeonly uniform uimage2DArray u_out;
+ #endif
+ 
+ layout(push_constant) uniform Registers
+ {
+    ivec3 offset;
+-   int pad0;
++   uint row_blocks;
+    ivec3 extent;
+-   int pad1;
++   uint slice_blocks;
++#ifdef BCN_BUFFER
++   uint64_t blocks;
++#endif
+ } regs;
+ 
+ #include "bcn_astc_tables.h"
+@@ -626,7 +639,13 @@ main()
+    uvec2 b = uvec2(0u);
+    bool hard = false;
+    if (valid) {
++#ifdef BCN_BUFFER
++      uint64_t n = uint64_t(uint(z)) * uint64_t(regs.slice_blocks) +
++                   uint64_t(uint(bc.y) * regs.row_blocks + uint(bc.x));
++      b = bcn_mem8(regs.blocks + n * 8ul).v;
++#else
+       b = texelFetch(u_blocks, c, 0).xy;
++#endif
+       bc1 s = unpack(b);
+       if (s.four || s.blk3 == 0u || s.blk3 == 0xffffu) {
+          imageStore(u_out, c, encode_1p(s));
+diff --git a/src/vulkan/runtime/bcn/bcn_bc6.comp b/src/vulkan/runtime/bcn/bcn_bc6.comp
+index f3d7ba40e8b..5bb9c66e1d4 100644
+--- a/src/vulkan/runtime/bcn/bcn_bc6.comp
++++ b/src/vulkan/runtime/bcn/bcn_bc6.comp
+@@ -17,6 +17,7 @@
+ #extension GL_EXT_control_flow_attributes : require
+ 
+ #define BCN_OUT_FORMAT rgba16ui
++#define BCN_BLOCK_BYTES 16
+ #include "bcn_common.h"
+ #include "bcn_bptc.h"
+ #include "bcn_bptc_tables.h"
+diff --git a/src/vulkan/runtime/bcn/bcn_bc7.comp b/src/vulkan/runtime/bcn/bcn_bc7.comp
+index c48f0321996..3c80696c4e2 100644
+--- a/src/vulkan/runtime/bcn/bcn_bc7.comp
++++ b/src/vulkan/runtime/bcn/bcn_bc7.comp
+@@ -16,6 +16,7 @@
+ #extension GL_EXT_control_flow_attributes : require
+ 
+ #define BCN_OUT_FORMAT rgba8ui
++#define BCN_BLOCK_BYTES 16
+ #include "bcn_common.h"
+ #include "bcn_bptc.h"
+ #include "bcn_bptc_tables.h"
+diff --git a/src/vulkan/runtime/bcn/bcn_common.h b/src/vulkan/runtime/bcn/bcn_common.h
+index e0c008e1d1e..0b1c56c4912 100644
+--- a/src/vulkan/runtime/bcn/bcn_common.h
++++ b/src/vulkan/runtime/bcn/bcn_common.h
+@@ -25,6 +25,12 @@
+  * exact integer encoding of every texel, so no float to UNORM/SNORM
+  * conversion can round differently on different hardware.
+  *
++ * BCN_BUFFER reads the blocks from memory instead (the upload buffer of a
++ * copy, by device address): regs.blocks is the address of the region's
++ * first block, row_blocks and slice_blocks the blocks from one row and one
++ * layer (or slice) to the next. A shader that is built this way defines
++ * BCN_BLOCK_BYTES, 8 or 16, before it includes this file.
++ *
+  * BCN_FRAG builds a decoder as a fragment shader instead, for destinations
+  * that can only be rendered to (AFRC): one fragment per texel (BCN_TEXELS
+  * 1) over the render area, one instance per layer or slice: the vertex
+@@ -32,6 +38,8 @@
+  * slice) as bcn_layer and writes it to gl_Layer. The texel goes to colour
+  * output 0 of an 8-bit UNORM attachment (byte / 255 converts back to the
+  * same byte). Only for the decoders whose output is 8 bits per channel.
++ * Fragments past the region (the render area is whole compression units)
++ * repeat its last blocks.
+  *
+  * A shader defines BCN_OUT_FORMAT (the destination's format qualifier),
+  * BCN_3D for 3D images (2D array otherwise) and BCN_TEXELS (16 if not),
+@@ -52,6 +60,10 @@
+ #define BCN_COMMON_H
+ 
+ #extension GL_EXT_samplerless_texture_functions : require
++#ifdef BCN_BUFFER
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#endif
+ 
+ #ifdef BCN_FRAG
+ #undef BCN_TEXELS
+@@ -80,7 +92,10 @@ layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+ #error "BCN_TEXELS must be 1, 4, 8 or 16"
+ #endif
+ 
+-#ifdef BCN_3D
++#ifdef BCN_BUFFER
++layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer bcn_mem8 { uvec2 v; };
++layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer bcn_mem16 { uvec4 v; };
++#elif defined(BCN_3D)
+ layout(set = 0, binding = 0) uniform utexture3D u_blocks;
+ #else
+ layout(set = 0, binding = 0) uniform utexture2DArray u_blocks;
+@@ -98,15 +113,33 @@ layout(set = 0, binding = 1, BCN_OUT_FORMAT) writeonly uniform uimage2DArray u_o
+  * are in texels (offset x and y are multiples of 4, as for any copy into a
+  * compressed image); z is the first layer (or slice) and the layer count.
+  */
+-#ifndef BCN_FRAG
+ layout(push_constant) uniform Registers
+ {
+    ivec3 offset;
+-   int pad0;
++   uint row_blocks;
+    ivec3 extent;
+-   int pad1;
++   uint slice_blocks;
++#ifdef BCN_BUFFER
++   uint64_t blocks;
++#endif
+ } regs;
++
++/* The block at texel rel of the region (x and y multiples of 4). */
++uvec4
++bcn_fetch(ivec3 rel)
++{
++#ifdef BCN_BUFFER
++   uint in_slice = uint(rel.y >> 2) * regs.row_blocks + uint(rel.x >> 2);
++   uint64_t n = uint64_t(uint(rel.z)) * uint64_t(regs.slice_blocks) + uint64_t(in_slice);
++   if (BCN_BLOCK_BYTES == 8)
++      return uvec4(bcn_mem8(regs.blocks + n * 8ul).v, 0u, 0u);
++   else
++      return bcn_mem16(regs.blocks + n * 16ul).v;
++#else
++   ivec3 texel = regs.offset + rel;
++   return texelFetch(u_blocks, ivec3(texel.xy >> 2, texel.z), 0);
+ #endif
++}
+ 
+ struct bcn_block {
+    uvec4 payload;
+@@ -116,8 +149,8 @@ struct bcn_block {
+ };
+ 
+ #ifdef BCN_FRAG
+-/* Every fragment decodes its texel: the render area may run past the
+- * level's edge to the block's edge (the blocks cover it), never past it.
++/* Every fragment decodes its texel, past the region that of its last
++ * blocks.
+  */
+ bool
+ bcn_begin(out bcn_block b)
+@@ -126,7 +159,8 @@ bcn_begin(out bcn_block b)
+    b.first = (texel.y & 3) * 4 + (texel.x & 3);
+    b.limit = ivec2(4);
+    b.origin = ivec3(texel & ~3, bcn_layer);
+-   b.payload = texelFetch(u_blocks, ivec3(b.origin.xy >> 2, b.origin.z), 0);
++   ivec2 rel = min(b.origin.xy - regs.offset.xy, (regs.extent.xy - 1) & ~3);
++   b.payload = bcn_fetch(ivec3(rel, bcn_layer - regs.offset.z));
+    return true;
+ }
+ 
+@@ -163,7 +197,7 @@ bcn_begin(out bcn_block b)
+    if (any(greaterThanEqual(first_xy, b.limit)) || rel.z >= regs.extent.z)
+       return false;
+    b.origin = regs.offset + rel;
+-   b.payload = texelFetch(u_blocks, ivec3(b.origin.xy >> 2, b.origin.z), 0);
++   b.payload = bcn_fetch(rel);
+    return true;
+ }
+ 
+diff --git a/src/vulkan/runtime/bcn/bcn_rgtc.comp b/src/vulkan/runtime/bcn/bcn_rgtc.comp
+index 5d1a0939d24..caebbc6e81e 100644
+--- a/src/vulkan/runtime/bcn/bcn_rgtc.comp
++++ b/src/vulkan/runtime/bcn/bcn_rgtc.comp
+@@ -23,6 +23,11 @@
+ #else
+ #define BCN_OUT_FORMAT r16ui
+ #endif
++#ifdef BCN_RGTC_DUAL
++#define BCN_BLOCK_BYTES 16
++#else
++#define BCN_BLOCK_BYTES 8
++#endif
+ #include "bcn_common.h"
+ #include "bcn_rgtc.h"
+ 
+diff --git a/src/vulkan/runtime/bcn/bcn_s3tc.comp b/src/vulkan/runtime/bcn/bcn_s3tc.comp
+index 5cdb0831a95..1aecc71780b 100644
+--- a/src/vulkan/runtime/bcn/bcn_s3tc.comp
++++ b/src/vulkan/runtime/bcn/bcn_s3tc.comp
+@@ -11,13 +11,14 @@
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_control_flow_attributes : require
+ 
++layout(constant_id = 0) const bool USE_ALPHA = false;
++layout(constant_id = 1) const int BC_VERSION = 1;
++
+ #define BCN_OUT_FORMAT rgba8ui
++#define BCN_BLOCK_BYTES (BC_VERSION == 1 ? 8 : 16)
+ #include "bcn_common.h"
+ #include "bcn_rgtc.h"
+ 
+-layout(constant_id = 0) const bool USE_ALPHA = false;
+-layout(constant_id = 1) const int BC_VERSION = 1;
+-
+ /* One channel of the four palette colours, packed 8 bits each (colour i in
+  * bits 8i). The endpoints are 5- or 6-bit (cmax 31 or 63); the spec mixes
+  * them in real arithmetic: c / cmax, (2 c0 + c1) / 3 and (c0 + 2 c1) / 3, or
+diff --git a/src/vulkan/runtime/bcn/meson.build b/src/vulkan/runtime/bcn/meson.build
+index cd4a8be0abb..7d2636c5f72 100644
+--- a/src/vulkan/runtime/bcn/meson.build
++++ b/src/vulkan/runtime/bcn/meson.build
+@@ -2,7 +2,14 @@
+ # SPDX-License-Identifier: MIT
+ 
+ # The BCn decode shaders of vk_texcompress_bcn.c: one SPIR-V header per
+-# shader, for 2D array and for 3D images.
++# shader, for 2D array and for 3D images, each with the blocks in an image
++# and in memory (BCN_BUFFER, bcn_common.h).
++bcn_variants = [
++  ['2d', []],
++  ['3d', ['-DBCN_3D']],
++  ['2d_buf', ['-DBCN_BUFFER']],
++  ['3d_buf', ['-DBCN_BUFFER', '-DBCN_3D']],
++]
+ 
+ # BC6H/BC7 tables and per-mode endpoint code, from Mesa's CPU BPTC decoder.
+ bcn_bptc_tables = custom_target(
+@@ -38,7 +45,7 @@ foreach s : [
+   # subgroup arithmetic: SPIR-V 1.3
+   ['bc1_astc', 'bcn_bc1_astc.comp', ['--target-env', 'vulkan1.1']],
+ ]
+-  foreach d : [['2d', []], ['3d', ['-DBCN_3D']]]
++  foreach d : bcn_variants
+     name = 'bcn_@0@_@1@_spv'.format(s[0], d[0])
+     bcn_spv += custom_target(
+       name + '.h',
+@@ -60,7 +67,7 @@ foreach s : [
+   ['s3tc_frag', 'bcn_s3tc.comp'],
+   ['bc7_frag', 'bcn_bc7.comp'],
+ ]
+-  foreach d : [['2d', []], ['3d', ['-DBCN_3D']]]
++  foreach d : bcn_variants
+     name = 'bcn_@0@_@1@_spv'.format(s[0], d[0])
+     bcn_spv += custom_target(
+       name + '.h',
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.c b/src/vulkan/runtime/vk_texcompress_bcn.c
+index 973c4b33337..6d1f6116bce 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.c
++++ b/src/vulkan/runtime/vk_texcompress_bcn.c
+@@ -8,39 +8,62 @@
+ #include "vk_util.h"
+ 
+ #include "bcn_s3tc_2d_spv.h"
++#include "bcn_s3tc_2d_buf_spv.h"
+ #include "bcn_s3tc_3d_spv.h"
++#include "bcn_s3tc_3d_buf_spv.h"
+ #include "bcn_s3tc_t8_2d_spv.h"
++#include "bcn_s3tc_t8_2d_buf_spv.h"
+ #include "bcn_s3tc_t8_3d_spv.h"
++#include "bcn_s3tc_t8_3d_buf_spv.h"
+ #include "bcn_rgtc1_2d_spv.h"
++#include "bcn_rgtc1_2d_buf_spv.h"
+ #include "bcn_rgtc1_3d_spv.h"
++#include "bcn_rgtc1_3d_buf_spv.h"
+ #include "bcn_rgtc2_2d_spv.h"
++#include "bcn_rgtc2_2d_buf_spv.h"
+ #include "bcn_rgtc2_3d_spv.h"
++#include "bcn_rgtc2_3d_buf_spv.h"
+ #include "bcn_rgtc1_8_2d_spv.h"
++#include "bcn_rgtc1_8_2d_buf_spv.h"
+ #include "bcn_rgtc1_8_3d_spv.h"
++#include "bcn_rgtc1_8_3d_buf_spv.h"
+ #include "bcn_rgtc2_8_2d_spv.h"
++#include "bcn_rgtc2_8_2d_buf_spv.h"
+ #include "bcn_rgtc2_8_3d_spv.h"
++#include "bcn_rgtc2_8_3d_buf_spv.h"
+ #include "bcn_bc6_2d_spv.h"
++#include "bcn_bc6_2d_buf_spv.h"
+ #include "bcn_bc6_3d_spv.h"
++#include "bcn_bc6_3d_buf_spv.h"
+ #include "bcn_bc7_2d_spv.h"
++#include "bcn_bc7_2d_buf_spv.h"
+ #include "bcn_bc7_3d_spv.h"
++#include "bcn_bc7_3d_buf_spv.h"
+ #include "bcn_bc1_astc_2d_spv.h"
++#include "bcn_bc1_astc_2d_buf_spv.h"
+ #include "bcn_bc1_astc_3d_spv.h"
++#include "bcn_bc1_astc_3d_buf_spv.h"
+ #include "bcn_s3tc_frag_2d_spv.h"
++#include "bcn_s3tc_frag_2d_buf_spv.h"
+ #include "bcn_s3tc_frag_3d_spv.h"
++#include "bcn_s3tc_frag_3d_buf_spv.h"
+ #include "bcn_bc7_frag_2d_spv.h"
++#include "bcn_bc7_frag_2d_buf_spv.h"
+ #include "bcn_bc7_frag_3d_spv.h"
++#include "bcn_bc7_frag_3d_buf_spv.h"
+ #include "bcn_render_vert_spv.h"
+ 
+ struct bcn_shader {
+-   const uint32_t *code[2]; /* 2D array, 3D */
+-   size_t size[2];
++   const uint32_t *code[VK_TEXCOMPRESS_BCN_VARIANT_COUNT];
++   size_t size[VK_TEXCOMPRESS_BCN_VARIANT_COUNT];
+    unsigned wg_texels; /* texels per workgroup in x and y (BCN_TEXELS in bcn/meson.build) */
+ };
+ 
+ #define BCN_SHADER(name, wg)                                                                                 \
+    {                                                                                                         \
+-      .code = {bcn_##name##_2d_spv, bcn_##name##_3d_spv},                                                    \
+-      .size = {sizeof(bcn_##name##_2d_spv), sizeof(bcn_##name##_3d_spv)},                                    \
++      .code = {bcn_##name##_2d_spv, bcn_##name##_3d_spv, bcn_##name##_2d_buf_spv, bcn_##name##_3d_buf_spv},  \
++      .size = {sizeof(bcn_##name##_2d_spv), sizeof(bcn_##name##_3d_spv), sizeof(bcn_##name##_2d_buf_spv),    \
++               sizeof(bcn_##name##_3d_buf_spv)},                                                             \
+       .wg_texels = wg,                                                                                       \
+    }
+ 
+@@ -123,7 +146,8 @@ bcn_kind(VkFormat format)
+    }
+ }
+ 
+-/* Set 0: binding 0 the blocks (sampled), binding 1 the decoded texels
++/* Set 0: binding 0 the blocks (sampled; unused when they are in memory,
++ * whose address is a push constant), binding 1 the decoded texels
+  * (storage), pushed with vkCmdPushDescriptorSetKHR so the driver needs no
+  * descriptor pool for its internal decodes.
+  */
+@@ -179,7 +203,7 @@ bcn_init_layouts(struct vk_device *device, struct vk_texcompress_bcn_state *bcn)
+ 
+ static VkResult
+ bcn_init_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
+-                  enum vk_texcompress_bcn_kind kind, unsigned dim, VkPipeline *pipeline)
++                  enum vk_texcompress_bcn_kind kind, unsigned variant, VkPipeline *pipeline)
+ {
+    const struct vk_device_dispatch_table *disp = &device->dispatch_table;
+    VkDevice _device = vk_device_to_handle(device);
+@@ -199,8 +223,8 @@ bcn_init_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn
+    /* The module is only needed while the pipeline is made. */
+    const VkShaderModuleCreateInfo module_info = {
+       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+-      .codeSize = shader->size[dim],
+-      .pCode = shader->code[dim],
++      .codeSize = shader->size[variant],
++      .pCode = shader->code[variant],
+    };
+    VkShaderModule module;
+    VkResult result = disp->CreateShaderModule(_device, &module_info, bcn->allocator, &module);
+@@ -237,11 +261,11 @@ vk_texcompress_bcn_finish(struct vk_device *device, struct vk_texcompress_bcn_st
+    VkDevice _device = vk_device_to_handle(device);
+ 
+    for (unsigned k = 0; k < VK_TEXCOMPRESS_BCN_KIND_COUNT; k++) {
+-      for (unsigned d = 0; d < 2; d++) {
+-         if (bcn->pipelines[k][d] != VK_NULL_HANDLE)
+-            disp->DestroyPipeline(_device, bcn->pipelines[k][d], bcn->allocator);
+-         if (bcn->render_pipelines[k][d] != VK_NULL_HANDLE)
+-            disp->DestroyPipeline(_device, bcn->render_pipelines[k][d], bcn->allocator);
++      for (unsigned v = 0; v < VK_TEXCOMPRESS_BCN_VARIANT_COUNT; v++) {
++         if (bcn->pipelines[k][v] != VK_NULL_HANDLE)
++            disp->DestroyPipeline(_device, bcn->pipelines[k][v], bcn->allocator);
++         if (bcn->render_pipelines[k][v] != VK_NULL_HANDLE)
++            disp->DestroyPipeline(_device, bcn->render_pipelines[k][v], bcn->allocator);
+       }
+    }
+    if (bcn->render_pipeline_layout != VK_NULL_HANDLE)
+@@ -256,11 +280,29 @@ vk_texcompress_bcn_finish(struct vk_device *device, struct vk_texcompress_bcn_st
+    simple_mtx_destroy(&bcn->mutex);
+ }
+ 
++static unsigned
++bcn_variant(VkImageType image_type, const struct vk_texcompress_bcn_source *src)
++{
++   return (image_type == VK_IMAGE_TYPE_3D ? VK_TEXCOMPRESS_BCN_VARIANT_3D : 0) |
++          (src->view == VK_NULL_HANDLE ? VK_TEXCOMPRESS_BCN_VARIANT_MEMORY : 0);
++}
++
++static struct vk_texcompress_bcn_push_constants
++bcn_push_constants(const struct vk_texcompress_bcn_source *src, VkOffset3D offset, VkExtent3D extent)
++{
++   return (struct vk_texcompress_bcn_push_constants){
++      .offset = {offset.x, offset.y, offset.z},
++      .row_blocks = src->row_blocks,
++      .extent = {extent.width, extent.height, extent.depth},
++      .slice_blocks = src->slice_blocks,
++      .blocks = src->address,
++   };
++}
++
+ static VkResult
+ bcn_get_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, enum vk_texcompress_bcn_kind kind,
+-                 VkImageType image_type, VkPipeline *pipeline)
++                 unsigned variant, VkPipeline *pipeline)
+ {
+-   unsigned dim = image_type == VK_IMAGE_TYPE_3D;
+    VkResult result = VK_SUCCESS;
+ 
+    simple_mtx_lock(&bcn->mutex);
+@@ -271,13 +313,13 @@ bcn_get_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
+          goto out;
+    }
+ 
+-   if (bcn->pipelines[kind][dim] == VK_NULL_HANDLE) {
+-      result = bcn_init_pipeline(device, bcn, kind, dim, &bcn->pipelines[kind][dim]);
++   if (bcn->pipelines[kind][variant] == VK_NULL_HANDLE) {
++      result = bcn_init_pipeline(device, bcn, kind, variant, &bcn->pipelines[kind][variant]);
+       if (result != VK_SUCCESS)
+          goto out;
+    }
+ 
+-   *pipeline = bcn->pipelines[kind][dim];
++   *pipeline = bcn->pipelines[kind][variant];
+ 
+ out:
+    simple_mtx_unlock(&bcn->mutex);
+@@ -288,48 +330,47 @@ VkResult
+ vk_texcompress_bcn_get_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
+                                 VkFormat format, VkImageType image_type, VkPipeline *pipeline)
+ {
+-   return bcn_get_pipeline(device, bcn, bcn_kind(format), image_type, pipeline);
++   const unsigned variant = image_type == VK_IMAGE_TYPE_3D ? VK_TEXCOMPRESS_BCN_VARIANT_3D : 0;
++
++   return bcn_get_pipeline(device, bcn, bcn_kind(format), variant, pipeline);
+ }
+ 
+ static VkResult
+ bcn_record(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCommandBuffer cmd,
+-           enum vk_texcompress_bcn_kind kind, VkImageType image_type, VkImageView src_view, VkImageLayout src_layout,
++           enum vk_texcompress_bcn_kind kind, VkImageType image_type, const struct vk_texcompress_bcn_source *src,
+            VkImageView dst_view, VkOffset3D offset, VkExtent3D extent)
+ {
+    const struct vk_device_dispatch_table *disp = &device->dispatch_table;
+    VkPipeline pipeline;
+ 
+-   VkResult result = bcn_get_pipeline(device, bcn, kind, image_type, &pipeline);
++   VkResult result = bcn_get_pipeline(device, bcn, kind, bcn_variant(image_type, src), &pipeline);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+    disp->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+ 
+-   const VkDescriptorImageInfo src_info = {.imageView = src_view, .imageLayout = src_layout};
++   const VkDescriptorImageInfo src_info = {.imageView = src->view, .imageLayout = src->layout};
+    const VkDescriptorImageInfo dst_info = {.imageView = dst_view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+    const VkWriteDescriptorSet writes[] = {
+       {
+          .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+-         .dstBinding = 0,
++         .dstBinding = 1,
+          .descriptorCount = 1,
+-         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+-         .pImageInfo = &src_info,
++         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
++         .pImageInfo = &dst_info,
+       },
+       {
+          .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+-         .dstBinding = 1,
++         .dstBinding = 0,
+          .descriptorCount = 1,
+-         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+-         .pImageInfo = &dst_info,
++         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
++         .pImageInfo = &src_info,
+       },
+    };
+-   disp->CmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bcn->pipeline_layout, 0, ARRAY_SIZE(writes),
+-                                 writes);
++   disp->CmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bcn->pipeline_layout, 0,
++                                 src->view != VK_NULL_HANDLE ? 2 : 1, writes);
+ 
+-   const struct vk_texcompress_bcn_push_constants push = {
+-      .offset = {offset.x, offset.y, offset.z},
+-      .extent = {extent.width, extent.height, extent.depth},
+-   };
++   const struct vk_texcompress_bcn_push_constants push = bcn_push_constants(src, offset, extent);
+    disp->CmdPushConstants(cmd, bcn->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+ 
+    /* A workgroup per wg_texels^2 texels of one layer or slice (bcn_common.h). */
+@@ -340,16 +381,15 @@ bcn_record(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCom
+ 
+ VkResult
+ vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCommandBuffer cmd,
+-                          VkFormat format, VkImageType image_type, VkImageView src_view, VkImageLayout src_layout,
++                          VkFormat format, VkImageType image_type, const struct vk_texcompress_bcn_source *src,
+                           VkImageView dst_view, VkOffset3D offset, VkExtent3D extent)
+ {
+-   return bcn_record(device, bcn, cmd, bcn_kind(format), image_type, src_view, src_layout, dst_view, offset,
+-                     extent);
++   return bcn_record(device, bcn, cmd, bcn_kind(format), image_type, src, dst_view, offset, extent);
+ }
+ 
+ VkResult
+ vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCommandBuffer cmd,
+-                             VkFormat format, VkImageType image_type, VkImageView src_view, VkImageLayout src_layout,
++                             VkFormat format, VkImageType image_type, const struct vk_texcompress_bcn_source *src,
+                              VkImageView dst_view, VkOffset3D offset, VkExtent3D extent)
+ {
+    assert(vk_texcompress_bcn_can_transcode(format));
+@@ -376,7 +416,7 @@ vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcompress_bcn
+    default:
+       UNREACHABLE("no transcode for this format");
+    }
+-   return bcn_record(device, bcn, cmd, kind, image_type, src_view, src_layout, dst_view, offset, extent);
++   return bcn_record(device, bcn, cmd, kind, image_type, src, dst_view, offset, extent);
+ }
+ 
+ static VkResult
+@@ -406,6 +446,12 @@ bcn_init_render_layouts(struct vk_device *device, struct vk_texcompress_bcn_stat
+       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+       .setLayoutCount = 1,
+       .pSetLayouts = &bcn->render_ds_layout,
++      .pushConstantRangeCount = 1,
++      .pPushConstantRanges =
++         &(VkPushConstantRange){
++            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
++            .size = sizeof(struct vk_texcompress_bcn_push_constants),
++         },
+    };
+    result = disp->CreatePipelineLayout(_device, &pipeline_layout_info, bcn->allocator, &bcn->render_pipeline_layout);
+    if (result != VK_SUCCESS) {
+@@ -417,7 +463,7 @@ bcn_init_render_layouts(struct vk_device *device, struct vk_texcompress_bcn_stat
+ 
+ static VkResult
+ bcn_init_render_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
+-                         enum vk_texcompress_bcn_kind kind, unsigned dim, VkPipeline *pipeline)
++                         enum vk_texcompress_bcn_kind kind, unsigned variant, VkPipeline *pipeline)
+ {
+    const struct vk_device_dispatch_table *disp = &device->dispatch_table;
+    VkDevice _device = vk_device_to_handle(device);
+@@ -433,8 +479,8 @@ bcn_init_render_pipeline(struct vk_device *device, struct vk_texcompress_bcn_sta
+       },
+       {
+          .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+-         .codeSize = shader->size[dim],
+-         .pCode = shader->code[dim],
++         .codeSize = shader->size[variant],
++         .pCode = shader->code[variant],
+       },
+    };
+    for (unsigned i = 0; i < 2; i++) {
+@@ -537,9 +583,8 @@ out:
+ 
+ static VkResult
+ bcn_get_render_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
+-                        enum vk_texcompress_bcn_kind kind, VkImageType image_type, VkPipeline *pipeline)
++                        enum vk_texcompress_bcn_kind kind, unsigned variant, VkPipeline *pipeline)
+ {
+-   unsigned dim = image_type == VK_IMAGE_TYPE_3D;
+    VkResult result = VK_SUCCESS;
+ 
+    simple_mtx_lock(&bcn->mutex);
+@@ -550,13 +595,13 @@ bcn_get_render_pipeline(struct vk_device *device, struct vk_texcompress_bcn_stat
+          goto out;
+    }
+ 
+-   if (bcn->render_pipelines[kind][dim] == VK_NULL_HANDLE) {
+-      result = bcn_init_render_pipeline(device, bcn, kind, dim, &bcn->render_pipelines[kind][dim]);
++   if (bcn->render_pipelines[kind][variant] == VK_NULL_HANDLE) {
++      result = bcn_init_render_pipeline(device, bcn, kind, variant, &bcn->render_pipelines[kind][variant]);
+       if (result != VK_SUCCESS)
+          goto out;
+    }
+ 
+-   *pipeline = bcn->render_pipelines[kind][dim];
++   *pipeline = bcn->render_pipelines[kind][variant];
+ 
+ out:
+    simple_mtx_unlock(&bcn->mutex);
+@@ -565,7 +610,7 @@ out:
+ 
+ VkResult
+ vk_texcompress_bcn_render(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCommandBuffer cmd,
+-                          VkFormat format, VkImageType image_type, VkImageView src_view, VkImageLayout src_layout,
++                          VkFormat format, VkImageType image_type, const struct vk_texcompress_bcn_source *src,
+                           VkImageView dst_view, VkImageLayout dst_layout, VkOffset3D offset, VkExtent3D extent)
+ {
+    const struct vk_device_dispatch_table *disp = &device->dispatch_table;
+@@ -574,7 +619,8 @@ vk_texcompress_bcn_render(struct vk_device *device, struct vk_texcompress_bcn_st
+    assert(vk_texcompress_bcn_can_render(format));
+    assert(offset.x % 4 == 0 && offset.y % 4 == 0);
+ 
+-   VkResult result = bcn_get_render_pipeline(device, bcn, bcn_kind(format), image_type, &pipeline);
++   VkResult result =
++      bcn_get_render_pipeline(device, bcn, bcn_kind(format), bcn_variant(image_type, src), &pipeline);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -600,7 +646,7 @@ vk_texcompress_bcn_render(struct vk_device *device, struct vk_texcompress_bcn_st
+ 
+    disp->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+ 
+-   const VkDescriptorImageInfo src_info = {.imageView = src_view, .imageLayout = src_layout};
++   const VkDescriptorImageInfo src_info = {.imageView = src->view, .imageLayout = src->layout};
+    const VkWriteDescriptorSet write = {
+       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+       .dstBinding = 0,
+@@ -608,7 +654,11 @@ vk_texcompress_bcn_render(struct vk_device *device, struct vk_texcompress_bcn_st
+       .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+       .pImageInfo = &src_info,
+    };
+-   disp->CmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, bcn->render_pipeline_layout, 0, 1, &write);
++   if (src->view != VK_NULL_HANDLE)
++      disp->CmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, bcn->render_pipeline_layout, 0, 1, &write);
++
++   const struct vk_texcompress_bcn_push_constants push = bcn_push_constants(src, offset, extent);
++   disp->CmdPushConstants(cmd, bcn->render_pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+ 
+    const VkViewport viewport = {
+       .x = area.offset.x,
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.h b/src/vulkan/runtime/vk_texcompress_bcn.h
+index 0d4fb20f678..feb2c902612 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.h
++++ b/src/vulkan/runtime/vk_texcompress_bcn.h
+@@ -25,9 +25,10 @@ extern "C" {
+  * every write to the blocks records vk_texcompress_bcn_decode() over the
+  * written region:
+  *
+- *  - source: a view of the compressed image in
+- *    vk_texcompress_bcn_load_format() (one texel per 4x4 block), sampled
+- *    image, layout as given in the descriptor;
++ *  - source (struct vk_texcompress_bcn_source): a view of the compressed
++ *    image in vk_texcompress_bcn_load_format() (one texel per 4x4 block),
++ *    sampled image; or the blocks in memory, by device address, so that a
++ *    copy from a buffer can be decoded without a compressed image at all;
+  *  - destination: a view of the decoded image (format
+  *    vk_texcompress_bcn_emulation_format()) in
+  *    vk_texcompress_bcn_store_format(), a UINT format of the same size, as a
+@@ -35,8 +36,9 @@ extern "C" {
+  *    integer encoding of every texel (16 bits for BC4 and BC5), so the
+  *    result is the same on every device.
+  *
+- * Both views are of type vk_texcompress_bcn_image_view_type() and cover one
+- * mip level. The driver needs VK_KHR_push_descriptor, records the barriers
++ * Views are of type vk_texcompress_bcn_image_view_type() and cover one mip
++ * level. The driver needs VK_KHR_push_descriptor (for blocks in memory also
++ * bufferDeviceAddress and shaderInt64), records the barriers
+  * around the decode itself, and saves and restores the compute state it
+  * disturbs (pipeline, set 0, push constants).
+  */
+@@ -63,6 +65,28 @@ enum vk_texcompress_bcn_kind {
+    VK_TEXCOMPRESS_BCN_KIND_COUNT,
+ };
+ 
++/* The image type (2D array or 3D), and where the blocks are. */
++enum vk_texcompress_bcn_variant {
++   VK_TEXCOMPRESS_BCN_VARIANT_3D = 1 << 0,
++   VK_TEXCOMPRESS_BCN_VARIANT_MEMORY = 1 << 1,
++   VK_TEXCOMPRESS_BCN_VARIANT_COUNT = 1 << 2,
++};
++
++/* Where a decode reads the blocks. */
++struct vk_texcompress_bcn_source {
++   /* A view of the blocks and its layout, read at the region's offset, ... */
++   VkImageView view;
++   VkImageLayout layout;
++   /* ... or, with no view, memory: the address of the region's first block
++    * (a multiple of the block size) and the blocks from one row and one
++    * layer (or slice) of the region to the next. Both may be 0: the same
++    * row or the same layer again.
++    */
++   VkDeviceAddress address;
++   uint32_t row_blocks;
++   uint32_t slice_blocks;
++};
++
+ struct vk_texcompress_bcn_state {
+    /* set by the driver before the first use */
+    const VkAllocationCallbacks *allocator;
+@@ -71,30 +95,34 @@ struct vk_texcompress_bcn_state {
+    simple_mtx_t mutex;
+    VkDescriptorSetLayout ds_layout;
+    VkPipelineLayout pipeline_layout;
+-   /* [kind][0 = 2D array, 1 = 3D], made on first use */
+-   VkPipeline pipelines[VK_TEXCOMPRESS_BCN_KIND_COUNT][2];
++   /* [kind][VK_TEXCOMPRESS_BCN_VARIANT_*], made on first use */
++   VkPipeline pipelines[VK_TEXCOMPRESS_BCN_KIND_COUNT][VK_TEXCOMPRESS_BCN_VARIANT_COUNT];
+ 
+    /* vk_texcompress_bcn_render(), made on first use */
+    VkDescriptorSetLayout render_ds_layout;
+    VkPipelineLayout render_pipeline_layout;
+-   VkPipeline render_pipelines[VK_TEXCOMPRESS_BCN_KIND_COUNT][2];
++   VkPipeline render_pipelines[VK_TEXCOMPRESS_BCN_KIND_COUNT][VK_TEXCOMPRESS_BCN_VARIANT_COUNT];
+ };
+ 
+ /* The push constants of the shaders (bcn_common.h): the region in texels;
+- * z is the first array layer (or 3D slice) and the count.
++ * z is the first array layer (or 3D slice) and the count; the rest is
++ * vk_texcompress_bcn_source's memory.
+  */
+ struct vk_texcompress_bcn_push_constants {
+    int32_t offset[3];
+-   int32_t pad0;
++   uint32_t row_blocks;
+    int32_t extent[3];
+-   int32_t pad1;
++   uint32_t slice_blocks;
++   uint64_t blocks;
+ };
+ 
+ void vk_texcompress_bcn_init(struct vk_device *device, struct vk_texcompress_bcn_state *bcn);
+ 
+ void vk_texcompress_bcn_finish(struct vk_device *device, struct vk_texcompress_bcn_state *bcn);
+ 
+-/* The pipeline for format and image type, made on first use. Thread-safe. */
++/* The pipeline for format and image type with the blocks in a view, made on
++ * first use. Thread-safe.
++ */
+ VkResult vk_texcompress_bcn_get_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
+                                          VkFormat format, VkImageType image_type, VkPipeline *pipeline);
+ 
+@@ -105,7 +133,7 @@ VkResult vk_texcompress_bcn_get_pipeline(struct vk_device *device, struct vk_tex
+  */
+ VkResult vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
+                                    VkCommandBuffer cmd, VkFormat format, VkImageType image_type,
+-                                   VkImageView src_view, VkImageLayout src_layout, VkImageView dst_view,
++                                   const struct vk_texcompress_bcn_source *src, VkImageView dst_view,
+                                    VkOffset3D offset, VkExtent3D extent);
+ 
+ /* The transcoders, for drivers that keep emulated BC images in less memory
+@@ -175,7 +203,7 @@ vk_texcompress_bcn_transcode_store_format(VkFormat format)
+ 
+ VkResult vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
+                                       VkCommandBuffer cmd, VkFormat format, VkImageType image_type,
+-                                      VkImageView src_view, VkImageLayout src_layout, VkImageView dst_view,
++                                      const struct vk_texcompress_bcn_source *src, VkImageView dst_view,
+                                       VkOffset3D offset, VkExtent3D extent);
+ 
+ /* The fragment decoders, for drivers that keep the decoded image where only
+@@ -185,7 +213,8 @@ VkResult vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcom
+  * (vk_texcompress_bcn_render_format(); a UNORM view of an sRGB image, so the
+  * bytes are kept). Records a dynamic render pass of its own: the driver
+  * calls it outside one, saves and restores the graphics state it disturbs
+- * (pipeline, set 0, viewport and scissor) and records the barriers.
++ * (pipeline, set 0, push constants, viewport and scissor) and records the
++ * barriers.
+  *
+  * Views: the source as for the decode, a fragment shader's sampled image;
+  * the destination of the same type and layers, a colour attachment in
+@@ -214,7 +243,7 @@ vk_texcompress_bcn_render_format(VkFormat format)
+ 
+ VkResult vk_texcompress_bcn_render(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
+                                    VkCommandBuffer cmd, VkFormat format, VkImageType image_type,
+-                                   VkImageView src_view, VkImageLayout src_layout, VkImageView dst_view,
++                                   const struct vk_texcompress_bcn_source *src, VkImageView dst_view,
+                                    VkImageLayout dst_layout, VkOffset3D offset, VkExtent3D extent);
+ 
+ static inline bool

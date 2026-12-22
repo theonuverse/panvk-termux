@@ -1,0 +1,529 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:04:29 +0100
+Subject: [PATCH 82/83] panvk: emulated BC4/BC5 UNORM in AFRC at
+ panvk_bcn_afrc_bpp=8
+
+What: With panvk_bcn_lowmem and panvk_bcn_afrc_bpp=8, BC4_UNORM and
+ BC5_UNORM images keep R8 and R8G8 in AFRC at 4 bits per component, the size
+ of the BC data itself, instead of plain R8/R8G8 at twice that. At the other
+ rates, and for SNORM, they stay R8/R8G8.
+Why: 2x the BC data instead of 3x for images that keep their blocks (every
+ DXVK and vkd3d-proton image does, they always set TRANSFER_SRC), 1x instead
+ of 2x for the others. It is the setting for the least memory only: normal
+ maps lose too much for it to be the low-memory default.
+How: fragment variants of the 8-bit RGTC decoder. AFRC's units are 8x8 (R8)
+ and 8x4 (R8G8) texels, more than a block, so vk_texcompress_bcn_render()
+ takes the unit and the level: the render area is whole units, past the
+ level's edge the last blocks repeat, and where a region cuts a unit inside
+ the level its texels are loaded, after a barrier against earlier renders of
+ the same unit.
+Reference: docs/PLAN-FEDORA-PANVK.md D-0017; pan_afrc.h (clump sizes, rates).
+Tested: Mali-G1-Ultra, release build, tools/bcn-test. Memory of a 2048x2048
+ mip chain: BC4 3.00x to 2.01x, BC5 3.00x to 2.00x the blocks. PSNR against
+ the exact decode on 0 A.D.'s textures: BC4 (27 images) 69.9 to 46.8 dB, BC5
+ (7 normal maps) 62.1 to 42.8 dB. The same images uploaded in pieces that cut
+ the units: 46.6 and 42.7 dB. Default mode: bcn_upload exact 32 images, 0
+ wrong; BC CTS list (6389 cases) 4675 pass, 0 fail, 1714 not supported.
+ With panvk_bcn_afrc_bpp=8 the same list fails 99 more cases than at 12, all
+ of them BC4/BC5 UNORM (not conformant by design).
+No functional change on: the default (exact) path; panvk_bcn_lowmem at its
+ default rate; GPUs without AFRC.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_bcn.h             | 55 +++++++++++++---
+ src/panfrost/vulkan/panvk_drirc_gen.py      |  8 ++-
+ src/panfrost/vulkan/panvk_image.c           |  9 +--
+ src/panfrost/vulkan/panvk_physical_device.c | 17 +++++
+ src/panfrost/vulkan/panvk_physical_device.h |  5 ++
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c     |  4 +-
+ src/panfrost/vulkan/panvk_vX_image_view.c   |  9 ++-
+ src/vulkan/runtime/bcn/meson.build          |  8 ++-
+ src/vulkan/runtime/vk_texcompress_bcn.c     | 69 ++++++++++++++++++---
+ src/vulkan/runtime/vk_texcompress_bcn.h     | 29 ++++++---
+ 10 files changed, 177 insertions(+), 36 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_bcn.h b/src/panfrost/vulkan/panvk_bcn.h
+index 772cd0f8a9a..ec15f482f4d 100644
+--- a/src/panfrost/vulkan/panvk_bcn.h
++++ b/src/panfrost/vulkan/panvk_bcn.h
+@@ -6,9 +6,13 @@
+ #ifndef PANVK_BCN_H
+ #define PANVK_BCN_H
+ 
++#include "util/compiler.h"
++
+ #include "vk_format.h"
+ #include "vk_texcompress_bcn.h"
+ 
++#include "pan_afrc.h"
++
+ #include "panvk_physical_device.h"
+ 
+ /* BCn on GPUs that cannot sample BC.
+@@ -22,8 +26,11 @@
+  *
+  * The path decides the hidden plane's format and how it is filled: exact
+  * (D-0016, the default), or one of the low-memory paths of D-0017 (drirc
+- * panvk_bcn_lowmem): BC1 to ASTC 4x4, BC4/BC5 to R8/RG8 and BC2/BC3/BC7 to
+- * AFRC. A new path is a value here, a case in panvk_bcn_select_path(),
++ * panvk_bcn_lowmem): BC1 to ASTC 4x4, BC2/BC3/BC7 to AFRC, BC4/BC5 to
++ * R8/RG8 (UNORM to AFRC too at its lowest rate, panvk_bcn_afrc_bpp=8). BC6H
++ * is exact.
++ *
++ * A new path is a value here, a case in panvk_bcn_select_path(),
+  * panvk_bcn_hidden_format() and panvk_bcn_store_format(), and a case where
+  * the hidden plane is refilled.
+  */
+@@ -47,8 +54,10 @@ enum panvk_bcn_path {
+     * RGBA8 in ARM's fixed-rate compression at 8, 12 or 16 bits per texel
+     * (a quarter, three eighths or half of the exact plane's memory; drirc
+     * panvk_bcn_afrc_bpp), lossy: up to 1.5, 0.13 and 0.01 dB lost against
+-    * the source in the measured images (D-0017). The plane is a colour
+-    * attachment only to the refill, which renders whole 4x4 blocks.
++    * the source in the measured images (D-0017). BC4/BC5 UNORM, only with
++    * panvk_bcn_afrc_bpp=8: R8/R8G8 at 4 bits per component, the size of the
++    * blocks; normal maps lose about 20 dB against R8G8. The plane is a colour
++    * attachment only to the refill, which renders whole compression units.
+     */
+    PANVK_BCN_AFRC,
+    PANVK_BCN_PATH_COUNT,
+@@ -72,8 +81,11 @@ panvk_bcn_select_path(const struct panvk_physical_device *pdev,
+          return PANVK_BCN_BC1_ASTC;
+       break;
+    case VK_FORMAT_BC4_UNORM_BLOCK:
+-   case VK_FORMAT_BC4_SNORM_BLOCK:
+    case VK_FORMAT_BC5_UNORM_BLOCK:
++      if (pdev->bcn_bc45_afrc)
++         return PANVK_BCN_AFRC;
++      FALLTHROUGH;
++   case VK_FORMAT_BC4_SNORM_BLOCK:
+    case VK_FORMAT_BC5_SNORM_BLOCK:
+       if (pdev->bcn_bc45_r8)
+          return PANVK_BCN_BC45_R8;
+@@ -117,7 +129,11 @@ panvk_bcn_hidden_format(enum panvk_bcn_path path, VkFormat format)
+ {
+    switch (path) {
+    case PANVK_BCN_EXACT:
++      return vk_texcompress_bcn_emulation_format(format);
+    case PANVK_BCN_AFRC:
++      if (format == VK_FORMAT_BC4_UNORM_BLOCK ||
++          format == VK_FORMAT_BC5_UNORM_BLOCK)
++         return vk_texcompress_bcn_render_format(format);
+       return vk_texcompress_bcn_emulation_format(format);
+    case PANVK_BCN_BC1_ASTC:
+    case PANVK_BCN_BC45_R8:
+@@ -129,8 +145,8 @@ panvk_bcn_hidden_format(enum panvk_bcn_path path, VkFormat format)
+ 
+ /* The format of the driver's view that fills the hidden plane: storage in
+  * a UINT format of the texel size (exact, R8/RG8) or of the block size
+- * (ASTC: one texel per block), or a colour attachment in RGBA8 UNORM (AFRC:
+- * the bytes kept for sRGB).
++ * (ASTC: one texel per block), or a colour attachment in RGBA8, R8 or R8G8
++ * UNORM (AFRC: the bytes kept for sRGB).
+  */
+ static inline VkFormat
+ panvk_bcn_store_format(enum panvk_bcn_path path, VkFormat image_format)
+@@ -148,6 +164,31 @@ panvk_bcn_store_format(enum panvk_bcn_path path, VkFormat image_format)
+    }
+ }
+ 
++/* AFRC's rate for an image in the BC format, in bits per component. BC4 and
++ * BC5 are halved: normals and masks show errors that colours hide.
++ */
++#define PANVK_BCN_BC45_AFRC_RATE PAN_AFRC_RATE_4BPC
++
++static inline uint32_t
++panvk_bcn_afrc_rate(const struct panvk_physical_device *pdev, VkFormat format)
++{
++   return format == VK_FORMAT_BC4_UNORM_BLOCK ||
++                format == VK_FORMAT_BC5_UNORM_BLOCK
++             ? PANVK_BCN_BC45_AFRC_RATE
++             : pdev->bcn_afrc_rate;
++}
++
++/* The texels AFRC compresses together in the hidden plane (rot layout). */
++static inline VkExtent2D
++panvk_bcn_afrc_unit(VkFormat format)
++{
++   const struct pan_image_block_size clump = pan_afrc_clump_size(
++      vk_format_to_pipe_format(vk_texcompress_bcn_render_format(format)),
++      false);
++
++   return (VkExtent2D){clump.width, clump.height};
++}
++
+ /* Whether a view in view_format of a BC image (image_format, path) sees the
+  * hidden plane: every view in a BC format (applications can make no other,
+  * see PANVK_BCN_IMAGE_USAGE and the refused BLOCK_TEXEL_VIEW_COMPATIBLE), and
+diff --git a/src/panfrost/vulkan/panvk_drirc_gen.py b/src/panfrost/vulkan/panvk_drirc_gen.py
+index 0ff1f97d812..1878bac3b7e 100644
+--- a/src/panfrost/vulkan/panvk_drirc_gen.py
++++ b/src/panfrost/vulkan/panvk_drirc_gen.py
+@@ -50,14 +50,16 @@ def declare_options():
+           "ASTC 4x4 (a third of the memory; texels at most 2/255 off and alpha "
+           "exact, except opaque texels of BC1 blocks whose black texels fit no "
+           "ASTC partition pattern), BC4/BC5 as R8/RG8 (half the memory; values "
+-          "rounded to 8 bits), BC2/BC3/BC7 with fixed-rate compression where "
+-          "the GPU has it (panvk_bcn_afrc_bpp); not conformant",
++          "rounded to 8 bits), "
++          "BC2/BC3/BC7 with fixed-rate compression where the GPU has it "
++          "(panvk_bcn_afrc_bpp); not conformant",
+           c_name="bcn_lowmem"),
+         I("panvk_bcn_afrc_bpp", 12, 0, 16,
+           "With panvk_bcn_lowmem, the bits per texel of emulated BC2/BC3/BC7 "
+           "images in fixed-rate compression (AFRC): 8 (a quarter of the exact "
+           "decode's memory, up to 1.5 dB lost), 12 (three eighths, at most 0.13 "
+-          "dB), 16 (half, at most 0.01 dB); 0 keeps them exact",
++          "dB), 16 (half, at most 0.01 dB); 0 keeps them exact. 8 also halves "
++          "BC4/BC5 UNORM (about 20 dB lost on normal maps)",
+           c_name="bcn_afrc_bpp"),
+     ]
+ 
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index cba0147e7ff..cf1eb9a304a 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -527,17 +527,18 @@ panvk_image_bcn_plane_mod(struct panvk_image *image,
+    if (util_format_is_compressed(props->format))
+       return DRM_FORMAT_MOD_LINEAR;
+ 
+-   /* AFRC at the drirc rate, the refill renders it and views sample it
++   /* AFRC at the drirc rate (BC4/BC5: 4 bits per component), the refill renders it and views sample it
+     * (rot layout, the first one: clumps in paging tiles). Should the GPU
+-    * refuse it for this image, U-interleaved RGBA8 holds the same decode.
++    * refuse it for this image, U-interleaved texels hold the same decode.
+     */
+    if (image->bcn_path == PANVK_BCN_AFRC) {
+       const struct pan_image_usage afrc_usage = {
+          .bind = PAN_BIND_SAMPLER_VIEW | PAN_BIND_RENDER_TARGET,
+       };
+ 
+-      if (pan_afrc_get_modifiers(props->format, phys_dev->bcn_afrc_rate, 1,
+-                                 &tprops.modifier) &&
++      if (pan_afrc_get_modifiers(
++             props->format, panvk_bcn_afrc_rate(phys_dev, image->vk.format), 1,
++             &tprops.modifier) &&
+           pan_image_test_props(&phys_dev->kmod.dev->props, &tprops,
+                                &afrc_usage) == PAN_MOD_OPTIMAL)
+          return tprops.modifier;
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index ed364e09eab..a5173087b16 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -463,6 +463,22 @@ bcn_afrc_rate(const struct panvk_physical_device *device, unsigned bpp)
+    return rate;
+ }
+ 
++/* The same for R8 and R8G8 (BC4/BC5 UNORM), at their fixed rate, and only
++ * with the lowest rate asked for (panvk_bcn_afrc_bpp=8): normal maps lose 20
++ * dB against R8G8 here, far more than colours do.
++ */
++static bool
++bcn_can_use_bc45_afrc(const struct panvk_physical_device *device)
++{
++   uint64_t mod;
++
++   return device->bcn_afrc_rate == PAN_AFRC_RATE_2BPC &&
++          pan_afrc_get_modifiers(PIPE_FORMAT_R8_UNORM, PANVK_BCN_BC45_AFRC_RATE,
++                                 1, &mod) &&
++          pan_afrc_get_modifiers(PIPE_FORMAT_R8G8_UNORM,
++                                 PANVK_BCN_BC45_AFRC_RATE, 1, &mod);
++}
++
+ static VkResult
+ init_common(struct panvk_physical_device *device,
+             struct panvk_instance *instance)
+@@ -548,6 +564,7 @@ init_common(struct panvk_physical_device *device,
+       device->bcn_emulation && instance->drirc.misc.bcn_lowmem
+          ? bcn_afrc_rate(device, instance->drirc.misc.bcn_afrc_bpp)
+          : 0;
++   device->bcn_bc45_afrc = bcn_can_use_bc45_afrc(device);
+ 
+    struct vk_device_extension_table supported_extensions;
+    panvk_arch_dispatch(arch, get_physical_device_extensions, instance,
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index 772b2f83758..8e905777afb 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -84,6 +84,11 @@ struct panvk_physical_device {
+     */
+    uint8_t bcn_afrc_rate;
+ 
++   /* Emulated BC4/BC5 UNORM images keep R8/RG8 in AFRC at half the size
++    * (drirc panvk_bcn_lowmem, panvk_bcn_afrc_bpp 8, the GPU has AFRC).
++    */
++   bool bcn_bc45_afrc;
++
+    struct {
+       const struct pan_blendable_format *blendable;
+       const struct pan_format *all;
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index b950502de35..460c8ef2f57 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -346,7 +346,9 @@ cmd_bcn_fill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+       result = vk_texcompress_bcn_render(
+          &dev->vk, &dev->bcn, panvk_cmd_buffer_to_handle(cmdbuf),
+          img->vk.format, img->vk.image_type, &src, dst,
+-         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offset, extent);
++         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offset, extent,
++         panvk_bcn_afrc_unit(img->vk.format),
++         vk_image_mip_level_extent(&img->vk, r->sub.mipLevel));
+       break;
+    default:
+       UNREACHABLE("unknown BC emulation path");
+diff --git a/src/panfrost/vulkan/panvk_vX_image_view.c b/src/panfrost/vulkan/panvk_vX_image_view.c
+index 9234d6f04b3..3a75828a066 100644
+--- a/src/panfrost/vulkan/panvk_vX_image_view.c
++++ b/src/panfrost/vulkan/panvk_vX_image_view.c
+@@ -416,7 +416,7 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
+     * plane in its format, the refill writes it through a view in its store
+     * format. vk_image_view_init() measured the latter in blocks; the exact,
+     * R8/RG8 and AFRC hidden planes are in texels, AFRC's attachment view
+-    * rounded up to whole blocks (the render pass writes whole 4x4 clumps,
++    * rounded up to whole compression units (what the render pass writes,
+     * vk_texcompress_bcn_render(); the plane's paging tiles cover them).
+     */
+    if (image->bcn_path != PANVK_BCN_NONE &&
+@@ -435,8 +435,11 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
+          view->vk.extent =
+             vk_image_mip_level_extent(&image->vk, view->vk.base_mip_level);
+          if (image->bcn_path == PANVK_BCN_AFRC) {
+-            view->vk.extent.width = ALIGN_POT(view->vk.extent.width, 4);
+-            view->vk.extent.height = ALIGN_POT(view->vk.extent.height, 4);
++            const VkExtent2D unit = panvk_bcn_afrc_unit(image->vk.format);
++
++            view->vk.extent.width = ALIGN_POT(view->vk.extent.width, unit.width);
++            view->vk.extent.height =
++               ALIGN_POT(view->vk.extent.height, unit.height);
+          }
+       }
+ 
+diff --git a/src/vulkan/runtime/bcn/meson.build b/src/vulkan/runtime/bcn/meson.build
+index 7d2636c5f72..68a35157427 100644
+--- a/src/vulkan/runtime/bcn/meson.build
++++ b/src/vulkan/runtime/bcn/meson.build
+@@ -64,8 +64,10 @@ endforeach
+ # The decoders as fragment shaders (BCN_FRAG, bcn_common.h), for
+ # destinations that can only be rendered to (AFRC), and their vertex shader.
+ foreach s : [
+-  ['s3tc_frag', 'bcn_s3tc.comp'],
+-  ['bc7_frag', 'bcn_bc7.comp'],
++  ['s3tc_frag', 'bcn_s3tc.comp', []],
++  ['bc7_frag', 'bcn_bc7.comp', []],
++  ['rgtc1_frag', 'bcn_rgtc.comp', ['-DBCN_RGTC_8BIT']],
++  ['rgtc2_frag', 'bcn_rgtc.comp', ['-DBCN_RGTC_8BIT', '-DBCN_RGTC_DUAL']],
+ ]
+   foreach d : bcn_variants
+     name = 'bcn_@0@_@1@_spv'.format(s[0], d[0])
+@@ -74,7 +76,7 @@ foreach s : [
+       input : files(s[1]),
+       output : name + '.h',
+       command : [
+-        prog_glslang, '-V', '-S', 'frag', '--vn', name, '-DBCN_FRAG', d[1],
++        prog_glslang, '-V', '-S', 'frag', '--vn', name, '-DBCN_FRAG', s[2], d[1],
+         '-I' + meson.current_build_dir(), '-o', '@OUTPUT@', '@INPUT@', glslang_quiet, glslang_depfile,
+       ],
+       depends : [bcn_bptc_tables],
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.c b/src/vulkan/runtime/vk_texcompress_bcn.c
+index 6d1f6116bce..e97d7e12148 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.c
++++ b/src/vulkan/runtime/vk_texcompress_bcn.c
+@@ -51,6 +51,14 @@
+ #include "bcn_bc7_frag_2d_buf_spv.h"
+ #include "bcn_bc7_frag_3d_spv.h"
+ #include "bcn_bc7_frag_3d_buf_spv.h"
++#include "bcn_rgtc1_frag_2d_spv.h"
++#include "bcn_rgtc1_frag_2d_buf_spv.h"
++#include "bcn_rgtc1_frag_3d_spv.h"
++#include "bcn_rgtc1_frag_3d_buf_spv.h"
++#include "bcn_rgtc2_frag_2d_spv.h"
++#include "bcn_rgtc2_frag_2d_buf_spv.h"
++#include "bcn_rgtc2_frag_3d_spv.h"
++#include "bcn_rgtc2_frag_3d_buf_spv.h"
+ #include "bcn_render_vert_spv.h"
+ 
+ struct bcn_shader {
+@@ -86,6 +94,8 @@ static const struct bcn_shader bcn_bc1_astc = BCN_SHADER(bc1_astc, 64);
+ /* The fragment decoders (vk_texcompress_bcn_render), same spec constants */
+ static const struct bcn_shader bcn_s3tc_frag = BCN_SHADER(s3tc_frag, 0);
+ static const struct bcn_shader bcn_bc7_frag = BCN_SHADER(bc7_frag, 0);
++static const struct bcn_shader bcn_rgtc1_frag = BCN_SHADER(rgtc1_frag, 0);
++static const struct bcn_shader bcn_rgtc2_frag = BCN_SHADER(rgtc2_frag, 0);
+ 
+ static const struct {
+    const struct bcn_shader *shader;
+@@ -467,10 +477,21 @@ bcn_init_render_pipeline(struct vk_device *device, struct vk_texcompress_bcn_sta
+ {
+    const struct vk_device_dispatch_table *disp = &device->dispatch_table;
+    VkDevice _device = vk_device_to_handle(device);
+-   const struct bcn_shader *shader = kind == VK_TEXCOMPRESS_BCN_BC7 ? &bcn_bc7_frag : &bcn_s3tc_frag;
++   const struct bcn_shader *shader = &bcn_s3tc_frag;
++   VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
+    VkShaderModule modules[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkResult result;
+ 
++   if (kind == VK_TEXCOMPRESS_BCN_BC7) {
++      shader = &bcn_bc7_frag;
++   } else if (kind == VK_TEXCOMPRESS_BCN_BC4_UNORM) {
++      shader = &bcn_rgtc1_frag;
++      color_format = VK_FORMAT_R8_UNORM;
++   } else if (kind == VK_TEXCOMPRESS_BCN_BC5_UNORM) {
++      shader = &bcn_rgtc2_frag;
++      color_format = VK_FORMAT_R8G8_UNORM;
++   }
++
+    const VkShaderModuleCreateInfo module_info[2] = {
+       {
+          .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+@@ -514,7 +535,6 @@ bcn_init_render_pipeline(struct vk_device *device, struct vk_texcompress_bcn_sta
+          .pSpecializationInfo = &spec_info,
+       },
+    };
+-   const VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
+    const VkPipelineRenderingCreateInfo rendering_info = {
+       .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+       .colorAttachmentCount = 1,
+@@ -611,28 +631,63 @@ out:
+ VkResult
+ vk_texcompress_bcn_render(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCommandBuffer cmd,
+                           VkFormat format, VkImageType image_type, const struct vk_texcompress_bcn_source *src,
+-                          VkImageView dst_view, VkImageLayout dst_layout, VkOffset3D offset, VkExtent3D extent)
++                          VkImageView dst_view, VkImageLayout dst_layout, VkOffset3D offset, VkExtent3D extent,
++                          VkExtent2D unit, VkExtent3D level)
+ {
+    const struct vk_device_dispatch_table *disp = &device->dispatch_table;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+ 
+    assert(vk_texcompress_bcn_can_render(format));
+    assert(offset.x % 4 == 0 && offset.y % 4 == 0);
++   assert(unit.width % 4 == 0 && unit.height % 4 == 0);
+ 
+    VkResult result =
+       bcn_get_render_pipeline(device, bcn, bcn_kind(format), bcn_variant(image_type, src), &pipeline);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   const VkRect2D area = {
++   /* what is drawn: whole blocks, whole units at the level's edges */
++   uint32_t x1 = offset.x + ALIGN_POT(extent.width, 4);
++   uint32_t y1 = offset.y + ALIGN_POT(extent.height, 4);
++   if (x1 >= level.width)
++      x1 = ALIGN_POT(x1, unit.width);
++   if (y1 >= level.height)
++      y1 = ALIGN_POT(y1, unit.height);
++   const VkRect2D draw = {
+       .offset = {offset.x, offset.y},
+-      .extent = {ALIGN_POT(extent.width, 4), ALIGN_POT(extent.height, 4)},
++      .extent = {x1 - offset.x, y1 - offset.y},
++   };
++
++   /* what is stored: whole units */
++   const uint32_t ax0 = ROUND_DOWN_TO(offset.x, unit.width);
++   const uint32_t ay0 = ROUND_DOWN_TO(offset.y, unit.height);
++   const VkRect2D area = {
++      .offset = {ax0, ay0},
++      .extent = {ALIGN_POT(x1, unit.width) - ax0, ALIGN_POT(y1, unit.height) - ay0},
+    };
++   const bool load = memcmp(&area, &draw, sizeof(area)) != 0;
++
++   if (load) {
++      const VkMemoryBarrier2 barrier = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
++         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
++         .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
++         .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
++      };
++      const VkDependencyInfo dep = {
++         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++         .memoryBarrierCount = 1,
++         .pMemoryBarriers = &barrier,
++      };
++      disp->CmdPipelineBarrier2(cmd, &dep);
++   }
++
+    const VkRenderingAttachmentInfo att = {
+       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+       .imageView = dst_view,
+       .imageLayout = dst_layout,
+-      .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++      .loadOp = load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+       .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+    const VkRenderingInfo rendering = {
+@@ -669,7 +724,7 @@ vk_texcompress_bcn_render(struct vk_device *device, struct vk_texcompress_bcn_st
+       .maxDepth = 1.0f,
+    };
+    disp->CmdSetViewport(cmd, 0, 1, &viewport);
+-   disp->CmdSetScissor(cmd, 0, 1, &area);
++   disp->CmdSetScissor(cmd, 0, 1, &draw);
+ 
+    /* an instance per layer: gl_InstanceIndex counts from firstInstance */
+    disp->CmdDraw(cmd, 3, extent.depth, 0, offset.z);
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.h b/src/vulkan/runtime/vk_texcompress_bcn.h
+index feb2c902612..db8750931a0 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.h
++++ b/src/vulkan/runtime/vk_texcompress_bcn.h
+@@ -211,7 +211,8 @@ VkResult vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcom
+  * the formats with 8-bit channels (BC1, BC2, BC3, BC7) to the same bytes as
+  * vk_texcompress_bcn_decode(), rendered into an R8G8B8A8_UNORM attachment
+  * (vk_texcompress_bcn_render_format(); a UNORM view of an sRGB image, so the
+- * bytes are kept). Records a dynamic render pass of its own: the driver
++ * bytes are kept), and of BC4 and BC5 UNORM to the bytes of
++ * vk_texcompress_bcn_transcode(), into R8_UNORM and R8G8_UNORM. Records a dynamic render pass of its own: the driver
+  * calls it outside one, saves and restores the graphics state it disturbs
+  * (pipeline, set 0, push constants, viewport and scissor) and records the
+  * barriers.
+@@ -222,29 +223,41 @@ VkResult vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcom
+  * extent.depth the count: an instance each, layered through gl_Layer
+  * (shaderOutputLayer if more than one layer, or one at z > 0).
+  *
+- * The render area is the region with its extent rounded up to whole 4x4
+- * blocks, so every block at the level's right or bottom edge is rendered
+- * whole: compressed attachments keep 4x4 texels together, and texels the
+- * render left out would be undefined there. The destination view's extent
+- * must cover it (the image's memory always does, see the driver).
++ * Compressed attachments keep a unit of texels together (unit, in texels,
++ * multiples of 4), so the render area is the region grown to whole units.
++ * level is the extent of the mip level. Units past the level's right or
++ * bottom edge are filled by repeating the region's last blocks; where the
++ * region leaves out texels of a unit inside the level, they are loaded and
++ * stored again, after a barrier against earlier renders (another copy may
++ * have written them). The destination view's extent must cover the render
++ * area (the image's memory always does, see the driver).
+  */
+ static inline bool
+ vk_texcompress_bcn_can_render(VkFormat format)
+ {
+    return (format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_BC3_SRGB_BLOCK) ||
++          format == VK_FORMAT_BC4_UNORM_BLOCK || format == VK_FORMAT_BC5_UNORM_BLOCK ||
+           format == VK_FORMAT_BC7_UNORM_BLOCK || format == VK_FORMAT_BC7_SRGB_BLOCK;
+ }
+ 
+ static inline VkFormat
+ vk_texcompress_bcn_render_format(VkFormat format)
+ {
+-   return vk_texcompress_bcn_can_render(format) ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED;
++   switch (format) {
++   case VK_FORMAT_BC4_UNORM_BLOCK:
++      return VK_FORMAT_R8_UNORM;
++   case VK_FORMAT_BC5_UNORM_BLOCK:
++      return VK_FORMAT_R8G8_UNORM;
++   default:
++      return vk_texcompress_bcn_can_render(format) ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED;
++   }
+ }
+ 
+ VkResult vk_texcompress_bcn_render(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
+                                    VkCommandBuffer cmd, VkFormat format, VkImageType image_type,
+                                    const struct vk_texcompress_bcn_source *src, VkImageView dst_view,
+-                                   VkImageLayout dst_layout, VkOffset3D offset, VkExtent3D extent);
++                                   VkImageLayout dst_layout, VkOffset3D offset, VkExtent3D extent,
++                                   VkExtent2D unit, VkExtent3D level);
+ 
+ static inline bool
+ vk_texcompress_bcn_is_bcn(VkFormat format)

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 18:57:27 +0100
-Subject: [PATCH 11/80] panfrost/kmod: kbase: ACE-Lite is not coherent for GPU
+Subject: [PATCH 11/83] panfrost/kmod: kbase: ACE-Lite is not coherent for GPU
  writes
 
 What: the kbase back-end reports the device IO coherent only when the

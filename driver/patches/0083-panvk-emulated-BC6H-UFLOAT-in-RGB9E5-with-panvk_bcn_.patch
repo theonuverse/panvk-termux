@@ -1,0 +1,374 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:04:29 +0100
+Subject: [PATCH 83/83] panvk: emulated BC6H UFLOAT in RGB9E5 with
+ panvk_bcn_lowmem
+
+What: With panvk_bcn_lowmem, BC6H_UFLOAT images keep E5B9G9R9 in the hidden
+ plane instead of RGBA16F. SFLOAT stays exact.
+Why: BC6H was the one format without a low-memory path, 9x the BC data. It is
+ 5x now, 4x for an image without TRANSFER_SRC. The other formats a shader can
+ write are no smaller, and AFRC and ASTC LDR have no HDR.
+How: a variant of the BC6H compute decoder that encodes its half floats as
+ E5B9G9R9 in integers and stores them through an R32_UINT view. RGB9E5 has no
+ sign, so SFLOAT cannot use it. Alpha reads as 1, as BC6H's does.
+Reference: docs/PLAN-FEDORA-PANVK.md D-0017; Vulkan spec, "Shared Exponent to
+ RGB" (E5B9G9R9 definition).
+Tested: Mali-G1-Ultra, release build, tools/bcn-test. Memory of a 2048x2048
+ mip chain: 9.00x to 5.00x the blocks. Seven HDR images made from 0 A.D.'s
+ textures: no channel more than 0.5/255 of the texel's largest off, 71.8 dB
+ on v/(1+v) against the exact decode. An upload takes 2.1 ms instead of
+ 1.7 with TRANSFER_SRC. Default mode: bcn_upload exact 32
+ images, 0 wrong; BC CTS list (6389 cases) 4675 pass, 0 fail, 1714 not
+ supported. With panvk_bcn_lowmem the list fails 12 more cases than before,
+ all BC6H_UFLOAT in texture.compressed (not conformant by design).
+No functional change on: the default (exact) path; BC6H_SFLOAT; the other
+ formats.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_bcn.h             | 21 +++++++---
+ src/panfrost/vulkan/panvk_drirc_gen.py      |  3 +-
+ src/panfrost/vulkan/panvk_image.c           |  1 +
+ src/panfrost/vulkan/panvk_physical_device.c |  2 +
+ src/panfrost/vulkan/panvk_physical_device.h |  5 +++
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c     |  3 +-
+ src/vulkan/runtime/bcn/bcn_bc6.comp         | 43 ++++++++++++++++++++-
+ src/vulkan/runtime/bcn/meson.build          |  1 +
+ src/vulkan/runtime/vk_texcompress_bcn.c     |  9 +++++
+ src/vulkan/runtime/vk_texcompress_bcn.h     | 10 ++++-
+ 10 files changed, 88 insertions(+), 10 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_bcn.h b/src/panfrost/vulkan/panvk_bcn.h
+index ec15f482f4d..2fc23aba065 100644
+--- a/src/panfrost/vulkan/panvk_bcn.h
++++ b/src/panfrost/vulkan/panvk_bcn.h
+@@ -27,8 +27,9 @@
+  * The path decides the hidden plane's format and how it is filled: exact
+  * (D-0016, the default), or one of the low-memory paths of D-0017 (drirc
+  * panvk_bcn_lowmem): BC1 to ASTC 4x4, BC2/BC3/BC7 to AFRC, BC4/BC5 to
+- * R8/RG8 (UNORM to AFRC too at its lowest rate, panvk_bcn_afrc_bpp=8). BC6H
+- * is exact.
++ * R8/RG8, BC6H UFLOAT to RGB9E5 (SFLOAT stays exact: no smaller format has
++ * a sign). BC4/BC5 UNORM go to AFRC too at its lowest rate
++ * (panvk_bcn_afrc_bpp=8).
+  *
+  * A new path is a value here, a case in panvk_bcn_select_path(),
+  * panvk_bcn_hidden_format() and panvk_bcn_store_format(), and a case where
+@@ -60,6 +61,10 @@ enum panvk_bcn_path {
+     * attachment only to the refill, which renders whole compression units.
+     */
+    PANVK_BCN_AFRC,
++   /* BC6H UFLOAT transcoded by vk_texcompress_bcn into E5B9G9R9 (half the
++    * exact plane's memory): each channel within 1/512 of the texel's largest.
++    */
++   PANVK_BCN_BC6H_RGB9E5,
+    PANVK_BCN_PATH_COUNT,
+ };
+ 
+@@ -90,6 +95,10 @@ panvk_bcn_select_path(const struct panvk_physical_device *pdev,
+       if (pdev->bcn_bc45_r8)
+          return PANVK_BCN_BC45_R8;
+       break;
++   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
++      if (pdev->bcn_bc6h_rgb9e5)
++         return PANVK_BCN_BC6H_RGB9E5;
++      break;
+    case VK_FORMAT_BC2_UNORM_BLOCK:
+    case VK_FORMAT_BC2_SRGB_BLOCK:
+    case VK_FORMAT_BC3_UNORM_BLOCK:
+@@ -137,6 +146,7 @@ panvk_bcn_hidden_format(enum panvk_bcn_path path, VkFormat format)
+       return vk_texcompress_bcn_emulation_format(format);
+    case PANVK_BCN_BC1_ASTC:
+    case PANVK_BCN_BC45_R8:
++   case PANVK_BCN_BC6H_RGB9E5:
+       return vk_texcompress_bcn_transcode_format(format);
+    default:
+       return VK_FORMAT_UNDEFINED;
+@@ -144,7 +154,7 @@ panvk_bcn_hidden_format(enum panvk_bcn_path path, VkFormat format)
+ }
+ 
+ /* The format of the driver's view that fills the hidden plane: storage in
+- * a UINT format of the texel size (exact, R8/RG8) or of the block size
++ * a UINT format of the texel size (exact, R8/RG8, RGB9E5) or of the block size
+  * (ASTC: one texel per block), or a colour attachment in RGBA8, R8 or R8G8
+  * UNORM (AFRC: the bytes kept for sRGB).
+  */
+@@ -156,6 +166,7 @@ panvk_bcn_store_format(enum panvk_bcn_path path, VkFormat image_format)
+       return vk_texcompress_bcn_store_format(image_format);
+    case PANVK_BCN_BC1_ASTC:
+    case PANVK_BCN_BC45_R8:
++   case PANVK_BCN_BC6H_RGB9E5:
+       return vk_texcompress_bcn_transcode_store_format(image_format);
+    case PANVK_BCN_AFRC:
+       return vk_texcompress_bcn_render_format(image_format);
+@@ -209,8 +220,8 @@ panvk_bcn_view_sees_hidden_plane(enum panvk_bcn_path path,
+ /* Whether zeroed memory shows the wrong texels in the hidden plane, so an
+  * image that starts out in VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT needs a
+  * decode of its zeroed blocks first. A zero block of BC1 and BC6H is opaque
+- * black, which is not zero in RGBA8 and RGBA16F, and zeros are no ASTC or
+- * AFRC encoding to rely on. The zero blocks of BC2, BC3, BC4, BC5 and BC7
++ * black, which is not zero in RGBA8 and RGBA16F (it is in RGB9E5, which has
++ * no alpha), and zeros are no ASTC or AFRC encoding to rely on. The zero blocks of BC2, BC3, BC4, BC5 and BC7
+  * decode to zeros.
+  */
+ static inline bool
+diff --git a/src/panfrost/vulkan/panvk_drirc_gen.py b/src/panfrost/vulkan/panvk_drirc_gen.py
+index 1878bac3b7e..abf419cdb29 100644
+--- a/src/panfrost/vulkan/panvk_drirc_gen.py
++++ b/src/panfrost/vulkan/panvk_drirc_gen.py
+@@ -52,7 +52,8 @@ def declare_options():
+           "ASTC partition pattern), BC4/BC5 as R8/RG8 (half the memory; values "
+           "rounded to 8 bits), "
+           "BC2/BC3/BC7 with fixed-rate compression where the GPU has it "
+-          "(panvk_bcn_afrc_bpp); not conformant",
++          "(panvk_bcn_afrc_bpp), BC6H UFLOAT as RGB9E5 (half the memory, "
++          "within 1/512 of a texel's largest channel); not conformant",
+           c_name="bcn_lowmem"),
+         I("panvk_bcn_afrc_bpp", 12, 0, 16,
+           "With panvk_bcn_lowmem, the bits per texel of emulated BC2/BC3/BC7 "
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index cf1eb9a304a..256be750217 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -1067,6 +1067,7 @@ panvk_bcn_stats_log(struct panvk_device *dev, const char *why)
+       [PANVK_BCN_BC1_ASTC] = "BC1->ASTC",
+       [PANVK_BCN_BC45_R8] = "BC4/5->R8",
+       [PANVK_BCN_AFRC] = "AFRC",
++      [PANVK_BCN_BC6H_RGB9E5] = "BC6H->RGB9E5",
+    };
+    struct panvk_physical_device *pdev =
+       to_panvk_physical_device(dev->vk.physical);
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index a5173087b16..0f11b866d72 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -560,6 +560,8 @@ init_common(struct panvk_physical_device *device,
+                           bcn_can_use_astc(device);
+    device->bcn_bc45_r8 = device->bcn_emulation &&
+                          instance->drirc.misc.bcn_lowmem;
++   device->bcn_bc6h_rgb9e5 = device->bcn_emulation &&
++                             instance->drirc.misc.bcn_lowmem;
+    device->bcn_afrc_rate =
+       device->bcn_emulation && instance->drirc.misc.bcn_lowmem
+          ? bcn_afrc_rate(device, instance->drirc.misc.bcn_afrc_bpp)
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index 8e905777afb..35efa0e9328 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -78,6 +78,11 @@ struct panvk_physical_device {
+     */
+    bool bcn_bc45_r8;
+ 
++   /* Emulated BC6H UFLOAT images keep E5B9G9R9 instead of the exact decode
++    * (drirc panvk_bcn_lowmem).
++    */
++   bool bcn_bc6h_rgb9e5;
++
+    /* Emulated BC2/BC3/BC7 images keep RGBA8 in fixed-rate compression in
+     * the hidden plane, this many bits per component (2, 3 or 4; drirc
+     * panvk_bcn_lowmem and panvk_bcn_afrc_bpp, the GPU has AFRC), 0 if not.
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index 460c8ef2f57..426e227b5cf 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -271,7 +271,7 @@ struct panvk_bcn_region {
+    uint32_t slice_blocks;
+ };
+ 
+-/* Decode (exact, AFRC) or transcode (ASTC, R8/RG8) one region into the
++/* Decode (exact, AFRC) or transcode (ASTC, R8/RG8, RGB9E5) one region into the
+  * hidden plane.
+  */
+ static void
+@@ -338,6 +338,7 @@ cmd_bcn_fill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+       break;
+    case PANVK_BCN_BC1_ASTC:
+    case PANVK_BCN_BC45_R8:
++   case PANVK_BCN_BC6H_RGB9E5:
+       result = vk_texcompress_bcn_transcode(
+          &dev->vk, &dev->bcn, panvk_cmd_buffer_to_handle(cmdbuf),
+          img->vk.format, img->vk.image_type, &src, dst, offset, extent);
+diff --git a/src/vulkan/runtime/bcn/bcn_bc6.comp b/src/vulkan/runtime/bcn/bcn_bc6.comp
+index 5bb9c66e1d4..63a1dff550f 100644
+--- a/src/vulkan/runtime/bcn/bcn_bc6.comp
++++ b/src/vulkan/runtime/bcn/bcn_bc6.comp
+@@ -11,12 +11,21 @@
+  * Per block: the mode, its endpoint fields (bcn_bptc_tables.h: straight-line
+  * code per mode), the delta transform and the unquantization; per texel: its
+  * subset, its index, the mix and the final scaling to half-float bits.
++ *
++ * With BCN_RGB9E5, the low-memory transcode of the unsigned format: each
++ * texel rounded to E5B9G9R9_UFLOAT, half the memory; a channel is at most
++ * 1/512 of the texel's largest channel from the exact value (more only at
++ * the top of the range, 65504 becomes 65408).
+  */
+ 
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_control_flow_attributes : require
+ 
++#ifdef BCN_RGB9E5
++#define BCN_OUT_FORMAT r32ui
++#else
+ #define BCN_OUT_FORMAT rgba16ui
++#endif
+ #define BCN_BLOCK_BYTES 16
+ #include "bcn_common.h"
+ #include "bcn_bptc.h"
+@@ -50,6 +59,36 @@ sign_extend(ivec3 v, ivec3 bits)
+    return ivec3(bitfieldExtract(v.x, 0, bits.x), bitfieldExtract(v.y, 0, bits.y), bitfieldExtract(v.z, 0, bits.z));
+ }
+ 
++/* The texel of the half-float bits c. */
++uvec4
++encode(uvec3 c)
++{
++#ifdef BCN_RGB9E5
++   /* a half is mant * 2^(e - 25) with the implicit bit in mant; the shared
++    * exponent E stands for 2^(E - 24) per step of the 9-bit mantissas, and
++    * E = e + 1 of the largest channel gives that one all 9 bits
++    */
++   uvec3 e = max(c >> 10, uvec3(1u));
++   uvec3 mant = (c & 0x3ffu) + mix(uvec3(0u), uvec3(0x400u), greaterThanEqual(c, uvec3(0x400u)));
++   uint top = max(e.r, max(e.g, e.b));
++   uvec3 s = top + 2u - e;
++   uvec3 q = (mant + (uvec3(1u) << (s - 1u))) >> s;
++   uint shared_exp = top + 1u;
++   if (any(greaterThan(q, uvec3(511u)))) {
++      /* rounded up to the next power of two */
++      if (shared_exp < 31u) {
++         shared_exp++;
++         q = (mant + (uvec3(1u) << s)) >> (s + 1u);
++      } else {
++         q = min(q, uvec3(511u));
++      }
++   }
++   return uvec4(q.r | q.g << 9 | q.b << 18 | shared_exp << 27, 0u, 0u, 0u);
++#else
++   return uvec4(c, 0x3c00u);
++#endif
++}
++
+ void
+ main()
+ {
+@@ -64,7 +103,7 @@ main()
+    if ((m & 1u) == 0u) {
+       /* Reserved mode: zero, alpha 1.0. */
+       [[unroll]] for (int k = 0; k < BCN_TEXELS; k++)
+-         bcn_store(b, b.first + k, uvec4(0u, 0u, 0u, 0x3c00u));
++         bcn_store(b, b.first + k, encode(uvec3(0u)));
+       return;
+    }
+    int epb = int((m >> 2) & 31u);
+@@ -116,6 +155,6 @@ main()
+          c = mix((c * 31) >> 5, 0x8000 | ((-c * 31) >> 5), lessThan(c, ivec3(0)));
+       else
+          c = (c * 31) >> 6;
+-      bcn_store(b, t, uvec4(uvec3(c), 0x3c00u));
++      bcn_store(b, t, encode(uvec3(c)));
+    }
+ }
+diff --git a/src/vulkan/runtime/bcn/meson.build b/src/vulkan/runtime/bcn/meson.build
+index 68a35157427..4d3bc1e4786 100644
+--- a/src/vulkan/runtime/bcn/meson.build
++++ b/src/vulkan/runtime/bcn/meson.build
+@@ -41,6 +41,7 @@ foreach s : [
+   ['rgtc1_8', 'bcn_rgtc.comp', ['-DBCN_RGTC_8BIT', '-DBCN_TEXELS=4']],
+   ['rgtc2_8', 'bcn_rgtc.comp', ['-DBCN_RGTC_8BIT', '-DBCN_RGTC_DUAL', '-DBCN_TEXELS=8']],
+   ['bc6', 'bcn_bc6.comp', ['-DBCN_TEXELS=4']],
++  ['bc6_rgb9e5', 'bcn_bc6.comp', ['-DBCN_RGB9E5', '-DBCN_TEXELS=4']],
+   ['bc7', 'bcn_bc7.comp', ['-DBCN_TEXELS=8']],
+   # subgroup arithmetic: SPIR-V 1.3
+   ['bc1_astc', 'bcn_bc1_astc.comp', ['--target-env', 'vulkan1.1']],
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.c b/src/vulkan/runtime/vk_texcompress_bcn.c
+index e97d7e12148..c0c84397138 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.c
++++ b/src/vulkan/runtime/vk_texcompress_bcn.c
+@@ -35,6 +35,10 @@
+ #include "bcn_bc6_2d_buf_spv.h"
+ #include "bcn_bc6_3d_spv.h"
+ #include "bcn_bc6_3d_buf_spv.h"
++#include "bcn_bc6_rgb9e5_2d_spv.h"
++#include "bcn_bc6_rgb9e5_2d_buf_spv.h"
++#include "bcn_bc6_rgb9e5_3d_spv.h"
++#include "bcn_bc6_rgb9e5_3d_buf_spv.h"
+ #include "bcn_bc7_2d_spv.h"
+ #include "bcn_bc7_2d_buf_spv.h"
+ #include "bcn_bc7_3d_spv.h"
+@@ -83,6 +87,7 @@ static const struct bcn_shader bcn_rgtc2 = BCN_SHADER(rgtc2, 32);
+ static const struct bcn_shader bcn_rgtc1_8 = BCN_SHADER(rgtc1_8, 16);
+ static const struct bcn_shader bcn_rgtc2_8 = BCN_SHADER(rgtc2_8, 32);
+ static const struct bcn_shader bcn_bc6 = BCN_SHADER(bc6, 16);
++static const struct bcn_shader bcn_bc6_rgb9e5 = BCN_SHADER(bc6_rgb9e5, 16);
+ static const struct bcn_shader bcn_bc7 = BCN_SHADER(bc7, 32);
+ /* one invocation per block, 16x16 blocks */
+ static const struct bcn_shader bcn_bc1_astc = BCN_SHADER(bc1_astc, 64);
+@@ -118,6 +123,7 @@ static const struct {
+    [VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_R8] = {&bcn_rgtc1_8, {true, 0}},
+    [VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_RG8] = {&bcn_rgtc2_8, {false, 0}},
+    [VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_RG8] = {&bcn_rgtc2_8, {true, 0}},
++   [VK_TEXCOMPRESS_BCN_BC6H_UFLOAT_TO_RGB9E5] = {&bcn_bc6_rgb9e5, {false, 0}},
+ };
+ 
+ static enum vk_texcompress_bcn_kind
+@@ -423,6 +429,9 @@ vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcompress_bcn
+    case VK_TEXCOMPRESS_BCN_BC5_SNORM:
+       kind = VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_RG8;
+       break;
++   case VK_TEXCOMPRESS_BCN_BC6H_UFLOAT:
++      kind = VK_TEXCOMPRESS_BCN_BC6H_UFLOAT_TO_RGB9E5;
++      break;
+    default:
+       UNREACHABLE("no transcode for this format");
+    }
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.h b/src/vulkan/runtime/vk_texcompress_bcn.h
+index db8750931a0..38433a9ed7c 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.h
++++ b/src/vulkan/runtime/vk_texcompress_bcn.h
+@@ -62,6 +62,7 @@ enum vk_texcompress_bcn_kind {
+    VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_R8,
+    VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_RG8,
+    VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_RG8,
++   VK_TEXCOMPRESS_BCN_BC6H_UFLOAT_TO_RGB9E5,
+    VK_TEXCOMPRESS_BCN_KIND_COUNT,
+ };
+ 
+@@ -146,6 +147,8 @@ VkResult vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompre
+  *    subgroup size.
+  *  - BC4/BC5 to R8/R8G8 UNORM or SNORM (bcn/bcn_rgtc.comp): each value is
+  *    the spec's rounded to 8 bits, half the memory of the exact decode.
++ *  - BC6H UFLOAT to E5B9G9R9_UFLOAT (bcn/bcn_bc6.comp): half the memory of
++ *    the exact decode, within 1/512 of the texel's largest channel.
+  *
+  * Same views and rules as the decode, except the destination: a view of
+  * the image in vk_texcompress_bcn_transcode_format(), through
+@@ -157,7 +160,8 @@ static inline bool
+ vk_texcompress_bcn_can_transcode(VkFormat format)
+ {
+    return (format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK) ||
+-          (format >= VK_FORMAT_BC4_UNORM_BLOCK && format <= VK_FORMAT_BC5_SNORM_BLOCK);
++          (format >= VK_FORMAT_BC4_UNORM_BLOCK && format <= VK_FORMAT_BC5_SNORM_BLOCK) ||
++          format == VK_FORMAT_BC6H_UFLOAT_BLOCK;
+ }
+ 
+ static inline VkFormat
+@@ -178,6 +182,8 @@ vk_texcompress_bcn_transcode_format(VkFormat format)
+       return VK_FORMAT_R8G8_UNORM;
+    case VK_FORMAT_BC5_SNORM_BLOCK:
+       return VK_FORMAT_R8G8_SNORM;
++   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
++      return VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+    default:
+       return VK_FORMAT_UNDEFINED;
+    }
+@@ -196,6 +202,8 @@ vk_texcompress_bcn_transcode_store_format(VkFormat format)
+    case VK_FORMAT_R8G8_UNORM:
+    case VK_FORMAT_R8G8_SNORM:
+       return VK_FORMAT_R8G8_UINT;
++   case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
++      return VK_FORMAT_R32_UINT;
+    default:
+       return VK_FORMAT_UNDEFINED;
+    }
