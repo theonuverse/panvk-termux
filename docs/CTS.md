@@ -1,37 +1,39 @@
-# Vulkan CTS on the phone (state 2026-12-11)
+# Vulkan CTS on the phone (state 2026-12-23)
 
-Goal: PanVK on the Dimensity 9500 (Mali-G1-Ultra, arch v14, kbase) passes the Vulkan 1.4 CTS and runs DXVK / VKD3D-Proton. Certification is not a goal.
+Goal: the Vulkan 1.4 CTS passes on the Mali-G1-Ultra (arch v14, kbase): at least 99.5 % of the cases that run, no crash, no lost device (plan §6.9, E9). Certification is not a goal.
 
 ## How to run it
-- Build: `tools/cts/build.sh` (CTS 1.4.7.2 in `~/vk-cts/src`, sources fetched with `external/fetch_sources.py`; NDK r30, headless Vulkan target with the Linux platform sources, API 30, `bionic_assert.h`, empty libpthread/librt stubs). Output `~/vk-cts/build/external/vulkancts/modules/vulkan/deqp-vk`; strip it and stage it with `vulkan/`, `vk-default.txt`, `vk-default/`, `vk-fraction-mandatory-tests.txt` into `~/cts` in Termux (push through `/data/local/tmp`, Termux copies it).
-- Run in Termux: `tools/cts/run_all.sh [group ...]`, resumable, one deqp process per group, a dying case is recorded in `out/<group>/crashes.txt`. `CTS_FRACTION=0,16` is a 1/16 sample (about 25 minutes for all 196 groups; the full list is 1.69 M cases, about 3-4 hours). `CTS_ICD=<json>` picks another driver library. Termux's loader reads `VK_DRIVER_FILES`, not only `VK_ICD_FILENAMES`.
-- Test a new driver build next to the package: copy the library to `~/cts/libpanvk_x.so` plus an ICD json with its path; do not overwrite the installed library.
-- Driver: `scripts/prepare-tree.sh` then `scripts/build-driver.sh`. Check the exit status of prepare-tree (it stops on patch offsets, "PATCH-DRIFT"); generate new patches on a tree that has only the patches sorting before them.
+In the Fedora guest, CTS 1.4.7.2 in `~/cts` (built by `tools/cts/build-guest.sh`):
+- **A list of cases on the dev driver:** `~/cts/one.sh <name> <list>` (`tools/cts/one.sh`); results in `~/cts/dev/<name>`. Four at the same time work and are nearly four times as fast.
+- **The installed driver:** `CTS_ICD=/usr/share/vulkan/icd.d/pave_panvk.aarch64.json`. An empty `CTS_ICD=` means the dev driver and gives a wrong comparison.
+- **Whole groups:** `sh run_all.sh --guest [group ...]`, resumable, one process per group; a case that dies is written to `out/<group>/crashes.txt`. `CTS_FRACTION=0,16` takes every 16th case.
+- **The BC formats:** `tools/bcn-test/cts.sh <name>`.
+- Several cases need more than 20 s. The full list has 3,212,943 cases; at the sample's speed that is about 1 h 50 min in four parts.
 
-## Patches made from CTS results (patches/mesa)
-0191 BC emulation exact by default (lossy modes opt-in), 0192 memory budget is per process, 0193 no `bufferDeviceAddressCaptureReplay` on kbase.
-
-## Current state (Fedora series, 2026-12-22, patches 0001 to 0080)
-- Run it in the guest: `sh run_all.sh --guest`; a caselist on the dev driver: `~/cts/one.sh <name> <list>` (several at the same time work: 4 parts of the transform-feedback half took 80 s).
-- D-0015 to D-0018 lists, pass / fail / not supported: all BC cases (`d0016.txt`) 4,675 / 0 / 1,714; `geometry` 189 / 0 / 11; half of `transform_feedback` 34,362 / 0 / 32,497; `query-pool` 473 / 0 / 18,803; `memory` 5,471 / 2 / 891; `memory` zero-initialize 472 / 0 / 24.
-- Open: `memory.dma_heap_memory.shader_access` and `shader_access_offset` (fail with 1.pave3 too, not looked at). The 39 cases of patch 0067 (culling of lines and points, `scissor.multi_viewport`) pass: the 256 cases of `dxfeat.txt` have 189 / 0 / 67.
-- Sample of all groups, every 16th case from the 5th on (another set than `CTS_FRACTION=0,16`): 53,027 pass, 32 fail, 9 died, 147,841 not supported (8 minutes in four parts). All 41 fail with 1.pave3 too: 26 cases of multisampled rendering (`emulate_msrtss`, `input_attachments`, `multisampled_render_to_single_sampled`), 4 with 16 samples (`sampled_image`, `standardsampleposition`, `min_sample_shading`), 2 `descriptor_limits`; the 9 are `spirv_assembly.constant_data` cases that run into the GPU watchdog.
-- **Again on `pave/bcn-2x` (7fe0d8d364c, dev driver), 2026-12-23:** 200,809 cases, 53,150 pass, 0 fail, 0 died, 147,659 not supported (under 7 minutes in four parts). The 1600 `spirv_assembly.constant_data` cases were left out on purpose (GPU watchdog), so it is not quite the same set as above. The 32 cases that failed there were run by name: all pass. The cause was one error in linked pipelines, see "The first picture" in [BCN-2X.md](BCN-2X.md).
-- CTS draws are small. The geometry path had bugs that only showed with more than a few dozen primitives; `tools/gs-test/run.sh check` compares 3,040 draws of up to 60,000 indices with a CPU reference, and `run.sh raster` 2,376 images.
-
-The sections below are the older Termux series (2026-12-11).
+In Termux (the old series): `tools/cts/build.sh`, then `tools/cts/run_all.sh`.
 
 ## Results
-- Full `api` group (267 k cases) on the 0191 build: 1 failure, `api.driver_properties.conformance_version` (conformance version stays 0.0.0.0; left failing on purpose).
-- 1/16 sample over all 196 groups on the 0193 build: pass 77,763, fail 339, not supported 146,187, crashed 1. No GPU hang or DeviceLost in any run.
+| What | Driver | Pass | Fail | Not supported |
+|---|---|---|---|---|
+| Every 16th case of all groups, from the 5th on: 200,809 cases | dev build of 0001 to 0106 | 53,150 | **0** | 147,659 |
+| All 6,389 cases with a BC format, exact and packed | the same | 4,675 | **0** | 1,714 |
+| 9,913 cases with linked pipelines | the same | | 1 (`empty_fs.primitive_discard`) | |
+| Polygon modes, cull distance, viewports: 256 cases | 0001 to 0080 | 189 | **0** | 67 |
+| `geometry` | 0001 to 0080 | 189 | **0** | 11 |
+| Half of `transform_feedback` | 0001 to 0080 | 34,362 | **0** | 32,497 |
+| `query_pool` | 0001 to 0080 | 473 | **0** | 18,803 |
+| `memory` | 0001 to 0080 | 5,471 | 2 (`dma_heap_memory.shader_access*`) | 891 |
+| Every 64th case: 50,203 cases | **installed `1.pave5`** | 13,273 | **0** | 36,930 |
+| All 6,389 cases with a BC format | installed `1.pave5` | 4,675 | **0** | 1,714 |
+| Cases that failed before: 43 of the sample, 26 occlusion queries (`copy_reset_results_*size_64*with_availability*`), and all 104 of `memory.pipeline_barrier.graphics` | installed `1.pave5` | 171 | **0** | 2 |
 
-## Open failures (sample counts)
-1. `synchronization` + `synchronization2`, 276: all are `*_read_image_geometry` (a geometry shader doing `imageLoad` of a storage image). Not a sync bug: every sync primitive fails the same way; vertex/fragment reads and geometry stores pass. Geometry shaders run as a lowered compute job (`panvk_nir_lower_gs.c`, `gpu_prerast`); cause not found. Repro: `dEQP-VK.synchronization.op.single_queue.barrier.write_copy_buffer_to_image_read_image_geometry.image_128x128_r8_unorm`. Low impact for games.
-2. (Older build. On `pave/bcn-2x` 9,913 cases with linked pipelines have 1 failure, `empty_fs.primitive_discard`.) `pipeline/fast-linked-library` 51 (multisample wrong in fast-linked graphics pipeline libraries) and `pipeline/pipeline-library` 9 (interface matching, float16, independent sets). DXVK uses `VK_EXT_graphics_pipeline_library`; if no fix, stop advertising it (costs compile stutter only).
-3. `renderpasses` 3 (`renderpass1.suballocation.multisample_resolve`), `wsi` 1 crash (`wsi.headless.maintenance1.deferred_alloc.mailbox.bind_image`).
+- **Left out of the sample:** the 1,600 `spirv_assembly.*constant_data*` cases, some of which run into the GPU watchdog and lose the device.
+- With `panvk_bcn_lowmem`, 511 BC cases fail: that mode changes colours, and the CTS compares exactly. It is off by default.
+- "Not supported" is mostly formats and optional features. Tessellation, depth bounds and stores in vertex shaders are among them until D-0022 to D-0024 are in: **run the sample again after each of them.**
+- The CTS draws little. Errors with many primitives are found by `tools/gs-test/run.sh check` (3,040 draws of up to 60,000 indices against a CPU reference) and `raster` (2,376 images); errors in the first picture of a pipeline by `~/dxcube/dxbc11 first`.
 
-## Not supported on purpose (optional features)
-Sparse residency, dedicated transfer/compute queues, `VK_EXT_filter_cubic`, ASTC 3D, `indirectMemoryToImageCopy`, some format combinations. For DX: no `fragmentShaderInterlock`, `sampleLocations`, `KHR_fragment_shading_rate`, `shaderFloat64`; no ray tracing (the G1-Ultra has the hardware unit, Mesa has no support for it), no mesh shaders. Goal order: DX11 (DXVK), DX12 12.0/12.1 (VKD3D-Proton), then Ultimate. Nothing of DXVK/VKD3D-Proton has been run yet (needs Wine plus an x86 layer in the Fedora guest).
+## Open failures
+See "Open bugs" in [STATUS.md](STATUS.md).
 
-## Next
-Fix 2 and 3 first, re-run the sample (`CTS_FRACTION=0,16`), then the full run overnight; measure vkmark before/after (not done since the patches); `scripts/build-package.sh` to ship 0191-0193 (they are only beside the package in `~/cts` now).
+## Not supported on purpose
+Sparse resources, separate transfer and compute queue families, `VK_EXT_filter_cubic`, 3D ASTC, ray tracing, mesh shaders, `shaderFloat64` (D-0025, optional).

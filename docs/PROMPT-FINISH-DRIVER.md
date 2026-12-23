@@ -26,7 +26,7 @@ Unser Vulkan-Treiber für die Mali-G1-Ultra soll fertig werden: mehr können, ri
 
 ## 2. Stand (23.12.2026)
 
-- Mesa liegt in `build/mesa`, Branch `pave/bcn-2x`, 106 Patches auf `e925789d72d`. Exportiert nach `driver/patches`. Auf dem Handy ist Paket `1.pave5` installiert, es enthält alle 106.
+- Mesa liegt in `build/mesa`, Branch `pave/bcn-2x`, 106 Patches auf `e925789d72d`. Exportiert nach `driver/patches`. Auf dem Handy ist Paket `1.pave5` installiert und getestet, es enthält alle 106. GitHub ist auf diesem Stand.
 - **CTS [G]:** Jeder 16. Fall aller Gruppen, 200.809 Fälle: 53.150 bestanden, 0 Fehler, 147.659 nicht unterstützt. Ausgelassen: `spirv_assembly.*constant_data*` (GPU-Watchdog). Die ganze Liste (3.212.943 Fälle) lief noch nie.
 - **D-0019 bis D-0021** (Polygon-Modi, Cull-Distanzen, 16 Viewports) sind fertig und getestet [G].
 - **Schrittweises Rendern läuft** auf kbase seit den Patches 0038 bis 0041 [G]: `glmark2` terrain mit 2 und 3 Heap-Stücken je 15 von 15 Läufen. Bewiesen ist damit nur, dass nichts abstürzt. **Ob die Bilder stimmen, hat niemand geprüft.**
@@ -100,7 +100,6 @@ Jeder Schritt hat eine Schranke. Erst wenn sie erfüllt ist, geht es weiter. Neu
    - `pipeline.fast_linked_library.empty_fs.primitive_discard`
    - `memory.dma_heap_memory.shader_access` und `shader_access_offset` (alte Daten gelesen: Cache-Pflege prüfen)
    - `spirv_assembly.*constant_data*` am GPU-Watchdog. **Jeder Lauf verliert ein Gerät, frag mich vorher.**
-   - die 17 Fälle `query_pool.occlusion_query.copy_reset_results_*size_64*with_availability*` (zuletzt am 15.12. gelaufen, vielleicht schon behoben)
    - `vkCmdWaitEvents` nur mit `HOST`
 2. **Stichprobe neu:** Nach B, C und D laufen tausende Fälle, die vorher „nicht unterstützt“ waren.
 3. **Die ganze Liste** in Teilen, die sich fortsetzen lassen. Vier Läufe gleichzeitig. **[G]** Die Stichprobe brauchte knapp 7 Minuten, die ganze Liste also rund 1 Stunde 50. Frag mich vorher, das Handy muss frei sein, geladen und kühl. Zwischen den Teilen Temperatur und SystemUI-Speicher prüfen.
