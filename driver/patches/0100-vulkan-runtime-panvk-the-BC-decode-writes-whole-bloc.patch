@@ -1,0 +1,905 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:16:51 +0100
+Subject: [PATCH 100/106] vulkan/runtime, panvk: the BC decode writes whole
+ blocks to memory
+
+What: The exact decode of BC images (and BC4 and BC5 to R8 and RG8) writes a
+ block with a few 16-byte stores to the image's memory, instead of with 16
+ image stores.
+Why: The stores, one per texel, took most of the time.
+How: In Mali's U-interleaved tiles a 4x4 block is one piece of memory. The
+ driver gives the address and strides of a mip level that has them
+ (vk_texcompress_bcn_tiles); a workgroup is four tiles, a warp of 16
+ invocations one tile. With a whole block per invocation BC7 can make all
+ weights at once, bcn_bc7_tiled.comp; into an image that is no gain, so
+ bcn_bc7.comp stays for that. Other layouts, blocks that are read from an
+ image and 3D images that keep their blocks take the image stores as before.
+ The packed mode only uses it for BC4 and BC7: the other formats' decode waits
+ for memory there, and its steps overlap (1 to 8 % slower with it).
+Reference: docs/BCN-2X.md, "E5"; src/panfrost/shared/pan_tiling.c for the order
+ of texels.
+Tested: Mali-G1-Ultra, tools/bcn-test. Upload of a 2048x2048 mip chain of
+ 0 A.D.'s blocks, median of 7, before and after: BC1 0.75 and 0.61 ms, BC3
+ 0.79 and 0.55, BC4 0.69 and 0.32, BC5 0.74 and 0.65, BC6H 1.28 and 0.89, BC7
+ 1.06 and 0.67; with panvk_bcn_pack BC4 1.18 and 0.95, BC7 2.47 and 1.94.
+ bcn_upload exact and lowmem, each with and without TRANSFER_SRC, 32 images
+ each: 0 wrong, also with panvk_bcn_pack. BC CTS list (6389 cases): 0 fail,
+ with panvk_bcn_pack 0 fail, with panvk_bcn_lowmem 511 as before (colour
+ values). dxbc11 check PASS, dxbc12 PASS with the same texels as before.
+No functional change on: every texel, they are the same.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c   |  68 ++++++++++++-
+ src/vulkan/runtime/bcn/bcn_bc6.comp       |   9 +-
+ src/vulkan/runtime/bcn/bcn_bc7.comp       |   6 +-
+ src/vulkan/runtime/bcn/bcn_bc7_tiled.comp | 113 +++++++++++++++++++++
+ src/vulkan/runtime/bcn/bcn_common.h       | 116 +++++++++++++++++++++-
+ src/vulkan/runtime/bcn/bcn_rgtc.comp      |  11 +-
+ src/vulkan/runtime/bcn/bcn_s3tc.comp      |   4 +-
+ src/vulkan/runtime/bcn/meson.build        |  26 +++++
+ src/vulkan/runtime/vk_texcompress_bcn.c   |  92 ++++++++++++-----
+ src/vulkan/runtime/vk_texcompress_bcn.h   |  30 +++++-
+ 10 files changed, 430 insertions(+), 45 deletions(-)
+ create mode 100644 src/vulkan/runtime/bcn/bcn_bc7_tiled.comp
+
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index ffeee5814bc..83525abd30e 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -271,6 +271,34 @@ struct panvk_bcn_region {
+    uint32_t slice_blocks;
+ };
+ 
++/* Where the decoder may write a mip level of a plane as memory, false if it is
++ * not in U-interleaved tiles. layer is the view's first.
++ */
++static bool
++bcn_tiles(const struct panvk_image *img, uint32_t plane, uint32_t level,
++          uint32_t layer, struct vk_texcompress_bcn_tiles *tiles)
++{
++   const struct pan_image_props *props = &img->planes[plane].image.props;
++   const struct pan_image_plane *p = &img->planes[plane].plane;
++   const struct pan_image_slice_layout *slice = &p->layout.slices[level];
++
++   if (props->modifier != DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED)
++      return false;
++
++   const uint64_t layer_stride = img->vk.image_type == VK_IMAGE_TYPE_3D
++                                    ? slice->tiled_or_linear.surface_stride_B
++                                    : p->layout.array_stride_B;
++   if (layer_stride > UINT32_MAX)
++      return false;
++
++   *tiles = (struct vk_texcompress_bcn_tiles){
++      .address = p->base + slice->offset_B + layer * p->layout.array_stride_B,
++      .row_stride = slice->tiled_or_linear.row_stride_B,
++      .layer_stride = layer_stride,
++   };
++   return true;
++}
++
+ /* Decode (exact, AFRC) or transcode (blocks, R8/RG8, RGB9E5) one region into
+  * the hidden plane.
+  */
+@@ -336,11 +364,16 @@ cmd_bcn_fill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+    if (result != VK_SUCCESS)
+       goto fail;
+ 
++   struct vk_texcompress_bcn_tiles tiles;
++   const bool tiled = bcn_tiles(img, PANVK_BCN_PLANE, r->sub.mipLevel,
++                                base_layer, &tiles);
++
+    switch (img->bcn_path) {
+    case PANVK_BCN_EXACT:
+       result = vk_texcompress_bcn_decode(
+          &dev->vk, &dev->bcn, panvk_cmd_buffer_to_handle(cmdbuf),
+-         img->vk.format, img->vk.image_type, &src, dst, offset, extent);
++         img->vk.format, img->vk.image_type, &src, dst, tiled ? &tiles : NULL,
++         offset, extent);
+       break;
+    case PANVK_BCN_BLOCKS:
+    case PANVK_BCN_BC45_R8:
+@@ -350,7 +383,7 @@ cmd_bcn_fill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+          img->vk.format,
+          img->bcn_path == PANVK_BCN_BLOCKS ? VK_TEXCOMPRESS_BCN_TO_BLOCKS
+                                            : VK_TEXCOMPRESS_BCN_TO_TEXELS,
+-         img->vk.image_type, &src, dst, offset, extent);
++         img->vk.image_type, &src, dst, tiled ? &tiles : NULL, offset, extent);
+       break;
+    case PANVK_BCN_AFRC:
+       result = vk_texcompress_bcn_render(
+@@ -423,6 +456,25 @@ bcn_piece_rect(const struct panvk_bcn_piece *p)
+    };
+ }
+ 
++/* If writing the scratch memory as memory (bcn_tiles()) saves time. The steps of
++ * two batches run at once and share the memory's bandwidth: only the formats
++ * whose decode waits for the shader cores and not for memory gain by it (BC4
++ * 12 %, BC7 20 % of a whole upload), the others lose 1 to 8 %.
++ */
++static bool
++bcn_batch_use_tiles(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_BC4_UNORM_BLOCK:
++   case VK_FORMAT_BC4_SNORM_BLOCK:
++   case VK_FORMAT_BC7_UNORM_BLOCK:
++   case VK_FORMAT_BC7_SRGB_BLOCK:
++      return true;
++   default:
++      return false;
++   }
++}
++
+ /* Decode the pieces of a batch. */
+ static VkResult
+ cmd_bcn_decode_batch(struct panvk_cmd_buffer *cmdbuf,
+@@ -433,14 +485,20 @@ cmd_bcn_decode_batch(struct panvk_cmd_buffer *cmdbuf,
+    struct panvk_cmd_meta_compute_save_ctx save = {0};
+    VkResult result = VK_SUCCESS;
+ 
++   VK_FROM_HANDLE(panvk_image, texels, target->texels);
++   struct vk_texcompress_bcn_tiles tiles;
++   const bool tiled = bcn_tiles(texels, 0, 0, 0, &tiles);
++
+    meta_compute_start(cmdbuf, &save);
+    for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
+       const VkRect2D rect = bcn_piece_rect(&pieces[i]);
++      const VkFormat format = pieces[i].img->vk.format;
+ 
+       result = vk_texcompress_bcn_decode(
+-         &dev->vk, &dev->bcn, panvk_cmd_buffer_to_handle(cmdbuf),
+-         pieces[i].img->vk.format, VK_IMAGE_TYPE_2D, &pieces[i].src,
+-         target->store, (VkOffset3D){rect.offset.x, rect.offset.y, 0},
++         &dev->vk, &dev->bcn, panvk_cmd_buffer_to_handle(cmdbuf), format,
++         VK_IMAGE_TYPE_2D, &pieces[i].src, target->store,
++         tiled && bcn_batch_use_tiles(format) ? &tiles : NULL,
++         (VkOffset3D){rect.offset.x, rect.offset.y, 0},
+          (VkExtent3D){rect.extent.width, rect.extent.height, 1});
+    }
+    meta_compute_end(cmdbuf, &save);
+diff --git a/src/vulkan/runtime/bcn/bcn_bc6.comp b/src/vulkan/runtime/bcn/bcn_bc6.comp
+index 63a1dff550f..cf910fd76b8 100644
+--- a/src/vulkan/runtime/bcn/bcn_bc6.comp
++++ b/src/vulkan/runtime/bcn/bcn_bc6.comp
+@@ -25,6 +25,7 @@
+ #define BCN_OUT_FORMAT r32ui
+ #else
+ #define BCN_OUT_FORMAT rgba16ui
++#define BCN_TEXEL_BYTES 8
+ #endif
+ #define BCN_BLOCK_BYTES 16
+ #include "bcn_common.h"
+@@ -85,7 +86,7 @@ encode(uvec3 c)
+    }
+    return uvec4(q.r | q.g << 9 | q.b << 18 | shared_exp << 27, 0u, 0u, 0u);
+ #else
+-   return uvec4(c, 0x3c00u);
++   return BCN_TEXEL_16(uvec4(c, 0x3c00u));
+ #endif
+ }
+ 
+@@ -103,7 +104,8 @@ main()
+    if ((m & 1u) == 0u) {
+       /* Reserved mode: zero, alpha 1.0. */
+       [[unroll]] for (int k = 0; k < BCN_TEXELS; k++)
+-         bcn_store(b, b.first + k, encode(uvec3(0u)));
++         bcn_store(b, k, encode(uvec3(0u)));
++      bcn_finish(b);
+       return;
+    }
+    int epb = int((m >> 2) & 31u);
+@@ -155,6 +157,7 @@ main()
+          c = mix((c * 31) >> 5, 0x8000 | ((-c * 31) >> 5), lessThan(c, ivec3(0)));
+       else
+          c = (c * 31) >> 6;
+-      bcn_store(b, t, encode(uvec3(c)));
++      bcn_store(b, k, encode(uvec3(c)));
+    }
++   bcn_finish(b);
+ }
+diff --git a/src/vulkan/runtime/bcn/bcn_bc7.comp b/src/vulkan/runtime/bcn/bcn_bc7.comp
+index 3c80696c4e2..55d9f91d30a 100644
+--- a/src/vulkan/runtime/bcn/bcn_bc7.comp
++++ b/src/vulkan/runtime/bcn/bcn_bc7.comp
+@@ -33,7 +33,8 @@ main()
+    if (mode < 0) {
+       /* No mode bit: a reserved block, which decodes to zero. */
+       [[unroll]] for (int k = 0; k < BCN_TEXELS; k++)
+-         bcn_store(b, b.first + k, uvec4(0u));
++         bcn_store(b, k, uvec4(0u));
++      bcn_finish(b);
+       return;
+    }
+ 
+@@ -93,6 +94,7 @@ main()
+          c = c.rabg;
+       else if (rotation == 3u)
+          c = c.rgab;
+-      bcn_store(b, t, uvec4(c));
++      bcn_store(b, k, uvec4(c));
+    }
++   bcn_finish(b);
+ }
+diff --git a/src/vulkan/runtime/bcn/bcn_bc7_tiled.comp b/src/vulkan/runtime/bcn/bcn_bc7_tiled.comp
+new file mode 100644
+index 00000000000..47cafafd7a3
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_bc7_tiled.comp
+@@ -0,0 +1,113 @@
++#version 450
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* BC7 to RGBA8 in memory (BCN_TILED), the same texels as bcn_bc7.comp. That
++ * one reads the indices of the few texels an invocation has one by one; here it
++ * has the whole block and all weights are made at once, which takes half the
++ * time. Written texel by texel to an image that is no gain.
++ */
++
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_control_flow_attributes : require
++
++#define BCN_TEXEL_BYTES 4
++#define BCN_BLOCK_BYTES 16
++#include "bcn_common.h"
++#include "bcn_bptc.h"
++#define LANES 0x00ff00ffu
++#include "bcn_bptc_weights.h"
++#include "bcn_bptc_tables.h"
++
++/* The spec's mix ((64 - w) a + w b + 32) >> 6 as (x + y w) >> 6, for two
++ * channels at once in 16-bit lanes. y = b - a may borrow from the lane above;
++ * the sum is that of the spec's terms, at most 255 * 64 + 32 in each lane.
++ */
++uvec2
++line(uint a, uint b)
++{
++   a &= LANES;
++   b &= LANES;
++   return uvec2(a * 64u + 0x00200020u, b - a);
++}
++
++/* e with alpha and the channel at bit sh the other way round */
++uint
++rotate(uint e, uint sh)
++{
++   uint x = ((e >> 24) ^ (e >> sh)) & 0xffu;
++   return e ^ (x << 24 | x << sh);
++}
++
++uint
++byte_of(uvec4 w, int t)
++{
++   return (w[t >> 2] >> (8 * (t & 3))) & 0xffu;
++}
++
++void
++main()
++{
++   bcn_block b;
++   if (!bcn_begin(b))
++      return;
++
++   uvec4 p = b.payload;
++   int mode = findLSB(p.x & 0xffu);
++   if (mode < 0) {
++      /* No mode bit: a reserved block, which decodes to zero. */
++      bcn_finish(b);
++      return;
++   }
++
++   uint m = bcn_bc7_modes[mode];
++   uint ns = m & 3u, pb = (m >> 2) & 7u;
++   uint ib = ((m >> 16) & 3u) + 2u, ib2 = (m >> 18) & 3u;
++   uint start = uint(mode) + 1u;
++   uint part_id = bcn_bits(p, start, pb);
++   /* Only modes 4 and 5 have a rotation and a second set of indices, mode 4
++    * a bit that swaps the sets.
++    */
++   bool two_sets = ib2 != 0u;
++   uint rotation = two_sets ? bcn_bits(p, start, 2u) : 0u;
++   bool sel = mode == 4 && (p.x & 0x80u) != 0u;
++
++   uint e0, e1, e2, e3, e4, e5;
++   bcn_bc7_endpoints(p, mode, e0, e1, e2, e3, e4, e5);
++
++   uint subsets = ns == 2u ? bcn_part2[part_id] : ns == 3u ? bcn_part3[part_id] : 0u;
++   uint a = bcn_anchor[part_id];
++   uint second = (a >> 4) & 15u, third = (a >> 8) & 15u;
++   uint first = ns == 2u ? a & 15u : ns == 3u ? min(second, third) : 0u;
++   uint last = ns == 3u ? max(second, third) : 0u;
++
++   /* The indices fill the end of the block: primary, then secondary. */
++   uint n2 = two_sets ? 16u * ib2 - 1u : 0u;
++   uvec4 w1 = bptc_weights(p, 128u - n2 - (16u * ib - ns), ib, first, last);
++   uvec4 w2 = two_sets ? bptc_weights(p, 128u - n2, ib2, 0u, 0u) : w1;
++   uvec4 cw = sel ? w2 : w1, aw = sel ? w1 : w2;
++
++   /* The alpha of two sets has its own weight. Rotation 1, 2, 3 swaps it with
++    * red, green, blue: in the endpoints, so that it only goes somewhere else.
++    */
++   uint alpha = (e0 >> 24) * 64u + 32u, alpha_step = (e1 >> 24) - (e0 >> 24);
++   uint sh = rotation == 0u ? 24u : 8u * rotation - 8u;
++   e0 = rotate(e0, sh);
++   e1 = rotate(e1, sh);
++   uint own = two_sets ? 0xffu << sh : 0u;
++
++   uvec4 l0 = uvec4(line(e0, e1), line(e0 >> 8, e1 >> 8));
++   uvec4 l1 = uvec4(line(e2, e3), line(e2 >> 8, e3 >> 8));
++   uvec4 l2 = uvec4(line(e4, e5), line(e4 >> 8, e5 >> 8));
++
++   [[unroll]] for (int t = 0; t < 16; t++) {
++      uint c = byte_of(cw, t);
++      uvec4 l = (subsets & (2u << (2 * t))) != 0u ? l2 : (subsets & (1u << (2 * t))) != 0u ? l1 : l0;
++      uint v = (((l.x + l.y * c) >> 6) & LANES) | (((l.z + l.w * c) << 2) & ~LANES);
++      uint x = (alpha + alpha_step * byte_of(aw, t)) >> 6;
++      bcn_store(b, t, uvec4((v & ~own) | ((x << sh) & own), 0u, 0u, 0u));
++   }
++   bcn_finish(b);
++}
+diff --git a/src/vulkan/runtime/bcn/bcn_common.h b/src/vulkan/runtime/bcn/bcn_common.h
+index 17c931f9c7c..a70ef274909 100644
+--- a/src/vulkan/runtime/bcn/bcn_common.h
++++ b/src/vulkan/runtime/bcn/bcn_common.h
+@@ -43,6 +43,17 @@
+  * Fragments past the region (the render area is whole compression units)
+  * repeat its last blocks.
+  *
++ * BCN_TILED (with BCN_BUFFER) writes the texels to memory instead, for images
++ * in 16x16 tiles in Mali's U order: bit 2n of a texel's place in its tile is
++ * bit n of x ^ y, bit 2n + 1 is bit n of y. So a 4x4 block is one piece of
++ * memory, which takes a few 16-byte stores instead of one store per texel, and
++ * the 16 blocks of a tile, one warp, are next to each other. Blocks are
++ * written whole, also at the image's edge: tiles are whole in memory.
++ * BCN_TEXELS is 16 or 8. A shader that is built this way defines
++ * BCN_TEXEL_BYTES, 1 to 8, and gives bcn_store() the texel's bits instead of
++ * its channels: BCN_TEXEL_8() and BCN_TEXEL_16() make them of 8-bit and
++ * 16-bit channels.
++ *
+  * A shader defines BCN_OUT_FORMAT (the destination's format qualifier),
+  * BCN_3D for 3D images (2D array otherwise) and BCN_TEXELS (16 if not),
+  * then has the shape
+@@ -54,8 +65,9 @@
+  *    [[unroll]] for (int k = 0; k < BCN_TEXELS; k++) {
+  *       int t = b.first + k;
+  *       ...texel t (0..15, row-major)...
+- *       bcn_store(b, t, value);
++ *       bcn_store(b, k, value);
+  *    }
++ *    bcn_finish(b);
+  */
+ 
+ #ifndef BCN_COMMON_H
+@@ -78,6 +90,10 @@
+ 
+ #ifdef BCN_FRAG
+ /* no workgroup */
++#elif defined(BCN_TILED)
++/* 2x2 tiles. x: the part of a block; y: the block in U order; z: the tile */
++#define BCN_WG_TEXELS 32
++layout(local_size_x = 16 / BCN_TEXELS, local_size_y = 16, local_size_z = 4) in;
+ #elif BCN_TEXELS == 16
+ #define BCN_WG_TEXELS 32
+ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+@@ -93,6 +109,9 @@ layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+ #else
+ #error "BCN_TEXELS must be 1, 4, 8 or 16"
+ #endif
++#if defined(BCN_TILED) && BCN_TEXELS != 16 && (BCN_TEXELS != 8 || BCN_TEXEL_BYTES < 4)
++#error "BCN_TILED needs BCN_TEXELS 16, or 8 with 4 or 8 bytes each"
++#endif
+ 
+ #ifdef BCN_BUFFER
+ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer bcn_mem8 { uvec2 v; };
+@@ -102,7 +121,9 @@ layout(set = 0, binding = 0) uniform utexture3D u_blocks;
+ #else
+ layout(set = 0, binding = 0) uniform utexture2DArray u_blocks;
+ #endif
+-#ifdef BCN_FRAG
++#ifdef BCN_TILED
++layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer bcn_out16 { uvec4 v; };
++#elif defined(BCN_FRAG)
+ layout(location = 0) flat in int bcn_layer;
+ layout(location = 0) out vec4 bcn_out;
+ #elif defined(BCN_3D)
+@@ -136,6 +157,14 @@ layout(push_constant) uniform Registers
+ #ifdef BCN_BUFFER
+    uint64_t blocks;
+ #endif
++#ifdef BCN_TILED
++   /* where layer (or slice) 0 is, and the bytes from one row of tiles and one
++    * layer to the next
++    */
++   uint64_t texels;
++   uint row_stride;
++   uint layer_stride;
++#endif
+ } regs;
+ 
+ /* The block at texel rel of the region (x and y multiples of 4). */
+@@ -160,6 +189,10 @@ struct bcn_block {
+    ivec3 origin;  /* texel of the block's top-left corner */
+    ivec2 limit;   /* texels to write in x and y, 1..4 at the region's edge */
+    int first;     /* this invocation's first texel */
++#ifdef BCN_TILED
++   uint64_t to;   /* where the texels go */
++   uint w[BCN_TEXELS * BCN_TEXEL_BYTES / 4];
++#endif
+ };
+ 
+ #ifdef BCN_FRAG
+@@ -179,10 +212,71 @@ bcn_begin(out bcn_block b)
+ }
+ 
+ void
+-bcn_store(bcn_block b, int t, uvec4 value)
++bcn_store(bcn_block b, int k, uvec4 value)
+ {
+    bcn_out = vec4(value) * (1.0 / 255.0);
+ }
++
++void
++bcn_finish(bcn_block b)
++{
++}
++#elif defined(BCN_TILED)
++/* False for invocations with nothing to write. */
++bool
++bcn_begin(out bcn_block b)
++{
++   uvec3 l = gl_LocalInvocationID;
++   /* The workgroups are aligned to the tiles, not to the region. */
++   ivec2 tile = (regs.offset.xy >> 5) * 2 + ivec2(gl_WorkGroupID.xy) * 2 + ivec2(l.z & 1u, l.z >> 1);
++   uint y = ((l.y >> 1) & 1u) | ((l.y >> 2) & 2u);
++   uint x = ((l.y & 1u) | ((l.y >> 1) & 2u)) ^ y;
++   ivec3 rel = ivec3(tile * 16 + ivec2(x, y) * 4 - regs.offset.xy, int(gl_WorkGroupID.z));
++   if (any(lessThan(rel.xy, ivec2(0))) || any(greaterThanEqual(rel.xy, regs.extent.xy)))
++      return false;
++   b.first = int(l.x) * BCN_TEXELS;
++   b.limit = ivec2(4);
++   b.origin = regs.offset + rel;
++   b.payload = bcn_fetch(rel);
++   if (BCN_KEEP && b.first == 0)
++      imageStore(u_keep, ivec3(b.origin.xy >> 2, b.origin.z), b.payload);
++   uint at = uint(tile.y) * regs.row_stride + (uint(tile.x) * 16u + l.y) * uint(16 * BCN_TEXEL_BYTES) +
++             l.x * uint(BCN_TEXELS * BCN_TEXEL_BYTES);
++   b.to = regs.texels + uint64_t(uint(b.origin.z)) * uint64_t(regs.layer_stride) + uint64_t(at);
++   [[unroll]] for (int i = 0; i < b.w.length(); i++)
++      b.w[i] = 0u;
++   return true;
++}
++
++/* k is a constant after unrolling. */
++void
++bcn_store(inout bcn_block b, int k, uvec4 value)
++{
++   /* the place in the block's upper half; bcn_finish() moves the lower one */
++   int x = k & 3, y = k >> 2;
++   int u = ((x ^ y) & 1) | (y & 1) << 1 | ((x ^ y) & 2) << 1 | (y & 2) << 2;
++#if BCN_TEXEL_BYTES < 4
++   int bit = 8 * BCN_TEXEL_BYTES * u;
++   b.w[bit >> 5] |= value.x << (bit & 31);
++#elif BCN_TEXEL_BYTES == 4
++   b.w[u] = value.x;
++#else
++   b.w[2 * u] = value.x;
++   b.w[2 * u + 1] = value.y;
++#endif
++}
++
++void
++bcn_finish(bcn_block b)
++{
++   const uint size = uint(BCN_TEXELS * BCN_TEXEL_BYTES);
++   /* Of a block's lower half the four texels on the right come first. */
++   uint swap = b.first != 0 ? size / 2u : 0u;
++   [[unroll]] for (uint i = 0u; i < size / 16u; i++) {
++      bcn_out16(b.to + uint64_t((16u * i) ^ swap)).v =
++         uvec4(b.w[4u * i], b.w[4u * i + 1u], b.w[4u * i + 2u], b.w[4u * i + 3u]);
++   }
++}
+ #else
+ /* False for invocations with nothing to write. */
+ bool
+@@ -220,8 +314,9 @@ bcn_begin(out bcn_block b)
+ }
+ 
+ void
+-bcn_store(bcn_block b, int t, uvec4 value)
++bcn_store(bcn_block b, int k, uvec4 value)
+ {
++   int t = b.first + k;
+    ivec2 xy = ivec2(t & 3, t >> 2);
+ #if BCN_TEXELS != 1
+    if (any(greaterThanEqual(xy, b.limit)))
+@@ -229,6 +324,19 @@ bcn_store(bcn_block b, int t, uvec4 value)
+ #endif
+    imageStore(u_out, b.origin + ivec3(xy, 0), value);
+ }
++
++void
++bcn_finish(bcn_block b)
++{
++}
++#endif
++
++#ifdef BCN_TILED
++#define BCN_TEXEL_8(c) uvec4((c).r | (c).g << 8 | (c).b << 16 | (c).a << 24, 0u, 0u, 0u)
++#define BCN_TEXEL_16(c) uvec4((c).r | (c).g << 16, (c).b | (c).a << 16, 0u, 0u)
++#else
++#define BCN_TEXEL_8(c) (c)
++#define BCN_TEXEL_16(c) (c)
+ #endif
+ 
+ #endif
+diff --git a/src/vulkan/runtime/bcn/bcn_rgtc.comp b/src/vulkan/runtime/bcn/bcn_rgtc.comp
+index caebbc6e81e..c0ebc34fd20 100644
+--- a/src/vulkan/runtime/bcn/bcn_rgtc.comp
++++ b/src/vulkan/runtime/bcn/bcn_rgtc.comp
+@@ -16,12 +16,16 @@
+ 
+ #if defined(BCN_RGTC_DUAL) && defined(BCN_RGTC_8BIT)
+ #define BCN_OUT_FORMAT rg8ui
++#define BCN_TEXEL_BYTES 2
+ #elif defined(BCN_RGTC_DUAL)
+ #define BCN_OUT_FORMAT rg16ui
++#define BCN_TEXEL_BYTES 4
+ #elif defined(BCN_RGTC_8BIT)
+ #define BCN_OUT_FORMAT r8ui
++#define BCN_TEXEL_BYTES 1
+ #else
+ #define BCN_OUT_FORMAT r16ui
++#define BCN_TEXEL_BYTES 2
+ #endif
+ #ifdef BCN_RGTC_DUAL
+ #define BCN_BLOCK_BYTES 16
+@@ -55,6 +59,11 @@ main()
+ #ifdef BCN_RGTC_DUAL
+       v.y = bcn_rgtc_pick(green, bcn_rgtc_index(b.payload.zw, t));
+ #endif
+-      bcn_store(b, t, v);
++#ifdef BCN_RGTC_8BIT
++      bcn_store(b, k, BCN_TEXEL_8(v));
++#else
++      bcn_store(b, k, BCN_TEXEL_16(v));
++#endif
+    }
++   bcn_finish(b);
+ }
+diff --git a/src/vulkan/runtime/bcn/bcn_s3tc.comp b/src/vulkan/runtime/bcn/bcn_s3tc.comp
+index 1aecc71780b..e7cbfedd111 100644
+--- a/src/vulkan/runtime/bcn/bcn_s3tc.comp
++++ b/src/vulkan/runtime/bcn/bcn_s3tc.comp
+@@ -15,6 +15,7 @@ layout(constant_id = 0) const bool USE_ALPHA = false;
+ layout(constant_id = 1) const int BC_VERSION = 1;
+ 
+ #define BCN_OUT_FORMAT rgba8ui
++#define BCN_TEXEL_BYTES 4
+ #define BCN_BLOCK_BYTES (BC_VERSION == 1 ? 8 : 16)
+ #include "bcn_common.h"
+ #include "bcn_rgtc.h"
+@@ -80,6 +81,7 @@ main()
+       } else if (USE_ALPHA && BC_VERSION == 3) {
+          rgba.a = bcn_rgtc_pick(alpha_pal, bcn_rgtc_index(b.payload.xy, t));
+       }
+-      bcn_store(b, t, rgba);
++      bcn_store(b, k, BCN_TEXEL_8(rgba));
+    }
++   bcn_finish(b);
+ }
+diff --git a/src/vulkan/runtime/bcn/meson.build b/src/vulkan/runtime/bcn/meson.build
+index 4aa94354261..2daecb20744 100644
+--- a/src/vulkan/runtime/bcn/meson.build
++++ b/src/vulkan/runtime/bcn/meson.build
+@@ -68,6 +68,32 @@ foreach s : [
+   endforeach
+ endforeach
+ 
++# The decoders that write tiles in memory (BCN_TILED). The image's type only
++# matters for the blocks it keeps: a 3D image that keeps them takes the shaders
++# above.
++foreach s : [
++  ['s3tc', 'bcn_s3tc.comp', ['-DBCN_TEXELS=16']],
++  ['rgtc1', 'bcn_rgtc.comp', ['-DBCN_TEXELS=16']],
++  ['rgtc2', 'bcn_rgtc.comp', ['-DBCN_RGTC_DUAL', '-DBCN_TEXELS=16']],
++  ['rgtc1_8', 'bcn_rgtc.comp', ['-DBCN_RGTC_8BIT', '-DBCN_TEXELS=16']],
++  ['rgtc2_8', 'bcn_rgtc.comp', ['-DBCN_RGTC_8BIT', '-DBCN_RGTC_DUAL', '-DBCN_TEXELS=16']],
++  ['bc6', 'bcn_bc6.comp', ['-DBCN_TEXELS=8']],
++  ['bc7', 'bcn_bc7_tiled.comp', ['-DBCN_TEXELS=16']],
++]
++  name = 'bcn_@0@_tiled_spv'.format(s[0])
++  bcn_spv += custom_target(
++    name + '.h',
++    input : files(s[1]),
++    output : name + '.h',
++    command : [
++      prog_glslang, '-V', '--target-env', 'vulkan1.1', '-S', 'comp', '--vn', name, s[2], '-DBCN_BUFFER', '-DBCN_TILED',
++      '-I' + meson.current_build_dir(), '-o', '@OUTPUT@', '@INPUT@', glslang_quiet, glslang_depfile,
++    ],
++    depends : [bcn_bptc_tables, bcn_astc_tables],
++    depfile : name + '.h.d',
++  )
++endforeach
++
+ # The way back of the reversible transcoders: from the image to memory.
+ foreach s : [
+   ['astc_bc1', 'bcn_astc_bc1.comp', []],
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.c b/src/vulkan/runtime/vk_texcompress_bcn.c
+index aaf80970e1c..fd970d74755 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.c
++++ b/src/vulkan/runtime/vk_texcompress_bcn.c
+@@ -98,13 +98,25 @@
+ #include "bcn_load_spv.h"
+ #include "bcn_load_uint_spv.h"
+ #include "bcn_render_vert_spv.h"
++#include "bcn_bc6_tiled_spv.h"
++#include "bcn_bc7_tiled_spv.h"
++#include "bcn_rgtc1_tiled_spv.h"
++#include "bcn_rgtc1_8_tiled_spv.h"
++#include "bcn_rgtc2_tiled_spv.h"
++#include "bcn_rgtc2_8_tiled_spv.h"
++#include "bcn_s3tc_tiled_spv.h"
+ 
+ struct bcn_shader {
+    const uint32_t *code[VK_TEXCOMPRESS_BCN_SHADER_COUNT];
+    size_t size[VK_TEXCOMPRESS_BCN_SHADER_COUNT];
+    unsigned wg_texels; /* texels per workgroup in x and y (BCN_TEXELS in bcn/meson.build) */
++   /* the one that writes tiles in memory, workgroups of BCN_TILED_WG texels */
++   const uint32_t *tiled_code;
++   size_t tiled_size;
+ };
+ 
++#define BCN_TILED_WG 32
++
+ #define BCN_SHADER(name, wg)                                                                                 \
+    {                                                                                                         \
+       .code = {bcn_##name##_2d_spv, bcn_##name##_3d_spv, bcn_##name##_2d_buf_spv, bcn_##name##_3d_buf_spv},  \
+@@ -113,6 +125,16 @@ struct bcn_shader {
+       .wg_texels = wg,                                                                                       \
+    }
+ 
++#define BCN_TILED_SHADER(name, wg)                                                                           \
++   {                                                                                                         \
++      .code = {bcn_##name##_2d_spv, bcn_##name##_3d_spv, bcn_##name##_2d_buf_spv, bcn_##name##_3d_buf_spv},  \
++      .size = {sizeof(bcn_##name##_2d_spv), sizeof(bcn_##name##_3d_spv), sizeof(bcn_##name##_2d_buf_spv),    \
++               sizeof(bcn_##name##_3d_buf_spv)},                                                             \
++      .wg_texels = wg,                                                                                       \
++      .tiled_code = bcn_##name##_tiled_spv,                                                                  \
++      .tiled_size = sizeof(bcn_##name##_tiled_spv),                                                          \
++   }
++
+ /* from an image to memory only */
+ #define BCN_RESTORE_SHADER(name)                                                                             \
+    {                                                                                                         \
+@@ -122,15 +144,22 @@ struct bcn_shader {
+    }
+ 
+ /* bcn_common.h: 4 texels per invocation is a 16x16 workgroup, 8 a 32x32 one */
+-static const struct bcn_shader bcn_s3tc = BCN_SHADER(s3tc, 16);
+-static const struct bcn_shader bcn_s3tc_t8 = BCN_SHADER(s3tc_t8, 32);
+-static const struct bcn_shader bcn_rgtc1 = BCN_SHADER(rgtc1, 16);
+-static const struct bcn_shader bcn_rgtc2 = BCN_SHADER(rgtc2, 32);
+-static const struct bcn_shader bcn_rgtc1_8 = BCN_SHADER(rgtc1_8, 16);
+-static const struct bcn_shader bcn_rgtc2_8 = BCN_SHADER(rgtc2_8, 32);
+-static const struct bcn_shader bcn_bc6 = BCN_SHADER(bc6, 16);
++static const struct bcn_shader bcn_s3tc = BCN_TILED_SHADER(s3tc, 16);
++static const struct bcn_shader bcn_s3tc_t8 = {
++   .code = {bcn_s3tc_t8_2d_spv, bcn_s3tc_t8_3d_spv, bcn_s3tc_t8_2d_buf_spv, bcn_s3tc_t8_3d_buf_spv},
++   .size = {sizeof(bcn_s3tc_t8_2d_spv), sizeof(bcn_s3tc_t8_3d_spv), sizeof(bcn_s3tc_t8_2d_buf_spv),
++            sizeof(bcn_s3tc_t8_3d_buf_spv)},
++   .wg_texels = 32,
++   .tiled_code = bcn_s3tc_tiled_spv,
++   .tiled_size = sizeof(bcn_s3tc_tiled_spv),
++};
++static const struct bcn_shader bcn_rgtc1 = BCN_TILED_SHADER(rgtc1, 16);
++static const struct bcn_shader bcn_rgtc2 = BCN_TILED_SHADER(rgtc2, 32);
++static const struct bcn_shader bcn_rgtc1_8 = BCN_TILED_SHADER(rgtc1_8, 16);
++static const struct bcn_shader bcn_rgtc2_8 = BCN_TILED_SHADER(rgtc2_8, 32);
++static const struct bcn_shader bcn_bc6 = BCN_TILED_SHADER(bc6, 16);
+ static const struct bcn_shader bcn_bc6_rgb9e5 = BCN_SHADER(bc6_rgb9e5, 16);
+-static const struct bcn_shader bcn_bc7 = BCN_SHADER(bc7, 32);
++static const struct bcn_shader bcn_bc7 = BCN_TILED_SHADER(bc7, 32);
+ /* one invocation per block, 8x8 blocks (bcn_astc.h) */
+ static const struct bcn_shader bcn_bc1_astc = BCN_SHADER(bc1_astc, 32);
+ static const struct bcn_shader bcn_astc_bc1 = BCN_RESTORE_SHADER(astc_bc1);
+@@ -294,6 +323,7 @@ bcn_init_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn
+    const struct bcn_shader *shader = bcn_kinds[kind].shader;
+ 
+    const unsigned code = variant % VK_TEXCOMPRESS_BCN_SHADER_COUNT;
++   const bool tiled = variant & VK_TEXCOMPRESS_BCN_VARIANT_TILED;
+ 
+    /* 0 and 1 are the kind's, 2 is BCN_KEEP */
+    const uint32_t spec[] = {
+@@ -316,8 +346,8 @@ bcn_init_pipeline(struct vk_device *device, struct vk_texcompress_bcn_state *bcn
+    /* The module is only needed while the pipeline is made. */
+    const VkShaderModuleCreateInfo module_info = {
+       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+-      .codeSize = shader->size[code],
+-      .pCode = shader->code[code],
++      .codeSize = tiled ? shader->tiled_size : shader->size[code],
++      .pCode = tiled ? shader->tiled_code : shader->code[code],
+    };
+    VkShaderModule module;
+    VkResult result = disp->CreateShaderModule(_device, &module_info, bcn->allocator, &module);
+@@ -436,12 +466,19 @@ vk_texcompress_bcn_get_pipeline(struct vk_device *device, struct vk_texcompress_
+ static VkResult
+ bcn_record(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCommandBuffer cmd,
+            enum vk_texcompress_bcn_kind kind, VkImageType image_type, const struct vk_texcompress_bcn_source *src,
+-           VkImageView dst_view, VkOffset3D offset, VkExtent3D extent)
++           VkImageView dst_view, const struct vk_texcompress_bcn_tiles *tiles, VkOffset3D offset, VkExtent3D extent)
+ {
+    const struct vk_device_dispatch_table *disp = &device->dispatch_table;
++   const struct bcn_shader *shader = bcn_kinds[kind].shader;
++   unsigned variant = bcn_variant(image_type, src);
+    VkPipeline pipeline;
+ 
+-   VkResult result = bcn_get_pipeline(device, bcn, kind, bcn_variant(image_type, src), &pipeline);
++   const bool tiled = tiles && shader->tiled_code && src->view == VK_NULL_HANDLE &&
++                      (image_type != VK_IMAGE_TYPE_3D || src->keep == VK_NULL_HANDLE);
++   if (tiled)
++      variant = (variant & ~VK_TEXCOMPRESS_BCN_VARIANT_3D) | VK_TEXCOMPRESS_BCN_VARIANT_TILED;
++
++   VkResult result = bcn_get_pipeline(device, bcn, kind, variant, &pipeline);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -461,7 +498,7 @@ bcn_record(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCom
+          .pImageInfo = &src_info,
+       };
+    }
+-   if (dst_view != VK_NULL_HANDLE) {
++   if (dst_view != VK_NULL_HANDLE && !tiled) {
+       writes[write_count++] = (VkWriteDescriptorSet){
+          .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+          .dstBinding = 1,
+@@ -480,30 +517,37 @@ bcn_record(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCom
+          .pImageInfo = &keep_info,
+       };
+    }
+-   disp->CmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bcn->pipeline_layout, 0, write_count, writes);
++   if (write_count)
++      disp->CmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bcn->pipeline_layout, 0, write_count, writes);
+ 
+-   const struct vk_texcompress_bcn_push_constants push = bcn_push_constants(src, offset, extent);
++   struct vk_texcompress_bcn_push_constants push = bcn_push_constants(src, offset, extent);
++   if (tiled)
++      push.tiles = *tiles;
+    disp->CmdPushConstants(cmd, bcn->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+ 
+-   /* A workgroup per wg_texels^2 texels of one layer or slice (bcn_common.h). */
+-   const unsigned wg = bcn_kinds[kind].shader->wg_texels;
+-   disp->CmdDispatch(cmd, DIV_ROUND_UP(extent.width, wg), DIV_ROUND_UP(extent.height, wg), extent.depth);
++   /* A workgroup per wg^2 texels of one layer or slice (bcn_common.h), from the
++    * region's corner on or, in tiles, from the tile it is in.
++    */
++   const unsigned wg = tiled ? BCN_TILED_WG : shader->wg_texels;
++   const unsigned x = tiled ? offset.x % wg : 0, y = tiled ? offset.y % wg : 0;
++   disp->CmdDispatch(cmd, DIV_ROUND_UP(x + extent.width, wg), DIV_ROUND_UP(y + extent.height, wg), extent.depth);
+    return VK_SUCCESS;
+ }
+ 
+ VkResult
+ vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCommandBuffer cmd,
+                           VkFormat format, VkImageType image_type, const struct vk_texcompress_bcn_source *src,
+-                          VkImageView dst_view, VkOffset3D offset, VkExtent3D extent)
++                          VkImageView dst_view, const struct vk_texcompress_bcn_tiles *tiles, VkOffset3D offset,
++                          VkExtent3D extent)
+ {
+-   return bcn_record(device, bcn, cmd, bcn_kind(format), image_type, src, dst_view, offset, extent);
++   return bcn_record(device, bcn, cmd, bcn_kind(format), image_type, src, dst_view, tiles, offset, extent);
+ }
+ 
+ VkResult
+ vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCommandBuffer cmd,
+                              VkFormat format, enum vk_texcompress_bcn_target target, VkImageType image_type,
+-                             const struct vk_texcompress_bcn_source *src, VkImageView dst_view, VkOffset3D offset,
+-                             VkExtent3D extent)
++                             const struct vk_texcompress_bcn_source *src, VkImageView dst_view,
++                             const struct vk_texcompress_bcn_tiles *tiles, VkOffset3D offset, VkExtent3D extent)
+ {
+    /* by the kind of the exact decode */
+    static const enum vk_texcompress_bcn_kind to_blocks[] = {
+@@ -529,7 +573,7 @@ vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcompress_bcn
+ 
+    assert(vk_texcompress_bcn_can_transcode(format, target));
+    return bcn_record(device, bcn, cmd, target == VK_TEXCOMPRESS_BCN_TO_BLOCKS ? to_blocks[kind] : to_texels[kind],
+-                     image_type, src, dst_view, offset, extent);
++                     image_type, src, dst_view, tiles, offset, extent);
+ }
+ 
+ VkResult
+@@ -548,7 +592,7 @@ vk_texcompress_bcn_restore(struct vk_device *device, struct vk_texcompress_bcn_s
+    return bcn_record(device, bcn, cmd,
+                      format == VK_FORMAT_BC4_UNORM_BLOCK ? VK_TEXCOMPRESS_BCN_ASTC_TO_BC4
+                                                          : VK_TEXCOMPRESS_BCN_ASTC_TO_BC1,
+-                     image_type, &src, VK_NULL_HANDLE, offset, extent);
++                     image_type, &src, VK_NULL_HANDLE, NULL, offset, extent);
+ }
+ 
+ static VkResult
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.h b/src/vulkan/runtime/vk_texcompress_bcn.h
+index 8bbc41af63d..a2fbf23a403 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.h
++++ b/src/vulkan/runtime/vk_texcompress_bcn.h
+@@ -83,7 +83,9 @@ enum vk_texcompress_bcn_variant {
+    VK_TEXCOMPRESS_BCN_VARIANT_MEMORY = 1 << 1,
+    /* each has its own shader, this one is a constant in the MEMORY ones: */
+    VK_TEXCOMPRESS_BCN_VARIANT_KEEP = 1 << 2,
+-   VK_TEXCOMPRESS_BCN_VARIANT_COUNT = 1 << 3,
++   /* a shader of its own, with MEMORY, for all image types */
++   VK_TEXCOMPRESS_BCN_VARIANT_TILED = 1 << 3,
++   VK_TEXCOMPRESS_BCN_VARIANT_COUNT = 1 << 4,
+ };
+ #define VK_TEXCOMPRESS_BCN_SHADER_COUNT (VK_TEXCOMPRESS_BCN_VARIANT_MEMORY << 1)
+ 
+@@ -107,6 +109,20 @@ struct vk_texcompress_bcn_source {
+    VkImageView keep;
+ };
+ 
++/* Where a decode may write the texels as memory instead of through the view, if
++ * the mip level is in Mali's U-interleaved tiles of 16x16 texels
++ * (bcn/bcn_common.h, BCN_TILED). It takes a third to two thirds less time. Needs
++ * the blocks in memory, and no 3D image that keeps them; the view is used
++ * otherwise.
++ */
++struct vk_texcompress_bcn_tiles {
++   /* of layer (or slice) 0 as the view counts them, a multiple of 16 */
++   VkDeviceAddress address;
++   /* the bytes from one row of tiles and from one layer to the next */
++   uint32_t row_stride;
++   uint32_t layer_stride;
++};
++
+ struct vk_texcompress_bcn_state {
+    /* set by the driver before the first use */
+    const VkAllocationCallbacks *allocator;
+@@ -128,7 +144,7 @@ struct vk_texcompress_bcn_state {
+ 
+ /* The push constants of the shaders (bcn_common.h): the region in texels;
+  * z is the first array layer (or 3D slice) and the count; the rest is
+- * vk_texcompress_bcn_source's memory.
++ * vk_texcompress_bcn_source's memory and vk_texcompress_bcn_tiles.
+  */
+ struct vk_texcompress_bcn_push_constants {
+    int32_t offset[3];
+@@ -136,6 +152,7 @@ struct vk_texcompress_bcn_push_constants {
+    int32_t extent[3];
+    uint32_t slice_blocks;
+    uint64_t blocks;
++   struct vk_texcompress_bcn_tiles tiles;
+ };
+ 
+ void vk_texcompress_bcn_init(struct vk_device *device, struct vk_texcompress_bcn_state *bcn);
+@@ -151,12 +168,14 @@ VkResult vk_texcompress_bcn_get_pipeline(struct vk_device *device, struct vk_tex
+ /* Records the decode of the texels offset..offset+extent of one mip level
+  * (see the comment at the top for the views). Offsets and extents are in
+  * texels; offsets in x and y are multiples of 4 (as for any copy into a
+- * compressed image), extents need not be at the image's edge.
++ * compressed image), extents need not be at the image's edge. tiles may be
++ * NULL.
+  */
+ VkResult vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
+                                    VkCommandBuffer cmd, VkFormat format, VkImageType image_type,
+                                    const struct vk_texcompress_bcn_source *src, VkImageView dst_view,
+-                                   VkOffset3D offset, VkExtent3D extent);
++                                   const struct vk_texcompress_bcn_tiles *tiles, VkOffset3D offset,
++                                   VkExtent3D extent);
+ 
+ /* The transcoders, for drivers that keep emulated BC images in less memory
+  * than the exact decode. To
+@@ -272,7 +291,8 @@ VkResult vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcom
+                                       VkCommandBuffer cmd, VkFormat format,
+                                       enum vk_texcompress_bcn_target target, VkImageType image_type,
+                                       const struct vk_texcompress_bcn_source *src, VkImageView dst_view,
+-                                      VkOffset3D offset, VkExtent3D extent);
++                                      const struct vk_texcompress_bcn_tiles *tiles, VkOffset3D offset,
++                                      VkExtent3D extent);
+ 
+ /* The way back of a reversible transcode: the original blocks, bit for bit,
+  * from an image that only vk_texcompress_bcn_transcode() wrote. So the image

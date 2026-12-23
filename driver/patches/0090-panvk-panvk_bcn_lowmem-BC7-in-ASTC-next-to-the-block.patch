@@ -1,0 +1,422 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:41:02 +0100
+Subject: [PATCH 090/106] panvk: panvk_bcn_lowmem BC7 in ASTC next to the
+ blocks
+
+What: With panvk_bcn_lowmem, BC7 images that may be copied out of are ASTC 4x4
+ next to the blocks, instead of AFRC. Images without TRANSFER_SRC stay AFRC,
+ which alone is as large and closer.
+Why: 2x the BC data instead of 2.5x (exact: 5x) for every image of DXVK and
+ vkd3d-proton.
+How: bcn_bc7_astc.comp never decodes the texels. A block has up to three
+ subsets, each a line between two ends with a weight per texel. The sums of
+ the weights in each give the mean and the covariances of the channels, these
+ the best line through all texels and the channel best left out of it, and a
+ texel's place on that is again a line of its weight.
+Reference: docs/PLAN-FEDORA-PANVK.md D-0017 and docs/BCN-2X.md; Khronos Data
+ Format Specification, "BPTC" and "ASTC Compressed Texture Image Formats".
+Tested: Mali-G1-Ultra, release build, tools/bcn-test. Memory of a 2048x2048
+ mip chain 2.50x to 2.00x the blocks. PSNR against the exact decode on
+ 0 A.D.'s textures 54.8 to 53.6 dB (worst image 40.2 to 40.3), alphas 51.9,
+ photos 45.9 (36.5), cut-outs 39.3 (34.9). An upload of the chain 2.69 to 2.79
+ ms. 4,194,304 random blocks on lavapipe: no ASTC block that is not legal.
+ bcn_upload exact and lowmem, with and without TRANSFER_SRC, 32 images each, 0
+ wrong. BC CTS list (6389 cases), default mode: 0 fail; with
+ panvk_bcn_lowmem all that fails are colour values (not conformant by
+ design), none copied blocks.
+No functional change on: the default (exact) path; the other formats; GPUs
+ that sample BC.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_bcn.h          |   9 +-
+ src/panfrost/vulkan/panvk_drirc_gen.py   |   4 +-
+ src/vulkan/runtime/bcn/bcn_bc7_astc.comp | 240 +++++++++++++++++++++++
+ src/vulkan/runtime/bcn/meson.build       |   1 +
+ src/vulkan/runtime/vk_texcompress_bcn.c  |   7 +
+ src/vulkan/runtime/vk_texcompress_bcn.h  |   6 +-
+ 6 files changed, 258 insertions(+), 9 deletions(-)
+ create mode 100644 src/vulkan/runtime/bcn/bcn_bc7_astc.comp
+
+diff --git a/src/panfrost/vulkan/panvk_bcn.h b/src/panfrost/vulkan/panvk_bcn.h
+index a454238e69d..5ae163d1385 100644
+--- a/src/panfrost/vulkan/panvk_bcn.h
++++ b/src/panfrost/vulkan/panvk_bcn.h
+@@ -50,7 +50,7 @@ enum panvk_bcn_path {
+     *  - BC4 SNORM into EAC R11 and BC5 into EAC RG11, as large as the blocks,
+     *    which images that may be copied out of keep. For the others R8 and
+     *    RG8 are as large and closer;
+-    *  - BC2 and BC3 into ASTC, as large as the blocks, which images that may
++    *  - BC2, BC3 and BC7 into ASTC, as large as the blocks, which images that may
+     *    be copied out of keep. For the others AFRC at 16 bits per texel is as
+     *    large and closer;
+     *  - BC6H UFLOAT into ASTC HDR, as large as the blocks: the smallest format
+@@ -145,16 +145,13 @@ panvk_bcn_select_path(const struct panvk_physical_device *pdev,
+    case VK_FORMAT_BC2_SRGB_BLOCK:
+    case VK_FORMAT_BC3_UNORM_BLOCK:
+    case VK_FORMAT_BC3_SRGB_BLOCK:
++   case VK_FORMAT_BC7_UNORM_BLOCK:
++   case VK_FORMAT_BC7_SRGB_BLOCK:
+       if (pdev->bcn_afrc_rate && !blocks)
+          return PANVK_BCN_AFRC;
+       if (pdev->bcn_astc)
+          return PANVK_BCN_BLOCKS;
+       break;
+-   case VK_FORMAT_BC7_UNORM_BLOCK:
+-   case VK_FORMAT_BC7_SRGB_BLOCK:
+-      if (pdev->bcn_afrc_rate)
+-         return PANVK_BCN_AFRC;
+-      break;
+    default:
+       break;
+    }
+diff --git a/src/panfrost/vulkan/panvk_drirc_gen.py b/src/panfrost/vulkan/panvk_drirc_gen.py
+index 51c22cc703e..24f8e818119 100644
+--- a/src/panfrost/vulkan/panvk_drirc_gen.py
++++ b/src/panfrost/vulkan/panvk_drirc_gen.py
+@@ -53,8 +53,8 @@ def declare_options():
+           "the same way if it may be copied out of, BC4 SNORM and BC5 then as "
+           "EAC next to the blocks, all of them else as R8/RG8 (values rounded to "
+           "8 bits), "
+-          "BC2/BC3 as ASTC next to the blocks if they may be copied out of, else "
+-          "like BC7 with fixed-rate compression where the GPU has it "
++          "BC2/BC3/BC7 as ASTC next to the blocks if they may be copied out of, "
++          "else with fixed-rate compression where the GPU has it "
+           "(panvk_bcn_afrc_bpp), BC6H UFLOAT as ASTC HDR; not conformant",
+           c_name="bcn_lowmem"),
+         I("panvk_bcn_afrc_bpp", 12, 0, 16,
+diff --git a/src/vulkan/runtime/bcn/bcn_bc7_astc.comp b/src/vulkan/runtime/bcn/bcn_bc7_astc.comp
+new file mode 100644
+index 00000000000..047c90838cb
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_bc7_astc.comp
+@@ -0,0 +1,240 @@
++#version 450
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* BC7 to ASTC 4x4 LDR, for drivers that keep the blocks and show this next to
++ * them: the ASTC block with one partition that is nearest (bcn_astc_fit.h).
++ *
++ * The texels are never decoded. A BC7 block has up to three subsets, each a
++ * line between two ends with a weight per texel (two in modes 4 and 5, one of
++ * them for alpha). The sums of the weights in each subset give the mean and the
++ * covariances of the channels, these the best line through all texels and the
++ * channel that is best left out of one, and a texel's place on it is again
++ * a line of its weight. Rotation only changes the channels' names: until the
++ * end they have those the block has.
++ */
++
++#extension GL_GOOGLE_include_directive : require
++
++#define BCN_OUT_FORMAT rgba32ui
++#define BCN_BLOCK_BYTES 16
++#include "bcn_astc.h"
++#include "bcn_bptc.h"
++#include "bcn_bptc_tables.h"
++#include "bcn_astc_fit.h"
++#include "bcn_bptc_weights.h"
++
++vec4
++bytes(uint v)
++{
++   return vec4(uvec4(v, v >> 8u, v >> 16u, v >> 24u) & 255u);
++}
++
++/* The main direction of the channels that count, and what is left beside it.
++ * var: the variances; up: the covariances rg, rb, ra, gb; ba: ga, ba.
++ */
++float
++beside(vec4 var, vec4 up, vec2 ba, vec4 count, out vec4 dir)
++{
++   var *= count;
++   up *= count.rrrg * count.gbab;
++   ba *= count.gb * count.aa;
++   const vec4 r = vec4(var.r, up.xyz), g = vec4(up.x, var.g, up.w, ba.x), b = vec4(up.y, up.w, var.b, ba.y), a = vec4(up.z, ba, var.a);
++   const float most = max(max(var.r, var.g), max(var.b, var.a));
++   dir = most == var.r ? r : most == var.g ? g : most == var.b ? b : a;
++   float l = 0.0;
++   [[unroll]] for (int i = 0; i < 2; i++) {
++      dir *= inversesqrt(max(dot(dir, dir), 1e-10));
++      const vec4 v = vec4(dot(r, dir), dot(g, dir), dot(b, dir), dot(a, dir));
++      l = dot(v, dir);
++      dir = v;
++   }
++   dir *= inversesqrt(max(dot(dir, dir), 1e-10));
++   return max(var.r + var.g + var.b + var.a - l, 0.0);
++}
++
++void
++main()
++{
++   uvec4 p;
++   ivec3 at;
++   if (!bcn_block_begin(p, at))
++      return;
++   if ((p.x & 0xffu) == 0u)
++      p = uvec4(0x40u, 0u, 0u, 0u); /* reserved: all 0 */
++
++   const int mode = findLSB(p.x);
++   const uint m = bcn_bc7_modes[mode];
++   const uint ns = m & 3u, pb = (m >> 2) & 7u, rb = (m >> 5) & 1u, isb = (m >> 6) & 1u;
++   const uint ib = ((m >> 16) & 3u) + 2u, ib2 = (m >> 18) & 3u;
++   const uint start = uint(mode) + 1u;
++   const uint part = bcn_bits(p, start, pb);
++   const uint rotation = rb != 0u ? bcn_bits(p, start + pb, 2u) : 0u;
++   const bool swapped = isb != 0u && bcn_bits(p, start + pb + 2u, 1u) != 0u;
++
++   /* the ends of the subsets: the first, and to the second for a weight of 1
++    * (exact in half floats)
++    */
++   f16vec4 lo[3], by[3];
++   {
++      uint e[6];
++      bcn_bc7_endpoints(p, mode, e[0], e[1], e[2], e[3], e[4], e[5]);
++      [[unroll]] for (int i = 0; i < 3; i++) {
++         lo[i] = f16vec4(bytes(e[2 * i]));
++         by[i] = (f16vec4(bytes(e[2 * i + 1])) - lo[i]) * float16_t(1.0 / 64.0);
++      }
++   }
++
++   /* the weights, w2 for alpha, and the texels' subsets */
++   uvec4 w, w2, in_subset;
++   const uint subsets = ns == 2u ? bcn_part2[part] : ns == 3u ? bcn_part3[part] : 0u;
++   {
++      const uint a = bcn_anchor[part], a1 = a >> 4u & 15u, a2 = a >> 8u & 15u;
++      const uint n2 = ib2 != 0u ? 16u * ib2 - 1u : 0u, n1 = 16u * ib - ns;
++      w = bptc_weights(p, 128u - n2 - n1, ib, ns == 2u ? a & 15u : ns == 3u ? min(a1, a2) : 0u, ns == 3u ? max(a1, a2) : 0u);
++      w2 = w;
++      if (ib2 != 0u) {
++         w2 = bptc_weights(p, 128u - n2, ib2, 0u, 0u);
++         if (swapped) {
++            const uvec4 x = w;
++            w = w2;
++            w2 = x;
++         }
++      }
++      in_subset = bptc_subsets(subsets);
++   }
++
++   /* The sums of the channels and of their products, over the subsets, relative
++    * to the first end.
++    */
++   const f16vec4 zero = lo[0];
++   vec4 sum = vec4(0.0), var = vec4(0.0), up = vec4(0.0);
++   vec2 ba = vec2(0.0);
++   {
++      uvec3 n = uvec3(16u, bitCount(subsets & 0x55555555u), bitCount(subsets & 0xaaaaaaaau)), sw = uvec3(0u), sww = uvec3(0u);
++      uvec3 other = uvec3(0u); /* w2, w2 w2, w w2 */
++      [[unroll]] for (int i = 0; i < 4; i++) {
++         const uint x = w[i] & (in_subset[i] & ONES) * 255u, y = w[i] & (in_subset[i] >> 1u & ONES) * 255u;
++         sw += uvec3(dotPacked4x8EXT(w[i], ONES), dotPacked4x8EXT(x, ONES), dotPacked4x8EXT(y, ONES));
++         sww += uvec3(dotPacked4x8EXT(w[i], w[i]), dotPacked4x8EXT(x, x), dotPacked4x8EXT(y, y));
++         other += uvec3(dotPacked4x8EXT(w2[i], ONES), dotPacked4x8EXT(w2[i], w2[i]), dotPacked4x8EXT(w[i], w2[i]));
++      }
++      n.x -= n.y + n.z;
++      sw.x -= sw.y + sw.z;
++      sww.x -= sww.y + sww.z;
++      [[unroll]] for (int i = 0; i < 3; i++) {
++         const float k = float(n[i]), x = float(sw[i]), xx = float(sww[i]);
++         const vec3 y = i == 0 && ib2 != 0u ? vec3(other) : vec3(x, xx, xx);
++         const vec4 from = vec4(lo[i] - zero), d = vec4(by[i]);
++         const vec4 u = k * from + x * d, v = x * from + xx * d;
++         const vec3 g = y.x * from.rgb + y.z * d.rgb;
++         sum += vec4(u.rgb, k * from.a + y.x * d.a);
++         var += vec4(from.rgb * u.rgb + d.rgb * v.rgb, from.a * (k * from.a + 2.0 * y.x * d.a) + y.y * d.a * d.a);
++         up += vec4(from.gb * u.r + d.gb * v.r, from.a * u.r + d.a * g.r, from.b * u.g + d.b * v.g);
++         ba += from.a * u.gb + d.a * g.gb;
++      }
++      const vec4 mean = sum * (1.0 / 16.0);
++      var -= sum * mean;
++      up -= sum.rrrg * mean.gbab;
++      ba -= sum.gb * mean.aa;
++      sum = mean + vec4(zero); /* the mean from here on */
++   }
++   const int alpha = rotation == 0u ? 3 : int(rotation) - 1;
++   const bool opaque = sum[alpha] > 254.99;
++
++   /* one line through all channels; one through three, and one channel alone */
++   astc_texels t1, t2;
++   vec4 dir1, dir2 = vec4(0.0);
++   t1.rest = beside(var, up, ba, vec4(1.0), dir1);
++   t1.alone = -1;
++   t2.rest = 1e20;
++   t2.alone = 0;
++   [[unroll]] for (int c = 0; c < 4; c++) {
++      vec4 d;
++      const float r = beside(var, up, ba, 1.0 - vec4(equal(ivec4(c), ivec4(0, 1, 2, 3))), d);
++      if (r < t2.rest && !(opaque && c == alpha)) {
++         t2.rest = r;
++         t2.alone = c;
++         dir2 = d;
++      }
++   }
++
++   /* The texels' numbers on these. A subset's texel is at + w by (+ w2 by2) along
++    * a direction; for subset s this is a parabola's point s: 0, 1 and 2 give
++    * what each has.
++    */
++   {
++      const bool apart = ib2 != 0u;
++      const float in_two = ns == 3u ? 0.5 : 0.0;
++      const vec4 only = vec4(equal(ivec4(t2.alone), ivec4(0, 1, 2, 3)));
++      /* in blocks of their own (always taken): the compiler's scheduler would mix
++       * the three, and then registers do not suffice
++       */
++      [[unroll]] for (int j = 0; j < 3; j++) if (ns > uint(j) || ns != 0u) {
++         const vec4 d = j == 0 ? dir1 : j == 1 ? dir2 : only;
++         vec3 from, step;
++         [[unroll]] for (int i = 0; i < 3; i++) {
++            from[i] = dot(vec4(lo[i]) - sum, d);
++            step[i] = dot(vec4(by[i]), apart ? vec4(d.rgb, 0.0) : d);
++         }
++         const float16_t by2 = float16_t(apart ? float(by[0].a) * d.a : 0.0);
++         /* p + s (q + s r) */
++         const vec2 r = (vec2(from.z, step.z) - 2.0 * vec2(from.y, step.y) + vec2(from.x, step.x)) * in_two,
++                    q = vec2(from.y, step.y) - vec2(from.x, step.x) - r;
++         const f16vec2 p16 = f16vec2(from.x, step.x), q16 = f16vec2(q), r16 = f16vec2(r);
++         f16vec4 v[4], l = f16vec4(10000.0), h = f16vec4(-10000.0);
++         [[unroll]] for (int i = 0; i < 4; i++) {
++            const f16vec4 x = astc_bytes(w[i]), k = astc_bytes(in_subset[i]);
++            v[i] = p16.x + k * (q16.x + k * r16.x) + x * (p16.y + k * (q16.y + k * r16.y)) + astc_bytes(w2[i]) * by2;
++            l = min(l, v[i]);
++            h = max(h, v[i]);
++         }
++         const float16_t first = min(min(l.x, l.y), min(l.z, l.w));
++         const float span = max(float(max(max(h.x, h.y), max(h.z, h.w)) - first), 0.1);
++         const float16_t scale = float16_t(255.0 / span), start = float16_t(0.5) - first * scale;
++         uvec4 n;
++         [[unroll]] for (int i = 0; i < 4; i++)
++            n[i] = astc_to_bytes(clamp(v[i] * scale + start, f16vec4(0.0), f16vec4(255.0)));
++         if (j == 0) {
++            t1.numbers = t1.others = n;
++            t1.from = f16vec4(sum + d * float(first));
++            t1.way = f16vec4(d * span);
++         } else if (j == 1) {
++            t2.numbers = n;
++            t2.from = f16vec4(sum + d * float(first));
++            t2.way = f16vec4(d * span);
++         } else {
++            t2.others = n;
++            t2.from = mix(t2.from, f16vec4(sum + float(first)), equal(ivec4(t2.alone), ivec4(0, 1, 2, 3)));
++            t2.way = mix(t2.way, f16vec4(span), equal(ivec4(t2.alone), ivec4(0, 1, 2, 3)));
++         }
++      }
++   }
++
++   float best = 1e20;
++   uint top;
++   {
++      const float size = dot(vec4(t1.way), vec4(t1.way)) * (1.0 / 65025.0);
++      top = astc_search(t1.numbers, t1.numbers, size, 0.0, t1.rest, false, opaque, false, best);
++      const float alone = float(t2.way[t2.alone]), size2 = alone * alone * (1.0 / 65025.0),
++                  size1 = dot(vec4(t2.way), vec4(t2.way)) * (1.0 / 65025.0) - size2;
++      const uint top2 = astc_search(t2.numbers, t2.others, size1, size2, t2.rest, true, opaque, t2.alone == alpha, best);
++      if (top2 != 0u) {
++         top = top2;
++         t1 = t2;
++      }
++   }
++   /* the channels' true names */
++   if (rotation != 0u) {
++      const f16vec2 a = f16vec2(t1.from.a, t1.way.a);
++      const bvec4 r = equal(ivec4(alpha), ivec4(0, 1, 2, 3));
++      t1.from.a = t1.from[alpha];
++      t1.way.a = t1.way[alpha];
++      t1.from = mix(t1.from, f16vec4(a.x), r);
++      t1.way = mix(t1.way, f16vec4(a.y), r);
++      t1.alone = t1.alone == 3 ? alpha : t1.alone == alpha ? 3 : t1.alone;
++   }
++   bcn_block_end(at, astc_pack(t1, top, opaque));
++}
+diff --git a/src/vulkan/runtime/bcn/meson.build b/src/vulkan/runtime/bcn/meson.build
+index 3bca1795c62..05dbfc414ee 100644
+--- a/src/vulkan/runtime/bcn/meson.build
++++ b/src/vulkan/runtime/bcn/meson.build
+@@ -50,6 +50,7 @@ foreach s : [
+   ['bc6_astc', 'bcn_bc6_astc.comp', []],
+   ['bc2_astc', 'bcn_bc3_astc.comp', ['-DBCN_BC2']],
+   ['bc3_astc', 'bcn_bc3_astc.comp', []],
++  ['bc7_astc', 'bcn_bc7_astc.comp', []],
+ ]
+   foreach d : bcn_variants
+     name = 'bcn_@0@_@1@_spv'.format(s[0], d[0])
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.c b/src/vulkan/runtime/vk_texcompress_bcn.c
+index 6b3d212742a..f19b6034a18 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.c
++++ b/src/vulkan/runtime/vk_texcompress_bcn.c
+@@ -75,6 +75,10 @@
+ #include "bcn_bc3_astc_2d_buf_spv.h"
+ #include "bcn_bc3_astc_3d_spv.h"
+ #include "bcn_bc3_astc_3d_buf_spv.h"
++#include "bcn_bc7_astc_2d_spv.h"
++#include "bcn_bc7_astc_2d_buf_spv.h"
++#include "bcn_bc7_astc_3d_spv.h"
++#include "bcn_bc7_astc_3d_buf_spv.h"
+ #include "bcn_s3tc_frag_2d_spv.h"
+ #include "bcn_s3tc_frag_2d_buf_spv.h"
+ #include "bcn_s3tc_frag_3d_spv.h"
+@@ -135,6 +139,7 @@ static const struct bcn_shader bcn_eac_rg11 = BCN_SHADER(eac_rg11, 32);
+ static const struct bcn_shader bcn_bc6_astc = BCN_SHADER(bc6_astc, 32);
+ static const struct bcn_shader bcn_bc2_astc = BCN_SHADER(bc2_astc, 32);
+ static const struct bcn_shader bcn_bc3_astc = BCN_SHADER(bc3_astc, 32);
++static const struct bcn_shader bcn_bc7_astc = BCN_SHADER(bc7_astc, 32);
+ 
+ /* Each kind is a shader and the values of its specialization constants
+  * 0 and 1 (see the shaders: USE_ALPHA/BC_VERSION for s3tc, SIGNED for the
+@@ -170,6 +175,7 @@ static const struct {
+    [VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_EAC] = {&bcn_eac_rg11, {false, 0}},
+    [VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_EAC] = {&bcn_eac_rg11, {true, 0}},
+    [VK_TEXCOMPRESS_BCN_BC6H_UFLOAT_TO_ASTC] = {&bcn_bc6_astc, {0, 0}},
++   [VK_TEXCOMPRESS_BCN_BC7_TO_ASTC] = {&bcn_bc7_astc, {0, 0}},
+    [VK_TEXCOMPRESS_BCN_BC4_UNORM_TO_R8] = {&bcn_rgtc1_8, {false, 0}},
+    [VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_R8] = {&bcn_rgtc1_8, {true, 0}},
+    [VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_RG8] = {&bcn_rgtc2_8, {false, 0}},
+@@ -476,6 +482,7 @@ vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcompress_bcn
+       [VK_TEXCOMPRESS_BCN_BC5_UNORM] = VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_EAC,
+       [VK_TEXCOMPRESS_BCN_BC5_SNORM] = VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_EAC,
+       [VK_TEXCOMPRESS_BCN_BC6H_UFLOAT] = VK_TEXCOMPRESS_BCN_BC6H_UFLOAT_TO_ASTC,
++      [VK_TEXCOMPRESS_BCN_BC7] = VK_TEXCOMPRESS_BCN_BC7_TO_ASTC,
+    };
+    static const enum vk_texcompress_bcn_kind to_texels[] = {
+       [VK_TEXCOMPRESS_BCN_BC4_UNORM] = VK_TEXCOMPRESS_BCN_BC4_UNORM_TO_R8,
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.h b/src/vulkan/runtime/vk_texcompress_bcn.h
+index 2300a1cf5a6..6ed8a6fcabe 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.h
++++ b/src/vulkan/runtime/vk_texcompress_bcn.h
+@@ -65,6 +65,7 @@ enum vk_texcompress_bcn_kind {
+    VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_EAC,
+    VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_EAC,
+    VK_TEXCOMPRESS_BCN_BC6H_UFLOAT_TO_ASTC,
++   VK_TEXCOMPRESS_BCN_BC7_TO_ASTC,
+    VK_TEXCOMPRESS_BCN_BC4_UNORM_TO_R8,
+    VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_R8,
+    VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_RG8,
+@@ -164,7 +165,8 @@ VkResult vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompre
+  *    to ASTC HDR (bcn/bcn_bc6_astc.comp), as large as the BC blocks, one line
+  *    of colours per block. BC2 and BC3 to ASTC (bcn/bcn_bc3_astc.comp), as
+  *    large as the BC blocks, a line of colours and one of alphas per block,
+- *    for the decode mode of BC1.
++ *    for the decode mode of BC1. BC7 to ASTC (bcn/bcn_bc7_astc.comp), the
++ *    same, or one line of colours with their alpha.
+  *  - texels: smaller ones than the exact decode's, half its memory. BC4/BC5
+  *    to R8/R8G8 UNORM or SNORM (bcn/bcn_rgtc.comp), each value the spec's
+  *    rounded to 8 bits; BC6H UFLOAT to E5B9G9R9_UFLOAT (bcn/bcn_bc6.comp),
+@@ -191,11 +193,13 @@ vk_texcompress_bcn_transcode_format(VkFormat format, enum vk_texcompress_bcn_tar
+       case VK_FORMAT_BC2_UNORM_BLOCK:
+       case VK_FORMAT_BC3_UNORM_BLOCK:
+       case VK_FORMAT_BC4_UNORM_BLOCK:
++      case VK_FORMAT_BC7_UNORM_BLOCK:
+          return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+       case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+       case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+       case VK_FORMAT_BC2_SRGB_BLOCK:
+       case VK_FORMAT_BC3_SRGB_BLOCK:
++      case VK_FORMAT_BC7_SRGB_BLOCK:
+          return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+       case VK_FORMAT_BC4_SNORM_BLOCK:
+          return VK_FORMAT_EAC_R11_SNORM_BLOCK;

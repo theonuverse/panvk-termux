@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:11:43 +0100
+Subject: [PATCH 105/106] panvk: place the dummy sampler where linked pipelines
+ read it
+
+What: A fragment shader's varying descriptors are counted before its
+ descriptor accesses are lowered, not after the compile.
+Why: In pipelines linked from libraries, reads without a sampler (texelFetch,
+ Direct3D's Load) gave 0. DXVK draws the first picture of every new pipeline
+ with such a pipeline, so whole surfaces were black for a moment.
+ The driver set of a fragment shader holds the varyings' Attribute
+ Descriptors, then the dummy sampler, then the dynamic buffers.
+ panvk_lower_nir() writes the places of the last two into the shader and took
+ the count as 0, as it was only set after the compile. That is right when the
+ vertex stage is known (LD_VAR_BUF needs no descriptors) and wrong when it is
+ not, or when a varying is out of LD_VAR_BUF's reach. So the shader took a
+ varying's descriptor for its sampler. The clip/cull test of these pipelines
+ reads up to four varyings, so here not even a shader without any was right.
+How: fs_may_use_ld_var() tells from the vertex stage's layout whether LD_VAR can
+ come up; if so there is a descriptor for each input and for each slot the
+ clip/cull test may add. An assert compares it with what the compiler did.
+Reference: Mesa caf5a2640b1 ("panvk,panfrost: Always emit ld_var_buf when
+ possible") moved the count behind the compile; before it was where it is now.
+Tested: Mali-G1-Ultra. CTS, 9913 cases with pipeline libraries, clip distances
+ and barycentrics: 262 failed before, 1 now (empty_fs.primitive_discard, which
+ fails with older drivers too), no new one. Among the repaired:
+ descriptor_limits, push_descriptor, input_attachments, emulate_msrtss,
+ sample_id. tools/dxcube "dxbc11 first", a grey texture read with Load onto
+ targets of four formats: every first picture was 0, all are right now.
+ bcn_upload, the BC list of the CTS, dxbc11 check and dxbc12 as before.
+No functional change on: pipelines compiled as a whole whose varyings are in
+ reach of LD_VAR_BUF.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 62 +++++++++++++++++++++------
+ 1 file changed, 48 insertions(+), 14 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 64c879f535d..5eb75350421 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1948,6 +1948,28 @@ panvk_shader_copy_xfb_info(struct panvk_device *dev,
+    return VK_SUCCESS;
+ }
+ 
++#if PAN_ARCH >= 9
++/* Whether a fragment shader may read varyings with LD_VAR[_IMM], which needs an
++ * Attribute Descriptor for each: if the vertex stage is not known (pipeline
++ * libraries), or if it writes a varying beyond what LD_VAR_BUF[_IMM]'s offset
++ * reaches. TODO: only those beyond need a descriptor.
++ */
++static bool
++fs_may_use_ld_var(const struct pan_varying_layout *vs_layout)
++{
++   if (!vs_layout)
++      return true;
++
++   for (unsigned i = 0; i < vs_layout->count; i++) {
++      const struct pan_varying_slot *slot = &vs_layout->slots[i];
++      if (!pan_varying_slot_is_empty(slot) &&
++          slot->offset >= pan_ld_var_buf_off_size(PAN_ARCH))
++         return true;
++   }
++   return false;
++}
++#endif
++
+ static VkResult
+ panvk_compile_shader(struct panvk_device *dev,
+                      struct vk_shader_compile_info *info,
+@@ -2283,13 +2305,6 @@ panvk_compile_shader(struct panvk_device *dev,
+       /* VS (if known) decides the memory layout */
+       inputs.varying_layout = vs_varying_layout;
+ 
+-      panvk_lower_nir(dev, nir, info->set_layout_count, info->set_layouts,
+-                      info->robustness, state, &shader->desc_info);
+-
+-      nir_assign_io_var_locations(nir, nir_var_shader_out);
+-      panvk_lower_nir_io(nir);
+-      pan_nir_lower_mediump_io(nir);
+-
+ #if PAN_ARCH >= 10
+       /* Clip/cull test: always when the vertex stage is not known (pipeline
+        * libraries), else only when it writes clip or cull distances.
+@@ -2303,6 +2318,30 @@ panvk_compile_shader(struct panvk_device *dev,
+                clip_slots |= BITFIELD_BIT(k);
+          }
+       }
++#endif
++
++#if PAN_ARCH >= 9
++      /* The dummy sampler and the dynamic buffers come after the varyings'
++       * Attribute Descriptors, and panvk_lower_nir() writes their places into
++       * the shader. So count the descriptors now, not after the compile: one
++       * for each input, and for those the clip/cull test may add.
++       */
++      if (fs_may_use_ld_var(vs_varying_layout)) {
++         shader->desc_info.fs_varying_attr_desc_count = nir->num_inputs;
++#if PAN_ARCH >= 10
++         shader->desc_info.fs_varying_attr_desc_count += util_bitcount(clip_slots);
++#endif
++      }
++#endif
++
++      panvk_lower_nir(dev, nir, info->set_layout_count, info->set_layouts,
++                      info->robustness, state, &shader->desc_info);
++
++      nir_assign_io_var_locations(nir, nir_var_shader_out);
++      panvk_lower_nir_io(nir);
++      pan_nir_lower_mediump_io(nir);
++
++#if PAN_ARCH >= 10
+       bool fs_orig_discard = false, fs_writes_memory = false;
+       if (clip_slots) {
+          nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+@@ -2330,13 +2369,8 @@ panvk_compile_shader(struct panvk_device *dev,
+       }
+ 
+       #if PAN_ARCH >= 9
+-      /* LD_VAR_BUF[_IMM] has a fixed-size offset, when shaders overflow
+-       * that they fall back to LD_VAR[_IMM] and require descriptors.
+-       * TODO: We could only emit descriptors that overflow the offset,
+-       *       saving a bit of space.
+-       */
+-      shader->desc_info.fs_varying_attr_desc_count =
+-         variant->info.bifrost.uses_ld_var ? nir->num_inputs : 0;
++      assert(!variant->info.bifrost.uses_ld_var ||
++             nir->num_inputs <= shader->desc_info.fs_varying_attr_desc_count);
+       #endif
+ 
+ #if PAN_ARCH >= 10

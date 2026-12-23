@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:16:51 +0100
+Subject: [PATCH 099/106] vulkan/runtime: BC4 and BC5 values with fewer steps
+
+What: bcn_rgtc_palette() makes the values between a block's two ends by adding
+ the same step, instead of by a multiplication and a choice for each.
+Why: In a BC4 block it is most of the work.
+How: Value c is (e0 * n + (e1 - e0) * (c - 1)) * K + 2^(S-1) >> S with one K
+ and S for the whole block: 32-bit two's complement holds every sum, but for
+ the signed 16-bit kind, whose magnitude is still multiplied.
+Reference: Khronos Data Format Specification, "RGTC Compressed Texture Image
+ Formats"; docs/BCN-2X.md, "E5".
+Tested: tools/bcn-test/bcn_magic.py runs it for every pair of ends of the four
+ kinds against the exact fractions: the same. Mali-G1-Ultra: the BC4 decode
+ of the next commit 0.24 to 0.19 ms for 2048x2048. Checks as there.
+No functional change on: every value, they are the same.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/vulkan/runtime/bcn/bcn_rgtc.h | 83 ++++++++++++++++---------------
+ 1 file changed, 44 insertions(+), 39 deletions(-)
+
+diff --git a/src/vulkan/runtime/bcn/bcn_rgtc.h b/src/vulkan/runtime/bcn/bcn_rgtc.h
+index 54f72f5d0e5..a6df6287b77 100644
+--- a/src/vulkan/runtime/bcn/bcn_rgtc.h
++++ b/src/vulkan/runtime/bcn/bcn_rgtc.h
+@@ -41,61 +41,66 @@ bcn_scale(uint n, uint k, uint s)
+ uvec4
+ bcn_rgtc_palette(uint word, int kind)
+ {
+-   bool is_signed = kind == BCN_RGTC_SNORM16 || kind == BCN_RGTC_SNORM8;
+-   bool eight_bits = kind == BCN_RGTC_UNORM8 || kind == BCN_RGTC_SNORM8;
+-   int raw0, raw1, emax;
++   const bool is_signed = kind == BCN_RGTC_SNORM16 || kind == BCN_RGTC_SNORM8;
++   const bool eight_bits = kind == BCN_RGTC_UNORM8 || kind == BCN_RGTC_SNORM8;
++   const uint mask = eight_bits ? 0xffu : 0xffffu;
++   int e0, e1;
++   bool eight;
+    if (is_signed) {
+-      raw0 = bitfieldExtract(int(word), 0, 8);
+-      raw1 = bitfieldExtract(int(word), 8, 8);
+-      emax = 127;
++      int raw0 = bitfieldExtract(int(word), 0, 8), raw1 = bitfieldExtract(int(word), 8, 8);
++      eight = raw0 > raw1;
++      e0 = max(raw0, -127);
++      e1 = max(raw1, -127);
+    } else {
+-      raw0 = int(word & 0xffu);
+-      raw1 = int((word >> 8) & 0xffu);
+-      emax = 255;
++      e0 = int(word & 0xffu);
++      e1 = int((word >> 8) & 0xffu);
++      eight = e0 > e1;
+    }
+-   bool eight = raw0 > raw1;
+-   int e0 = max(raw0, -127);
+-   int e1 = max(raw1, -127);
+ 
+-   /* K and S for a division by emax, 5 emax and 7 emax; to 8 bits (out =
+-    * emax) both are a division by 1, 5 and 7, with numerators up to 7 * 255
++   /* K and S for a division by emax (255 or 127), 5 emax and 7 emax; to 8
++    * bits (out = emax) by 1, 5 and 7, with numerators up to 7 * 255
+     */
+    uvec3 k, sh;
+    if (eight_bits) {
+-      k = uvec3(2, 819, 585);
+-      sh = uvec3(1, 12, 12);
++      k = uvec3(1, 819, 585);
++      sh = uvec3(0, 12, 12);
+    } else if (kind == BCN_RGTC_UNORM16) {
+-      k = uvec3(514, 421069, 601527);
+-      sh = uvec3(1, 13, 14);
++      k = uvec3(257, 421069, 601527);
++      sh = uvec3(0, 13, 14);
+    } else {
+       k = uvec3(33025, 6605, 4831087);
+       sh = uvec3(7, 7, 17);
+    }
++   const uint ck = eight ? k.z : k.y, cs = eight ? sh.z : sh.y;
+ 
++   /* Value c from 2 on is the numerator e0 * n + (e1 - e0) * (c - 1), n = 7
++    * or 5: from one to the next the same step. 0 and 1 are the ends.
++    */
+    uint v[8];
+-   [[unroll]] for (int c = 0; c < 8; c++) {
+-      int num;
+-      uint ck, cs;
+-      if (c < 2) {
+-         num = c == 0 ? e0 : e1;
+-         ck = k.x;
+-         cs = sh.x;
+-      } else if (eight) {
+-         num = (8 - c) * e0 + (c - 1) * e1;
+-         ck = k.z;
+-         cs = sh.z;
+-      } else if (c < 6) {
+-         num = (6 - c) * e0 + (c - 1) * e1;
+-         ck = k.y;
+-         cs = sh.y;
+-      } else {
+-         num = c == 6 ? (is_signed ? -emax : 0) : emax;
+-         ck = k.x;
+-         cs = sh.x;
++   int num = e0 * (eight ? 7 : 5), step = e1 - e0;
++   if (kind == BCN_RGTC_SNORM16) {
++      /* too large with a sign: the magnitude, then the sign */
++      v[0] = bcn_scale(uint(abs(e0)), k.x, sh.x);
++      v[1] = bcn_scale(uint(abs(e1)), k.x, sh.x);
++      v[0] = (e0 < 0 ? -v[0] : v[0]) & mask;
++      v[1] = (e1 < 0 ? -v[1] : v[1]) & mask;
++      [[unroll]] for (int c = 2; c < 8; c++) {
++         num += step;
++         uint q = bcn_scale(uint(abs(num)), ck, cs);
++         v[c] = (num < 0 ? -q : q) & mask;
++      }
++   } else {
++      v[0] = (uint(e0) * k.x) & mask;
++      v[1] = (uint(e1) * k.x) & mask;
++      int at = num * int(ck) + (1 << (cs - 1u)), by = step * int(ck);
++      [[unroll]] for (int c = 2; c < 8; c++) {
++         at += by;
++         v[c] = uint(at >> cs) & mask;
+       }
+-      uint q = bcn_scale(uint(abs(num)), ck, cs);
+-      v[c] = (num < 0 ? -q : q) & (eight_bits ? 0xffu : 0xffffu);
+    }
++   const uint lowest = is_signed ? (eight_bits ? 0x81u : 0x8001u) : 0u, highest = is_signed ? mask >> 1 : mask;
++   v[6] = eight ? v[6] : lowest;
++   v[7] = eight ? v[7] : highest;
+    return uvec4(v[0] | v[1] << 16, v[2] | v[3] << 16, v[4] | v[5] << 16, v[6] | v[7] << 16);
+ }
+ 

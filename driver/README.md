@@ -121,4 +121,27 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0081](patches/0081-panvk-decode-BC-uploads-straight-from-memory-drop-un.patch) | panvk: decode BC uploads straight from memory, drop unread blocks |
 | [0082](patches/0082-panvk-emulated-BC4-BC5-UNORM-in-AFRC-at-panvk_bcn_af.patch) | panvk: emulated BC4/BC5 UNORM in AFRC at panvk_bcn_afrc_bpp=8 |
 | [0083](patches/0083-panvk-emulated-BC6H-UFLOAT-in-RGB9E5-with-panvk_bcn_.patch) | panvk: emulated BC6H UFLOAT in RGB9E5 with panvk_bcn_lowmem |
+| [0084](patches/0084-panvk-panvk_bcn_lowmem-BC1-images-no-longer-keep-the.patch) | panvk: panvk_bcn_lowmem BC1 images no longer keep their blocks |
+| [0085](patches/0085-panvk-vulkan-runtime-name-the-targets-of-the-BC-tran.patch) | panvk, vulkan/runtime: name the targets of the BC transcodes |
+| [0086](patches/0086-panvk-panvk_bcn_lowmem-BC4-UNORM-in-ASTC-that-holds-.patch) | panvk: panvk_bcn_lowmem BC4 UNORM in ASTC that holds the blocks |
+| [0087](patches/0087-panvk-panvk_bcn_lowmem-BC5-and-BC4-SNORM-in-EAC-next.patch) | panvk: panvk_bcn_lowmem BC5 and BC4 SNORM in EAC next to the blocks |
+| [0088](patches/0088-panvk-panvk_bcn_lowmem-BC6H-UFLOAT-in-ASTC-HDR.patch) | panvk: panvk_bcn_lowmem BC6H UFLOAT in ASTC HDR |
+| [0089](patches/0089-panvk-panvk_bcn_lowmem-BC2-and-BC3-in-ASTC-next-to-t.patch) | panvk: panvk_bcn_lowmem BC2 and BC3 in ASTC next to the blocks |
+| [0090](patches/0090-panvk-panvk_bcn_lowmem-BC7-in-ASTC-next-to-the-block.patch) | panvk: panvk_bcn_lowmem BC7 in ASTC next to the blocks |
+| [0091](patches/0091-panvk-AFRC-at-16-bits-per-texel-by-default-with-panv.patch) | panvk: AFRC at 16 bits per texel by default with panvk_bcn_lowmem |
+| [0092](patches/0092-panvk-vulkan-runtime-the-BC-decode-writes-the-blocks.patch) | panvk, vulkan/runtime: the BC decode writes the blocks an image keeps |
+| [0093](patches/0093-panvk-emulated-BC-images-without-page-rounding.patch) | panvk: emulated BC images without page rounding |
+| [0094](patches/0094-panvk-panvk_bcn_lowmem-takes-AFRC-only-where-it-fits.patch) | panvk: panvk_bcn_lowmem takes AFRC only where it fits |
+| [0095](patches/0095-panvk-PANVK_DEBUG-bcn_measure_native_wrong_colours.patch) | panvk: PANVK_DEBUG=bcn_measure_native_wrong_colours |
+| [0096](patches/0096-pan-kmod-kbase-memory-whose-size-changes-behind-a-fi.patch) | pan/kmod: kbase, memory whose size changes behind a fixed address |
+| [0097](patches/0097-vulkan-runtime-draw-decoded-BC-texels-into-an-attach.patch) | vulkan/runtime: draw decoded BC texels into an attachment |
+| [0098](patches/0098-panvk-panvk_bcn_pack-the-exact-decode-of-BC-images-i.patch) | panvk: panvk_bcn_pack, the exact decode of BC images in packed AFBC |
+| [0099](patches/0099-vulkan-runtime-BC4-and-BC5-values-with-fewer-steps.patch) | vulkan/runtime: BC4 and BC5 values with fewer steps |
+| [0100](patches/0100-vulkan-runtime-panvk-the-BC-decode-writes-whole-bloc.patch) | vulkan/runtime, panvk: the BC decode writes whole blocks to memory |
+| [0101](patches/0101-panvk-missing-channels-of-emulated-BC-images-outside.patch) | panvk: missing channels of emulated BC images outside of the image |
+| [0102](patches/0102-vulkan-runtime-panvk-exact-BC1_RGB-and-BC6H-without-.patch) | vulkan/runtime, panvk: exact BC1_RGB and BC6H without an alpha channel |
+| [0103](patches/0103-panvk-colour-transform-for-packed-BC6H-images-too.patch) | panvk: colour transform for packed BC6H images too |
+| [0104](patches/0104-panvk-a-fair-native-reference-for-scenes-with-cut-ou.patch) | panvk: a fair native reference for scenes with cut-outs |
+| [0105](patches/0105-panvk-place-the-dummy-sampler-where-linked-pipelines.patch) | panvk: place the dummy sampler where linked pipelines read it |
+| [0106](patches/0106-vulkan-runtime-bcn-BC6H-to-ASTC-HDR-without-wrong-co.patch) | vulkan/runtime/bcn: BC6H to ASTC HDR without wrong colours |
 <!-- /patches -->

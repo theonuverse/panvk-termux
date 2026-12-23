@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:52:31 +0100
+Subject: [PATCH 101/106] panvk: missing channels of emulated BC images outside
+ of the image
+
+What: Views of emulated BC images give 0, 0 and 1 for the channels the BC format
+ does not have, also where a sampler takes the border colour.
+Why: BC1_RGB and BC6H are kept in formats with an alpha channel. Its texels are 1,
+ but with VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK or a custom colour the
+ border's alpha came through; Vulkan wants 1.
+How: The view's swizzle leaves only the channels of the BC format. BC4 kept as
+ ASTC needed that before, now it is the same code for all.
+Reference: Vulkan specification, "Texel Replacement" and "Conversion to RGBA".
+Tested: Mali-G1-Ultra, tools/bcn-test/bcn_border: 12 formats with 3 border
+ colours, 4 wrong before, 0 now, also with panvk_bcn_pack and
+ panvk_bcn_lowmem. bcn_upload exact and lowmem, each with and without
+ TRANSFER_SRC, 32 images each: 0 wrong. BC CTS list (6389 cases): 0 fail, with
+ panvk_bcn_pack 0 fail, with panvk_bcn_lowmem 511 as before (colour values).
+No functional change on: reads inside of an image.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_vX_image_view.c | 38 +++++++++++++----------
+ 1 file changed, 22 insertions(+), 16 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_image_view.c b/src/panfrost/vulkan/panvk_vX_image_view.c
+index 9b27b7986df..56176108de8 100644
+--- a/src/panfrost/vulkan/panvk_vX_image_view.c
++++ b/src/panfrost/vulkan/panvk_vX_image_view.c
+@@ -425,26 +425,32 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
+       if (vk_texcompress_bcn_is_bcn(view->vk.view_format)) {
+          view->pview.format = vk_format_to_pipe_format(
+             panvk_bcn_hidden_format(image->bcn_path, view->vk.view_format));
++
++         /* The channels the BC format does not have are 0, 0 and 1, whatever
++          * the hidden format has there: ASTC has BC4's value in every colour
++          * channel, and a hidden alpha takes the border colour's outside of
++          * the image.
++          */
++         const struct util_format_description *desc = util_format_description(
++            vk_format_to_pipe_format(view->vk.view_format));
++         unsigned char channels[4], swizzle[4];
++
++         for (unsigned c = 0; c < 4; c++) {
++            channels[c] = desc->swizzle[c] <= PIPE_SWIZZLE_W
++                             ? PIPE_SWIZZLE_X + c
++                             : desc->swizzle[c];
++         }
++         util_format_compose_swizzles(channels, view->pview.swizzle, swizzle);
++         memcpy(view->pview.swizzle, swizzle, sizeof(swizzle));
++
+          if (image->bcn_path == PANVK_BCN_BLOCKS) {
+-            if (image->vk.format == VK_FORMAT_BC4_UNORM_BLOCK) {
+-               /* ASTC has the value in every colour channel */
+-               static const unsigned char r001[4] = {
+-                  PIPE_SWIZZLE_X,
+-                  PIPE_SWIZZLE_0,
+-                  PIPE_SWIZZLE_0,
+-                  PIPE_SWIZZLE_1,
+-               };
+-               unsigned char swizzle[4];
+-
+-               util_format_compose_swizzles(r001, view->pview.swizzle,
+-                                            swizzle);
+-               memcpy(view->pview.swizzle, swizzle, sizeof(swizzle));
+-            } else if (image->vk.format == VK_FORMAT_BC6H_UFLOAT_BLOCK) {
++            if (image->vk.format == VK_FORMAT_BC6H_UFLOAT_BLOCK) {
+                view->pview.astc.hdr = true;
+-            } else {
++            } else if (image->vk.format != VK_FORMAT_BC4_UNORM_BLOCK) {
+                /* the RGBA8 decode mode, where every endpoint of the
+                 * transcodes decodes exactly (sRGB is always decoded that
+-                * way); EAC has no such mode
++                * way); EAC has no such mode, BC4's values have more than 8
++                * bits
+                 */
+                view->pview.astc.narrow = true;
+             }

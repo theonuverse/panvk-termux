@@ -1,0 +1,2347 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:41:02 +0100
+Subject: [PATCH 084/106] panvk: panvk_bcn_lowmem BC1 images no longer keep
+ their blocks
+
+What: The ASTC block that a BC1 block becomes with panvk_bcn_lowmem now holds
+ the 64 bits of the BC1 block. Copies out of the image restore them, so an
+ image with VK_IMAGE_USAGE_TRANSFER_SRC_BIT no longer keeps the blocks next
+ to the ASTC plane.
+Why: 2x the BC data instead of 3x (exact: 9x) for every image an application
+ may copy out of, which is every image of DXVK and vkd3d-proton: the size of
+ the ASTC blocks alone. Pictures and times get better too.
+How: bcn_bc1_astc.comp is new. Blocks without black texels become one
+ partition with 4 weights and end points of 192 or 256 levels, blocks with
+ them two partitions, the black one exact; the ASTC encoding that looks best
+ leaves bits of the block over that the texture unit ignores (bits between
+ the colour end points and the weights), and what the end points cannot say
+ of the BC1 colours goes there. bcn_astc_bc1.comp inverts it. PanVK
+ restores in vkCmdCopyImageToMemoryKHR (vkCmdCopyImageToBuffer2 ends there
+ too), copies between images go through memory of the command buffer. A
+ zero-initialised image gets a whole row of zero blocks: the transcoder reads
+ several blocks per invocation group. Sparse images keep their blocks.
+Reference: docs/PLAN-FEDORA-PANVK.md D-0017 and docs/BCN-2X.md; Khronos Data
+ Format Specification, "ASTC Compressed Texture Image Formats" and "S3TC".
+Tested: Mali-G1-Ultra, release build, tools/bcn-test. There and back on the
+ GPU: 318,111,744 blocks (every colour pair, all index words in classes,
+ random ones), 0 wrong; the same shaders on lavapipe 125,173,760, 0 wrong.
+ Memory of a 2048x2048 mip chain 3.00x to 2.00x the blocks. PSNR against the
+ exact decode on 0 A.D.'s textures: RGBA 57.5 to 59.6 dB (worst image 53.3 to
+ 55.3), RGB 56.4 to 58.7. An upload of the chain with real blocks, old and
+ new: 0.58 and 0.76 ms (0 A.D.), 1.10 and 0.90 (hard ones), 2.74 and 1.07
+ (cut-outs). bcn_upload exact and lowmem, with and without TRANSFER_SRC, 32
+ images each, 0 wrong. BC CTS list (6389 cases), default mode: 4675 pass, 0
+ fail, 1714 not supported; with panvk_bcn_lowmem 372 fail as before, all on
+ colour values (not conformant by design), none on copied blocks.
+No functional change on: the default (exact) path; the other formats; GPUs
+ that sample BC.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_bcn.h           |  35 +-
+ src/panfrost/vulkan/panvk_drirc_gen.py    |   6 +-
+ src/panfrost/vulkan/panvk_image.c         |   3 +-
+ src/panfrost/vulkan/panvk_image.h         |   3 +-
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c   | 177 ++++-
+ src/vulkan/runtime/bcn/bcn_astc.h         | 250 ++++++
+ src/vulkan/runtime/bcn/bcn_astc_bc1.comp  | 168 ++++
+ src/vulkan/runtime/bcn/bcn_astc_tables.py |  71 +-
+ src/vulkan/runtime/bcn/bcn_bc1_astc.comp  | 913 +++++++---------------
+ src/vulkan/runtime/bcn/bcn_bc1_astc.h     | 188 +++++
+ src/vulkan/runtime/bcn/meson.build        |  27 +-
+ src/vulkan/runtime/vk_texcompress_bcn.c   |  62 +-
+ src/vulkan/runtime/vk_texcompress_bcn.h   |  31 +-
+ 13 files changed, 1205 insertions(+), 729 deletions(-)
+ create mode 100644 src/vulkan/runtime/bcn/bcn_astc.h
+ create mode 100644 src/vulkan/runtime/bcn/bcn_astc_bc1.comp
+ create mode 100644 src/vulkan/runtime/bcn/bcn_bc1_astc.h
+
+diff --git a/src/panfrost/vulkan/panvk_bcn.h b/src/panfrost/vulkan/panvk_bcn.h
+index 2fc23aba065..6bf3c469bee 100644
+--- a/src/panfrost/vulkan/panvk_bcn.h
++++ b/src/panfrost/vulkan/panvk_bcn.h
+@@ -21,7 +21,8 @@
+  * format samples. A copy into the image fills it over the written region,
+  * from the memory the copy reads (panvk_vX_cmd_meta.c). An image the
+  * application may copy out of also keeps its blocks, in plane 0, so that
+- * those copies are exact; one without TRANSFER_SRC usage does not have them
++ * those copies are exact; one without TRANSFER_SRC usage does not have them,
++ * nor one whose hidden plane gives them back bit for bit
+  * (panvk_bcn_keeps_blocks()).
+  *
+  * The path decides the hidden plane's format and how it is filled: exact
+@@ -40,10 +41,11 @@ enum panvk_bcn_path {
+    PANVK_BCN_NONE = 0,
+    /* Decoded by vk_texcompress_bcn into the exact formats, bit-exact. */
+    PANVK_BCN_EXACT,
+-   /* BC1 transcoded by vk_texcompress_bcn into ASTC 4x4 (a quarter of the
+-    * exact plane's memory), sampled with the RGBA8 decode mode: alpha exact,
+-    * colours at most 2/255 off, except opaque texels of three-colour blocks
+-    * whose black texels no ASTC partition pattern isolates.
++   /* BC1 transcoded by vk_texcompress_bcn into ASTC 4x4 (twice the blocks, a
++    * quarter of the exact plane's memory), sampled with the RGBA8 decode mode:
++    * transparent texels exact, colours at most 2/255 off, except some opaque
++    * texels of blocks with black ones that fit no ASTC partition pattern.
++    * Reversible: copies out of the image restore the blocks from it.
+     */
+    PANVK_BCN_BC1_ASTC,
+    /* BC4/BC5 transcoded by vk_texcompress_bcn into R8/R8G8 UNORM or SNORM
+@@ -115,18 +117,29 @@ panvk_bcn_select_path(const struct panvk_physical_device *pdev,
+    return PANVK_BCN_EXACT;
+ }
+ 
++/* Whether the hidden plane gives the blocks back (vk_texcompress_bcn_restore).
++ */
++static inline bool
++panvk_bcn_is_reversible(enum panvk_bcn_path path)
++{
++   return path == PANVK_BCN_BC1_ASTC;
++}
++
+ /* Whether an emulated image has its blocks (plane 0). Only a command that
+  * needs VK_IMAGE_USAGE_TRANSFER_SRC_BIT reads them, so without it they would
+- * be memory nobody looks at. Sparse images keep them: their binding is laid
+- * out for both planes.
++ * be memory nobody looks at, and a reversible hidden plane has them inside.
++ * Sparse images keep them: their binding is laid out for both planes.
+  */
+ static inline bool
+-panvk_bcn_keeps_blocks(VkImageUsageFlags2KHR usage,
++panvk_bcn_keeps_blocks(enum panvk_bcn_path path, VkImageUsageFlags2KHR usage,
+                        VkImageCreateFlags2KHR create_flags)
+ {
+-   return (usage & VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR) ||
+-          (create_flags & (VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR |
+-                           VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR));
++   if (create_flags & (VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR |
++                       VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR))
++      return true;
++
++   return (usage & VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR) &&
++          !panvk_bcn_is_reversible(path);
+ }
+ 
+ /* The format of the hidden plane for an image or view in the BC format
+diff --git a/src/panfrost/vulkan/panvk_drirc_gen.py b/src/panfrost/vulkan/panvk_drirc_gen.py
+index abf419cdb29..47626620f96 100644
+--- a/src/panfrost/vulkan/panvk_drirc_gen.py
++++ b/src/panfrost/vulkan/panvk_drirc_gen.py
+@@ -47,9 +47,9 @@ def declare_options():
+           c_name="bcn_emulation"),
+         B("panvk_bcn_lowmem", False,
+           "Keep emulated BC images in less memory than the exact decode: BC1 as "
+-          "ASTC 4x4 (a third of the memory; texels at most 2/255 off and alpha "
+-          "exact, except opaque texels of BC1 blocks whose black texels fit no "
+-          "ASTC partition pattern), BC4/BC5 as R8/RG8 (half the memory; values "
++          "ASTC 4x4 that also holds the blocks (twice their size; texels at most "
++          "2/255 off and transparent ones exact, except some opaque texels of "
++          "blocks whose black texels fit no ASTC partition pattern), BC4/BC5 as R8/RG8 (half the memory; values "
+           "rounded to 8 bits), "
+           "BC2/BC3/BC7 with fixed-rate compression where the GPU has it "
+           "(panvk_bcn_afrc_bpp), BC6H UFLOAT as RGB9E5 (half the memory, "
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 256be750217..447a251af1f 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -793,7 +793,8 @@ panvk_image_init(struct panvk_image *image,
+    image->bcn_path = panvk_bcn_select_path(phys_dev, image->vk.format);
+    image->bcn_no_blocks =
+       image->bcn_path != PANVK_BCN_NONE &&
+-      !panvk_bcn_keeps_blocks(image->vk.usage, image->vk.create_flags);
++      !panvk_bcn_keeps_blocks(image->bcn_path, image->vk.usage,
++                              image->vk.create_flags);
+ 
+    /* Add any create/usage flags that might be needed for meta operations.
+     * This is run before the modifier selection because some
+diff --git a/src/panfrost/vulkan/panvk_image.h b/src/panfrost/vulkan/panvk_image.h
+index 964455ad69b..b368eb44692 100644
+--- a/src/panfrost/vulkan/panvk_image.h
++++ b/src/panfrost/vulkan/panvk_image.h
+@@ -51,7 +51,8 @@ struct panvk_image {
+ 
+    /* Emulated BC without the blocks: planes[0] has no memory (its layout is
+     * there, its addresses are not valid) and the hidden plane is the image.
+-    * Nothing may read or write the blocks (panvk_bcn_keeps_blocks()).
++    * Nothing may write the blocks, and copies that read them restore them
++    * from the hidden plane (panvk_bcn_keeps_blocks()).
+     */
+    bool bcn_no_blocks;
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index 426e227b5cf..4e792459982 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -502,29 +502,113 @@ cmd_bcn_fill_from_memory(struct panvk_cmd_buffer *cmdbuf,
+    STACK_ARRAY_FINISH(regions);
+ }
+ 
+-/* A copy between images into one that does not keep its blocks: through
+- * memory of the command buffer. Sources are BC images with their blocks (the
+- * usage a copy source needs keeps them) and images with one texel per block.
++/* A copy to memory out of an emulated BC image without its blocks: they are
++ * restored from the hidden plane (panvk_bcn_is_reversible()), by compute
++ * shaders that read it through the texture unit and write the memory, as
++ * vk_meta's copy does, so the application's barriers fit as they are.
++ */
++static void
++cmd_bcn_restore(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
++                const VkCopyDeviceMemoryImageInfoKHR *copy)
++{
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   const bool is_3d = img->vk.image_type == VK_IMAGE_TYPE_3D;
++   struct panvk_cmd_meta_compute_save_ctx save = {0};
++
++   assert(panvk_bcn_is_reversible(img->bcn_path));
++   meta_compute_start(cmdbuf, &save);
++   for (uint32_t i = 0; i < copy->regionCount; i++) {
++      const VkDeviceMemoryImageCopyKHR *c = &copy->pRegions[i];
++      const VkExtent3D mip =
++         vk_image_mip_level_extent(&img->vk, c->imageSubresource.mipLevel);
++      const uint32_t layer_count =
++         is_3d ? 1
++               : vk_image_subresource_layer_count(&img->vk,
++                                                  &c->imageSubresource);
++      const uint32_t row =
++         c->addressRowLength ? c->addressRowLength : c->imageExtent.width;
++      const uint32_t height = c->addressImageHeight ? c->addressImageHeight
++                                                    : c->imageExtent.height;
++      const uint32_t row_blocks = DIV_ROUND_UP(row, 4);
++      const struct vk_texcompress_bcn_source dst = {
++         .address = c->addressRange.address,
++         .row_blocks = row_blocks,
++         .slice_blocks = row_blocks * DIV_ROUND_UP(height, 4),
++      };
++      const VkImageViewUsageCreateInfo usage = {
++         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
++         .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
++      };
++      const VkImageViewCreateInfo info = {
++         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++         .pNext = &usage,
++         .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
++         .image = panvk_image_to_handle(img),
++         .viewType = vk_texcompress_bcn_image_view_type(img->vk.image_type),
++         .format = panvk_bcn_store_format(img->bcn_path, img->vk.format),
++         .subresourceRange = {
++            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++            .baseMipLevel = c->imageSubresource.mipLevel,
++            .levelCount = 1,
++            .baseArrayLayer = is_3d ? 0 : c->imageSubresource.baseArrayLayer,
++            .layerCount = layer_count,
++         },
++      };
++      const VkOffset3D offset = {
++         .x = c->imageOffset.x,
++         .y = c->imageOffset.y,
++         .z = is_3d ? c->imageOffset.z : 0,
++      };
++      const VkExtent3D extent = {
++         .width = MIN2(c->imageExtent.width, mip.width - offset.x),
++         .height = MIN2(c->imageExtent.height, mip.height - offset.y),
++         .depth = is_3d ? c->imageExtent.depth : layer_count,
++      };
++      VkImageView view;
++      VkResult result =
++         vk_meta_create_image_view(&cmdbuf->vk, &dev->meta, &info, &view);
++
++      if (result == VK_SUCCESS)
++         result = vk_texcompress_bcn_restore(
++            &dev->vk, &dev->bcn, panvk_cmd_buffer_to_handle(cmdbuf),
++            img->vk.format, img->vk.image_type, view, c->imageLayout, &dst,
++            offset, extent);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmdbuf->vk, result);
++         break;
++      }
++   }
++   meta_compute_end(cmdbuf, &save);
++}
++
++/* A copy between images one of which is an emulated BC image without its
++ * blocks: through memory of the command buffer, where the blocks are blocks.
++ * The other image may be of any format with texels or blocks of that size.
+  */
+ static void
+ cmd_bcn_copy_through_memory(struct panvk_cmd_buffer *cmdbuf,
+                             const struct panvk_image *src_img,
+-                            struct panvk_image *dst_img,
++                            const struct panvk_image *dst_img,
+                             const VkCopyImageInfo2 *copy)
+ {
++   const bool src_3d = src_img->vk.image_type == VK_IMAGE_TYPE_3D;
++   const bool dst_3d = dst_img->vk.image_type == VK_IMAGE_TYPE_3D;
+    const uint32_t block_B = vk_format_get_blocksize(dst_img->vk.format);
+-   STACK_ARRAY(struct panvk_bcn_region, regions, copy->regionCount);
++   const struct util_format_description *dst_desc =
++      vk_format_description(dst_img->vk.format);
+    STACK_ARRAY(VkDeviceMemoryImageCopyKHR, reads, copy->regionCount);
++   STACK_ARRAY(VkDeviceMemoryImageCopyKHR, writes, copy->regionCount);
+ 
+    for (uint32_t i = 0; i < copy->regionCount; i++) {
+       const VkImageCopy2 *c = &copy->pRegions[i];
+-      const bool src_3d = src_img->vk.image_type == VK_IMAGE_TYPE_3D;
+       const VkExtent3D blocks =
+          vk_image_extent_to_elements(&src_img->vk, c->extent);
+       const uint32_t slices =
+          src_3d ? blocks.depth
+                 : vk_image_subresource_layer_count(&src_img->vk,
+                                                    &c->srcSubresource);
++      const VkExtent3D dst_mip =
++         vk_image_mip_level_extent(&dst_img->vk, c->dstSubresource.mipLevel);
+       const uint64_t size_B =
+          (uint64_t)blocks.width * blocks.height * slices * block_B;
+       const struct pan_ptr mem =
+@@ -542,14 +626,22 @@ cmd_bcn_copy_through_memory(struct panvk_cmd_buffer *cmdbuf,
+          .imageExtent = {c->extent.width, c->extent.height,
+                          src_3d ? c->extent.depth : 1},
+       };
+-      regions[i] = (struct panvk_bcn_region){
+-         .sub = c->dstSubresource,
+-         .layout = copy->dstImageLayout,
+-         .offset = c->dstOffset,
+-         .extent = {blocks.width * 4, blocks.height * 4, slices},
+-         .address = mem.gpu,
+-         .row_blocks = blocks.width,
+-         .slice_blocks = blocks.width * blocks.height,
++      /* The extent is in source texels: as many blocks of the destination,
++       * up to its edge
++       */
++      writes[i] = (VkDeviceMemoryImageCopyKHR){
++         .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR,
++         .addressRange = {.address = mem.gpu, .size = size_B},
++         .imageSubresource = c->dstSubresource,
++         .imageLayout = copy->dstImageLayout,
++         .imageOffset = c->dstOffset,
++         .imageExtent = {
++            .width = MIN2(blocks.width * dst_desc->block.width,
++                          dst_mip.width - c->dstOffset.x),
++            .height = MIN2(blocks.height * dst_desc->block.height,
++                           dst_mip.height - c->dstOffset.y),
++            .depth = dst_3d ? slices : 1,
++         },
+       };
+    }
+ 
+@@ -561,12 +653,36 @@ cmd_bcn_copy_through_memory(struct panvk_cmd_buffer *cmdbuf,
+    };
+    panvk_per_arch(CmdCopyImageToMemoryKHR)(panvk_cmd_buffer_to_handle(cmdbuf),
+                                            &read_info);
+-   cmd_bcn_refill(cmdbuf, dst_img, VK_PIPELINE_STAGE_2_COPY_BIT,
+-                  VK_ACCESS_2_TRANSFER_WRITE_BIT, copy->regionCount, regions);
++
++   const VkMemoryBarrier2 barrier = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
++      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
++      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
++                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++      .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT |
++                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
++   };
++   const VkDependencyInfo dep_info = {
++      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++      .memoryBarrierCount = 1,
++      .pMemoryBarriers = &barrier,
++   };
++   panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf),
++                                       &dep_info);
++
++   const VkCopyDeviceMemoryImageInfoKHR write_info = {
++      .sType = VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO_KHR,
++      .image = copy->dstImage,
++      .regionCount = copy->regionCount,
++      .pRegions = writes,
++   };
++   panvk_per_arch(CmdCopyMemoryToImageKHR)(panvk_cmd_buffer_to_handle(cmdbuf),
++                                           &write_info);
+ 
+ out:
++   STACK_ARRAY_FINISH(writes);
+    STACK_ARRAY_FINISH(reads);
+-   STACK_ARRAY_FINISH(regions);
+ }
+ #endif /* PANVK_HAVE_BCN_DECODER */
+ 
+@@ -594,15 +710,20 @@ panvk_per_arch(cmd_bcn_zero_init)(struct panvk_cmd_buffer *cmdbuf,
+       const uint32_t level_count =
+          vk_image_subresource_level_count(&img->vk, range);
+ 
+-      /* without the blocks: one zero block, for all of them */
+-      VkDeviceAddress zero_block = 0;
++      /* without the blocks: a row of zero blocks, for every row of them */
++      VkDeviceAddress zero_row = 0;
+       if (img->bcn_no_blocks) {
+-         const struct pan_ptr mem = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 16, 16);
++         const VkExtent3D mip =
++            vk_image_mip_level_extent(&img->vk, range->baseMipLevel);
++         const size_t row_B = (size_t)DIV_ROUND_UP(mip.width, 4) *
++                              vk_format_get_blocksize(img->vk.format);
++         const struct pan_ptr mem =
++            panvk_cmd_alloc_dev_mem(cmdbuf, desc, row_B, 16);
+ 
+          if (!mem.gpu)
+             continue;
+-         memset(mem.cpu, 0, 16);
+-         zero_block = mem.gpu;
++         memset(mem.cpu, 0, row_B);
++         zero_row = mem.gpu;
+       }
+ 
+       STACK_ARRAY(struct panvk_bcn_region, regions, level_count);
+@@ -617,7 +738,7 @@ panvk_per_arch(cmd_bcn_zero_init)(struct panvk_cmd_buffer *cmdbuf,
+             .layout = b->newLayout,
+             .extent = vk_image_mip_level_extent(&img->vk,
+                                                 range->baseMipLevel + l),
+-            .address = zero_block,
++            .address = zero_row,
+          };
+       }
+       cmd_bcn_refill(cmdbuf, img, b->srcStageMask, b->srcAccessMask,
+@@ -915,6 +1036,14 @@ panvk_per_arch(CmdCopyImageToMemoryKHR)(
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+    VK_FROM_HANDLE(panvk_image, img, pCopyMemoryInfo->image);
++
++#ifdef PANVK_HAVE_BCN_DECODER
++   if (img->bcn_no_blocks) {
++      cmd_bcn_restore(cmdbuf, img, pCopyMemoryInfo);
++      return;
++   }
++#endif
++
+    struct vk_meta_copy_image_properties img_props =
+       panvk_meta_copy_get_image_properties(img, false, false);
+    struct panvk_cmd_meta_compute_save_ctx save = {0};
+@@ -1078,7 +1207,7 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
+       return;
+ 
+ #ifdef PANVK_HAVE_BCN_DECODER
+-   if (dst_img->bcn_no_blocks) {
++   if (src_img->bcn_no_blocks || dst_img->bcn_no_blocks) {
+       cmd_bcn_copy_through_memory(cmdbuf, src_img, dst_img, pCopyImageInfo);
+       return;
+    }
+diff --git a/src/vulkan/runtime/bcn/bcn_astc.h b/src/vulkan/runtime/bcn/bcn_astc.h
+new file mode 100644
+index 00000000000..6b499ac6115
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_astc.h
+@@ -0,0 +1,250 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Shared parts of the transcoders from BC to formats with 4x4 blocks (ASTC
++ * 4x4, EAC), one invocation per block: the interface, and the packing of ASTC
++ * blocks (Khronos Data Format Specification, ASTC chapter).
++ *
++ * Source as in bcn_common.h: a view of the BC image with one texel per block,
++ * or with BCN_BUFFER the blocks in memory (BCN_BLOCK_BYTES, 8 or 16).
++ * Destination: a UINT view of the image with one texel per block
++ * (BCN_OUT_FORMAT). With BCN_RESTORE the way back: the source is the image,
++ * the blocks go to memory.
++ *
++ *    uvec4 b;
++ *    ivec3 c;
++ *    if (!bcn_block_begin(b, c))
++ *       return;
++ *    bcn_block_end(c, ...);
++ */
++
++#ifndef BCN_ASTC_H
++#define BCN_ASTC_H
++
++#extension GL_EXT_samplerless_texture_functions : require
++#extension GL_EXT_control_flow_attributes : require
++#if defined(BCN_BUFFER) || defined(BCN_RESTORE)
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#endif
++
++/* must match the workgroup size in vk_texcompress_bcn.c */
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++#ifdef BCN_RESTORE
++layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer bcn_out8 { uvec2 v; };
++#elif defined(BCN_BUFFER)
++layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer bcn_mem8 { uvec2 v; };
++layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer bcn_mem16 { uvec4 v; };
++#endif
++#if !defined(BCN_BUFFER) || defined(BCN_RESTORE)
++#ifdef BCN_3D
++layout(set = 0, binding = 0) uniform utexture3D u_blocks;
++#else
++layout(set = 0, binding = 0) uniform utexture2DArray u_blocks;
++#endif
++#endif
++#ifndef BCN_RESTORE
++#ifdef BCN_3D
++layout(set = 0, binding = 1, BCN_OUT_FORMAT) writeonly uniform uimage3D u_out;
++#else
++layout(set = 0, binding = 1, BCN_OUT_FORMAT) writeonly uniform uimage2DArray u_out;
++#endif
++#endif
++
++/* Must match struct vk_texcompress_bcn_push_constants. */
++layout(push_constant) uniform Registers
++{
++   ivec3 offset;
++   uint row_blocks;
++   ivec3 extent;
++   uint slice_blocks;
++#if defined(BCN_BUFFER) || defined(BCN_RESTORE)
++   uint64_t blocks;
++#endif
++} regs;
++
++uint
++bcn_block_index(ivec3 rel)
++{
++   return uint(rel.z) * regs.slice_blocks + uint(rel.y) * regs.row_blocks + uint(rel.x);
++}
++
++/* The invocation's block, and where its result goes. False past the region. */
++bool
++bcn_block_begin(out uvec4 b, out ivec3 c)
++{
++   ivec3 rel = ivec3(gl_GlobalInvocationID.xy, gl_WorkGroupID.z);
++   b = uvec4(0u);
++   c = ivec3((regs.offset.xy >> 2) + rel.xy, regs.offset.z + rel.z);
++   if (any(greaterThanEqual(rel.xy * 4, regs.extent.xy)) || rel.z >= regs.extent.z)
++      return false;
++#if defined(BCN_BUFFER) && !defined(BCN_RESTORE)
++   if (BCN_BLOCK_BYTES == 8)
++      b.xy = bcn_mem8(regs.blocks + uint64_t(bcn_block_index(rel)) * 8ul).v;
++   else
++      b = bcn_mem16(regs.blocks + uint64_t(bcn_block_index(rel)) * 16ul).v;
++#else
++   b = texelFetch(u_blocks, c, 0);
++#endif
++   return true;
++}
++
++void
++bcn_block_end(ivec3 c, uvec4 result)
++{
++#ifdef BCN_RESTORE
++   ivec3 rel = ivec3(gl_GlobalInvocationID.xy, gl_WorkGroupID.z);
++   bcn_out8(regs.blocks + uint64_t(bcn_block_index(rel)) * 8ul).v = result.xy;
++#else
++   imageStore(u_out, c, result);
++#endif
++}
++
++/* ---- bits of a 128-bit block ----------------------------------------------- */
++
++/* v (n bits) at bit pos: cheap when pos and n are constants */
++void
++bcn_put(inout uvec4 b, uint pos, uint n, uint v)
++{
++   uint w = pos >> 5u, s = pos & 31u;
++   b[w] |= v << s;
++   if (s + n > 32u)
++      b[w + 1u] |= v >> (32u - s);
++}
++
++/* n (up to 32) bits from bit pos */
++uint
++bcn_get(uvec4 b, uint pos, uint n)
++{
++   uint w = pos >> 5u, s = pos & 31u, v = b[w] >> s;
++   if (s + n > 32u)
++      v |= b[w + 1u] << (32u - s);
++   return n == 32u ? v : v & ((1u << n) - 1u);
++}
++
++/* ---- trits ------------------------------------------------------------------ */
++
++#include "bcn_astc_tables.h"
++
++/* T for five trits t0 + 3 t1 + 9 t2 + 27 t3 + 81 t4 */
++uint
++astc_trit_T(uint i)
++{
++   return bitfieldExtract(bcn_astc_trit_T[i >> 2u], int(i & 3u) * 8, 8);
++}
++
++/* the five trits of T, 2 bits each */
++uint
++astc_trits_of(uint T)
++{
++   uint c, t3, t4, t0, t1, t2;
++   if ((T & 0x1cu) == 0x1cu) {
++      c = (T >> 5u) << 2u | (T & 3u);
++      t3 = t4 = 2u;
++   } else {
++      c = T & 0x1fu;
++      bool two = (T & 0x60u) == 0x60u;
++      t4 = two ? 2u : T >> 7u;
++      t3 = two ? T >> 7u : (T >> 5u) & 3u;
++   }
++   if ((c & 3u) == 3u) {
++      t2 = 2u;
++      t1 = c >> 4u;
++      t0 = (c >> 2u) & (2u | (~c >> 3u & 1u));
++   } else if ((c & 0xcu) == 0xcu) {
++      t2 = 2u;
++      t1 = 2u;
++      t0 = c & 3u;
++   } else {
++      t2 = c >> 4u;
++      t1 = (c >> 2u) & 3u;
++      t0 = c & (2u | (~c >> 1u & 1u));
++   }
++   return t0 | t1 << 2u | t2 << 4u | t3 << 6u | t4 << 8u;
++}
++
++/* 0..2 in 2-bit fields: the number in base 3 of the n first */
++uint
++astc_base3(uint w, uint n)
++{
++   uint i = 0u, f = 1u;
++   for (uint j = 0u; j < n; j++, f *= 3u)
++      i += bitfieldExtract(w, int(2u * j), 2) * f;
++   return i;
++}
++
++/* Sixteen weights of three levels, 2-bit fields of 0..2, at the block's top. */
++void
++astc_put_weights3(inout uvec4 b, uint w)
++{
++   uint s = astc_trit_T(astc_base3(w, 5u)) | astc_trit_T(astc_base3(w >> 10u, 5u)) << 8u |
++            astc_trit_T(astc_base3(w >> 20u, 5u)) << 16u | (astc_trit_T(w >> 30u) & 3u) << 24u;
++   b.w |= bitfieldReverse(s);
++}
++
++uint
++astc_get_weights3(uvec4 b)
++{
++   uint s = bitfieldReverse(b.w);
++   return astc_trits_of(s & 0xffu) | astc_trits_of((s >> 8u) & 0xffu) << 10u | astc_trits_of((s >> 16u) & 0xffu) << 20u |
++          astc_trits_of((s >> 24u) & 3u) << 30u;
++}
++
++/* 2 - w in the fields of 0..2 that m selects (their low bits) */
++uint
++astc_flip3(uint w, uint m)
++{
++   return w ^ ((~w & m) << 1u);
++}
++
++/* the texels of partition 1 in the two-partition pattern of a seed */
++uint
++astc_part2(uint seed)
++{
++   return bitfieldExtract(bcn_astc_part2[seed >> 1u], int(seed & 1u) * 16, 16);
++}
++
++/* The sets of texels the patterns can put in one partition, 32 at a time: those
++ * of word w (from bcn_astc_set_first[number of texels in need] on) that hold
++ * every texel in need. other: the texels not in need, as masks for the bits.
++ */
++void
++astc_sets_begin(uint need, out uvec4 other[4])
++{
++   const uvec4 bit = uvec4(1u, 2u, 4u, 8u);
++   [[unroll]] for (int q = 0; q < 4; q++)
++      other[q] = mix(uvec4(~0u), uvec4(0u), notEqual(need & (bit << (4 * q)), uvec4(0u)));
++}
++
++uint
++astc_sets_holding(uint w, uvec4 other[4])
++{
++   uvec4 all = uvec4(~0u);
++   [[unroll]] for (uint q = 0u; q < 4u; q++)
++      all &= bcn_astc_set_cols[w * 4u + q] | other[q];
++   return all.x & all.y & all.z & all.w;
++}
++
++/* bits 0..15 to the even bits, and back */
++uint
++bcn_spread(uint m)
++{
++   m = (m | (m << 8u)) & 0x00ff00ffu;
++   m = (m | (m << 4u)) & 0x0f0f0f0fu;
++   m = (m | (m << 2u)) & 0x33333333u;
++   return (m | (m << 1u)) & 0x55555555u;
++}
++
++uint
++bcn_compact(uint x)
++{
++   x = (x | (x >> 1u)) & 0x33333333u;
++   x = (x | (x >> 2u)) & 0x0f0f0f0fu;
++   x = (x | (x >> 4u)) & 0x00ff00ffu;
++   return (x | (x >> 8u)) & 0xffffu;
++}
++
++#endif
+diff --git a/src/vulkan/runtime/bcn/bcn_astc_bc1.comp b/src/vulkan/runtime/bcn/bcn_astc_bc1.comp
+new file mode 100644
+index 00000000000..9eaca76da1e
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_astc_bc1.comp
+@@ -0,0 +1,168 @@
++#version 450
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* The way back of bcn_bc1_astc.comp: the BC1 blocks, bit for bit, from the
++ * ASTC blocks that transcoder made (nothing else is understood).
++ */
++
++#extension GL_GOOGLE_include_directive : require
++
++#define BCN_RESTORE
++#include "bcn_astc.h"
++#include "bcn_bc1_astc.h"
++
++/* the 5 values (4 bits and a trit each) of 28 bits */
++void
++untrits4(uint q, out uint v[5])
++{
++   const uint T = bitfieldExtract(q, 4, 2) | bitfieldExtract(q, 10, 2) << 2u | bitfieldExtract(q, 16, 1) << 4u |
++                  bitfieldExtract(q, 21, 2) << 5u | bitfieldExtract(q, 27, 1) << 7u;
++   const uint d = astc_trits_of(T);
++   v[0] = bitfieldExtract(q, 0, 4) | (d & 3u) << 4u;
++   v[1] = bitfieldExtract(q, 6, 4) | (d & 12u) << 2u;
++   v[2] = bitfieldExtract(q, 12, 4) | (d & 0x30u);
++   v[3] = bitfieldExtract(q, 17, 4) | (d & 0xc0u) >> 2u;
++   v[4] = bitfieldExtract(q, 23, 4) | (d & 0x300u) >> 4u;
++}
++
++uvec2
++restore(uvec4 b)
++{
++   const uint head = b.x & 0x7ffu;
++   ivec3 e0, e1;
++   uint c0, c1, w;
++
++   if ((b.x & 0x1800u) == 0u) {
++      if (((b.x >> 13u) & 15u) == 4u)
++         return uvec2(b.y >> 17u | b.z << 15u, ~0u); /* all black */
++      const uint q0 = b.x >> 17u | b.y << 15u, q1 = b.y >> 17u | b.z << 15u;
++      e0 = ivec3(uvec3(q0 & 255u, (q0 >> 16u) & 255u, q1 & 255u));
++      e1 = ivec3(uvec3((q0 >> 8u) & 255u, q0 >> 24u, (q1 >> 8u) & 255u));
++      c0 = bc1_565(e0);
++      c1 = bc1_565(e1);
++      if (head == 0x42u) {
++         /* four colours: weight 0 1 2 3 is index 0 2 3 1 */
++         w = bitfieldReverse(b.w);
++         if (c0 < c1)
++            w = ~w;
++         const uint l = w & EVEN, h = (w >> 1u) & EVEN;
++         return uvec2(c0 < c1 ? c1 | c0 << 16u : c0 | c1 << 16u, h | (l ^ h) << 1u);
++      }
++      w = astc_get_weights3(b);
++      const bool swap = c0 > c1;
++      if (swap)
++         w = astc_flip3(w, EVEN);
++      /* weight 0 1 2 is index 0 2 1 */
++      return uvec2(swap ? c1 | c0 << 16u : c0 | c1 << 16u, (w & EVEN) << 1u | ((w >> 1u) & EVEN));
++   }
++
++   const uint part1 = astc_part2((b.x >> 13u) & 1023u), kind = (b.x >> 23u) & 3u;
++   bool bp1, alpha = kind == 3u, mixed = false, mixed_rgb = false;
++   uint q0, q1, q2;
++   uvec3 x = uvec3(0u);
++   if (kind == 2u) {
++      /* black alone, 7-bit codes */
++      bp1 = (b.x & 1u << 25u) != 0u;
++      q0 = (b.x >> 29u | b.y << 3u) & 0xfffffffu;
++      q1 = (b.y >> 25u | b.z << 7u) & 0xfffffffu;
++      q2 = b.z >> 21u | b.w << 11u;
++      const uint r = bp1 ? q0 : q1, s = bp1 ? q1 : q2;
++      const uvec3 l0 = uvec3(r, r >> 14u, s) & 127u, l1 = uvec3(r >> 7u, r >> 21u, s >> 7u) & 127u;
++      e0 = ivec3(l0 << 1u | l0 >> 6u);
++      e1 = ivec3(l1 << 1u | l1 >> 6u);
++      c0 = bc1_565(e0);
++      c1 = bc1_565(e1);
++   } else if (alpha) {
++      bp1 = (b.x & 1u << 28u) == 0u;
++      uint v[5], u[5], t[5];
++      untrits4(b.x >> 29u | b.y << 3u, v);
++      untrits4(b.y >> 25u | b.z << 7u, u);
++      untrits4((b.z >> 21u | b.w << 11u) & 0xfffu, t);
++      uvec3 l0, l1;
++      if (bp1) {
++         l0 = uvec3(v[0], v[2], v[4]);
++         l1 = uvec3(v[1], v[3], u[0]);
++         x = uvec3(u[1], u[2], u[3]);
++      } else {
++         x = uvec3(v[0], v[1], v[2]);
++         l0 = uvec3(u[1], u[3], t[0]);
++         l1 = uvec3(u[2], u[4], t[1]);
++      }
++      l0 = astc_rank48(l0);
++      l1 = astc_rank48(l1);
++      x = astc_rank48(x);
++      c0 = (bc1_565(astc_value48(l0)) & ~0x7e0u) | (bc1_green48(l0.g) + ((b.w >> 1u) & 1u)) << 5u;
++      c1 = (bc1_565(astc_value48(l1)) & ~0x7e0u) | (bc1_green48(l1.g) + ((b.w >> 2u) & 1u)) << 5u;
++      mixed = (b.w & 8u) != 0u;
++   } else {
++      /* 6-bit codes */
++      bp1 = (b.w & 32u) != 0u;
++      q0 = b.x >> 29u | b.y << 3u;
++      q1 = b.y >> 27u | b.z << 5u;
++      q2 = b.z >> 25u | b.w << 7u;
++      const uvec3 a0 = uvec3(q0, q0 >> 12u, q0 >> 24u) & 63u, a1 = uvec3(q0 >> 6u, q0 >> 18u, q1) & 63u,
++                  b0 = uvec3(q1 >> 6u, q1 >> 18u, q2) & 63u, b1 = uvec3(q1 >> 12u, q1 >> 24u, q2 >> 6u) & 63u;
++      const uvec3 l0 = bp1 ? a0 : b0, l1 = bp1 ? a1 : b1;
++      x = bp1 ? b1 : a1;
++      mixed_rgb = ((bp1 ? b0.b : a0.b) & 1u) != 0u;
++      c0 = bc1_565(ivec3(l0 << 2u | l0 >> 4u));
++      c1 = bc1_565(ivec3(l1 << 2u | l1 >> 4u));
++   }
++
++   const uint set2 = bcn_spread(bp1 ? part1 : part1 ^ 0xffffu);
++   w = astc_get_weights3(b);
++   const bool swap = c0 > c1;
++   if (swap) {
++      const uint t = c0;
++      c0 = c1;
++      c1 = t;
++      w = astc_flip3(w, EVEN & ~set2);
++   }
++   const uint half2 = w & EVEN & set2, full2 = (w >> 1u) & EVEN & set2, others2 = half2 | full2;
++   /* the line, and index 3 for weight 0 of the black partition */
++   uint bits = ((w & EVEN) << 1u | ((w >> 1u) & EVEN)) & ~(set2 * 3u);
++   bits |= (set2 & ~others2) * 3u;
++   if (others2 == 0u)
++      return uvec2(c0 | c1 << 16u, bits);
++
++   if (mixed_rgb) {
++      const uint data = bc1_seek(x, 2u + uint(bitCount(half2))), show = data & 3u;
++      bits |= full2 * show;
++      uint at = 2u;
++      for (uint r = half2; r != 0u; r &= r - 1u, at++)
++         bits |= ((show + 1u + ((data >> at) & 1u)) % 3u) << uint(findLSB(r));
++   } else if (half2 != 0u) {
++      const uint data = bc1_seek(x, 3u), show = data >> 1u;
++      bits |= full2 * show | half2 * ((show + 1u + (data & 1u)) % 3u);
++   } else if (mixed) {
++      const uint m = uint(bitCount(others2));
++      uint mul = 1u;
++      for (uint i = 0u; i < m; i++)
++         mul *= 3u;
++      uint num = bc1_seek(x, bc1_xbits[min(m, 7u)]);
++      num += num + 1u < mul / 2u ? 1u : 2u;
++      for (uint r = others2; r != 0u; r &= r - 1u) {
++         const uint q = num / 3u;
++         bits |= (num - 3u * q) << uint(findLSB(r));
++         num = q;
++      }
++   } else {
++      const ivec3 p0 = bc1_rgb(c0), p1 = bc1_rgb(c1), p2 = (p0 + p1 + 1) >> 1;
++      const float top = alpha ? 47.0 : 63.0;
++      const uint i = bc1_slot(p0, p1, p2, top, 0u) == x ? 0u : bc1_slot(p0, p1, p2, top, 1u) == x ? 1u : 2u;
++      bits |= others2 * i;
++   }
++   return uvec2(c0 | c1 << 16u, bits);
++}
++
++void
++main()
++{
++   uvec4 b;
++   ivec3 at;
++   if (bcn_block_begin(b, at))
++      bcn_block_end(at, uvec4(restore(b), 0u, 0u));
++}
+diff --git a/src/vulkan/runtime/bcn/bcn_astc_tables.py b/src/vulkan/runtime/bcn/bcn_astc_tables.py
+index 4d5897b26c7..8ccb3f46a24 100644
+--- a/src/vulkan/runtime/bcn/bcn_astc_tables.py
++++ b/src/vulkan/runtime/bcn/bcn_astc_tables.py
+@@ -1,14 +1,15 @@
+ # Copyright 2026 theonuverse
+ # SPDX-License-Identifier: MIT
+-"""Generate bcn_astc_tables.h, the ASTC tables of the BC1 to ASTC transcoder.
++"""Generate bcn_astc_tables.h, the ASTC tables of the BC to ASTC transcoders.
+ 
+-Both come from the Khronos Data Format Specification, ASTC chapter:
++They come from the Khronos Data Format Specification, ASTC chapter:
+ 
+ - the trit packing: the spec gives the decode of an 8-bit value T into five
+   trits; the encoder needs its inverse (the first T for each trit tuple);
+ - the 2-partition patterns of a 4x4 block: the spec's partition hash for
+   seeds 0 to 1023, one 16-bit mask per seed (bit t: texel t is in
+-  partition 1).
++  partition 1), and the distinct sets of texels they can put in one
++  partition, smallest first.
+ 
+ The output is GLSL: packed constant arrays.
+ """
+@@ -107,19 +108,18 @@ def masks():
+     return out
+ 
+ 
+-def candidates(m):
+-    """The black-partition sets the transcoder's search tries: seed by seed,
+-    the set of partition 1, then of partition 0, each set only where it first
+-    appears (later ones can never win: the search keeps the first lowest).
++def sets(m):
++    """The sets of texels a pattern can put in one partition, each once (the
++    first seed, partition 1 before 0), the smallest first.
+     Each word: seed | partition << 10 | set << 16."""
+     seen, out = set(), []
+     for seed, mask in enumerate(m):
+         for part in (1, 0):
+             b = mask if part else ~mask & 0xffff
+-            if b not in seen:
++            if b and b not in seen:
+                 seen.add(b)
+-                out.append(seed | part << 10 | b << 16)
+-    return out
++                out.append((bin(b).count("1"), len(out), seed | part << 10 | b << 16))
++    return [w for _, _, w in sorted(out)]
+ 
+ 
+ def glsl_array(name, values):
+@@ -146,32 +146,35 @@ def main():
+         f.write(glsl_array("bcn_astc_trit_T", trit_words))
+         f.write("\n/* 2-partition masks of 4x4 blocks, seed 2i in the low half */\n")
+         f.write(glsl_array("bcn_astc_part2", mask_words))
+-        cand = candidates(m)
+-        f.write("\n/* the search's %d distinct black-partition sets, in the order the\n"
+-                " * seeds give them: seed | partition << 10 | set << 16 */\n" % len(cand))
+-        f.write("#define BCN_ASTC_CAND_COUNT %du\n" % len(cand))
+-        f.write(glsl_array("bcn_astc_cand", cand))
+-        # sorted by set: a binary search finds the one candidate equal to a
+-        # block's black texels (the sets are distinct)
+-        srt = sorted((c >> 16) << 10 | i for i, c in enumerate(cand))
+-        f.write("\n/* the same sets sorted: set << 10 | candidate index */\n")
+-        f.write(glsl_array("bcn_astc_cand_sorted", srt))
+-        # per texel, which candidates hold it, as bits: candidate i is bit
+-        # (i >> 4) & 31 of word ((t * 16 + (i & 15)) * 2 + (i >> 9))
+-        assert len(cand) <= 1024
++        cand = sets(m)
++        words = (len(cand) + 31) // 32
++        f.write("\n/* the %d distinct sets of texels a pattern can put in one partition,\n"
++                " * smallest first: seed | partition << 10 | set << 16 */\n" % len(cand))
++        f.write("#define BCN_ASTC_SET_COUNT %du\n" % len(cand))
++        f.write("#define BCN_ASTC_SET_WORDS %du\n" % words)
++        f.write(glsl_array("bcn_astc_sets", cand))
++        # the word of the first set with n texels: where a search for a set
++        # that holds n texels starts
++        first = [min(i for i, c in enumerate(cand) if bin(c >> 16).count("1") >= n) // 32
++                 for n in range(17)]
++        f.write("\n/* the word (of 32 sets) of the first set with n texels or more */\n")
++        f.write(glsl_array("bcn_astc_set_first", first))
++        # which sets hold texel t, as bits: set i is bit i & 31 of component
++        # t & 3 of vector (i >> 5) * 4 + (t >> 2)
+         cols = []
+-        for t in range(16):
+-            for v in range(16):
+-                for h in range(2):
+-                    w = 0
++        for w in range(words):
++            for q in range(4):
++                v = [0] * 4
++                for k in range(4):
+                     for j in range(32):
+-                        i = v + 16 * (32 * h + j)
+-                        if i < len(cand) and (cand[i] >> (16 + t)) & 1:
+-                            w |= 1 << j
+-                    cols.append(w)
+-        f.write("\n/* the candidates that hold texel t: candidate i is bit (i >> 4) & 31\n"
+-                " * of word (t * 16 + (i & 15)) * 2 + (i >> 9) */\n")
+-        f.write(glsl_array("bcn_astc_cand_cols", cols))
++                        i = 32 * w + j
++                        if i < len(cand) and (cand[i] >> (16 + 4 * q + k)) & 1:
++                            v[k] |= 1 << j
++                cols.append("uvec4(%s)" % ", ".join("0x%08xu" % x for x in v))
++        f.write("\n/* the sets that hold texel t: set i is bit i & 31 of component t & 3 of\n"
++                " * vector (i >> 5) * 4 + (t >> 2) */\n")
++        f.write("const uvec4 bcn_astc_set_cols[%d] = uvec4[](\n   %s);\n"
++                % (len(cols), ",\n   ".join(cols)))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/src/vulkan/runtime/bcn/bcn_bc1_astc.comp b/src/vulkan/runtime/bcn/bcn_bc1_astc.comp
+index dc4ba226066..e19a886111e 100644
+--- a/src/vulkan/runtime/bcn/bcn_bc1_astc.comp
++++ b/src/vulkan/runtime/bcn/bcn_bc1_astc.comp
+@@ -4,682 +4,331 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
+-/* BC1 to ASTC 4x4 LDR by repacking, for drivers that keep emulated BC1
+- * images as ASTC (a quarter of the memory of the exact RGBA8 decode). The
+- * specification of every output bit is the CPU reference, lm_bc1_to_astc()
+- * in the repository's tools/bcn-test/bcn_lowmem_ref.h, written from the
+- * Khronos Data Format Specification; the two give the same bytes for every
+- * block.
++/* BC1 to ASTC 4x4 LDR and back (bcn_astc_bc1.comp), for drivers that keep an
++ * emulated BC1 image as ASTC alone: the ASTC block looks like the BC1 block
++ * and holds all of its 64 bits. The GPU ignores what is in the bits of an ASTC
++ * block that its layout leaves over (checked on Mali), and most of this uses
++ * less. The layout says which case it is:
+  *
+- * - Four-colour blocks: one partition, CEM 8 (RGB direct), endpoints in
+- *   8 bits, weights 0, 21, 43, 64 of 64 for BC1's 0, 1/3, 2/3, 1 (2 bits).
+- * - Three-colour blocks without index 3: weights 0, 32, 64 (trits), exact.
+- * - Three-colour blocks with index 3 (black; transparent in BC1_RGBA):
+- *   all black: one partition, CEM 4, constant; else a 2-partition block,
+- *   one partition on the c0-c1 line (CEM 8), the other black alone (CEM 4,
+- *   when one of the 1024 patterns fits the black texels exactly: "pure") or
+- *   black, a palette colour X and their middle (CEM 8), or with alpha black
+- *   and X alone (CEM 12, so alpha stays exact), the pattern and X picked by
+- *   the smallest estimated error.
++ * - four colours: one partition, RGB endpoints, weights 0, 21, 43, 64;
++ * - three colours, no black: one partition, weights 0, 32, 64;
++ * - all black: one partition, luminance and alpha; c0 and c1 in spare bits;
++ * - black in exactly the texels a two-partition pattern has: black (luminance
++ *   and alpha) and the line c0 to c1;
++ * - any other black: a pattern with every black texel in one partition, next
++ *   to a few others there. That partition goes from black to X, the others
++ *   show X. With alpha: RGB endpoints next to RGB scale + alpha, 48 levels;
++ *   without: RGB twice, 64 levels. Which colours the others had:
++ *     SAME   all one index: X is that colour, which tells the index
++ *            (bc1_slot())
++ *     TWO    no alpha, two indices: they show X and the middle between X and
++ *            black, three low bits of X say which two. Black may give way
++ *     MIXED  anything else, flagged: the low bits of X hold the indices.
++ *            With alpha X is the mean; without, one index shows X and the
++ *            others the middle
+  *
+- * Sampled with the R8G8B8A8_UNORM decode mode (VK_EXT_astc_decode_mode),
+- * every endpoint decodes exactly: alpha is exact, colours are at most 2/255
+- * from the BC1 decode, except opaque texels in the last case (black and X).
++ * The endpoint order is free (blue contraction must not fire); which one was
++ * c0 follows from the BC1 mode, c0 > c1 with four colours. So transparent
++ * texels are exact in every block, and the way back needs nothing else.
+  *
+- * Work: one invocation per block, 16x16 blocks per workgroup. A block that
+- * needs the pattern search (three colours with black texels, not all black,
+- * not pure) is searched by its whole subgroup: a ballot lists the subgroup's
+- * blocks that need it, each is shuffled to every lane in turn, the lanes
+- * split the candidates and a subgroup minimum gives the reference's winner;
+- * then the block's own invocation encodes it. Pure blocks are found by a
+- * binary search instead (the candidate sets are distinct, so at most one is
+- * the black set). The search only tries the candidates that can win (see
+- * search()). No shared memory and no workgroup barriers (on Mali they cost
+- * more than the search of most images); the tables are read from constant
+- * memory. Any subgroup size works. Needs subgroup arithmetic, ballot and
+- * shuffle in compute shaders.
+- *
+- * Source: the BC1 image as R32G32_UINT (one texel per block), sampled, or
+- * with BCN_BUFFER the blocks in memory (bcn_common.h).
+- * Destination: the ASTC image as R32G32B32A32_UINT (one texel per block),
+- * storage. Push constants as vk_texcompress_bcn's decoders (texels).
++ * The pattern: the sets of texels the patterns can put in one partition are
++ * sorted by size, and for every texel the table has the sets that hold it as
++ * bits, so 32 sets are looked at together. The first one with all black
++ * texels and others of one index only is as good as it gets; if there is none
++ * (every 2000th block of a game's textures), the estimated errors of the
++ * COVERS smallest sets with all black texels decide.
+  */
+ 
+ #extension GL_GOOGLE_include_directive : require
+-#extension GL_EXT_samplerless_texture_functions : require
+-#extension GL_KHR_shader_subgroup_basic : require
+-#extension GL_KHR_shader_subgroup_arithmetic : require
+-#extension GL_KHR_shader_subgroup_ballot : require
+-#extension GL_KHR_shader_subgroup_shuffle : require
+-#ifdef BCN_BUFFER
+-#extension GL_EXT_buffer_reference : require
+-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+-#endif
+ 
+-layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
++#define BCN_OUT_FORMAT rgba32ui
++#define BCN_BLOCK_BYTES 8
++#include "bcn_astc.h"
++#include "bcn_bc1_astc.h"
+ 
+ /* BC1_RGBA: index 3 of a three-colour block is transparent */
+ layout(constant_id = 0) const bool BCN_ALPHA = false;
+ 
+-#ifdef BCN_BUFFER
+-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer bcn_mem8 { uvec2 v; };
+-#elif defined(BCN_3D)
+-layout(set = 0, binding = 0) uniform utexture3D u_blocks;
+-#else
+-layout(set = 0, binding = 0) uniform utexture2DArray u_blocks;
+-#endif
+-#ifdef BCN_3D
+-layout(set = 0, binding = 1, rgba32ui) writeonly uniform uimage3D u_out;
+-#else
+-layout(set = 0, binding = 1, rgba32ui) writeonly uniform uimage2DArray u_out;
+-#endif
+-
+-layout(push_constant) uniform Registers
+-{
+-   ivec3 offset;
+-   uint row_blocks;
+-   ivec3 extent;
+-   uint slice_blocks;
+-#ifdef BCN_BUFFER
+-   uint64_t blocks;
+-#endif
+-} regs;
+-
+-#include "bcn_astc_tables.h"
+-
+-#define NCAND BCN_ASTC_CAND_COUNT
+-#define EVEN 0x55555555u
+-#define NONE 0xffffffffu
+-
+-
+-/* ---- helpers ----------------------------------------------------------- */
+-
+-void
+-put(inout uvec4 b, uint pos, uint n, uint v)
+-{
+-   uint w = pos >> 5u, s = pos & 31u;
+-   b[w] |= v << s;
+-   if (s + n > 32u)
+-      b[w + 1u] |= v >> (32u - s);
+-}
+-
+-/* Squared errors in float: exact (integers below 2^24), and FMA work
+- * where integer multiplies take Mali's slow unit.
+- */
+-float
+-err4f(vec4 a, vec4 b)
+-{
+-   vec4 d = a - b;
+-   return dot(d, d);
+-}
+-
+-
+-/* The bit replication of an m-bit colour code (5 <= m <= 8) to 8 bits. */
+-uint
+-rep(uint c, uint m)
+-{
+-   return ((c << (8u - m)) | (c >> (2u * m - 8u))) & 0xffu;
+-}
+-
+-/* The nearest m-bit code of v: v >> (8 - m) - 1, + 0, + 1, lowest on ties. */
+-uint
+-quant(uint v, uint m, out uint unq)
+-{
+-   if (m == 8u) {
+-      unq = v; /* 8-bit codes are the values */
+-      return v;
+-   }
+-   int c0 = int(v >> (8u - m)), top = (1 << m) - 1;
+-   uint best = 0u, bd = NONE;
+-   unq = 0u;
+-   for (int c = c0 - 1; c <= c0 + 1; c++) {
+-      if (c < 0 || c > top)
+-         continue;
+-      uint u = rep(uint(c), m), d = uint(abs(int(u) - int(v)));
+-      if (d < bd) {
+-         bd = d;
+-         best = uint(c);
+-         unq = u;
+-      }
+-   }
+-   return best;
+-}
+-
+-/* T of the n trits in the 2-bit fields first.. of w. */
+-uint
+-trit_T(uint w, uint first, uint n)
+-{
+-   uint i = 0u, f = 1u;
+-   for (uint j = 0u; j < n; j++, f *= 3u)
+-      i += ((w >> (2u * (first + j))) & 3u) * f;
+-   return (bcn_astc_trit_T[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu;
+-}
+-
+-uint
+-part_mask(uint s)
+-{
+-   return (bcn_astc_part2[s >> 1u] >> ((s & 1u) * 16u)) & 0xffffu;
+-}
+-
+-/* The 16-bit mask of the 2-bit fields of x that are 1 (x: even bits only). */
+-uint
+-compact(uint x)
+-{
+-   x = (x | (x >> 1u)) & 0x33333333u;
+-   x = (x | (x >> 2u)) & 0x0f0f0f0fu;
+-   x = (x | (x >> 4u)) & 0x00ff00ffu;
+-   return (x | (x >> 8u)) & 0xffffu;
+-}
+-
+-/* The 16-bit mask spread to the low bits of 2-bit fields. */
+-uint
+-spread(uint m)
+-{
+-   m = (m | (m << 8u)) & 0x00ff00ffu;
+-   m = (m | (m << 4u)) & 0x0f0f0f0fu;
+-   m = (m | (m << 2u)) & 0x33333333u;
+-   return (m | (m << 1u)) & EVEN;
+-}
+-
+-/* ---- one partition's endpoints ----------------------------------------- */
+-
+-/* Quantizes the endpoints of a CEM 8 or 12 partition to m bits, appends
+- * the codes (r0 r1 g0 g1 b0 b1 [a0 a1]) at pos, and reports whether the
+- * decoder would blue-contract them, in which case the endpoints were swapped
+- * here and the caller mirrors the partition's weights.
+- */
+-bool
+-put_rgb_endpoints(inout uvec4 blk, inout uint pos, uvec4 e0, uvec4 e1, uint m, bool rgba)
+-{
+-   uvec4 c0, c1, u0, u1;
+-   uint nc = rgba ? 4u : 3u;
+-   for (uint ch = 0u; ch < 4u; ch++) {
+-      uint t;
+-      c0[ch] = quant(e0[ch], m, t);
+-      u0[ch] = t;
+-      c1[ch] = quant(e1[ch], m, t);
+-      u1[ch] = t;
+-   }
+-   bool swap = u1.r + u1.g + u1.b < u0.r + u0.g + u0.b;
+-   if (swap) {
+-      uvec4 t = c0;
+-      c0 = c1;
+-      c1 = t;
+-   }
+-   for (uint ch = 0u; ch < nc; ch++) {
+-      put(blk, pos, m, c0[ch]);
+-      put(blk, pos + m, m, c1[ch]);
+-      pos += 2u * m;
+-   }
+-   return swap;
+-}
++#define COVERS 16
++#define SAME 0
++#define TWO 1
++#define MIXED 2
+ 
+-/* The colour codes of a 2-partition block as they are appended: a 96-bit
+- * shift register filled from the top, so that with m fixed each code costs
+- * a few constant shifts (no bit position known only at run time, which
+- * Mali compiles to selects over the block's words).
+- */
+-struct ise {
+-   uint a0, a1, a2;
+-};
++/* ---- one partition --------------------------------------------------------- */
+ 
+-void
+-push(inout ise q, uint m, uint v)
+-{
+-   q.a0 = (q.a0 >> m) | (q.a1 << (32u - m));
+-   q.a1 = (q.a1 >> m) | (q.a2 << (32u - m));
+-   q.a2 = (q.a2 >> m) | (v << (32u - m));
+-}
+-
+-/* The codes of a CEM 8 or 12 partition, as put_rgb_endpoints(). */
+-bool
+-push_rgb_endpoints(inout ise q, uvec4 e0, uvec4 e1, uint m, bool rgba)
++uvec4
++one_partition(bool four, uint c0, uint c1, ivec3 p0, ivec3 p1, uint lo, uint hi)
+ {
+-   uvec4 c0, c1, u0, u1;
+-   for (uint ch = 0u; ch < 4u; ch++) {
+-      uint t;
+-      c0[ch] = quant(e0[ch], m, t);
+-      u0[ch] = t;
+-      c1[ch] = quant(e1[ch], m, t);
+-      u1[ch] = t;
+-   }
+-   bool swap = u1.r + u1.g + u1.b < u0.r + u0.g + u0.b;
+-   uvec4 f = swap ? c1 : c0, l = swap ? c0 : c1;
+-   push(q, m, f.r);
+-   push(q, m, l.r);
+-   push(q, m, f.g);
+-   push(q, m, l.g);
+-   push(q, m, f.b);
+-   push(q, m, l.b);
+-   if (rgba) {
+-      push(q, m, f.a);
+-      push(q, m, l.a);
++   if (four)
++      nudge(c0, c1, vec4(ivec4(bitCount(~(lo | hi) & EVEN), bitCount(lo & ~hi), bitCount(~lo & hi), bitCount(lo & hi))), p0, p1);
++   bool swap = sum3(p1) < sum3(p0);
++   uvec4 b = rgb8((four ? 0x42u : 0x51u) | 8u << 13u, swap ? p1 : p0, swap ? p0 : p1);
++   if (four) {
++      /* index 0 1 2 3 has weight 0 3 1 2 */
++      uint w = lo << 1u | (lo ^ hi);
++      b.w = bitfieldReverse(swap ? ~w : w);
++   } else {
++      /* index 0 1 2 has weight 0 2 1 */
++      uint w = lo << 1u | hi;
++      astc_put_weights3(b, swap ? astc_flip3(w, EVEN) : w);
+    }
+-   return swap;
++   return b;
+ }
+ 
+-/* The n bits of q (n > 64, its last pushed) at bit pos of the block. */
+-void
+-put_ise(inout uvec4 blk, ise q, uint n, uint pos)
+-{
+-   /* down to bit 0: a shift right by 96 - n (< 32) */
+-   uint r = 96u - n;
+-   uint b0 = r == 0u ? q.a0 : (q.a0 >> r) | (q.a1 << (32u - r));
+-   uint b1 = r == 0u ? q.a1 : (q.a1 >> r) | (q.a2 << (32u - r));
+-   uint b2 = q.a2 >> r;
+-   /* up to pos (0 < pos < 32) */
+-   blk.x |= b0 << pos;
+-   blk.y |= (b0 >> (32u - pos)) | (b1 << pos);
+-   blk.z |= (b1 >> (32u - pos)) | (b2 << pos);
+-   blk.w |= b2 >> (32u - pos);
+-}
+-
+-/* A constant-black CEM 4 partition: L0 L1 A0 A1 = 0 0 a a, in m bits. */
+-void
+-put_black_endpoints(inout uvec4 blk, inout uint pos, uint a, uint m)
+-{
+-   uint t, ca = quant(a, m, t);
+-   put(blk, pos + 2u * m, m, ca);
+-   put(blk, pos + 3u * m, m, ca);
+-   pos += 4u * m;
+-}
+-
+-/* The 16 trit weights (w: 2-bit fields of 0..2) as the 26-bit ISE stream,
+- * at the block's top.
+- */
+-void
+-put_trit_weights(inout uvec4 blk, uint w)
+-{
+-   uint s = trit_T(w, 0u, 5u) | trit_T(w, 5u, 5u) << 8u | trit_T(w, 10u, 5u) << 16u |
+-            (trit_T(w, 15u, 1u) & 3u) << 24u;
+-   blk.w |= bitfieldReverse(s);
+-}
+-
+-/* 2 - w in the 2-bit fields of 0..2 of w selected by m (low bits): 0 and 2
+- * swap by flipping the high bit where the low bit is clear.
+- */
+-uint
+-mirror_trits(uint w, uint m)
+-{
+-   return w ^ ((~w & m) << 1u);
+-}
+-
+-/* ---- the block --------------------------------------------------------- */
+-
+-struct bc1 {
+-   uvec4 pal[4];
+-   uint bits; /* the 16 indices, 2 bits each */
+-   bool four;
+-   uint blk3; /* black texels (index 3 of a three-colour block) */
+-   uint mk0, mk1, mk2; /* texels of index 0, 1, 2 */
+-};
++/* ---- two partitions -------------------------------------------------------- */
+ 
+-bc1
+-unpack(uvec2 b)
+-{
+-   bc1 s;
+-   uint c0 = b.x & 0xffffu, c1 = b.x >> 16u;
+-   s.bits = b.y;
+-   s.four = c0 > c1;
+-   for (uint k = 0u; k < 2u; k++) {
+-      uint e = k == 0u ? c0 : c1;
+-      uint r = e >> 11u, g = (e >> 5u) & 63u, bl = e & 31u;
+-      /* the spec's x * 255 / 31 (or 63), rounded: no ties (odd divisors);
+-       * the float product by the reciprocal truncates to the same integer
+-       * for every code (checked for all 32 and 64)
+-       */
+-      vec3 n = vec3(uvec3(r * 255u + 15u, g * 255u + 31u, bl * 255u + 15u));
+-      s.pal[k] = uvec4(uvec3(n * vec3(1.0 / 31.0, 1.0 / 63.0, 1.0 / 31.0)), 255u);
+-   }
+-   s.pal[2] = (s.pal[0] + s.pal[1] + 1u) >> 1u;
+-   s.pal[3] = uvec4(0u, 0u, 0u, BCN_ALPHA ? 0u : 255u);
+-
+-   uint lo = b.y & EVEN, hi = (b.y >> 1u) & EVEN;
+-   s.mk0 = compact(~lo & ~hi & EVEN);
+-   s.mk1 = compact(lo & ~hi);
+-   s.mk2 = compact(~lo & hi);
+-   s.blk3 = s.four ? 0u : compact(lo & hi);
+-   return s;
+-}
+-
+-/* The search's costs: e3l a black texel on the line (wz its weight there),
+- * D[k][x] a texel of colour k in the black partition with colour X = x.
+- */
+-void
+-costs(bc1 s, out uint e3l, out uint wz, out uint D[3][3])
++float
++sq3(vec3 v)
+ {
+-   /* a black texel on the line: its nearest line colour. A transparent one
+-    * (BCN_ALPHA) costs more than any colour error of the block (16 texels,
+-    * at most 4 * 255^2 each, under 2^22): a pattern that keeps every
+-    * transparent texel in the black partition wins whenever one exists.
+-    */
+-   vec4 p[4];
+-   for (uint k = 0u; k < 4u; k++)
+-      p[k] = vec4(s.pal[k]);
+-   float z0 = err4f(p[0], p[3]), z1 = err4f(p[1], p[3]), z2 = err4f(p[2], p[3]);
+-   wz = z0 <= z1 && z0 <= z2 ? 0u : z1 <= z2 ? 2u : 1u;
+-   e3l = BCN_ALPHA ? 1u << 22 : uint(min(z0, min(z1, z2)));
+-   float zk[3] = float[](z0, z1, z2);
+-   for (uint x = 0u; x < 3u; x++) {
+-      vec4 mid = vec4((s.pal[3] + s.pal[x] + 1u) >> 1u);
+-      /* opaque texels in the black partition: X alone keeps alpha exact */
+-      for (uint k = 0u; k < 3u; k++)
+-         D[k][x] = uint(BCN_ALPHA ? err4f(p[k], p[x]) : min(err4f(p[k], p[x]), min(err4f(p[k], mid), zk[k])));
+-   }
++   return dot(v, v);
+ }
+ 
+-/* One partition: four-colour, three-colour without black, or all black. */
+-uvec4
+-encode_1p(bc1 s)
++/* the squared error of X's hidden bits for m texels, in steps of a level */
++float
++hide_cost(uint bits)
+ {
+-   uvec4 blk = uvec4(0u);
+-   uint lo = s.bits & EVEN, hi = (s.bits >> 1u) & EVEN;
+-
+-   if (s.blk3 == 0xffffu) {
+-      /* all black: CEM 4, constant, weights 0 */
+-      put(blk, 0u, 11u, 0x51u);
+-      put(blk, 13u, 4u, 4u);
+-      uint pos = 17u;
+-      put_black_endpoints(blk, pos, s.pal[3].a, 8u);
+-      put_trit_weights(blk, 0u);
+-      return blk;
+-   }
+-
+-   /* CEM 8, 8-bit endpoints */
+-   put(blk, 0u, 11u, s.four ? 0x42u : 0x51u);
+-   put(blk, 13u, 4u, 8u);
+-   uint pos = 17u;
+-   bool swap = put_rgb_endpoints(blk, pos, s.pal[0], s.pal[1], 8u, false);
+-   if (s.four) {
+-      /* BC1 index 0 1 2 3 -> weight 0 3 1 2: high bit lo, low bit lo ^ hi */
+-      uint w = (lo << 1u) | (lo ^ hi);
+-      if (swap)
+-         w = ~w; /* 3 - w */
+-      blk.w |= bitfieldReverse(w);
+-   } else {
+-      /* index 0 1 2 -> weight 0 2 1: the two bits swapped */
+-      uint w = (lo << 1u) | hi;
+-      if (swap)
+-         w = mirror_trits(w, EVEN);
+-      put_trit_weights(blk, w);
+-   }
+-   return blk;
++   vec3 s = vec3(ivec3(1) << ((ivec3(int(bits)) + ivec3(1, 0, 2)) / 3));
++   return dot(s, s);
+ }
+ 
+-/* Two partitions, the pattern (seed, bpart: the black partition) and X
+- * chosen.
+- */
+ uvec4
+-encode_2p(bc1 s, uint wz, uint seed, uint bpart, uint X, bool pure)
++two_partitions(uint c0, uint c1, ivec3 p0, ivec3 p1, uint lo, uint hi)
+ {
+-   uvec4 blk = uvec4(0u);
+-   uint lcem = 8u, bcem = pure ? 4u : BCN_ALPHA ? 12u : 8u;
+-   uint cem0 = bpart == 0u ? bcem : lcem, cem1 = bpart == 0u ? lcem : bcem;
+-   uint field;
+-   if (cem0 == cem1) {
+-      field = cem0 << 2u;
+-   } else {
+-      uint base = min(cem0, cem1) >> 2u;
+-      field = (base + 1u) | ((cem0 >> 2u) - base) << 2u | ((cem1 >> 2u) - base) << 3u;
+-   }
+-   /* colour bits: 7 (CEM 4 + 8, 10 values), 6 (8 + 8, 12), 5 (8 + 12, 14) */
+-   uint cm = pure ? 7u : BCN_ALPHA ? 5u : 6u;
+-   put(blk, 0u, 11u, 0x51u);
+-   put(blk, 11u, 2u, 1u);
+-   put(blk, 13u, 10u, seed);
+-   put(blk, 23u, 6u, field & 0x3fu);
+-
+-   /* Weights per colour index, as 2-bit fields of a word indexed by 2 * i:
+-    * on the line 0 2 1 wz (map3, black at wz); in the black partition
+-    * black 0, the others 0 if pure, X (2) with alpha, else the nearest of
+-    * black (0), the middle (1) and X (2).
+-    */
+-   uvec4 pX = X == 0u ? s.pal[0] : X == 1u ? s.pal[1] : s.pal[2];
+-   uint wl = 0u | 2u << 2u | 1u << 4u | wz << 6u, wb = 0u;
+-   if (!pure) {
+-      vec4 mid = vec4((s.pal[3] + pX + 1u) >> 1u), fX = vec4(pX), f3 = vec4(s.pal[3]);
+-      for (uint k = 0u; k < 3u; k++) {
+-         uint v = 2u;
+-         if (!BCN_ALPHA) {
+-            vec4 fk = vec4(s.pal[k]);
+-            float z = err4f(fk, f3), m = err4f(fk, mid), a = err4f(fk, fX);
+-            v = z <= m && z <= a ? 0u : m <= a ? 1u : 2u;
++   const uint black2 = lo & hi;
++   const uint blk = bcn_compact(black2), mk0 = bcn_compact(~(lo | hi) & EVEN), mk1 = bcn_compact(lo & ~hi),
++              mk2 = bcn_compact(~lo & hi);
++   const ivec3 p2 = (p0 + p1 + 1) >> 1;
++
++   uvec4 other[4];
++   astc_sets_begin(blk, other);
++   const uint first_word = bcn_astc_set_first[bitCount(blk)];
++   uint set = 0u;
++   int how = -1;
++   for (uint w = first_word; w < BCN_ASTC_SET_WORDS && how < 0; w++) {
++      for (uint m = astc_sets_holding(w, other); m != 0u; m &= m - 1u) {
++         const uint s = bcn_astc_sets[w * 32u + uint(findLSB(m))], in_set = s >> 16u;
++         const uvec3 n = min(in_set & uvec3(mk0, mk1, mk2), 1u);
++         if (n.x + n.y + n.z <= 1u) {
++            set = s;
++            how = SAME;
++            break;
+          }
+-         wb |= v << (2u * k);
+       }
+    }
+-   uint pmask = part_mask(seed), bmask = bpart != 0u ? pmask : ~pmask & 0xffffu;
+-   uint w = 0u;
+-   for (uint t = 0u; t < 16u; t++) {
+-      uint i = (s.bits >> (2u * t)) & 3u;
+-      uint tbl = ((bmask >> t) & 1u) != 0u ? wb : wl;
+-      w |= ((tbl >> (2u * i)) & 3u) << (2u * t);
+-   }
+ 
+-   /* the colour codes from bit 29, partition 0 first */
+-   ise q = ise(0u, 0u, 0u);
+-   uint ncodes = 6u + (pure ? 4u : BCN_ALPHA ? 8u : 6u);
+-   bool swap0 = false, swap1 = false;
+-   for (uint p = 0u; p < 2u; p++) {
+-      bool sw = false;
+-      if (p == bpart) {
+-         if (pure) {
+-            uint t, ca = quant(s.pal[3].a, cm, t);
+-            push(q, cm, 0u);
+-            push(q, cm, 0u);
+-            push(q, cm, ca);
+-            push(q, cm, ca);
+-         } else {
+-            sw = push_rgb_endpoints(q, s.pal[3], pX, cm, BCN_ALPHA);
++   /* no set with others of one index */
++   uint show = 0u; /* the index that shows X (TWO, MIXED without alpha) */
++   const vec3 f0 = vec3(p0), f1 = vec3(p1), f2 = vec3(p2);
++   if (how < 0) {
++      const float d01 = sq3(f0 - f1), d02 = sq3(f0 - f2), d12 = sq3(f1 - f2), nblack = float(bitCount(blk));
++      const float step2 = BCN_ALPHA ? 255.0 * 255.0 / (47.0 * 47.0 * 12.0) : 255.0 * 255.0 / (63.0 * 63.0 * 12.0);
++      float best = 1e30;
++      int left = COVERS;
++      for (uint w = first_word; w < BCN_ASTC_SET_WORDS && left > 0; w++) {
++         for (uint m = astc_sets_holding(w, other); m != 0u && left > 0; m &= m - 1u, left--) {
++            const uint s = bcn_astc_sets[w * 32u + uint(findLSB(m))], in_set = s >> 16u;
++            const vec3 n = vec3(bitCount(in_set & uvec3(mk0, mk1, mk2)));
++            const float others = n.x + n.y + n.z;
++            if (others > 7.0)
++               continue;
++            if (BCN_ALPHA) {
++               const float e = (n.x * n.y * d01 + n.x * n.z * d02 + n.y * n.z * d12) / others +
++                               others * step2 * hide_cost(bc1_xbits[uint(others)]);
++               if (e < best) {
++                  best = e;
++                  set = s;
++                  how = MIXED;
++               }
++               continue;
++            }
++            /* index a shows X, the others the middle */
++            vec3 pa = f0, pb = f1, pc = f2, k = n;
++            for (uint a = 0u; a < 3u; a++) {
++               const float rest = k.y + k.z;
++               const bool two = k.y == 0.0 || k.z == 0.0;
++               if (rest != 0.0 && !(two && k.x == 0.0)) {
++                  float e;
++                  const float weight = k.x + rest * 0.25;
++                  if (two) {
++                     /* three points near a line: black, the middle, X */
++                     const vec3 r = pa - 2.0 * (k.y == 0.0 ? pc : pb);
++                     const float s2 = 4.0 / rest + 1.0 / k.x, s3 = s2 + 1.0 / nblack;
++                     e = dot(r * r, mix(vec3(1.0 / s2), vec3(1.0 / s3), lessThan(r, vec3(0.0)))) + weight * step2 * 12.0;
++                  } else {
++                     const vec3 x = min((k.x * pa + (k.y * pb + k.z * pc) * 0.5) / weight, vec3(255.0));
++                     e = k.x * sq3(x - pa) + k.y * sq3(x * 0.5 - pb) + k.z * sq3(x * 0.5 - pc) +
++                         weight * step2 * hide_cost(uint(rest) + 2u);
++                  }
++                  if (e < best) {
++                     best = e;
++                     set = s;
++                     how = two ? TWO : MIXED;
++                     show = a;
++                  }
++               }
++               const vec3 q = pa;
++               pa = pb;
++               pb = pc;
++               pc = q;
++               k = k.yzx;
++            }
+          }
+-      } else {
+-         sw = push_rgb_endpoints(q, s.pal[0], s.pal[1], cm, false);
+       }
+-      if (p == 0u)
+-         swap0 = sw;
+-      else
+-         swap1 = sw;
+    }
+-   put_ise(blk, q, ncodes * cm, 29u);
+-   uint mirror = (swap0 ? ~pmask & 0xffffu : 0u) | (swap1 ? pmask : 0u);
+-   w = mirror_trits(w, spread(mirror));
+-   put_trit_weights(blk, w);
+-   return blk;
+-}
+-
+-/* The candidate whose black set is exactly m (sets are distinct), or NONE. */
+-uint
+-pure_candidate(uint m)
+-{
+-   uint lo = 0u; /* entries with a smaller set */
+-   for (uint step = 512u; step > 0u; step >>= 1u) {
+-      uint j = lo + step;
+-      if (j <= NCAND && (bcn_astc_cand_sorted[j - 1u] >> 10u) < m)
+-         lo = j;
+-   }
+-   if (lo < NCAND && (bcn_astc_cand_sorted[lo] >> 10u) == m)
+-      return bcn_astc_cand_sorted[lo] & 1023u;
+-   return NONE;
+-}
+ 
+-/* X for the winning black set B: the first lowest estimate, as the
+- * reference (the estimate of x is the same for every candidate with B).
+- */
+-uint
+-pick_x(bc1 s, uint e3l, uint D[3][3], uint B)
+-{
+-   uint n0 = uint(bitCount(s.mk0 & B)), n1 = uint(bitCount(s.mk1 & B)), n2 = uint(bitCount(s.mk2 & B));
+-   uint base = uint(bitCount(s.blk3 & ~B)) * e3l, best = NONE, X = 0u;
+-   for (uint x = 0u; x < 3u; x++) {
+-      uint est = base + n0 * D[0][x] + n1 * D[1][x] + n2 * D[2][x];
+-      if (est < best) {
+-         best = est;
+-         X = x;
++   const uint seed = set & 1023u, in_set = set >> 16u;
++   const bool bp1 = (set & 1024u) != 0u;
++   const uint set2 = bcn_spread(in_set), others2 = set2 & ~black2;
++   /* index 0 1 2 has weight 0 2 1 on the line */
++   uint line_w = (lo << 1u | hi) & ~(set2 * 3u);
++   uvec4 b = uvec4(0x51u | 1u << 11u | seed << 13u, 0u, 0u, 0u);
++
++   if (in_set == blk) {
++      /* black alone: 7-bit codes, CEM 4 and 8 */
++      uvec3 e0 = uvec3(p0) >> 1u, e1 = uvec3(p1) >> 1u;
++      const bool swap = sum3(ivec3(e1 << 1u | e1 >> 6u)) < sum3(ivec3(e0 << 1u | e0 >> 6u));
++      if (swap) {
++         const uvec3 t = e0;
++         e0 = e1;
++         e1 = t;
++         line_w = astc_flip3(line_w, EVEN & ~set2);
+       }
++      const uint a = BCN_ALPHA ? 0u : 127u;
++      uint q0, q1, q2;
++      if (bp1) {
++         q0 = e0.r | e1.r << 7u | e0.g << 14u | e1.g << 21u;
++         q1 = e0.b | e1.b << 7u;
++         q2 = a | a << 7u;
++      } else {
++         q0 = a << 14u | a << 21u;
++         q1 = e0.r | e1.r << 7u | e0.g << 14u | e1.g << 21u;
++         q2 = e0.b | e1.b << 7u;
++      }
++      b.x |= (bp1 ? 2u | 1u << 2u : 2u | 1u << 3u) << 23u | q0 << 29u;
++      b.y = q0 >> 3u | q1 << 25u;
++      b.z = q1 >> 7u | q2 << 21u;
++      b.w = q2 >> 11u;
++      astc_put_weights3(b, line_w);
++      return b;
+    }
+-   return X;
+-}
+-
+-/* The search state of one lane: the block, its costs as floats (exact:
+- * every estimate is an integer below 2^22, at most 16 texels of
+- * 3 * 255^2), and the lane's best candidate so far as estimate << 10 | i:
+- * its minimum is the first lowest estimate.
+- */
+-struct srch {
+-   uint mk0, mk1, mk2, blk3;
+-   float fe3l, d10, d20, d01, d21, d02, d12;
+-   uint best;
+-};
+-
+-/* Candidate i's estimate, the lowest over x: (nblk - n3) e3l +
+- * n0 D[0][x] + n1 D[1][x] + n2 D[2][x], D[x][x] being 0; the first of
+- * the lowest (smallest i) is kept.
+- */
+-void
+-try_cand(inout srch q, uint i, bool all)
+-{
+-   uint B = bcn_astc_cand[i] >> 16u;
+-   float n0 = float(bitCount(q.mk0 & B)), n1 = float(bitCount(q.mk1 & B)), n2 = float(bitCount(q.mk2 & B));
+-   float base = all ? float(bitCount(q.blk3 & ~B)) * q.fe3l : 0.0;
+-   float e0 = fma(n1, q.d10, fma(n2, q.d20, base));
+-   float e1 = fma(n0, q.d01, fma(n2, q.d21, base));
+-   float e2 = fma(n0, q.d02, fma(n1, q.d12, base));
+-   q.best = min(q.best, uint(min(e0, min(e1, e2))) << 10u | i);
+-}
+-
+-/* Tries the candidates of mask (word h of virtual lane v, the layout of
+- * bcn_astc_cand_cols).
+- */
+-void
+-try_mask(inout srch q, uint v, uint h, uint mask, bool all)
+-{
+-   for (; mask != 0u; mask &= mask - 1u)
+-      try_cand(q, v + 16u * (32u * h + uint(findLSB(mask))), all);
+-}
+-
+-/* The candidates of virtual lane v that hold every black texel (z) and
+- * that miss at most one (o).
+- */
+-void
+-cover(uint blk3, uint v, out uvec2 z, out uvec2 o)
+-{
+-   uint n1 = (NCAND - 512u - v + 15u) >> 4u; /* candidates in word 1 */
+-   z = uvec2(~0u);
+-   o = uvec2(~0u, (1u << n1) - 1u);
+-   for (uint b = blk3; b != 0u; b &= b - 1u) {
+-      uint w = (uint(findLSB(b)) * 16u + v) * 2u;
+-      uvec2 col = uvec2(bcn_astc_cand_cols[w], bcn_astc_cand_cols[w + 1u]);
+-      o = (o & col) | (z & o);
+-      z &= col;
+-   }
+-}
+-
+-/* The pattern search of block hb, by the whole subgroup (in uniform control
+- * flow); it returns the reference's winner, the first lowest estimate in candidate order (min
+- * over x is enough: pick_x() finds x again).
+- *
+- * A candidate that leaves m black texels on the line costs at least
+- * m e3l. So the candidates holding every black texel go first; their best,
+- * U, settles it when below e3l (every other candidate costs more), else
+- * only those missing at most U / e3l black texels can still win or tie.
+- * With alpha only the first exist: a black texel on the line is
+- * transparent, and the full set is a candidate holding them all.
+- *
+- * Candidates are split over 16 virtual lanes (i % 16), each a lane's or
+- * a few lanes' work when the subgroup is not 16 wide; a lane walks the set
+- * bits of its masks.
+- */
+-uint
+-search(uvec2 hb)
+-{
+-   bc1 s = unpack(hb);
+-   uint e3l, wz, D[3][3];
+-   costs(s, e3l, wz, D);
+-   srch q;
+-   q.mk0 = s.mk0, q.mk1 = s.mk1, q.mk2 = s.mk2, q.blk3 = s.blk3;
+-   q.fe3l = float(e3l);
+-   q.d10 = float(D[1][0]), q.d20 = float(D[2][0]);
+-   q.d01 = float(D[0][1]), q.d21 = float(D[2][1]);
+-   q.d02 = float(D[0][2]), q.d12 = float(D[1][2]);
+-   q.best = NONE;
+ 
+-   uint lane = gl_SubgroupInvocationID, ns = gl_SubgroupSize;
+-   for (uint v = lane; v < 16u; v += ns) {
+-      uvec2 z, o;
+-      cover(s.blk3, v, z, o);
+-      try_mask(q, v, 0u, z.x, false);
+-      try_mask(q, v, 1u, z.y, false);
++   /* X, and what its bits hide */
++   const uint n0 = uint(bitCount(in_set & mk0)), n1 = uint(bitCount(in_set & mk1)), n2 = uint(bitCount(in_set & mk2));
++   const float top = BCN_ALPHA ? 47.0 : 63.0;
++   uvec3 x, dark = uvec3(0u);
++   uint half2 = 0u; /* the others that show the middle */
++   if (how == SAME) {
++      x = bc1_slot(p0, p1, p2, top, n0 != 0u ? 0u : n1 != 0u ? 1u : 2u);
++   } else if (BCN_ALPHA) {
++      const float m = float(n0 + n1 + n2);
++      x = uvec3((float(n0) * f0 + float(n1) * f1 + float(n2) * f2) * top / (m * 255.0) + 0.5);
++      uint num = 0u, mul = 1u;
++      for (uint r = others2; r != 0u; r &= r - 1u, mul *= 3u) {
++         const uint t = uint(findLSB(r));
++         num += (((lo >> t) & 1u) | ((hi >> t) & 1u) << 1u) * mul;
++      }
++      x = bc1_hide(x, 47, num - (num < mul / 2u ? 1u : 2u), bc1_xbits[uint(m)]);
++   } else {
++      const vec3 pa = show == 0u ? f0 : show == 1u ? f1 : f2, pb = show == 0u ? f1 : show == 1u ? f2 : f0,
++                 pc = show == 0u ? f2 : show == 1u ? f0 : f1;
++      const uvec3 n = show == 0u ? uvec3(n0, n1, n2) : show == 1u ? uvec3(n1, n2, n0) : uvec3(n2, n0, n1);
++      const float na = float(n.x), nb = float(n.y), nc = float(n.z), rest = nb + nc;
++      half2 = others2 & ~(show == 0u ? ~(lo | hi) : show == 1u ? lo & ~hi : ~lo & hi);
++      if (how == TWO) {
++         const float s2 = 4.0 / rest + 1.0 / na, s3 = s2 + 1.0 / float(bitCount(blk));
++         const vec3 r = pa - 2.0 * (nb == 0.0 ? pc : pb);
++         x = uvec3(min(pa - r / (mix(vec3(s2), vec3(s3), lessThan(r, vec3(0.0))) * na), vec3(255.0)) * top / 255.0 + 0.5);
++         dark = uvec3(max(-r, vec3(0.0)) / (s3 * float(bitCount(blk))) * top / 255.0 + 0.5);
++         x = bc1_hide(x, 63, show * 2u + (nb == 0.0 ? 1u : 0u), 3u);
++         dark.b &= ~1u; /* odd: MIXED */
++         if (dark.r + dark.g + dark.b >= x.r + x.g + x.b)
++            dark = uvec3(0u);
++      } else {
++         uint data = show, at = 2u;
++         const uint i2 = (show + 2u) % 3u, is2 = i2 == 0u ? ~(lo | hi) : i2 == 1u ? lo & ~hi : ~lo & hi;
++         for (uint r = half2; r != 0u; r &= r - 1u, at++)
++            data |= ((is2 >> uint(findLSB(r))) & 1u) << at;
++         x = uvec3(min((na * pa + (nb * pb + nc * pc) * 0.5) / (na + rest * 0.25), vec3(255.0)) * top / 255.0 + 0.5);
++         x = bc1_hide(x, 63, data, at);
++         dark.b = 1u;
++      }
+    }
+-   if (!BCN_ALPHA) {
+-      uint u = subgroupMin(q.best) >> 10u;
+-      if (u >= e3l) {
+-         /* rare: the candidates missing 1 .. U / e3l black texels */
+-         bool one = e3l != 0u && u / e3l == 1u;
+-         for (uint v = lane; v < 16u; v += ns) {
+-            uvec2 z, o;
+-            cover(s.blk3, v, z, o);
+-            if (!one)
+-               o = uvec2(~0u, (1u << ((NCAND - 512u - v + 15u) >> 4u)) - 1u);
+-            o &= ~z;
+-            try_mask(q, v, 0u, o.x, true);
+-            try_mask(q, v, 1u, o.y, true);
+-         }
++   uint w = line_w | half2 | (others2 & ~half2) << 1u;
++
++   if (BCN_ALPHA) {
++      uvec3 l0 = astc_near48(p0), l1 = astc_near48(p1);
++      /* two greens can have one level: which one it was */
++      uint g0 = ((c0 >> 5u) & 63u) - bc1_green48(l0.g), g1 = ((c1 >> 5u) & 63u) - bc1_green48(l1.g);
++      const bool swap = sum3(astc_value48(l1)) < sum3(astc_value48(l0));
++      if (swap) {
++         const uvec3 t = l0;
++         l0 = l1;
++         l1 = t;
++         const uint g = g0;
++         g0 = g1;
++         g1 = g;
++         w = astc_flip3(w, EVEN & ~set2);
++      }
++      l0 = astc_code48(l0);
++      l1 = astc_code48(l1);
++      x = astc_code48(x);
++      /* scale 0, alpha 0 and 255 (code 1 is the highest level) */
++      uint q0, q1, q2;
++      if (bp1) {
++         q0 = trits4(l0.r, l1.r, l0.g, l1.g, l0.b);
++         q1 = trits4(l1.b, x.r, x.g, x.b, 0u);
++         q2 = trits4(0u, 1u, 0u, 0u, 0u);
++      } else {
++         q0 = trits4(x.r, x.g, x.b, 0u, 0u);
++         q1 = trits4(1u, l0.r, l1.r, l0.g, l1.g);
++         q2 = trits4(l0.b, l1.b, 0u, 0u, 0u);
++      }
++      const uint cems = bp1 ? 2u << 6u : 2u << 4u; /* CEM 10 there, 8 */
++      b.x |= (3u | (cems & 63u)) << 23u | q0 << 29u;
++      b.y = q0 >> 3u | q1 << 25u;
++      b.z = q1 >> 7u | q2 << 21u;
++      b.w = q2 >> 11u | (g0 | g1 << 1u | (how == MIXED ? 4u : 0u)) << 1u | (cems >> 6u) << 4u;
++   } else {
++      uvec3 l0 = uvec3((vec3(p0) * 63.0 + 127.0) * (1.0 / 255.0) + 0.0001),
++            l1 = uvec3((vec3(p1) * 63.0 + 127.0) * (1.0 / 255.0) + 0.0001);
++      if (sum3(ivec3(l1 << 2u | l1 >> 4u)) < sum3(ivec3(l0 << 2u | l0 >> 4u))) {
++         const uvec3 t = l0;
++         l0 = l1;
++         l1 = t;
++         w = astc_flip3(w, EVEN & ~set2);
+       }
++      const uvec3 a0 = bp1 ? l0 : dark, a1 = bp1 ? l1 : x, b0 = bp1 ? dark : l0, b1 = bp1 ? x : l1;
++      const uint q0 = a0.r | a1.r << 6u | a0.g << 12u | a1.g << 18u | a0.b << 24u,
++                 q1 = a1.b | b0.r << 6u | b1.r << 12u | b0.g << 18u | b1.g << 24u, q2 = b0.b | b1.b << 6u;
++      b.x |= 8u << 25u | q0 << 29u;
++      b.y = q0 >> 3u | q1 << 27u;
++      b.z = q1 >> 5u | q2 << 25u;
++      b.w = q2 >> 7u | (bp1 ? 1u << 5u : 0u);
+    }
+-   return subgroupMin(q.best) & 1023u;
++   astc_put_weights3(b, w);
++   return b;
+ }
+ 
+ void
+ main()
+ {
+-   ivec2 bc = ivec2(gl_GlobalInvocationID.xy);
+-   int z = int(gl_WorkGroupID.z);
+-   bool valid = all(lessThan(bc * 4, regs.extent.xy)) && z < regs.extent.z;
+-   ivec3 c = ivec3((regs.offset.xy >> 2) + bc, regs.offset.z + z);
+-   uvec2 b = uvec2(0u);
+-   bool hard = false;
+-   if (valid) {
+-#ifdef BCN_BUFFER
+-      uint64_t n = uint64_t(uint(z)) * uint64_t(regs.slice_blocks) +
+-                   uint64_t(uint(bc.y) * regs.row_blocks + uint(bc.x));
+-      b = bcn_mem8(regs.blocks + n * 8ul).v;
+-#else
+-      b = texelFetch(u_blocks, c, 0).xy;
+-#endif
+-      bc1 s = unpack(b);
+-      if (s.four || s.blk3 == 0u || s.blk3 == 0xffffu) {
+-         imageStore(u_out, c, encode_1p(s));
+-      } else {
+-         uint p = pure_candidate(s.blk3);
+-         if (p != NONE) {
+-            uint cand = bcn_astc_cand[p], e3l, wz, D[3][3];
+-            costs(s, e3l, wz, D);
+-            imageStore(u_out, c, encode_2p(s, wz, cand & 0x3ffu, (cand >> 10u) & 1u, 0u, true));
+-         } else {
+-            hard = true;
+-         }
+-      }
+-   }
+-
+-   /* the subgroup's blocks that need the search, one at a time (every
+-    * invocation gets here: no early return above)
+-    */
+-   uvec4 todo = subgroupBallot(hard);
+-   uint res = 0u;
+-   while (subgroupBallotBitCount(todo) != 0u) {
+-      uint l = subgroupBallotFindLSB(todo);
+-      uint r = search(subgroupShuffle(b, l));
+-      if (gl_SubgroupInvocationID == l)
+-         res = r;
+-      todo[l >> 5u] &= ~(1u << (l & 31u));
+-   }
+-
+-   if (hard) {
+-      bc1 s = unpack(b);
+-      uint e3l, wz, D[3][3];
+-      costs(s, e3l, wz, D);
+-      uint cand = bcn_astc_cand[res], B = cand >> 16u;
+-      uint X = pick_x(s, e3l, D, B);
+-      imageStore(u_out, c, encode_2p(s, wz, cand & 0x3ffu, (cand >> 10u) & 1u, X, false));
++   uvec4 s;
++   ivec3 at;
++   if (!bcn_block_begin(s, at))
++      return;
++
++   const uint c0 = s.x & 0xffffu, c1 = s.x >> 16u, lo = s.y & EVEN, hi = (s.y >> 1u) & EVEN;
++   const bool four = c0 > c1;
++   const ivec3 p0 = bc1_rgb(c0), p1 = bc1_rgb(c1);
++   uvec4 b;
++   if (four || (lo & hi) == 0u) {
++      b = one_partition(four, c0, c1, p0, p1, lo, hi);
++   } else if ((lo & hi) == EVEN) {
++      /* luminance 0, alpha; weights 0; c0 and c1 from bit 49 */
++      const uint a = BCN_ALPHA ? 0u : 255u;
++      b = uvec4(0x51u | 4u << 13u, a << 1u | a << 9u | s.x << 17u, s.x >> 15u, 0u);
++   } else {
++      b = two_partitions(c0, c1, p0, p1, lo, hi);
+    }
++   bcn_block_end(at, b);
+ }
+diff --git a/src/vulkan/runtime/bcn/bcn_bc1_astc.h b/src/vulkan/runtime/bcn/bcn_bc1_astc.h
+new file mode 100644
+index 00000000000..24f75314efe
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_bc1_astc.h
+@@ -0,0 +1,188 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* What both directions of the reversible BC1 to ASTC transcoder share
++ * (bcn_bc1_astc.comp, bcn_astc_bc1.comp), and the BC2 and BC3 one, whose
++ * colours are BC1's with four colours (bcn_bc3_astc.comp).
++ */
++
++#ifndef BCN_BC1_ASTC_H
++#define BCN_BC1_ASTC_H
++
++#define EVEN 0x55555555u
++
++/* 565 to the exact 8-bit colour: x * 255 / 31 (or 63) rounded, no ties. The
++ * float product truncates to the same integer for every code (checked for all
++ * 32 and 64).
++ */
++ivec3
++bc1_rgb(uint c)
++{
++   vec3 n = vec3(uvec3((c >> 11u) * 255u + 15u, ((c >> 5u) & 63u) * 255u + 31u, (c & 31u) * 255u + 15u));
++   return ivec3(n * vec3(1.0 / 31.0, 1.0 / 63.0, 1.0 / 31.0));
++}
++
++/* the 565 colour nearest to 8 bits per channel */
++uint
++bc1_565(ivec3 v)
++{
++   uvec3 q = uvec3((vec3(v) * vec3(31.0, 63.0, 31.0) + 127.0) * (1.0 / 255.0) + 0.0001);
++   return q.r << 11u | q.g << 5u | q.b;
++}
++
++/* six 8-bit codes from bit 17 */
++uvec4
++rgb8(uint head, ivec3 e0, ivec3 e1)
++{
++   uint q0 = uint(e0.r | e1.r << 8 | e0.g << 16 | e1.g << 24), q1 = uint(e0.b | e1.b << 8);
++   return uvec4(head | q0 << 17u, q0 >> 15u | q1 << 17u, q1 >> 15u, 0u);
++}
++
++int
++sum3(ivec3 v)
++{
++   return v.r + v.g + v.b;
++}
++
++/* A third is only roughly a weight (21 of 64), and the ends have three bits
++ * more than BC1's: move them by one where that brings the texels closer,
++ * channel by channel. They still give the same 565 colour.
++ */
++void
++nudge(uint c0, uint c1, vec4 n, inout ivec3 p0, inout ivec3 p1)
++{
++   const vec3 k = vec3(1.0 / 186.0, 1.0 / 378.0, 1.0 / 186.0), h = vec3(93.0, 189.0, 93.0);
++   vec3 r0 = vec3(uvec3(c0 >> 11u, (c0 >> 5u) & 63u, c0 & 31u)), r1 = vec3(uvec3(c1 >> 11u, (c1 >> 5u) & 63u, c1 & 31u));
++   /* the exact colours of index 2 and 3 */
++   vec3 p2 = floor((510.0 * (2.0 * r0 + r1) + h) * k + 0.001), p3 = floor((510.0 * (r0 + 2.0 * r1) + h) * k + 0.001);
++   vec3 a = vec3(p0), b = vec3(p1), best = vec3(1e9), ba = a, bb = b;
++   [[unroll]] for (int i = 0; i < 9; i++) {
++      const float da = i % 3 == 0 ? 0.0 : i % 3 == 1 ? -1.0 : 1.0, db = i / 3 == 0 ? 0.0 : i / 3 == 1 ? -1.0 : 1.0;
++      vec3 x = clamp(a + da, 0.0, 255.0), y = clamp(b + db, 0.0, 255.0);
++      vec3 d2 = floor((x * 43.0 + y * 21.0) * (1.0 / 64.0) + 0.5) - p2;
++      vec3 d3 = floor((x * 21.0 + y * 43.0) * (1.0 / 64.0) + 0.5) - p3;
++      vec3 e = n.z * d2 * d2 + n.w * d3 * d3 + (n.x * da * da + n.y * db * db);
++      bvec3 lt = lessThan(e, best);
++      best = mix(best, e, lt);
++      ba = mix(ba, x, lt);
++      bb = mix(bb, y, lt);
++   }
++   p0 = ivec3(ba);
++   p1 = ivec3(bb);
++}
++
++/* ---- 48 levels ---------------------------------------------------------- */
++
++/* the code of a level counted from the lowest, and back */
++uvec3
++astc_code48(uvec3 rank)
++{
++   uvec3 a = uvec3(greaterThanEqual(rank, uvec3(24u))), r = mix(rank, 47u - rank, equal(a, uvec3(1u)));
++   uvec3 t = (r * 171u) >> 9u; /* / 3 */
++   return (r - 3u * t) << 4u | t << 1u | a;
++}
++
++uvec3
++astc_rank48(uvec3 code)
++{
++   uvec3 r = ((code >> 1u) & 7u) * 3u + (code >> 4u);
++   return mix(r, 47u - r, equal(code & 1u, uvec3(1u)));
++}
++
++/* the 8-bit value of a level: 0..124, the upper half the same from above
++ * (checked against the specification for all 48)
++ */
++ivec3
++astc_value48(uvec3 rank)
++{
++   uvec3 up = uvec3(greaterThanEqual(rank, uvec3(24u))), r = mix(rank, 47u - rank, equal(up, uvec3(1u)));
++   uvec3 v = (r * 173u + 10u) >> 5u;
++   return ivec3(mix(v, 255u - v, equal(up, uvec3(1u))));
++}
++
++/* the nearest level of 0..255 */
++uvec3
++astc_near48(ivec3 v)
++{
++   return uvec3((vec3(v) * 47.0 + 127.0) * (1.0 / 255.0) + 0.0001);
++}
++
++/* the 5 values v (4 bits and a trit each) as 28 bits; fewer: trits 0 */
++uint
++trits4(uint v0, uint v1, uint v2, uint v3, uint v4)
++{
++   uint T = astc_trit_T((v0 >> 4u) + 3u * (v1 >> 4u) + 9u * (v2 >> 4u) + 27u * (v3 >> 4u) + 81u * (v4 >> 4u));
++   return (v0 & 15u) | (T & 3u) << 4u | (v1 & 15u) << 6u | (T & 12u) << 8u | (v2 & 15u) << 12u | (T & 16u) << 12u |
++          (v3 & 15u) << 17u | (T & 0x60u) << 16u | (v4 & 15u) << 23u | (T & 0x80u) << 20u;
++}
++
++/* the smallest 6-bit green whose 8-bit value has this level; if two do, the
++ * other is one more
++ */
++uint
++bc1_green48(uint rank)
++{
++   uint g = (rank * 63u + 46u) / 47u;
++   if (g > 0u && astc_near48(ivec3(int(((g - 1u) * 255u + 31u) / 63u))).x >= rank)
++      g--;
++   return g;
++}
++
++/* ---- the other texels of the black partition ------------------------------ */
++
++/* how many low bits of X the indices of m texels need that are not all the
++ * same (3^m - 3 cases)
++ */
++const uint bc1_xbits[8] = uint[](0u, 0u, 3u, 5u, 7u, 8u, 10u, 12u);
++
++/* X for others that all have index i, as levels of 0..top: that colour of
++ * the palette. If two of the three are the same level in every channel, all
++ * are close, and the middle one and its neighbours in blue stand for them.
++ */
++uvec3
++bc1_slot(ivec3 p0, ivec3 p1, ivec3 p2, float top, uint i)
++{
++   uvec3 x0 = uvec3((vec3(p0) * top + 127.0) * (1.0 / 255.0) + 0.0001);
++   uvec3 x1 = uvec3((vec3(p1) * top + 127.0) * (1.0 / 255.0) + 0.0001);
++   uvec3 x2 = uvec3((vec3(p2) * top + 127.0) * (1.0 / 255.0) + 0.0001);
++   if (x0 == x1 || x0 == x2 || x1 == x2) {
++      uint mid = clamp(x2.b, 1u, uint(top) - 1u);
++      return uvec3(x2.rg, i == 0u ? mid - 1u : i == 1u ? mid + 1u : mid);
++   }
++   return i == 0u ? x0 : i == 1u ? x1 : x2;
++}
++
++/* The low bits of blue, red and green (levels of 0..top) hold `bits` bits of
++ * data, bit j in channel j % 3 of that order.
++ */
++uvec3
++bc1_hide(uvec3 x, int top, uint data, uint bits)
++{
++   ivec3 k = (ivec3(int(bits)) + ivec3(1, 0, 2)) / 3; /* bits per channel (r, g, b) */
++   uvec3 v = uvec3(0u);
++   [[unroll]] for (uint i = 0u; i < 4u; i++) {
++      v.b |= ((data >> (3u * i)) & 1u) << i;
++      v.r |= ((data >> (3u * i + 1u)) & 1u) << i;
++      v.g |= ((data >> (3u * i + 2u)) & 1u) << i;
++   }
++   ivec3 step = ivec3(1) << k, low = step - 1;
++   ivec3 l = (ivec3(x) & ~low) | (ivec3(v) & low), d = 2 * (l - ivec3(x));
++   l -= mix(ivec3(0), step, greaterThan(d, step));
++   l += mix(ivec3(0), step, lessThan(d, -step));
++   l += mix(ivec3(0), step, lessThan(l, ivec3(0)));
++   l -= mix(ivec3(0), step, greaterThan(l, ivec3(top)));
++   return uvec3(l);
++}
++
++uint
++bc1_seek(uvec3 x, uint bits)
++{
++   uint d = 0u;
++   [[unroll]] for (uint i = 0u; i < 4u; i++)
++      d |= ((x.b >> i) & 1u) << (3u * i) | ((x.r >> i) & 1u) << (3u * i + 1u) | ((x.g >> i) & 1u) << (3u * i + 2u);
++   return d & ((1u << bits) - 1u);
++}
++
++#endif
+diff --git a/src/vulkan/runtime/bcn/meson.build b/src/vulkan/runtime/bcn/meson.build
+index 4d3bc1e4786..79ff36b60da 100644
+--- a/src/vulkan/runtime/bcn/meson.build
++++ b/src/vulkan/runtime/bcn/meson.build
+@@ -19,8 +19,8 @@ bcn_bptc_tables = custom_target(
+   command : [prog_python, '@INPUT0@', '@INPUT1@', '@OUTPUT@'],
+ )
+ 
+-# The ASTC trit packing and 2-partition patterns of the BC1 to ASTC
+-# transcoder, from the spec's decode and partition hash.
++# The ASTC trit packing and 2-partition patterns of the ASTC transcoders,
++# from the spec's decode and partition hash.
+ bcn_astc_tables = custom_target(
+   'bcn_astc_tables.h',
+   input : 'bcn_astc_tables.py',
+@@ -43,8 +43,7 @@ foreach s : [
+   ['bc6', 'bcn_bc6.comp', ['-DBCN_TEXELS=4']],
+   ['bc6_rgb9e5', 'bcn_bc6.comp', ['-DBCN_RGB9E5', '-DBCN_TEXELS=4']],
+   ['bc7', 'bcn_bc7.comp', ['-DBCN_TEXELS=8']],
+-  # subgroup arithmetic: SPIR-V 1.3
+-  ['bc1_astc', 'bcn_bc1_astc.comp', ['--target-env', 'vulkan1.1']],
++  ['bc1_astc', 'bcn_bc1_astc.comp', []],
+ ]
+   foreach d : bcn_variants
+     name = 'bcn_@0@_@1@_spv'.format(s[0], d[0])
+@@ -62,6 +61,26 @@ foreach s : [
+   endforeach
+ endforeach
+ 
++# The way back of the reversible transcoders: from the image to memory.
++foreach s : [
++  ['astc_bc1', 'bcn_astc_bc1.comp', []],
++]
++  foreach d : [['2d', []], ['3d', ['-DBCN_3D']]]
++    name = 'bcn_@0@_@1@_spv'.format(s[0], d[0])
++    bcn_spv += custom_target(
++      name + '.h',
++      input : files(s[1]),
++      output : name + '.h',
++      command : [
++        prog_glslang, '-V', '-S', 'comp', '--vn', name, s[2], d[1],
++        '-I' + meson.current_build_dir(), '-o', '@OUTPUT@', '@INPUT@', glslang_quiet, glslang_depfile,
++      ],
++      depends : [bcn_astc_tables],
++      depfile : name + '.h.d',
++    )
++  endforeach
++endforeach
++
+ # The decoders as fragment shaders (BCN_FRAG, bcn_common.h), for
+ # destinations that can only be rendered to (AFRC), and their vertex shader.
+ foreach s : [
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.c b/src/vulkan/runtime/vk_texcompress_bcn.c
+index c0c84397138..c856a6e8969 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.c
++++ b/src/vulkan/runtime/vk_texcompress_bcn.c
+@@ -47,6 +47,8 @@
+ #include "bcn_bc1_astc_2d_buf_spv.h"
+ #include "bcn_bc1_astc_3d_spv.h"
+ #include "bcn_bc1_astc_3d_buf_spv.h"
++#include "bcn_astc_bc1_2d_spv.h"
++#include "bcn_astc_bc1_3d_spv.h"
+ #include "bcn_s3tc_frag_2d_spv.h"
+ #include "bcn_s3tc_frag_2d_buf_spv.h"
+ #include "bcn_s3tc_frag_3d_spv.h"
+@@ -79,6 +81,14 @@ struct bcn_shader {
+       .wg_texels = wg,                                                                                       \
+    }
+ 
++/* from an image to memory only */
++#define BCN_RESTORE_SHADER(name)                                                                             \
++   {                                                                                                         \
++      .code = {bcn_##name##_2d_spv, bcn_##name##_3d_spv},                                                    \
++      .size = {sizeof(bcn_##name##_2d_spv), sizeof(bcn_##name##_3d_spv)},                                    \
++      .wg_texels = 32,                                                                                       \
++   }
++
+ /* bcn_common.h: 4 texels per invocation is a 16x16 workgroup, 8 a 32x32 one */
+ static const struct bcn_shader bcn_s3tc = BCN_SHADER(s3tc, 16);
+ static const struct bcn_shader bcn_s3tc_t8 = BCN_SHADER(s3tc_t8, 32);
+@@ -89,8 +99,9 @@ static const struct bcn_shader bcn_rgtc2_8 = BCN_SHADER(rgtc2_8, 32);
+ static const struct bcn_shader bcn_bc6 = BCN_SHADER(bc6, 16);
+ static const struct bcn_shader bcn_bc6_rgb9e5 = BCN_SHADER(bc6_rgb9e5, 16);
+ static const struct bcn_shader bcn_bc7 = BCN_SHADER(bc7, 32);
+-/* one invocation per block, 16x16 blocks */
+-static const struct bcn_shader bcn_bc1_astc = BCN_SHADER(bc1_astc, 64);
++/* one invocation per block, 8x8 blocks (bcn_astc.h) */
++static const struct bcn_shader bcn_bc1_astc = BCN_SHADER(bc1_astc, 32);
++static const struct bcn_shader bcn_astc_bc1 = BCN_RESTORE_SHADER(astc_bc1);
+ 
+ /* Each kind is a shader and the values of its specialization constants
+  * 0 and 1 (see the shaders: USE_ALPHA/BC_VERSION for s3tc, SIGNED for the
+@@ -124,6 +135,7 @@ static const struct {
+    [VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_RG8] = {&bcn_rgtc2_8, {false, 0}},
+    [VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_RG8] = {&bcn_rgtc2_8, {true, 0}},
+    [VK_TEXCOMPRESS_BCN_BC6H_UFLOAT_TO_RGB9E5] = {&bcn_bc6_rgb9e5, {false, 0}},
++   [VK_TEXCOMPRESS_BCN_ASTC_TO_BC1] = {&bcn_astc_bc1, {0, 0}},
+ };
+ 
+ static enum vk_texcompress_bcn_kind
+@@ -367,24 +379,27 @@ bcn_record(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCom
+ 
+    const VkDescriptorImageInfo src_info = {.imageView = src->view, .imageLayout = src->layout};
+    const VkDescriptorImageInfo dst_info = {.imageView = dst_view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+-   const VkWriteDescriptorSet writes[] = {
+-      {
+-         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+-         .dstBinding = 1,
+-         .descriptorCount = 1,
+-         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+-         .pImageInfo = &dst_info,
+-      },
+-      {
++   VkWriteDescriptorSet writes[2];
++   uint32_t write_count = 0;
++   if (src->view != VK_NULL_HANDLE) {
++      writes[write_count++] = (VkWriteDescriptorSet){
+          .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+          .dstBinding = 0,
+          .descriptorCount = 1,
+          .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+          .pImageInfo = &src_info,
+-      },
+-   };
+-   disp->CmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bcn->pipeline_layout, 0,
+-                                 src->view != VK_NULL_HANDLE ? 2 : 1, writes);
++      };
++   }
++   if (dst_view != VK_NULL_HANDLE) {
++      writes[write_count++] = (VkWriteDescriptorSet){
++         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++         .dstBinding = 1,
++         .descriptorCount = 1,
++         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
++         .pImageInfo = &dst_info,
++      };
++   }
++   disp->CmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bcn->pipeline_layout, 0, write_count, writes);
+ 
+    const struct vk_texcompress_bcn_push_constants push = bcn_push_constants(src, offset, extent);
+    disp->CmdPushConstants(cmd, bcn->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+@@ -438,6 +453,23 @@ vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcompress_bcn
+    return bcn_record(device, bcn, cmd, kind, image_type, src, dst_view, offset, extent);
+ }
+ 
++VkResult
++vk_texcompress_bcn_restore(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCommandBuffer cmd,
++                           VkFormat format, VkImageType image_type, VkImageView src_view, VkImageLayout src_layout,
++                           const struct vk_texcompress_bcn_source *dst, VkOffset3D offset, VkExtent3D extent)
++{
++   assert(vk_texcompress_bcn_can_restore(format));
++   const struct vk_texcompress_bcn_source src = {
++      .view = src_view,
++      .layout = src_layout,
++      .address = dst->address,
++      .row_blocks = dst->row_blocks,
++      .slice_blocks = dst->slice_blocks,
++   };
++   return bcn_record(device, bcn, cmd, VK_TEXCOMPRESS_BCN_ASTC_TO_BC1, image_type, &src, VK_NULL_HANDLE, offset,
++                     extent);
++}
++
+ static VkResult
+ bcn_init_render_layouts(struct vk_device *device, struct vk_texcompress_bcn_state *bcn)
+ {
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.h b/src/vulkan/runtime/vk_texcompress_bcn.h
+index 38433a9ed7c..41617f026b6 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.h
++++ b/src/vulkan/runtime/vk_texcompress_bcn.h
+@@ -63,6 +63,8 @@ enum vk_texcompress_bcn_kind {
+    VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_RG8,
+    VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_RG8,
+    VK_TEXCOMPRESS_BCN_BC6H_UFLOAT_TO_RGB9E5,
++   /* and back (vk_texcompress_bcn_restore) */
++   VK_TEXCOMPRESS_BCN_ASTC_TO_BC1,
+    VK_TEXCOMPRESS_BCN_KIND_COUNT,
+ };
+ 
+@@ -141,10 +143,10 @@ VkResult vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompre
+  * than the exact decode:
+  *
+  *  - BC1 to ASTC 4x4 (bcn/bcn_bc1_astc.comp), near exact when sampled with
+- *    the R8G8B8A8_UNORM decode mode of VK_EXT_astc_decode_mode. Needs
+- *    subgroup arithmetic, ballot and shuffle in compute shaders, with
+- *    whole subgroups (workgroups of 256 invocations, 64x64 texels); any
+- *    subgroup size.
++ *    the R8G8B8A8_UNORM decode mode of VK_EXT_astc_decode_mode, transparent
++ *    texels exact. Reversible: the ASTC block holds the 64 bits of the BC1
++ *    block, vk_texcompress_bcn_restore() gives them back. It needs a GPU
++ *    that ignores the bits an ASTC block's layout leaves over (Mali does).
+  *  - BC4/BC5 to R8/R8G8 UNORM or SNORM (bcn/bcn_rgtc.comp): each value is
+  *    the spec's rounded to 8 bits, half the memory of the exact decode.
+  *  - BC6H UFLOAT to E5B9G9R9_UFLOAT (bcn/bcn_bc6.comp): half the memory of
+@@ -214,6 +216,27 @@ VkResult vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcom
+                                       const struct vk_texcompress_bcn_source *src, VkImageView dst_view,
+                                       VkOffset3D offset, VkExtent3D extent);
+ 
++/* The way back of a reversible transcode: the original blocks, bit for bit,
++ * from an image that only vk_texcompress_bcn_transcode() wrote. So the image
++ * need not keep the blocks next to it to be copied from.
++ *
++ * src_view is a view in vk_texcompress_bcn_transcode_store_format() as a
++ * sampled image in src_layout; the blocks of the texels
++ * offset..offset+extent go to dst's memory (address, a multiple of the block
++ * size; row_blocks and slice_blocks as for a source).
++ */
++static inline bool
++vk_texcompress_bcn_can_restore(VkFormat format)
++{
++   return format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
++}
++
++VkResult vk_texcompress_bcn_restore(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
++                                    VkCommandBuffer cmd, VkFormat format, VkImageType image_type,
++                                    VkImageView src_view, VkImageLayout src_layout,
++                                    const struct vk_texcompress_bcn_source *dst, VkOffset3D offset,
++                                    VkExtent3D extent);
++
+ /* The fragment decoders, for drivers that keep the decoded image where only
+  * rendering can write it (ARM's fixed-rate compression, AFRC): the decode of
+  * the formats with 8-bit channels (BC1, BC2, BC3, BC7) to the same bytes as

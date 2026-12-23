@@ -1,0 +1,1098 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:41:02 +0100
+Subject: [PATCH 087/106] panvk: panvk_bcn_lowmem BC5 and BC4 SNORM in EAC next
+ to the blocks
+
+What: With panvk_bcn_lowmem, BC5 images that may be copied out of are EAC
+ RG11 and BC4 SNORM ones EAC R11, next to the blocks, instead of RG8 and R8.
+ Images without TRANSFER_SRC stay R8/RG8, which is as large and closer.
+Why: 2x the BC data instead of 3x (exact: 5x), and the same whether an
+ application asks for TRANSFER_SRC or not.
+How: bcn_eac.comp tries for each BC4 channel the eight best combinations of
+ table, multiplier and base for the distance of its two ends
+ (bcn_eac_tables.h, made by tools/bcn-test/eac_candidates.c), all tables for
+ blocks with fixed 0 and 1 next to other values, and moves the base to where
+ the texels have the least error. The hidden plane now has blocks as large as
+ the BC blocks, so the format of a view no longer tells which of the two it
+ sees: the driver's own views of the hidden plane have a flag.
+Reference: docs/PLAN-FEDORA-PANVK.md D-0017 and docs/BCN-2X.md; Khronos Data
+ Format Specification, "RGTC" and "ETC2 Compressed Texture Image Formats".
+Tested: Mali-G1-Ultra, release build, tools/bcn-test. Memory of a 2048x2048
+ mip chain 3.00x to 2.00x the blocks. PSNR of BC5 against the exact decode,
+ which is further off than before: normal maps 52.5 dB (worst image 49.1,
+ largest error 6/255), 0 A.D.'s textures 51.1 (47.0, 10/255), photos 51.2
+ (45.5, 18/255); RG8 had 62. An upload of the BC5 chain 1.12 to 2.15 ms.
+ bcn_upload exact and lowmem, with and without TRANSFER_SRC, 32 images each,
+ 0 wrong. BC CTS list (6389 cases), default mode: 4675 pass, 0 fail, 1714
+ not supported; with panvk_bcn_lowmem 112 more fail than before, all of them
+ colours of blits from these formats (not conformant by design), none on
+ copied blocks.
+No functional change on: the default (exact) path; the other formats; GPUs
+ that sample BC.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_bcn.h             |  47 +-
+ src/panfrost/vulkan/panvk_drirc_gen.py      |   5 +-
+ src/panfrost/vulkan/panvk_physical_device.c |  28 +-
+ src/panfrost/vulkan/panvk_physical_device.h |   5 +
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c     |   4 +-
+ src/panfrost/vulkan/panvk_vX_image_view.c   |   7 +-
+ src/vulkan/runtime/bcn/bcn_eac.comp         | 211 ++++++++
+ src/vulkan/runtime/bcn/bcn_eac_tables.h     | 519 ++++++++++++++++++++
+ src/vulkan/runtime/bcn/meson.build          |   2 +
+ src/vulkan/runtime/vk_texcompress_bcn.c     |  16 +
+ src/vulkan/runtime/vk_texcompress_bcn.h     |  12 +-
+ 11 files changed, 820 insertions(+), 36 deletions(-)
+ create mode 100644 src/vulkan/runtime/bcn/bcn_eac.comp
+ create mode 100644 src/vulkan/runtime/bcn/bcn_eac_tables.h
+
+diff --git a/src/panfrost/vulkan/panvk_bcn.h b/src/panfrost/vulkan/panvk_bcn.h
+index 56d03f98ff6..4d469a29a7d 100644
+--- a/src/panfrost/vulkan/panvk_bcn.h
++++ b/src/panfrost/vulkan/panvk_bcn.h
+@@ -46,7 +46,10 @@ enum panvk_bcn_path {
+     *    black ones that fit no ASTC partition pattern. Reversible: copies out
+     *    of the image restore the blocks from it;
+     *  - BC4 UNORM into ASTC too, reversible like BC1, but only for images that
+-    *    may be copied out of: R8 is as large and closer.
++    *    may be copied out of: R8 is as large and closer;
++    *  - BC4 SNORM into EAC R11 and BC5 into EAC RG11, as large as the blocks,
++    *    which images that may be copied out of keep. For the others R8 and
++    *    RG8 are as large and closer.
+     */
+    PANVK_BCN_BLOCKS,
+    /* BC4/BC5 transcoded by vk_texcompress_bcn into R8/R8G8 UNORM or SNORM
+@@ -115,15 +118,15 @@ panvk_bcn_select_path(const struct panvk_physical_device *pdev,
+          return PANVK_BCN_BLOCKS;
+       break;
+    case VK_FORMAT_BC4_UNORM_BLOCK:
+-      if (blocks && pdev->bcn_astc)
+-         return PANVK_BCN_BLOCKS;
+-      FALLTHROUGH;
+-   case VK_FORMAT_BC5_UNORM_BLOCK:
+-      if (pdev->bcn_bc45_afrc)
+-         return PANVK_BCN_AFRC;
+-      FALLTHROUGH;
+    case VK_FORMAT_BC4_SNORM_BLOCK:
++   case VK_FORMAT_BC5_UNORM_BLOCK:
+    case VK_FORMAT_BC5_SNORM_BLOCK:
++      if (blocks && (format == VK_FORMAT_BC4_UNORM_BLOCK ? pdev->bcn_astc
++                                                         : pdev->bcn_eac))
++         return PANVK_BCN_BLOCKS;
++      if (pdev->bcn_bc45_afrc && (format == VK_FORMAT_BC4_UNORM_BLOCK ||
++                                  format == VK_FORMAT_BC5_UNORM_BLOCK))
++         return PANVK_BCN_AFRC;
+       if (pdev->bcn_bc45_r8)
+          return PANVK_BCN_BC45_R8;
+       break;
+@@ -249,21 +252,25 @@ panvk_bcn_afrc_unit(VkFormat format)
+    return (VkExtent2D){clump.width, clump.height};
+ }
+ 
+-/* Whether a view in view_format of a BC image (image_format, path) sees the
+- * hidden plane: every view in a BC format (applications can make no other,
+- * see PANVK_BCN_IMAGE_USAGE and the refused BLOCK_TEXEL_VIEW_COMPATIBLE), and
+- * the driver's own views of the plane in the format it is filled through.
+- * The R32G32(B32A32)_UINT views copies make see the blocks.
++/* The driver's own views that fill the hidden plane, or restore blocks from
++ * it, have this flag next to VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA.
++ * Their format does not tell: where the hidden plane has blocks as large as
++ * the BC blocks, copies view plane 0 in the same one.
++ */
++#define PANVK_IMAGE_VIEW_CREATE_BCN_HIDDEN_PLANE_BIT                          \
++   ((VkImageViewCreateFlagBits)0x40000000)
++
++/* Whether a view of an emulated BC image sees the hidden plane: every view in
++ * a BC format (applications can make no other, see PANVK_BCN_IMAGE_USAGE and
++ * the refused BLOCK_TEXEL_VIEW_COMPATIBLE), and the driver's own above. The
++ * R32G32(B32A32)_UINT views copies make see the blocks.
+  */
+ static inline bool
+-panvk_bcn_view_sees_hidden_plane(enum panvk_bcn_path path,
+-                                 VkFormat image_format, VkFormat view_format)
++panvk_bcn_view_sees_hidden_plane(VkFormat view_format,
++                                 VkImageViewCreateFlags view_flags)
+ {
+-   if (vk_texcompress_bcn_is_bcn(view_format))
+-      return true;
+-
+-   return path != PANVK_BCN_NONE &&
+-          view_format == panvk_bcn_store_format(path, image_format);
++   return vk_texcompress_bcn_is_bcn(view_format) ||
++          (view_flags & PANVK_IMAGE_VIEW_CREATE_BCN_HIDDEN_PLANE_BIT);
+ }
+ 
+ /* Whether zeroed memory shows the wrong texels in the hidden plane, so an
+diff --git a/src/panfrost/vulkan/panvk_drirc_gen.py b/src/panfrost/vulkan/panvk_drirc_gen.py
+index 939f65e19a3..ee285715712 100644
+--- a/src/panfrost/vulkan/panvk_drirc_gen.py
++++ b/src/panfrost/vulkan/panvk_drirc_gen.py
+@@ -50,8 +50,9 @@ def declare_options():
+           "ASTC 4x4 that also holds the blocks (twice their size; texels at most "
+           "2/255 off and transparent ones exact, except some opaque texels of "
+           "blocks whose black texels fit no ASTC partition pattern), BC4 UNORM "
+-          "the same way if it may be copied out of, else BC4/BC5 as "
+-          "R8/RG8 (half the memory; values rounded to 8 bits), "
++          "the same way if it may be copied out of, BC4 SNORM and BC5 then as "
++          "EAC next to the blocks, all of them else as R8/RG8 (values rounded to "
++          "8 bits), "
+           "BC2/BC3/BC7 with fixed-rate compression where the GPU has it "
+           "(panvk_bcn_afrc_bpp), BC6H UFLOAT as RGB9E5 (half the memory, "
+           "within 1/512 of a texel's largest channel); not conformant",
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index bed7e8955bb..a69c2910ecf 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -422,17 +422,20 @@ bcn_needs_emulation(const struct panvk_physical_device *device,
+ #endif
+ }
+ 
+-/* The low-memory ASTC path needs 4x4 LDR textures, UNORM and sRGB. */
++/* The low-memory paths into 4x4 blocks need textures in these formats. */
+ static bool
+-bcn_can_use_astc(const struct panvk_physical_device *device)
++bcn_can_use_blocks(const struct panvk_physical_device *device,
++                   const struct panvk_instance *instance,
++                   const enum pipe_format *formats, unsigned count)
+ {
+    const uint32_t supported =
+       pan_query_compressed_formats(&device->kmod.dev->props);
+-   static const enum pipe_format astc[] = {PIPE_FORMAT_ASTC_4x4,
+-                                           PIPE_FORMAT_ASTC_4x4_SRGB};
+ 
+-   for (unsigned i = 0; i < ARRAY_SIZE(astc); i++) {
+-      const struct pan_format fmt = device->formats.all[astc[i]];
++   if (!device->bcn_emulation || !instance->drirc.misc.bcn_lowmem)
++      return false;
++
++   for (unsigned i = 0; i < count; i++) {
++      const struct pan_format fmt = device->formats.all[formats[i]];
+ 
+       if (!fmt.hw || !(supported & BITFIELD_BIT(fmt.texfeat_bit)))
+          return false;
+@@ -555,9 +558,16 @@ init_common(struct panvk_physical_device *device,
+       vk_warn_non_conformant_implementation("panvk");
+ 
+    device->bcn_emulation = bcn_needs_emulation(device, instance, arch);
+-   device->bcn_astc = device->bcn_emulation &&
+-                      instance->drirc.misc.bcn_lowmem &&
+-                      bcn_can_use_astc(device);
++
++   static const enum pipe_format astc[] = {PIPE_FORMAT_ASTC_4x4,
++                                           PIPE_FORMAT_ASTC_4x4_SRGB};
++   static const enum pipe_format eac[] = {PIPE_FORMAT_ETC2_R11_SNORM,
++                                          PIPE_FORMAT_ETC2_RG11_UNORM,
++                                          PIPE_FORMAT_ETC2_RG11_SNORM};
++   device->bcn_astc =
++      bcn_can_use_blocks(device, instance, astc, ARRAY_SIZE(astc));
++   device->bcn_eac =
++      bcn_can_use_blocks(device, instance, eac, ARRAY_SIZE(eac));
+    device->bcn_bc45_r8 = device->bcn_emulation &&
+                          instance->drirc.misc.bcn_lowmem;
+    device->bcn_bc6h_rgb9e5 = device->bcn_emulation &&
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index bbf7b6ac166..75ff7233fc4 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -73,6 +73,11 @@ struct panvk_physical_device {
+     */
+    bool bcn_astc;
+ 
++   /* Emulated BC4/BC5 images may keep EAC R11/RG11 in the hidden plane
++    * (drirc panvk_bcn_lowmem, the GPU samples EAC).
++    */
++   bool bcn_eac;
++
+    /* Emulated BC4/BC5 images keep R8/RG8 in the hidden plane (drirc
+     * panvk_bcn_lowmem).
+     */
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index 7ea580bc342..de834a78c78 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -326,6 +326,7 @@ cmd_bcn_fill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+                     ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                     : VK_IMAGE_USAGE_STORAGE_BIT;
+    info.format = panvk_bcn_store_format(img->bcn_path, img->vk.format);
++   info.flags |= PANVK_IMAGE_VIEW_CREATE_BCN_HIDDEN_PLANE_BIT;
+    result = vk_meta_create_image_view(&cmdbuf->vk, &dev->meta, &info, &dst);
+    if (result != VK_SUCCESS)
+       goto fail;
+@@ -545,7 +546,8 @@ cmd_bcn_restore(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+       const VkImageViewCreateInfo info = {
+          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+          .pNext = &usage,
+-         .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
++         .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA |
++                  PANVK_IMAGE_VIEW_CREATE_BCN_HIDDEN_PLANE_BIT,
+          .image = panvk_image_to_handle(img),
+          .viewType = vk_texcompress_bcn_image_view_type(img->vk.image_type),
+          .format = panvk_bcn_store_format(img->bcn_path, img->vk.format),
+diff --git a/src/panfrost/vulkan/panvk_vX_image_view.c b/src/panfrost/vulkan/panvk_vX_image_view.c
+index 74ffef632d3..ab38a30d90b 100644
+--- a/src/panfrost/vulkan/panvk_vX_image_view.c
++++ b/src/panfrost/vulkan/panvk_vX_image_view.c
+@@ -420,8 +420,8 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
+     * vk_texcompress_bcn_render(); the plane's paging tiles cover them).
+     */
+    if (image->bcn_path != PANVK_BCN_NONE &&
+-       panvk_bcn_view_sees_hidden_plane(image->bcn_path, image->vk.format,
+-                                        view->vk.view_format)) {
++       panvk_bcn_view_sees_hidden_plane(view->vk.view_format,
++                                        view->vk.create_flags)) {
+       if (vk_texcompress_bcn_is_bcn(view->vk.view_format)) {
+          view->pview.format = vk_format_to_pipe_format(
+             panvk_bcn_hidden_format(image->bcn_path, view->vk.view_format));
+@@ -441,7 +441,8 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
+                memcpy(view->pview.swizzle, swizzle, sizeof(swizzle));
+             } else {
+                /* the RGBA8 decode mode, where every endpoint of BC1's
+-                * transcode decodes exactly (sRGB is always decoded that way)
++                * transcode decodes exactly (sRGB is always decoded that
++                * way); EAC has no such mode
+                 */
+                view->pview.astc.narrow = true;
+             }
+diff --git a/src/vulkan/runtime/bcn/bcn_eac.comp b/src/vulkan/runtime/bcn/bcn_eac.comp
+new file mode 100644
+index 00000000000..f1071bcfafc
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_eac.comp
+@@ -0,0 +1,211 @@
++#version 450
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* BC4 to EAC R11, and BC5 (define BCN_RGTC_DUAL) to EAC RG11, UNORM or SNORM,
++ * for drivers that keep the blocks and show this next to them (Khronos Data
++ * Format Specification, "RGTC" and "ETC2 Compressed Texture Image Formats").
++ *
++ * An EAC block is a base (8 bits), a multiplier and one of 16 tables of four
++ * magnitudes, each with both signs: around base - half a step they are
++ * symmetric. A BC4 block has eight values at most, evenly spaced, so what fits
++ * them depends on little more than their range: bcn_eac_candidates has the
++ * eight best combinations for each. With a fixed 0 or 1 next to other values
++ * they are not evenly spaced, and all tables are tried too. For each, the
++ * values take their nearest magnitudes, and then the base moves to where these
++ * have the least error, which the sums already tell.
++ */
++
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++
++#ifdef BCN_RGTC_DUAL
++#define BCN_OUT_FORMAT rgba32ui
++#define BCN_BLOCK_BYTES 16
++#else
++#define BCN_OUT_FORMAT rg32ui
++#define BCN_BLOCK_BYTES 8
++#endif
++#include "bcn_astc.h"
++#include "bcn_bc4_astc.h"
++#include "bcn_eac_tables.h"
++
++layout(constant_id = 0) const bool SIGNED = false;
++#ifndef FIXED
++#define FIXED 2u
++#define CANDIDATES 8
++#endif
++
++/* the four magnitudes of a table, plus a half, one byte each in halves */
++#define EAC(a, b, c, d) (uint(2 * a + 1) | uint(2 * b + 1) << 8 | uint(2 * c + 1) << 16 | uint(2 * d + 1) << 24)
++const uint eac_mags[16] = uint[](EAC(2, 5, 8, 14), EAC(2, 6, 9, 12), EAC(1, 4, 7, 12), EAC(1, 3, 5, 12),
++                                 EAC(2, 5, 7, 11), EAC(2, 6, 8, 10), EAC(3, 6, 7, 10), EAC(2, 4, 7, 10),
++                                 EAC(1, 5, 7, 9), EAC(1, 4, 7, 9), EAC(1, 3, 7, 9), EAC(1, 4, 6, 9),
++                                 EAC(2, 3, 6, 9), EAC(0, 1, 2, 9), EAC(3, 5, 7, 8), EAC(2, 4, 6, 8));
++
++vec4
++eac_table(uint t)
++{
++   return vec4(uvec4(eac_mags[t], eac_mags[t] >> 8u, eac_mags[t] >> 16u, eac_mags[t] >> 24u) & 255u) * 0.5;
++}
++
++/* x minus the nearest of four magnitudes with its sign */
++f16vec4
++eac_off(f16vec4 x, f16vec4 m, f16vec3 between)
++{
++   const f16vec4 a = abs(x);
++   const f16vec4 near = mix(mix(f16vec4(m.x), f16vec4(m.y), greaterThan(a, f16vec4(between.x))),
++                            mix(f16vec4(m.z), f16vec4(m.w), greaterThan(a, f16vec4(between.z))),
++                            greaterThan(a, f16vec4(between.y)));
++   return mix(x - near, x + near, lessThan(x, f16vec4(0.0)));
++}
++
++#define BASE_MIN (SIGNED ? -127.0 : 0.0)
++#define BASE_MAX (SIGNED ? 127.0 : 255.0)
++
++/* the values in use, relative to mid, in 32nds (half floats have 11 bits),
++ * and the texels that have them
++ */
++f16vec4 g_v0, g_v1, g_n0, g_n1;
++float g_mid;
++
++struct eac_block {
++   float16_t error;
++   float base;
++   uint table, mult;
++};
++
++/* table t with multiplier m and a base `at` steps from the middle */
++void
++eac_try(uint t, float m, float at, inout eac_block best)
++{
++   const float step = m == 0.0 ? 1.0 : 8.0 * m, half_step = 0.5 * step - (SIGNED ? 0.0 : 4.0);
++   const float from = (floor((g_mid + half_step) * 0.125 + 0.5) + at) * 8.0 - half_step;
++   const f16vec4 k = f16vec4(eac_table(t) * (step * (1.0 / 32.0)));
++   const f16vec3 between = (k.xyz + k.yzw) * float16_t(0.5);
++   const float16_t shift = float16_t((from - g_mid) * (1.0 / 32.0));
++   const f16vec4 e0 = eac_off(g_v0 - shift, k, between), e1 = eac_off(g_v1 - shift, k, between);
++   const f16vec4 w0 = e0 * g_n0, w1 = e1 * g_n1, w = w0 + w1;
++   const float mean = float(w.x + w.y + w.z + w.w) * 2.0; /* 32 / 16 */
++   const float to = from + mean + half_step, base = clamp(floor(to * 0.125 + 0.5), BASE_MIN, BASE_MAX);
++   const float16_t more = float16_t((base * 8.0 - to) * (1.0 / 32.0)), mean16 = float16_t(mean * (1.0 / 32.0));
++   const float16_t e = dot(w0, e0) + dot(w1, e1) + float16_t(16.0) * (more * more - mean16 * mean16);
++   if (e < best.error)
++      best = eac_block(e, base, t, uint(m));
++}
++
++/* one channel: the block in its two words */
++uvec2
++eac(uvec2 blk)
++{
++   /* the eight values, 0..2047 or -1023..1023 */
++   const int raw0 = SIGNED ? bitfieldExtract(int(blk.x), 0, 8) : int(blk.x & 0xffu),
++             raw1 = SIGNED ? bitfieldExtract(int(blk.x), 8, 8) : int(blk.x >> 8u & 0xffu);
++   const bool eight = raw0 > raw1;
++   const float one = SIGNED ? 1023.0 : 2047.0, scale = SIGNED ? 1023.0 / 127.0 : 2047.0 / 255.0;
++   const float r0 = float(max(raw0, SIGNED ? -127 : 0)) * scale, r1 = float(max(raw1, SIGNED ? -127 : 0)) * scale;
++   const float d = (r1 - r0) * (eight ? 1.0 / 7.0 : 0.2);
++   const vec4 v0 = vec4(r0, r1, r0 + d, r0 + 2.0 * d);
++   const vec4 v1 = vec4(r0 + 3.0 * d, r0 + 4.0 * d, eight ? r0 + 5.0 * d : SIGNED ? -one : 0.0, eight ? r0 + 6.0 * d : one);
++
++   /* how many texels have them */
++   const uvec3 g = bc4_groups(blk);
++   uvec2 count = uvec2(0u); /* a byte each */
++   [[unroll]] for (uint j = 0u; j < 6u; j++) {
++      const uvec3 i = g >> (3u * j) & 7u, s = (i & 3u) << 3u;
++      uvec3 o = uvec3(1u) << s;
++      if (j > 3u)
++         o.z = 0u;
++      const bvec3 up = greaterThan(i, uvec3(3u));
++      const uvec3 l = mix(o, uvec3(0u), up), h = mix(uvec3(0u), o, up);
++      count += uvec2(l.x + l.y + l.z, h.x + h.y + h.z);
++   }
++   const vec4 n0 = vec4(uvec4(count.x, count.x >> 8u, count.x >> 16u, count.x >> 24u) & 255u),
++              n1 = vec4(uvec4(count.y, count.y >> 8u, count.y >> 16u, count.y >> 24u) & 255u);
++   const bvec4 no0 = equal(n0, vec4(0.0)), no1 = equal(n1, vec4(0.0));
++   const vec4 a0 = min(mix(v0, vec4(1e9), no0), mix(v1, vec4(1e9), no1)),
++              a1 = max(mix(v0, vec4(-1e9), no0), mix(v1, vec4(-1e9), no1));
++   const float lo = min(min(a0.x, a0.y), min(a0.z, a0.w)), hi = max(max(a1.x, a1.y), max(a1.z, a1.w));
++   const float mid = (lo + hi) * 0.5, off = SIGNED ? 0.0 : 4.0;
++
++   float base = 0.0;
++   uint table = 0u, mult = 0u;
++   if (lo == hi) {
++      /* one value, 0 to 8 above a base: a table has that step */
++      const float q = clamp(floor((lo - off) * 0.125 + 0.5), BASE_MIN, BASE_MAX);
++      base = q;
++      table = 0x602dd206u >> (4u * uint(clamp(floor(lo - off - q * 8.0 + 0.5) + 4.0, 0.0, 7.0))) & 15u;
++   } else {
++      g_v0 = f16vec4((v0 - mid) * (1.0 / 32.0));
++      g_v1 = f16vec4((v1 - mid) * (1.0 / 32.0));
++      g_n0 = f16vec4(n0);
++      g_n1 = f16vec4(n1);
++      g_mid = mid;
++      eac_block best = eac_block(float16_t(65504.0), 0.0, 0u, 0u);
++      const uint row = uint(clamp((hi - lo) * (255.0 / 2047.0) + 0.5, 1.0, 255.0)) + (eight ? 0u : 256u);
++      const uvec3 c = uvec3(bcn_eac_candidates[3u * row], bcn_eac_candidates[3u * row + 1u], bcn_eac_candidates[3u * row + 2u]);
++      [[unroll]] for (int i = 0; i < CANDIDATES; i++) {
++         const int bit = 12 * i, w = bit >> 5, s = bit & 31;
++         const uint x = s > 20 ? c[w] >> s | c[w + 1] << (32 - s) : c[w] >> s;
++         eac_try(x & 15u, float(x >> 4u & 15u), float(int(x >> 8u & 15u) - 8), best);
++      }
++      if (!eight && (n1.z != 0.0 || n1.w != 0.0)) {
++         for (uint t = 0u; t < 16u * FIXED; t++) {
++            const float want = floor((hi - lo) / (16.0 * float(eac_mags[t & 15u] >> 24u) * 0.5));
++            eac_try(t & 15u, min(want + float((t >> 4u) & 1u), 15.0), float(t >> 5u) - 1.0, best);
++         }
++      }
++      base = best.base;
++      table = best.table;
++      mult = best.mult;
++   }
++
++   /* the values' nearest of the eight the block has, clamped as it decodes */
++   const vec4 mags = eac_table(table);
++   const float step = mult == 0u ? 1.0 : 8.0 * float(mult), zero = base * 8.0 + off - 0.5 * step;
++   uint map = 0u;
++   [[unroll]] for (int i = 0; i < 8; i++) {
++      const float v = i < 4 ? v0[i] : v1[i - 4];
++      const vec4 up = abs(clamp(zero + mags * step, SIGNED ? -one : 0.0, one) - v),
++                 down = abs(clamp(zero - mags * step, SIGNED ? -one : 0.0, one) - v);
++      float e = 1e30;
++      uint at = 0u;
++      [[unroll]] for (int k = 0; k < 4; k++) {
++         if (down[k] < e) {
++            e = down[k];
++            at = uint(k);
++         }
++         if (up[k] < e) {
++            e = up[k];
++            at = uint(k) + 4u;
++         }
++      }
++      map |= at << (3 * i);
++   }
++
++   /* the texels, columns first, from bit 47 down; bytes in big-endian order */
++   uvec2 top = uvec2(0u); /* columns 0 and 1, 2 and 3: 24 bits each */
++   [[unroll]] for (uint t = 0u; t < 16u; t++) {
++      const uint i = g[t / 6u] >> (3u * (t % 6u)) & 7u;
++      const uint x = t & 3u, y = t >> 2u;
++      top[x >> 1u] |= (map >> (3u * i) & 7u) << (21u - 3u * (4u * (x & 1u) + y));
++   }
++   return uvec2((uint(int(base)) & 0xffu) | (mult << 4u | table) << 8u | (top.x >> 16u) << 16u | (top.x >> 8u & 0xffu) << 24u,
++                (top.x & 0xffu) | (top.y >> 16u) << 8u | (top.y & 0xff00u) << 8u | top.y << 24u);
++}
++
++void
++main()
++{
++   uvec4 s;
++   ivec3 at;
++   if (!bcn_block_begin(s, at))
++      return;
++   uvec4 r = uvec4(eac(s.xy), 0u, 0u);
++#ifdef BCN_RGTC_DUAL
++   r.zw = eac(s.zw);
++#endif
++   bcn_block_end(at, r);
++}
+diff --git a/src/vulkan/runtime/bcn/bcn_eac_tables.h b/src/vulkan/runtime/bcn/bcn_eac_tables.h
+new file mode 100644
+index 00000000000..4548803a9d9
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_eac_tables.h
+@@ -0,0 +1,519 @@
++/* Generated by tools/bcn-test/eac_candidates.c of the repository this patch is
++ * from: what to try for a BC4 channel in EAC, by the distance of its ends.
++ * Row 0..255: eight values, 256..511: six values without the fixed 0 and 1.
++ * A row has 8 candidates of 12 bits, the best first: table, multiplier, and
++ * the base (+ 8) from where the middle of the values is.
++ */
++const uint bcn_eac_candidates[1536] = uint[](
++   0x00000000u, 0x00000000u, 0x00000000u,
++   0x0980b803u, 0x270f9097u, 0x90570680u,
++   0x0480a80bu, 0x58038088u, 0x80280f80u,
++   0x02800801u, 0x39007008u, 0x80680480u,
++   0x0181d800u, 0x17017008u, 0x80290090u,
++   0x0080081du, 0x00000009u, 0x00000000u,
++   0x1d71d81du, 0xc31062d9u, 0x31fa1381u,
++   0x2d92d81du, 0xc613a138u, 0xe1c81321u,
++   0x1382d72du, 0x31167139u, 0x813a1361u,
++   0x1392d82du, 0x36139137u, 0x11431d81u,
++   0x2d72d82du, 0xd7138139u, 0x41d913c1u,
++   0x2d81382du, 0x371372d9u, 0x41d41b91u,
++   0x1381382du, 0xf81b7139u, 0xc1ba1f61u,
++   0x1f82d81bu, 0xba1f61f8u, 0xc17a1b61u,
++   0x19a19b1bu, 0xf71f51b6u, 0x81a51991u,
++   0x1a71b91bu, 0x871f91f8u, 0xc13b1b81u,
++   0x1a71b91bu, 0xfd133138u, 0x61371f91u,
++   0x1971981bu, 0x771781a9u, 0x513a1391u,
++   0x1781a81bu, 0x99147179u, 0x71971491u,
++   0x1a81981bu, 0x29146148u, 0x71881ca1u,
++   0x12b12819u, 0xa81781b5u, 0xc1041081u,
++   0x12817819u, 0x1611b125u, 0x310c1091u,
++   0x12b12817u, 0x27119115u, 0x51081481u,
++   0x10812814u, 0x1711510bu, 0x817f2d91u,
++   0x10410812u, 0x3811814cu, 0x91161181u,
++   0x10812811u, 0xf813b104u, 0x72f42fb2u,
++   0x2f813811u, 0xf42f8107u, 0x712812b2u,
++   0x2f810811u, 0xa81342fcu, 0x025e2a22u,
++   0x2f811810u, 0x8d2952fau, 0x72fc2822u,
++   0x1162f810u, 0x0828a2f8u, 0x910c2871u,
++   0x2fa2f810u, 0x8811b2b6u, 0x91002382u,
++   0x10910b2bu, 0x8a2f62f7u, 0x62b02382u,
++   0x2b91052bu, 0xf62f023au, 0x62b710a2u,
++   0x2aa29629u, 0x32230238u, 0xb27427c2u,
++   0x2762982bu, 0x3223427bu, 0x72aa29c2u,
++   0x2742772bu, 0x9a2a82abu, 0x223a2962u,
++   0x27a2772bu, 0x442482a5u, 0x02372ca2u,
++   0x2c72a72bu, 0xf424a247u, 0x729a2773u,
++   0x3f72982bu, 0xf13f4247u, 0x92472ac3u,
++   0x2272992bu, 0xfd2273f1u, 0xf2013fc3u,
++   0x22c22629u, 0xf0207271u, 0xd3ff2013u,
++   0x22c22729u, 0x0e397271u, 0x13ff2002u,
++   0x22727929u, 0x1020d220u, 0x04092132u,
++   0x22e22727u, 0x13217290u, 0x43fa3fa2u,
++   0x22d22727u, 0x29215210u, 0x73a63872u,
++   0x3f722824u, 0x773a33fau, 0x120e2072u,
++   0x3f722724u, 0x002033fau, 0x73a738d2u,
++   0x3f33f722u, 0x0020724au, 0x823738e2u,
++   0x3f43f922u, 0x3d20020bu, 0x82453b72u,
++   0x20721822u, 0xfb3fe200u, 0x83e72343u,
++   0x20822921u, 0x7b37020eu, 0x64f72323u,
++   0x37a37721u, 0x0d208232u, 0xd4f04f02u,
++   0x37b37821u, 0xf04f7232u, 0x64f620d4u,
++   0x37237721u, 0x063b823au, 0xe4f04f62u,
++   0x3733773bu, 0x0a2173aau, 0xe4f04f62u,
++   0x3473aa3bu, 0x7a3463c1u, 0x237720a3u,
++   0x3ca3463bu, 0x013463a6u, 0xb3b53b72u,
++   0x3c63963bu, 0x4e491346u, 0xb4ff4893u,
++   0x4f63963bu, 0x8032e32au, 0x53c24fe4u,
++   0x32e32639u, 0xbb4f24f0u, 0x048e4863u,
++   0x32032639u, 0x814ff4feu, 0x02033254u,
++   0x32032539u, 0x814fa4ffu, 0xd4873754u,
++   0x32637a39u, 0xf14f032eu, 0xd32648a4u,
++   0x32637939u, 0xfb4fd320u, 0x05f74824u,
++   0x32639637u, 0xfe5ff320u, 0x24fa3105u,
++   0x32f32b37u, 0x10317390u, 0x05fe5f93u,
++   0x32032637u, 0x2a31431fu, 0x55b73463u,
++   0x34532737u, 0x2a310316u, 0x030f3203u,
++   0x31632734u, 0x7047431bu, 0xf30030b4u,
++   0x47632634u, 0x0030a470u, 0xa31331f3u,
++   0x47634632u, 0x064ba470u, 0x131f3003u,
++   0x47a3264bu, 0x0f30047au, 0x73363403u,
++   0x4763254bu, 0x0030047bu, 0xb5f733f3u,
++   0x5f73364bu, 0xaa4405fbu, 0xf3014764u,
++   0x5f733b4bu, 0x805805fbu, 0x46f944f5u,
++   0x33a5fb4bu, 0x804465f7u, 0x54be5805u,
++   0x3325f74bu, 0x4549a5f7u, 0x042e58a4u,
++   0x5fa5f74bu, 0xf7335490u, 0x46f06ff6u,
++   0x5f54994bu, 0x206f05fbu, 0xf6ff4204u,
++   0x42042749u, 0xf54bb5ffu, 0xf6f05f06u,
++   0x42042449u, 0xe06f547fu, 0xa6e05f85u,
++   0x42042449u, 0xf05c647fu, 0x02014206u,
++   0x42042c49u, 0x9056547fu, 0x02002044u,
++   0x42747a49u, 0x6630142fu, 0xc57a5105u,
++   0x42547649u, 0x7630042fu, 0xf77057c5u,
++   0x42749647u, 0x7630042fu, 0x041b5705u,
++   0x42949947u, 0x1630042fu, 0xb57041a4u,
++   0x42630447u, 0x16416490u, 0xa57f42a4u,
++   0x3055bc47u, 0x2041a417u, 0xa5754204u,
++   0x6fb6f65bu, 0x075a5470u, 0xb5744273u,
++   0x6fb6f65bu, 0x444295a1u, 0x057b5754u,
++   0x6f06f85bu, 0xa54265aau, 0x36847f46u,
++   0x6f06f45bu, 0xf46a55aau, 0x054a7e07u,
++   0x6f06f45bu, 0xe55a56abu, 0x05495407u,
++   0x6f56f45bu, 0xc57f054bu, 0x96e55945u,
++   0x6fc6f65bu, 0xc96e5590u, 0x054a5445u,
++   0x5c55945bu, 0x3f52c6f4u, 0x05496e64u,
++   0x5245985bu, 0xe76e6430u, 0xc5b96e07u,
++   0x5245b559u, 0x286e6430u, 0x45cc8ef5u,
++   0x43052459u, 0xe45bf526u, 0x38f07f76u,
++   0x52052d59u, 0x1557643fu, 0x07f28f54u,
++   0x52457659u, 0xf5416430u, 0x38ff5207u,
++   0x57052459u, 0xf6435415u, 0xb67c7f07u,
++   0x52457359u, 0x307f5410u, 0x067b7f64u,
++   0x52557459u, 0xf57f4410u, 0xb67643b7u,
++   0x59457a41u, 0xf47f0524u, 0x743b67b7u,
++   0x59457441u, 0xfb7f0524u, 0xc6b64307u,
++   0x5945766bu, 0xaa7f07f5u, 0x37a441a6u,
++   0x7f45796bu, 0x966ab7f0u, 0x44047a55u,
++   0x5155776bu, 0xab7f07fau, 0x06705156u,
++   0x7fa51c6bu, 0xac7f0510u, 0x35744046u,
++   0x5105166bu, 0x046a07fau, 0x067c7f54u,
++   0x51051d6bu, 0xf07f540bu, 0x36a064d7u,
++   0x5105156bu, 0xfa64064au, 0xf8e08e19u,
++   0x5129f26bu, 0x9a640640u, 0xb51e5046u,
++   0x6929f36bu, 0xf051c8f4u, 0x050a6408u,
++   0x9fb6936bu, 0xec8f08f3u, 0x36cb6477u,
++   0x8f569d6bu, 0xe08f29fcu, 0x062c6467u,
++   0x8fb8f369u, 0x807736b0u, 0x140c7718u,
++   0x8f08fe69u, 0x807746bbu, 0x140c7708u,
++   0x8fb8f269u, 0x80776530u, 0x46bc7718u,
++   0x8fb8f469u, 0x22885530u, 0x077b7755u,
++   0x8fa8fd69u, 0x23675530u, 0xb7728855u,
++   0x8f467369u, 0x2653b8f0u, 0x551b7755u,
++   0x8f367e69u, 0x3b8f6520u, 0xb7755155u,
++   0x7b367469u, 0xfc8f5533u, 0x45165208u,
++   0x6936737bu, 0xf0776533u, 0xc7708fc8u,
++   0x69d67c7bu, 0xf0775534u, 0xc77d8f08u,
++   0x5326727bu, 0xfd774696u, 0x07708fd8u,
++   0x53d6787bu, 0x4361b615u, 0x074c9fa7u,
++   0x53267d7bu, 0xfa610616u, 0x09f074c9u,
++   0x61b6177bu, 0xf2675535u, 0x074c9f09u,
++   0x6106147bu, 0x409fc9fau, 0x074653b7u,
++   0x61b6147bu, 0x409fc9f5u, 0xb7457907u,
++   0x9fc9f17bu, 0x1379a614u, 0xb7407406u,
++   0x9fb9f57bu, 0x10612790u, 0x074b74b6u,
++   0x9fb9f67bu, 0x41982790u, 0xb61061c7u,
++   0x9fb9fd79u, 0x119827b0u, 0x08908706u,
++   0x9f09f279u, 0x729827bcu, 0x061c61b8u,
++   0x9f09fe79u, 0x808727bbu, 0x0bfb8729u,
++   0x9f09f279u, 0x70871bffu, 0x45047bb8u,
++   0x87c9f379u, 0xf09fc870u, 0xeaf4500bu,
++   0x87377f79u, 0xf550087cu, 0x49809fd9u,
++   0x8b277479u, 0x0c870873u, 0xd9f09f45u,
++   0x8bc77c79u, 0x7c875635u, 0x55046208u,
++   0x77e79e8bu, 0x7d875632u, 0x0afdaf08u,
++   0x79e77e8bu, 0x7caf4632u, 0x0af087d8u,
++   0x63d7728bu, 0xfcaf2795u, 0x0840870au,
++   0x6347758bu, 0x90afeaf4u, 0x084a8427u,
++   0x6317728bu, 0x4caf0af5u, 0x28aa8458u,
++   0x6317718bu, 0x4baf2af4u, 0x08b07108u,
++   0x630afd8bu, 0x4177daf5u, 0x071a71b8u,
++   0xaf0af08bu, 0x1b71463cu, 0xb8428907u,
++   0xafbaf28bu, 0x13895630u, 0x49e071a7u,
++   0xafbaf08bu, 0x10711890u, 0xd97563c7u,
++   0xafcaf38bu, 0x10711890u, 0x563c97a7u,
++   0x71c89f8bu, 0xfcafb710u, 0x097c970au,
++   0x8bb71589u, 0x70972712u, 0xdaf0afb9u,
++   0x71071e89u, 0xbc97097bu, 0xdaf0af18u,
++   0x97297089u, 0xbb71071fu, 0x0af0bf28u,
++   0x971bf789u, 0x1dbf097cu, 0x28b071c7u,
++   0xbfcbf089u, 0xbc970973u, 0x0b828729u,
++   0xbf0bf289u, 0x7d9719bdu, 0x2ba09728u,
++   0xbf29b189u, 0x7287cbf2u, 0xc9739a09u,
++   0x8758929bu, 0xacbf0bf1u, 0x097e9739u,
++   0x8708919bu, 0xa4bfcbf2u, 0x573c9729u,
++   0xbf089e9bu, 0xa187cbf0u, 0xd9757329u,
++   0xbf187c9bu, 0x3bbf1890u, 0xe9719a47u,
++   0xbfa8709bu, 0x9473bbf0u, 0x39b09418u,
++   0xbf18709bu, 0x94732bfbu, 0x0940a708u,
++   0xbf08709bu, 0x7cbf4730u, 0x094299dau,
++   0x73f8729bu, 0x10bfcbf3u, 0x0a7199c8u,
++   0x7308709bu, 0xf0bfdbf4u, 0x1a7ca70cu,
++   0x7308109bu, 0x7199c813u, 0x0a7dbf08u,
++   0x8108129bu, 0x7199473cu, 0xebf0a7bau,
++   0x81199c9bu, 0x7473081cu, 0x0cf0a7cau,
++   0x9b081999u, 0x7473a81bu, 0x0cfca70au,
++   0x81081c99u, 0x747309bbu, 0x0cfca70au,
++   0xcfccf599u, 0x10a74730u, 0x19bca7b8u,
++   0xcfdcfd99u, 0x7da74730u, 0xb812710au,
++   0xcf0cfc99u, 0x70ab473eu, 0x0c8da70au,
++   0xcf4cf199u, 0x84730abcu, 0xea70a70cu,
++   0xcf0ab299u, 0x75730cfdu, 0x0caea70au,
++   0xcf1990abu, 0x7473ccf0u, 0x0a72aa19u,
++   0xcf0993abu, 0xa1970cfbu, 0x0cab731au,
++   0x97799babu, 0xaecf0cf1u, 0x0a74731au,
++   0x970993abu, 0xaccf0cf2u, 0xedf0df0au,
++   0x992971abu, 0xfdcf3cf0u, 0x0df0caedu,
++   0xcf0970abu, 0xf099dcf0u, 0x0b7edf0du,
++   0xdf1975abu, 0xfddf0cf0u, 0xdb70b7ecu,
++   0xdf197cabu, 0xf0b7edf0u, 0x0a9db7ecu,
++   0xdf0971abu, 0x9cb7ddf0u, 0x4832b71au,
++   0xdf0974abu, 0x7ddf0a90u, 0x0b7383cbu,
++   0xdf0970abu, 0x70a91dfdu, 0x383cb70bu,
++   0xdfddf2abu, 0x73830a90u, 0x0b7097dbu,
++   0xa9cdf4abu, 0x73830df0u, 0x0913b7cbu,
++   0xdf3df2a9u, 0x73830abeu, 0xb910b7dbu,
++   0xdfcdf0a9u, 0x80ab3832u, 0xa912910du,
++   0xdfcdf0a9u, 0x10bb3830u, 0x0ab091b9u,
++   0xdf0df0a9u, 0x12bb483bu, 0xeb7b9109u,
++   0xdfcdf1a9u, 0x13830bb3u, 0x0b7b9109u,
++   0xdf0bb0a9u, 0x1383cdf1u, 0xfb7091c9u,
++   0xdf1bb3a9u, 0x1fdf3830u, 0x0b7c9149u,
++   0x831a91bbu, 0x72dfddf4u, 0xb91091fau,
++   0x832a9fbbu, 0xfedf0a73u, 0xc910dfeeu,
++   0xa70a92bbu, 0xf0ef4830u, 0xedf0dfeeu,
++   0xa70a91bbu, 0xf0ef3830u, 0xdc70dfdeu,
++   0xa90a70bbu, 0xf4830ef0u, 0xdc71c7eeu,
++   0xef0a71bbu, 0x93830efdu, 0x0c7cc70au,
++   0xef0a7fbbu, 0x70c71efdu, 0x0b4983ccu,
++   0xef0a70bbu, 0x7cc71efcu, 0x3830b90cu,
++   0xef0a72bbu, 0x90c70efdu, 0xdb4dc70bu,
++   0xef0a74bbu, 0x70b90efdu, 0x0e80c7ccu,
++   0xef0efabbu, 0x70a70b9eu, 0x0cbdc70cu,
++   0xef0ef0bbu, 0x80a72b9bu, 0xdc70c70eu,
++   0xef4ef0b9u, 0xb0a70bbcu, 0xec70c70cu,
++   0xef0ef0b9u, 0x10cb0bbdu, 0xec70a1bau,
++   0xefdefdb9u, 0x10a10cb0u, 0x2930bbcau,
++   0xa1aa11b9u, 0xfdefecb0u, 0x0bb3930eu,
++   0xa10cbfb9u, 0xf2930a1du, 0xfc7eef0eu,
++   0xa10cb4b9u, 0xf2930a1bu, 0x0ff0efeeu,
++   0xa13cb4b9u, 0xf293ca10u, 0xfefdff0fu,
++   0x930b90cbu, 0xf0a1eff2u, 0x0d7ba10fu,
++   0xff0b90cbu, 0x70ff293du, 0x0a1ca1edu,
++   0xff3b98cbu, 0x7dff3930u, 0xfd70d70bu,
++   0xff0b90cbu, 0x7dff3930u, 0xdd70d70bu,
++   0xb9dff1cbu, 0x70ff3930u, 0x0d70b7edu,
++   0x930b70cbu, 0xf0ff0b92u, 0xcd70d7cfu,
++   0xff0b7dcbu, 0x7cff3930u, 0x0d70c9ddu,
++   0xff0b71cbu, 0x70ff293cu, 0x0c9dd70du,
++   0xff0b71cbu, 0x93930ffcu, 0x0d7dd76cu,
++   0xff0b70cbu, 0x30c9cff0u, 0xdd70d739u,
++   0xff4b7dcbu, 0x31c90ffeu, 0x0d7ed739u,
++   0xc92b70cbu, 0x70ffeff0u, 0x393ed70du,
++   0xc90b70cbu, 0xf0db0ff0u, 0xfd70d7efu,
++   0xcb0b72c9u, 0xf0ff0db0u, 0xfd70d7efu,
++   0xdb0b70c9u, 0xf0b10cb0u, 0x0ffcb1ffu,
++   0xb70db6c9u, 0xb4b1cb10u, 0xfd70d70cu,
++   0xb71db0c9u, 0x7cb10b10u, 0x0cbfd70du,
++   0xb10db5c9u, 0x70b75b1eu, 0x0cb3a3feu,
++   0xb10db2c9u, 0x72a30b1eu, 0x0e7fd7eeu,
++   0xb11c91dbu, 0x72a33b1du, 0x0d40e7eeu,
++   0xb10c91dbu, 0x71a3bb10u, 0x0d4de70eu,
++   0xb14c99dbu, 0x72a30b1cu, 0x0c7de70eu,
++   0xa30c94dbu, 0x10b10c71u, 0x0e7ce7cbu,
++   0xc72c91dbu, 0x1cb12a30u, 0xde70e70bu,
++   0xc70c90dbu, 0x7cb11a30u, 0xde70b10eu,
++   0xa30c70dbu, 0x1de70b12u, 0x0d90e7cbu,
++   0xa30c72dbu, 0x10e70b11u, 0x0d9de7dbu,
++   0xa30c72dbu, 0x10e70d92u, 0x0b1ee7ebu,
++   0xa30c72dbu, 0x1ee70d91u, 0x0b10e7dbu,
++   0xd91c7bdbu, 0x70b12a3eu, 0xdb1fe70eu,
++   0xd92c7bdbu, 0x70eb2a30u, 0x0b10e7feu,
++   0xd90c72dbu, 0x70eb3a30u, 0xee7eb10eu,
++   0xdb0c73d9u, 0x72a32eb1u, 0x0f70e7feu,
++   0xeb5c72d9u, 0x72a30db1u, 0x0a10f7beu,
++   0x00000000u, 0x00000000u, 0x00000000u,
++   0x0980b803u, 0xf9057099u, 0x90f80870u,
++   0x0780a809u, 0x280c80b8u, 0x70280880u,
++   0x01802800u, 0x49007008u, 0x70190180u,
++   0x0081d800u, 0x38027009u, 0x80170280u,
++   0x0080081du, 0x00000009u, 0x00000000u,
++   0x1d62d81du, 0xc81391d7u, 0x31071c81u,
++   0x1d82d72du, 0x3a136138u, 0x21c71d81u,
++   0x1382d72du, 0xb5137139u, 0x613a1331u,
++   0x1371382du, 0x811472d9u, 0x21bf1451u,
++   0x2d92d82du, 0x00000007u, 0x00000000u,
++   0x1a82d813u, 0xfa1ab1f6u, 0x41ac1a51u,
++   0x1ab1a813u, 0x74178175u, 0x917c1761u,
++   0x1b51b81bu, 0x7814417bu, 0x61441ac1u,
++   0x1951bb1bu, 0x0c19419bu, 0x00000000u,
++   0x1293d712u, 0x00000008u, 0x00000000u,
++   0x1c71c812u, 0x261c818au, 0x91cb1251u,
++   0x19810818u, 0x3616a168u, 0x513413b1u,
++   0x13413818u, 0x6716513cu, 0x810b1391u,
++   0x1194d818u, 0xdc134138u, 0x00081b81u,
++   0x4d94d84du, 0x074d64dau, 0x00000000u,
++   0x4d84d815u, 0x09157159u, 0x00000000u,
++   0x14723815u, 0xd7149148u, 0x817d2f74u,
++   0x11723814u, 0x08156148u, 0x00000000u,
++   0x12811814u, 0x7a27f2d8u, 0x72312d42u,
++   0x12814811u, 0x47119248u, 0x12ad2a42u,
++   0x2bc2b72bu, 0x48148122u, 0x911f2792u,
++   0x2b12b810u, 0x493372bcu, 0x43342492u,
++   0x2bc2b810u, 0x90298223u, 0x320910c2u,
++   0x22622810u, 0x0722710au, 0x01001001u,
++   0x22a22622u, 0x2722b225u, 0x01001092u,
++   0x2c52c922u, 0x2a2222cbu, 0x01072262u,
++   0x2c52c722u, 0xc73303fbu, 0x22cf3fc2u,
++   0x3f722633u, 0x252cb2c0u, 0xc2692822u,
++   0x23e23633u, 0x8c264261u, 0x526b2682u,
++   0x23f23633u, 0x66208280u, 0x42652692u,
++   0x23f23828u, 0x6526b260u, 0x237c2642u,
++   0x23023728u, 0x7b26426fu, 0x82893723u,
++   0x2392d828u, 0x8934f230u, 0x01072892u,
++   0x3463b828u, 0xb93482b2u, 0x021e3b03u,
++   0x3b03b63bu, 0x4234825eu, 0x044828b3u,
++   0x3b03b725u, 0x0010f3b6u, 0x01001001u,
++   0x39e39825u, 0x51309300u, 0x01001072u,
++   0x39732825u, 0x2b32d390u, 0x83262553u,
++   0x25543632u, 0x2c32b327u, 0x01043273u,
++   0x32c32532u, 0x2b32a324u, 0x01001083u,
++   0x32824532u, 0x2432c327u, 0x01063283u,
++   0x3ca32824u, 0xc93cd3c3u, 0x53293143u,
++   0x3c33c824u, 0xc047721du, 0x52462243u,
++   0x22821724u, 0x733cd3c8u, 0x92103104u,
++   0x22821724u, 0xcd363368u, 0x33c036d3u,
++   0x24822821u, 0x6336d367u, 0xe3692103u,
++   0x3083854bu, 0x3036e366u, 0xf4b04b03u,
++   0x3664b838u, 0xb04b336au, 0x036d36f4u,
++   0x4bd36738u, 0xb7203366u, 0x55304bf4u,
++   0x4b720838u, 0x604b033fu, 0x553d3623u,
++   0x33a38620u, 0xd0409400u, 0x010a2063u,
++   0x42638820u, 0x00100104u, 0x01001001u,
++   0x42942720u, 0x0342d42cu, 0x02002062u,
++   0x42720342u, 0x2442d428u, 0xb42242c4u,
++   0x42b42342u, 0x2c42e422u, 0xa42d4244u,
++   0x42d42442u, 0x27423425u, 0x020842c4u,
++   0x4c635342u, 0x24426423u, 0xd42b42c4u,
++   0x42542635u, 0x00205354u, 0x02002002u,
++   0x5be4c635u, 0x544214c4u, 0x935b3553u,
++   0x4c14c735u, 0x0a6f65beu, 0x02002002u,
++   0x4c45ba35u, 0x406f14ceu, 0xe46a6f43u,
++   0x46834835u, 0xf434146fu, 0x55bc34a6u,
++   0x4605b834u, 0x60507351u, 0x434934f4u,
++   0x4605b734u, 0x6f460500u, 0xa5014624u,
++   0x50a50734u, 0xb246a460u, 0x046f4605u,
++   0x46a46734u, 0x0f460592u, 0xa5014605u,
++   0x46146352u, 0x6a46734fu, 0x050a5024u,
++   0x52f46d52u, 0x2e527522u, 0xc5255235u,
++   0x52252952u, 0x2f52d52eu, 0x45235215u,
++   0x52d52252u, 0x2552f521u, 0x452352e5u,
++   0x52548352u, 0x2552252eu, 0x852152f5u,
++   0x7f648d52u, 0x2252e529u, 0x020c5265u,
++   0x7f648452u, 0xc36b07fau, 0xf5c25ca5u,
++   0x5c05cc52u, 0x8a7f36bfu, 0x15c06474u,
++   0x5cd6b352u, 0xf745f5c0u, 0xa6474bb7u,
++   0x5c530645u, 0x6f5c36b0u, 0x020e6be5u,
++   0x5c530645u, 0x626bf5c0u, 0x020a30a6u,
++   0x56630645u, 0x0c455300u, 0x02002002u,
++   0x45545a30u, 0x5445530bu, 0x020020c4u,
++   0x30545b30u, 0x00206305u, 0x02002002u,
++   0x30362630u, 0x00209305u, 0x02002002u,
++   0x62f62730u, 0x2b305302u, 0x03003036u,
++   0x62630262u, 0x2162d620u, 0x462562f6u,
++   0x62062362u, 0x2162262fu, 0x462d6256u,
++   0x62062e62u, 0x2162f62du, 0x462262c6u,
++   0x62062e62u, 0x2262c621u, 0x030f6276u,
++   0x58744062u, 0x21622624u, 0x030f62d6u,
++   0x44a58e62u, 0x22629617u, 0x562462f6u,
++   0x62a58744u, 0x0030d442u, 0x03003003u,
++   0x6c658a44u, 0x00303440u, 0x03003003u,
++   0x6c558644u, 0xc95d541au, 0x35d14206u,
++   0x41558644u, 0x2a6c06c6u, 0x44406664u,
++   0x58641944u, 0xcf667426u, 0x75b06606u,
++   0x42741479u, 0x806c5447u, 0x17906665u,
++   0x41742572u, 0x506606c7u, 0xf7227265u,
++   0x41742472u, 0x21720727u, 0x030d7257u,
++   0x55242e72u, 0x21720725u, 0x57227237u,
++   0x72072272u, 0x2e72172du, 0xf7257237u,
++   0x72256072u, 0x2f72172du, 0x27267237u,
++   0x72072372u, 0x2172272fu, 0xc72e7247u,
++   0x72072f72u, 0x21722724u, 0x03003037u,
++   0x66355172u, 0x2072b660u, 0xe7237267u,
++   0x66455072u, 0x2f72b660u, 0x03057227u,
++   0x66555072u, 0x2b7cc660u, 0x172f7267u,
++   0x40272668u, 0x6b66b7c5u, 0x96d55506u,
++   0x7ca68640u, 0xda6d854au, 0x44034046u,
++   0x54468c40u, 0x054007c8u, 0x03003003u,
++   0x54668640u, 0x0a404407u, 0x03003054u,
++   0x89754440u, 0x06408650u, 0x030240c4u,
++   0x54089640u, 0x97404406u, 0x03054058u,
++   0x54089440u, 0x96403896u, 0x040f8918u,
++   0x54540089u, 0x92891896u, 0x589f8938u,
++   0x89089189u, 0x92893896u, 0xd89f89c8u,
++   0x89f89489u, 0x97891890u, 0x389e8928u,
++   0x89f89389u, 0x9189b89eu, 0xc8908928u,
++   0x89e89389u, 0x94891892u, 0x689f89c8u,
++   0x52351e89u, 0x92897891u, 0x04048918u,
++   0x51652889u, 0x90764655u, 0x589289d8u,
++   0x51365c89u, 0x6b766526u, 0x47638907u,
++   0x51282665u, 0x6152b766u, 0x08248207u,
++   0x51082265u, 0x60761527u, 0x28236597u,
++   0x51182265u, 0x20990767u, 0x365d6505u,
++   0x51399c65u, 0x526508c7u, 0x04004036u,
++   0x8cd99d65u, 0x5378051au, 0x365f99e6u,
++   0x65478199u, 0x9099a813u, 0x399278d9u,
++   0x99378b99u, 0x91992990u, 0x04004039u,
++   0x99378199u, 0x92996990u, 0x040040d9u,
++   0x99999099u, 0x9299199fu, 0x499e9939u,
++   0x99099199u, 0x9699f99du, 0xe9939929u,
++   0x99099f99u, 0x9199e99du, 0xc9929949u,
++   0x99199e99u, 0x90992996u, 0x399f99d9u,
++   0x99064399u, 0x9499e99fu, 0x59929919u,
++   0x99664399u, 0x0599299eu, 0x04004004u,
++   0x86664d99u, 0x4e993500u, 0x39929906u,
++   0x99664350u, 0x009cb863u, 0x040040c5u,
++   0x75664b50u, 0x0086b864u, 0xc5025035u,
++   0x9b564450u, 0x0d50375fu, 0x040550e5u,
++   0x86564450u, 0x0650350bu, 0x04004004u,
++   0x50fa9950u, 0x02a9d503u, 0x040450c5u,
++   0xa91a9a50u, 0x03a93500u, 0x050b50c5u,
++   0x75450fa9u, 0x92a90a92u, 0xea90503au,
++   0x50175fa9u, 0x92a90a90u, 0x0503a91au,
++   0xa9da90a9u, 0x0ea96a9fu, 0x05005005u,
++   0xa90a9ea9u, 0x94a91a92u, 0x5a93a9fau,
++   0xa9da90a9u, 0x91a9ea9fu, 0x2a93a94au,
++   0xa90a92a9u, 0x9ea91a9du, 0x050050aau,
++   0xa90a9ea9u, 0x92a91a95u, 0x050fa9cau,
++   0xa93881a9u, 0x94a90a93u, 0x050050fau,
++   0xa93887a9u, 0x00502a9eu, 0x05005005u,
++   0x96488ba9u, 0x92a998d0u, 0x050ca9eau,
++   0x96488ea9u, 0x43ac096cu, 0x29eaac77u,
++   0x740960b9u, 0x9488b967u, 0x58b0ac3au,
++   0x96774eb9u, 0x80ac096cu, 0x5b90b948u,
++   0x969741b9u, 0xcbacb960u, 0x0b96b90au,
++   0xac6740b9u, 0x9c96096au, 0xeb91b93bu,
++   0x740ac0b9u, 0x92b96b95u, 0x050050abu,
++   0xb90b91b9u, 0x9fb92b9du, 0x0500504bu,
++   0xb90b93b9u, 0x92b91b9fu, 0x8b94b95bu,
++   0xb90b92b9u, 0x91b9fb9du, 0x0507b9ebu,
++   0xb90b9db9u, 0x94b9eb9fu, 0x2b9cb91bu,
++   0xb90b94b9u, 0x91b98b9fu, 0xbb93b92bu,
++   0xb90b9fb9u, 0x9cb91b97u, 0x0503b9ebu,
++   0x98f85eb9u, 0x95b90b91u, 0x0503b91bu,
++   0x600850b9u, 0x96b90943u, 0xd60560fbu,
++   0x982b9e60u, 0x00851712u, 0x16026086u,
++   0x711b9360u, 0x00722980u, 0x050050e6u,
++   0x710c9e60u, 0x05602b95u, 0x050a6026u,
++   0x712c9e60u, 0x03600720u, 0x05005005u,
++   0x710c9860u, 0x02c90725u, 0x06006026u,
++   0x726600c9u, 0x01c95c90u, 0x06006006u,
++   0x710720c9u, 0xb6c92600u, 0x0601c90bu,
++   0x710720c9u, 0x91c98c90u, 0x3c92c9ecu,
++   0xc9dc90c9u, 0x95c92c9fu, 0xec91c96cu,
++   0xc90c91c9u, 0x95c92c9du, 0xec93c9fcu,
++   0xc9dc90c9u, 0x91c92c9fu, 0xec94c9ccu,
++   0xc90c9ec9u, 0x94c9fc92u, 0x3c96c91cu,
++   0xc90c9fc9u, 0x0dc92c9au, 0x06006006u,
++   0xc96843c9u, 0x97c92c90u, 0x060fc9dcu,
++   0xc95843c9u, 0x9fc9ec90u, 0x0600601cu,
++   0xa8584ac9u, 0x90c91951u, 0x060060fcu,
++   0x84fa8ec9u, 0x94c9195bu, 0x060295fcu,
++   0xc92a8684u, 0x00600951u, 0x06006006u,
++   0xc9095484u, 0x0b840a81u, 0x06006006u,
++   0x95b84195u, 0x00600840u, 0x06006006u,
++   0xa5095dd9u, 0x57d90d99u, 0x0602d929u,
++   0xd90959d9u, 0x92d91d90u, 0x0604d9fdu,
++   0xd95d90d9u, 0x93d92d91u, 0x060060fdu,
++   0xd95d90d9u, 0x92d9dd91u, 0x6d93d9fdu,
++   0xd90d91d9u, 0x9dd9fd9cu, 0x0606d92du,
++   0xd9dd90d9u, 0x9fd9ed91u, 0xcd92d94du,
++   0xd90d92d9u, 0x9fd9ed9bu, 0x060cd93du,
++   0x81082fd9u, 0x96d90d90u, 0x0601821du,
++   0x810825d9u, 0x90d90701u, 0x060060edu,
++   0x813701d9u, 0x90d90820u, 0xcd90704du,
++   0x82ed9e70u, 0x01700810u, 0x0604d947u,
++   0x821d9370u, 0x0b700810u, 0x06006006u,
++   0x812d9470u, 0x0f700820u, 0x06006006u,
++   0x701d9170u, 0x0e707702u, 0x07007007u,
++   0x941d9370u, 0x00810b86u, 0x070d7017u,
++   0xb8594470u, 0x00811d90u, 0x07007007u,
++   0x943b8e70u, 0x02702d95u, 0x07007007u,
++   0x940b8f70u, 0x50c6dc66u, 0xeb89940au,
++   0xb86943a5u, 0x6cc62701u, 0x0a5a940cu,
++   0xe90e91e9u, 0x92e9fe93u, 0xee94e96eu,
++   0xe9de90e9u, 0x91e92e9fu, 0xbe9ce94eu,
++   0xe93e90e9u, 0x9ee9ce91u, 0x070fe92eu,
++   0xe90e9fe9u, 0x9ee91e99u, 0x070de9ceu,
++   0xe9fe90e9u, 0x00706e91u, 0x07007007u,
++   0xc60a59e9u, 0x00e9dc60u, 0x07007007u,
++   0xc60a50e9u, 0x63e9ec60u, 0x0708e9acu,
++   0xc60a5fe9u, 0x50e9ec60u, 0x0700704au,
++   0xc60a52e9u, 0x20910c6eu, 0x4e90e909u,
++   0x910a50e9u, 0x2ec60c63u, 0xcec0ec49u,
++   0x911c81e9u, 0x61943922u, 0x0c60a5fcu,
++   0x910e9ac8u, 0x2080c943u, 0xfc63b549u,
++   0x911802c8u, 0x90922b53u, 0xaec0941eu,
++   0x912c8080u, 0x8092db54u, 0x0701800cu,
++   0x910c8180u, 0x40921b54u, 0x0703807au,
++   0x912c8080u, 0x40921b54u, 0x580ed60au,
++   0x910c8380u, 0x40920b54u, 0x080dd66au,
++   0xc8591080u, 0x00920b50u, 0x070f8068u,
++   0xb5091280u, 0x86a40920u, 0x0700800cu,
++   0xc8080ef9u, 0x9ff90f90u, 0x0700705fu,
++   0xa40802f9u, 0x04f90b55u, 0x0700f978u,
++   0xa40803f9u, 0x00f9dd64u, 0x3806f958u,
++   0xa4ef9080u, 0x00f92804u, 0x0703f938u,
++   0xa46f9e80u, 0x90800b54u, 0x4801800fu,
++   0xa40f9280u, 0x62d62b54u, 0x080380edu,
++   0xa41f9080u, 0x91804b53u, 0x080b802fu,
++   0x803a40b5u, 0x0ed60f9du, 0x08008028u,
++   0x802a40b5u, 0x00801b57u, 0x08008008u,
++   0x803a40b5u, 0xd0d60fc1u, 0xa80fb59cu,
++   0x802a4fb5u, 0x59cdcfc0u, 0x0803a40bu,
++   0xd82a44b5u, 0xcefc1800u, 0x0d63800fu,
++   0x80ea40d8u, 0x10fc0b51u, 0x1a4ee61au,
++   0xa11a40d8u, 0x5bfc1802u, 0x3d80e60bu,
++   0xa13a41d8u, 0x60b51c51u, 0x2d8fa40eu,
++   0xa11a4fd8u, 0x61e61c52u, 0x0a20b5deu,
++   0xa11a4cd8u, 0x6ce60c52u, 0x0d80a20eu,
++   0xa11a4cd8u, 0x50e6de63u, 0x0a40a20cu,
++   0xa10a40d8u, 0x20c50903u, 0xce60e60au,
++   0xa1290fd8u, 0x44a20e63u, 0x0c5ee66bu,
++   0xa10902c5u, 0x66b40d83u, 0x0a2de60eu,
++   0xb41900c5u, 0x20e64a15u, 0x5c5fe60au,
++   0xb4bc5290u, 0x2ee64a18u, 0xf900904au,
++   0xb44c5090u, 0x2ee65a1bu, 0x0c50d50au,
++   0xb40c5090u, 0x50a20a15u, 0x2901900du,
++   0xb40c5190u, 0x2cd50a14u, 0x2c50900au,
++   0xc54b4090u, 0x20e60a10u, 0xf900d50au,
++   0xc53b4190u, 0x00a20a10u, 0x08008009u);
+diff --git a/src/vulkan/runtime/bcn/meson.build b/src/vulkan/runtime/bcn/meson.build
+index 69306d10589..5d4b3718f95 100644
+--- a/src/vulkan/runtime/bcn/meson.build
++++ b/src/vulkan/runtime/bcn/meson.build
+@@ -45,6 +45,8 @@ foreach s : [
+   ['bc7', 'bcn_bc7.comp', ['-DBCN_TEXELS=8']],
+   ['bc1_astc', 'bcn_bc1_astc.comp', []],
+   ['bc4_astc', 'bcn_bc4_astc.comp', []],
++  ['eac_r11', 'bcn_eac.comp', []],
++  ['eac_rg11', 'bcn_eac.comp', ['-DBCN_RGTC_DUAL']],
+ ]
+   foreach d : bcn_variants
+     name = 'bcn_@0@_@1@_spv'.format(s[0], d[0])
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.c b/src/vulkan/runtime/vk_texcompress_bcn.c
+index 0cf1b817300..604174f15b2 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.c
++++ b/src/vulkan/runtime/vk_texcompress_bcn.c
+@@ -55,6 +55,14 @@
+ #include "bcn_bc4_astc_3d_buf_spv.h"
+ #include "bcn_astc_bc4_2d_spv.h"
+ #include "bcn_astc_bc4_3d_spv.h"
++#include "bcn_eac_r11_2d_spv.h"
++#include "bcn_eac_r11_2d_buf_spv.h"
++#include "bcn_eac_r11_3d_spv.h"
++#include "bcn_eac_r11_3d_buf_spv.h"
++#include "bcn_eac_rg11_2d_spv.h"
++#include "bcn_eac_rg11_2d_buf_spv.h"
++#include "bcn_eac_rg11_3d_spv.h"
++#include "bcn_eac_rg11_3d_buf_spv.h"
+ #include "bcn_s3tc_frag_2d_spv.h"
+ #include "bcn_s3tc_frag_2d_buf_spv.h"
+ #include "bcn_s3tc_frag_3d_spv.h"
+@@ -110,6 +118,8 @@ static const struct bcn_shader bcn_bc1_astc = BCN_SHADER(bc1_astc, 32);
+ static const struct bcn_shader bcn_astc_bc1 = BCN_RESTORE_SHADER(astc_bc1);
+ static const struct bcn_shader bcn_bc4_astc = BCN_SHADER(bc4_astc, 32);
+ static const struct bcn_shader bcn_astc_bc4 = BCN_RESTORE_SHADER(astc_bc4);
++static const struct bcn_shader bcn_eac_r11 = BCN_SHADER(eac_r11, 32);
++static const struct bcn_shader bcn_eac_rg11 = BCN_SHADER(eac_rg11, 32);
+ 
+ /* Each kind is a shader and the values of its specialization constants
+  * 0 and 1 (see the shaders: USE_ALPHA/BC_VERSION for s3tc, SIGNED for the
+@@ -139,6 +149,9 @@ static const struct {
+    [VK_TEXCOMPRESS_BCN_BC1_RGB_TO_ASTC] = {&bcn_bc1_astc, {false, 0}},
+    [VK_TEXCOMPRESS_BCN_BC1_RGBA_TO_ASTC] = {&bcn_bc1_astc, {true, 0}},
+    [VK_TEXCOMPRESS_BCN_BC4_UNORM_TO_ASTC] = {&bcn_bc4_astc, {0, 0}},
++   [VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_EAC] = {&bcn_eac_r11, {true, 0}},
++   [VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_EAC] = {&bcn_eac_rg11, {false, 0}},
++   [VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_EAC] = {&bcn_eac_rg11, {true, 0}},
+    [VK_TEXCOMPRESS_BCN_BC4_UNORM_TO_R8] = {&bcn_rgtc1_8, {false, 0}},
+    [VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_R8] = {&bcn_rgtc1_8, {true, 0}},
+    [VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_RG8] = {&bcn_rgtc2_8, {false, 0}},
+@@ -439,6 +452,9 @@ vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcompress_bcn
+       [VK_TEXCOMPRESS_BCN_BC1_RGB] = VK_TEXCOMPRESS_BCN_BC1_RGB_TO_ASTC,
+       [VK_TEXCOMPRESS_BCN_BC1_RGBA] = VK_TEXCOMPRESS_BCN_BC1_RGBA_TO_ASTC,
+       [VK_TEXCOMPRESS_BCN_BC4_UNORM] = VK_TEXCOMPRESS_BCN_BC4_UNORM_TO_ASTC,
++      [VK_TEXCOMPRESS_BCN_BC4_SNORM] = VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_EAC,
++      [VK_TEXCOMPRESS_BCN_BC5_UNORM] = VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_EAC,
++      [VK_TEXCOMPRESS_BCN_BC5_SNORM] = VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_EAC,
+    };
+    static const enum vk_texcompress_bcn_kind to_texels[] = {
+       [VK_TEXCOMPRESS_BCN_BC4_UNORM] = VK_TEXCOMPRESS_BCN_BC4_UNORM_TO_R8,
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.h b/src/vulkan/runtime/vk_texcompress_bcn.h
+index b8dbc6242e7..ec41555d107 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.h
++++ b/src/vulkan/runtime/vk_texcompress_bcn.h
+@@ -59,6 +59,9 @@ enum vk_texcompress_bcn_kind {
+    VK_TEXCOMPRESS_BCN_BC1_RGB_TO_ASTC,
+    VK_TEXCOMPRESS_BCN_BC1_RGBA_TO_ASTC,
+    VK_TEXCOMPRESS_BCN_BC4_UNORM_TO_ASTC,
++   VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_EAC,
++   VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_EAC,
++   VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_EAC,
+    VK_TEXCOMPRESS_BCN_BC4_UNORM_TO_R8,
+    VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_R8,
+    VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_RG8,
+@@ -153,7 +156,8 @@ VkResult vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompre
+  *    has to say so. Both are reversible: the ASTC block holds the 64 bits of
+  *    the BC block, vk_texcompress_bcn_restore() gives them back. They need a
+  *    GPU that ignores the bits an ASTC block's layout leaves over (Mali
+- *    does).
++ *    does). BC4 SNORM and BC5 to EAC R11 and RG11 (bcn/bcn_eac.comp), as
++ *    large as the BC blocks, the nearest of 16 tables of values.
+  *  - texels: smaller ones than the exact decode's, half its memory. BC4/BC5
+  *    to R8/R8G8 UNORM or SNORM (bcn/bcn_rgtc.comp), each value the spec's
+  *    rounded to 8 bits; BC6H UFLOAT to E5B9G9R9_UFLOAT (bcn/bcn_bc6.comp),
+@@ -182,6 +186,12 @@ vk_texcompress_bcn_transcode_format(VkFormat format, enum vk_texcompress_bcn_tar
+       case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+       case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+          return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
++      case VK_FORMAT_BC4_SNORM_BLOCK:
++         return VK_FORMAT_EAC_R11_SNORM_BLOCK;
++      case VK_FORMAT_BC5_UNORM_BLOCK:
++         return VK_FORMAT_EAC_R11G11_UNORM_BLOCK;
++      case VK_FORMAT_BC5_SNORM_BLOCK:
++         return VK_FORMAT_EAC_R11G11_SNORM_BLOCK;
+       default:
+          return VK_FORMAT_UNDEFINED;
+       }

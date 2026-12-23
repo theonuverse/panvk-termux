@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:41:03 +0100
+Subject: [PATCH 095/106] panvk: PANVK_DEBUG=bcn_measure_native_wrong_colours
+
+What: A debug flag, only for measuring, that has the GPU read the blocks of
+ emulated BC images as they are, as a format it samples natively whose blocks
+ are as large: ETC2 RGB8A1 for BC1, EAC for BC4 and BC5, ASTC 4x4 for the
+ others. The colours are wrong.
+Why: What emulated BC images cost a game can only be said against a GPU that
+ samples BC, and there is none of this kind. This is its time and memory.
+How: The images have no hidden plane, and the views get the other format. The
+ name says what it does so that nobody turns it on for anything else.
+Reference: docs/PLAN-FEDORA-PANVK.md D-0017 and docs/BCN-2X.md.
+Tested: Mali-G1-Ultra, release build, tools/dxcube/dxbc11 scene: 306 to 312
+ frames per second for BC1, BC3, BC5 and BC7, 353 for BC4, 245 for BC6H, and
+ within 2% of that with blocks of one colour, so what the blocks hold does
+ not matter.
+No functional change on: everything without the flag.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_bcn.h           | 33 ++++++++++++++++++++++-
+ src/panfrost/vulkan/panvk_instance.c      |  3 +++
+ src/panfrost/vulkan/panvk_instance.h      |  1 +
+ src/panfrost/vulkan/panvk_vX_image_view.c | 10 +++++++
+ 4 files changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_bcn.h b/src/panfrost/vulkan/panvk_bcn.h
+index f379572500f..bf90a11de7f 100644
+--- a/src/panfrost/vulkan/panvk_bcn.h
++++ b/src/panfrost/vulkan/panvk_bcn.h
+@@ -101,6 +101,36 @@ panvk_bcn_needs_blocks(VkImageUsageFlags2KHR usage,
+                            VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR));
+ }
+ 
++/* PANVK_DEBUG=bcn_measure_native_wrong_colours, only to measure what
++ * emulated BC images cost: the GPU reads their blocks as they are, as a format
++ * it samples natively whose blocks are as large. That is the time and memory
++ * of a native format, and the colours are wrong (unless the application's
++ * blocks are of that format).
++ */
++static inline enum pipe_format
++panvk_bcn_measure_format(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
++   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
++      return PIPE_FORMAT_ETC2_RGB8A1;
++   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
++   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
++      return PIPE_FORMAT_ETC2_SRGB8A1;
++   case VK_FORMAT_BC4_UNORM_BLOCK:
++      return PIPE_FORMAT_ETC2_R11_UNORM;
++   case VK_FORMAT_BC4_SNORM_BLOCK:
++      return PIPE_FORMAT_ETC2_R11_SNORM;
++   case VK_FORMAT_BC5_UNORM_BLOCK:
++      return PIPE_FORMAT_ETC2_RG11_UNORM;
++   case VK_FORMAT_BC5_SNORM_BLOCK:
++      return PIPE_FORMAT_ETC2_RG11_SNORM;
++   default:
++      return vk_format_is_srgb(format) ? PIPE_FORMAT_ASTC_4x4_SRGB
++                                       : PIPE_FORMAT_ASTC_4x4;
++   }
++}
++
+ /* The path of an image. Exact, or with panvk_bcn_lowmem the best picture that
+  * takes no more than twice the blocks' memory, all of it counted.
+  */
+@@ -109,7 +139,8 @@ panvk_bcn_select_path(const struct panvk_physical_device *pdev,
+                       VkFormat format, VkImageUsageFlags2KHR usage,
+                       VkImageCreateFlags2KHR create_flags)
+ {
+-   if (!panvk_bcn_is_emulated(pdev, format))
++   if (!panvk_bcn_is_emulated(pdev, format) ||
++       PANVK_DEBUG(BCN_MEASURE_NATIVE_WRONG_COLOURS))
+       return PANVK_BCN_NONE;
+ 
+    const bool blocks = panvk_bcn_needs_blocks(usage, create_flags);
+diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+index e44256c8883..26bf394f121 100644
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -60,6 +60,9 @@ static const struct debug_control panvk_debug_options[] = {
+    {"hsr_prepass", PANVK_DEBUG_HSR_PREPASS},
+    {"no_crc", PANVK_DEBUG_NO_CRC},
+    {"bcn", PANVK_DEBUG_BCN},
++   /* only to measure, see panvk_bcn_measure_format() */
++   {"bcn_measure_native_wrong_colours",
++    PANVK_DEBUG_BCN_MEASURE_NATIVE_WRONG_COLOURS},
+    {NULL, 0},
+ };
+ 
+diff --git a/src/panfrost/vulkan/panvk_instance.h b/src/panfrost/vulkan/panvk_instance.h
+index 62f1d613782..5e1ef8063b3 100644
+--- a/src/panfrost/vulkan/panvk_instance.h
++++ b/src/panfrost/vulkan/panvk_instance.h
+@@ -36,6 +36,7 @@ enum panvk_debug_flags {
+    PANVK_DEBUG_HSR_PREPASS = 1 << 18,
+    PANVK_DEBUG_NO_CRC = 1 << 19,
+    PANVK_DEBUG_BCN = 1 << 20,
++   PANVK_DEBUG_BCN_MEASURE_NATIVE_WRONG_COLOURS = 1 << 21,
+ };
+ 
+ extern uint64_t panvk_debug;
+diff --git a/src/panfrost/vulkan/panvk_vX_image_view.c b/src/panfrost/vulkan/panvk_vX_image_view.c
+index 03260f7e94c..9b27b7986df 100644
+--- a/src/panfrost/vulkan/panvk_vX_image_view.c
++++ b/src/panfrost/vulkan/panvk_vX_image_view.c
+@@ -468,6 +468,16 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
+       };
+    }
+ 
++   if (PANVK_DEBUG(BCN_MEASURE_NATIVE_WRONG_COLOURS) &&
++       panvk_bcn_is_emulated(to_panvk_physical_device(device->vk.physical),
++                             view->vk.view_format)) {
++      view->pview.format = panvk_bcn_measure_format(view->vk.view_format);
++      view->pview.astc.hdr =
++         view->vk.view_format == VK_FORMAT_BC6H_UFLOAT_BLOCK ||
++         view->vk.view_format == VK_FORMAT_BC6H_SFLOAT_BLOCK;
++      view->pview.astc.narrow = !view->pview.astc.hdr;
++   }
++
+    /* We need to patch the view format when the image contains both
+     * depth and stencil but the view only contains one of these components, so
+     * we can ignore the component we don't use.

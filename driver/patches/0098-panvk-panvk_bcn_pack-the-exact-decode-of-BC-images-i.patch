@@ -1,0 +1,2328 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:41:03 +0100
+Subject: [PATCH 098/106] panvk: panvk_bcn_pack, the exact decode of BC images
+ in packed AFBC
+
+What: With the drirc option panvk_bcn_pack (off by default) the exact decode
+ of an emulated BC image is in AFBC, and only has the memory that takes. The
+ texels are the same to the last bit.
+Why: The exact decode is 4x to 8x the BC data and what games wait for most: the
+ GPU reads that much more. AFBC is lossless and makes both smaller.
+How: AFBC as the GPU renders it saves bandwidth, not memory: each superblock
+ of 16x16 texels has a place as large as its texels. But a header says where
+ it is. So copies are decoded into scratch memory by the shaders of the exact
+ mode, a render pass makes AFBC of that, and a compute shader
+ (panlib_afbc_pack) moves the superblocks next to each other into the image. A
+ superblock that is written again stays where it is if it fits.
+ The hidden plane is in memory of the driver's own (PAN_KMOD_BO_FLAG_RESERVE):
+ before a submission it gets memory for the worst case, and once the GPU is
+ done, seen at a later submission, what is behind the last superblock goes
+ back. Without memory the submission fails with
+ VK_ERROR_OUT_OF_DEVICE_MEMORY, nothing reaches the GPU. The application sees
+ the blocks alone as the image's memory requirement, and all of it in
+ VK_EXT_memory_budget.
+ Copies are collected until something could wait for them: an application that
+ copies level by level gets one render pass for all. The scratch memory has
+ two halves (16 MiB together), so that the three steps of one batch overlap
+ those of the next; it goes after a second without use.
+ For 2D images of 64 KiB and more that are not sparse, aliased or external.
+Reference: docs/BCN-2X.md, "E2".
+Tested: Mali-G1-Ultra, tools/bcn-test and tools/dxcube.
+ bcn_upload exact, with and without TRANSFER_SRC, 32 images each: 0 wrong. The
+ same with every second or third growth of memory failing: 0 wrong; with all
+ failing: VK_ERROR_OUT_OF_DEVICE_MEMORY. BC CTS list (6389 cases) with the
+ option: 0 fail. dxbc11 check (13 formats, 25790 blocks each): PASS. dxbc12
+ (14 formats): 0 wrong blocks, and the texels the shader reads are those of
+ the mode without the option.
+ A Direct3D 11 scene of 48 textures of 1024x1024 with 0 A.D.'s blocks, option
+ off and on, frames per second: mix 96 and 157, BC1 96 and 183, BC4 229 and
+ 275, BC6H 45 and 98, BC7 95 and 178; memory in use as DXGI says: mix 647 and
+ 295 MiB, BC1 390 and 262, BC3 710 and 400, BC4 342 and 164, BC5 710 and 479,
+ BC6H 838 and 522, BC7 712 and 392. With 4 textures replaced per frame: 84
+ and 112. No frame above 50 ms.
+ Decode of a 2048x2048 mip chain, off and on: BC1 0.71 and 1.91 ms, BC3 1.03
+ and 1.96, BC4 0.65 and 1.14, BC5 0.73 and 2.47, BC6H 1.40 and 4.14, BC7 1.12
+ and 2.47.
+No functional change on: everything without the option; GPUs that sample BC.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/libpan/bcn_afbc.cl               |  91 +++
+ src/panfrost/libpan/meson.build               |   1 +
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h    |   3 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c |   9 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   |   2 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_event.c  |   2 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_query.c  |   1 +
+ .../vulkan/csf/panvk_vX_queue_submit_ring.c   |  47 ++
+ src/panfrost/vulkan/meson.build               |   1 +
+ src/panfrost/vulkan/panvk_bcn.h               |  27 +
+ src/panfrost/vulkan/panvk_bcn_afbc.c          | 679 ++++++++++++++++++
+ src/panfrost/vulkan/panvk_bcn_afbc.h          | 207 ++++++
+ src/panfrost/vulkan/panvk_cmd_meta.h          |   9 +
+ src/panfrost/vulkan/panvk_device.h            |   5 +
+ src/panfrost/vulkan/panvk_drirc_gen.py        |   5 +
+ src/panfrost/vulkan/panvk_image.c             | 197 ++++-
+ src/panfrost/vulkan/panvk_image.h             |  14 +
+ src/panfrost/vulkan/panvk_physical_device.c   |   4 +
+ src/panfrost/vulkan/panvk_physical_device.h   |   6 +
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c       | 491 ++++++++++++-
+ src/panfrost/vulkan/panvk_vX_device.c         |   2 +
+ 21 files changed, 1769 insertions(+), 34 deletions(-)
+ create mode 100644 src/panfrost/libpan/bcn_afbc.cl
+ create mode 100644 src/panfrost/vulkan/panvk_bcn_afbc.c
+ create mode 100644 src/panfrost/vulkan/panvk_bcn_afbc.h
+
+diff --git a/src/panfrost/libpan/bcn_afbc.cl b/src/panfrost/libpan/bcn_afbc.cl
+new file mode 100644
+index 00000000000..dcfc19da11b
+--- /dev/null
++++ b/src/panfrost/libpan/bcn_afbc.cl
+@@ -0,0 +1,91 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++#include "compiler/libcl/libcl.h"
++
++/* Moves superblocks of an AFBC surface the GPU rendered (each at a place of its
++ * own, as large as its texels) to where an image keeps them next to each
++ * other, see panvk_bcn_afbc.h. One invocation per superblock, a rectangle of
++ * them: width in a row, count in all.
++ *
++ * from, from_stride: the first header, headers from one row to the next;
++ * from_base: the surface, which the places in its headers count from;
++ * to, to_stride, slots: the same for the image, and the bytes that say how
++ * much its superblocks have; to_base: the header its places count from;
++ * range, to_place: the image's memory, whose first word is the end of its
++ * superblocks in 16 bytes, and how far to_base is into it;
++ * raw: bytes of a 4x4 part that is not compressed; unit: of its size if it is.
++ */
++KERNEL(32)
++panlib_afbc_pack(global const uint4 *from, global const uchar *from_base,
++                 global uint4 *to, global uchar *slots, global uchar *range,
++                 uint32_t to_place, uint32_t from_stride, uint32_t to_stride,
++                 uint32_t width, uint32_t count, uint32_t raw, uint32_t unit)
++{
++   const uint i = cl_global_id.x;
++
++   if (i >= count)
++      return;
++
++   const uint x = i % width, y = i / width;
++   const uint at = y * to_stride + x;
++   uint4 header = from[y * from_stride + x];
++
++   /* The sizes of the 16 parts, 6 bits each: 1 is not compressed. If the
++    * first is 0 the header has the one colour of them all.
++    */
++   uint bytes = 0;
++   if (header.y & 63) {
++      ulong bits = upsample(header.z, header.y);
++      for (uint p = 0; p < 10; p++, bits >>= 6) {
++         const uint size = (uint)bits & 63;
++         bytes += size == 1 ? raw : size * unit;
++      }
++      bits = upsample(header.w, header.z) >> 28;
++      for (uint p = 0; p < 6; p++, bits >>= 6) {
++         const uint size = (uint)bits & 63;
++         bytes += size == 1 ? raw : size * unit;
++      }
++   }
++
++   const uint need = DIV_ROUND_UP(bytes, 16);
++   const uint have = slots[at];
++   uint place = have ? to[at].x : 0;
++
++   if (need > have) {
++      /* A superblock that grows may do it again: then twice, at most its
++       * texels' size, which bounds what the old places take.
++       */
++      const uint take = have ? 1u << (32 - clz(need - 1)) : need;
++
++      place = atomic_fetch_add((volatile global atomic_uint *)range, take) * 16 -
++              to_place;
++      slots[at] = take;
++   }
++
++   global const uint4 *src = (global const uint4 *)(from_base + header.x);
++   global uint4 *dst = (global uint4 *)(range + to_place + place);
++   uint q = 0;
++
++   /* Several reads on their way at once. */
++   for (; q + 8 <= need; q += 8) {
++      const uint4 a = src[q], b = src[q + 1], c = src[q + 2], d = src[q + 3];
++      const uint4 e = src[q + 4], f = src[q + 5], g = src[q + 6],
++                  h = src[q + 7];
++
++      dst[q] = a;
++      dst[q + 1] = b;
++      dst[q + 2] = c;
++      dst[q + 3] = d;
++      dst[q + 4] = e;
++      dst[q + 5] = f;
++      dst[q + 6] = g;
++      dst[q + 7] = h;
++   }
++   for (; q < need; q++)
++      dst[q] = src[q];
++
++   header.x = place;
++   to[at] = header;
++}
+diff --git a/src/panfrost/libpan/meson.build b/src/panfrost/libpan/meson.build
+index 045eb4e331c..aaa84ec3cda 100644
+--- a/src/panfrost/libpan/meson.build
++++ b/src/panfrost/libpan/meson.build
+@@ -8,6 +8,7 @@ libpan_shader_files = files(
+   'draw_helper.cl',
+   'indirect_dispatch.cl',
+   'geometry.cl',
++  'bcn_afbc.cl',
+ )
+ 
+ idep_libpan_per_arch = {}
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index 94f78d7a22b..5fdca9febd7 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -654,6 +654,9 @@ struct panvk_cmd_buffer {
+    struct panvk_pool desc_pool;
+    struct panvk_pool tls_pool;
+ 
++   /* What the copies into images in PANVK_BCN_AFBC need until it is reset. */
++   struct panvk_bcn_afbc_cmd_state bcn_afbc;
++
+    struct {
+       struct u_trace uts[PANVK_SUBQUEUE_COUNT];
+    } utrace;
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 0e2129d2394..5d71d6f007f 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -241,6 +241,8 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+ 
++   panvk_per_arch(cmd_bcn_flush)(cmdbuf);
++
+    /* Finishing queries requires a barrier. We don't want to do that more
+     * often than necessary. At the end of a primary is usually enough.
+     * Additionally, simultaneous use secondaries also need to flush if they
+@@ -743,6 +745,7 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+    struct panvk_cs_deps deps = {0};
+ 
++   panvk_per_arch(cmd_bcn_flush)(cmdbuf);
+    panvk_per_arch(add_cs_deps)(cmdbuf, pDependencyInfo, &deps, false);
+ 
+    if (deps.needs_fb_barrier)
+@@ -920,6 +923,7 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
+    panvk_pool_reset(&cmdbuf->cs_pool);
+    panvk_pool_reset(&cmdbuf->desc_pool);
+    panvk_pool_reset(&cmdbuf->tls_pool);
++   panvk_bcn_afbc_cmd_reset(dev, &cmdbuf->bcn_afbc);
+ 
+    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->utrace.uts); i++) {
+       struct u_trace *ut = &cmdbuf->utrace.uts[i];
+@@ -950,6 +954,7 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
+    panvk_pool_cleanup(&cmdbuf->cs_pool);
+    panvk_pool_cleanup(&cmdbuf->desc_pool);
+    panvk_pool_cleanup(&cmdbuf->tls_pool);
++   panvk_bcn_afbc_cmd_reset(dev, &cmdbuf->bcn_afbc);
+    vk_command_buffer_finish(&cmdbuf->vk);
+    vk_free(&dev->vk.alloc, cmdbuf);
+ }
+@@ -1101,6 +1106,8 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
+    if (commandBufferCount == 0)
+       return;
+ 
++   panvk_per_arch(cmd_bcn_flush)(primary);
++
+    /* Write out any pending seqno changes to registers before calling
+     * secondary command buffers. */
+    flush_sync_points(primary);
+@@ -1114,6 +1121,8 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
+       if (secondary->state.poly_heap.state)
+          primary->state.poly_heap.state = 0;
+ 
++      panvk_bcn_afbc_cmd_execute(&primary->bcn_afbc, &secondary->bcn_afbc);
++
+       /* make sure the CS context is setup properly
+        * to inherit the primary command buffer state
+        */
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index ab16263ae1b..7253187050f 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -5034,6 +5034,8 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+    ASSERTED struct panvk_cmd_graphics_state *state = &cmdbuf->state.gfx;
+ 
++   panvk_per_arch(cmd_bcn_flush)(cmdbuf);
++
+    /* patch rendering info in-place for Android efr support */
+    VkRenderingInfo local_rendering_info;
+    VkRenderingAttachmentInfo local_color_att;
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
+index daba1fcbe33..4b94b3dcd9e 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
+@@ -96,6 +96,7 @@ panvk_per_arch(CmdSetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+    struct panvk_cs_deps deps = {0};
+ 
++   panvk_per_arch(cmd_bcn_flush)(cmdbuf);
+    panvk_per_arch(add_cs_deps)(cmdbuf, pDependencyInfo, &deps, true);
+ 
+    /* vkCmdSetEvents() is not allowed to be called mid-render-pass */
+@@ -265,6 +266,7 @@ panvk_per_arch(CmdWaitEvents2)(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+ 
++   panvk_per_arch(cmd_bcn_flush)(cmdbuf);
+    for (uint32_t i = 0; i < eventCount; i++) {
+       VK_FROM_HANDLE(panvk_event, event, pEvents[i]);
+       const VkDependencyInfo *info = &pDependencyInfos[i];
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+index b4da7425caa..cf3660886ad 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+@@ -892,6 +892,7 @@ panvk_per_arch(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
+ 
++   panvk_per_arch(cmd_bcn_flush)(cmd);
+    panvk_cmd_write_timestamp_query(cmd, stage, pool, query);
+ }
+ 
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+index 6f79366cf5a..5f27de96df5 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_queue_submit_ring.c
+@@ -846,6 +846,47 @@ out:
+    return result;
+ }
+ 
++/* The memory of what the command buffers do for PANVK_BCN_AFBC. */
++static VkResult
++begin_elastic(struct panvk_gpu_queue *queue,
++              const struct vk_queue_submit *vk_submit,
++              struct panvk_elastic_submission **elastic)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++
++   *elastic = NULL;
++   if (!to_panvk_physical_device(dev->vk.physical)->bcn_afbc)
++      return VK_SUCCESS;
++
++   STACK_ARRAY(struct panvk_bcn_afbc_cmd_state *, states,
++               vk_submit->command_buffer_count);
++   for (uint32_t i = 0; i < vk_submit->command_buffer_count; i++) {
++      states[i] = &container_of(vk_submit->command_buffers[i],
++                                struct panvk_cmd_buffer, vk)
++                      ->bcn_afbc;
++   }
++   const VkResult result = panvk_elastic_begin(
++      dev, queue, vk_submit->command_buffer_count, states, elastic);
++   STACK_ARRAY_FINISH(states);
++   return result;
++}
++
++static void
++end_elastic(struct panvk_gpu_queue *queue, uint32_t entry_mask,
++            struct panvk_elastic_submission *elastic)
++{
++   uint32_t syncs[PANVK_SUBQUEUE_COUNT];
++   uint64_t points[PANVK_SUBQUEUE_COUNT];
++   uint32_t count = 0;
++
++   u_foreach_bit(i, entry_mask) {
++      syncs[count] = queue->subqueues[i].uring.progress;
++      points[count++] = queue->subqueues[i].uring.seqno;
++   }
++   panvk_elastic_end(to_panvk_device(queue->vk.base.device), elastic, count,
++                     syncs, points);
++}
++
+ VkResult
+ panvk_per_arch(queue_ring_submit)(struct vk_queue *vk_queue,
+                                   struct vk_queue_submit *vk_submit)
+@@ -884,7 +925,13 @@ panvk_per_arch(queue_ring_submit)(struct vk_queue *vk_queue,
+    if (result != VK_SUCCESS)
+       goto out;
+ 
++   struct panvk_elastic_submission *elastic;
++   result = begin_elastic(queue, vk_submit, &elastic);
++   if (result != VK_SUCCESS)
++      goto out;
++
+    result = ring_submit(&submit, vk_submit, &entry_mask);
++   end_elastic(queue, entry_mask, elastic);
+    if (result != VK_SUCCESS)
+       goto out;
+ 
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index 5e8ab66de6b..6e2810b3a7e 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -56,6 +56,7 @@ libpanvk_files = files(
+   'panvk_cmd_pool.c',
+   'panvk_device_memory.c',
+   'panvk_host_copy.c',
++  'panvk_bcn_afbc.c',
+   'panvk_image.c',
+   'panvk_instance.c',
+   'panvk_mempool.c',
+diff --git a/src/panfrost/vulkan/panvk_bcn.h b/src/panfrost/vulkan/panvk_bcn.h
+index bf90a11de7f..7276f1fdb97 100644
+--- a/src/panfrost/vulkan/panvk_bcn.h
++++ b/src/panfrost/vulkan/panvk_bcn.h
+@@ -11,6 +11,9 @@
+ #include "vk_format.h"
+ #include "vk_texcompress_bcn.h"
+ 
++#include "drm-uapi/drm_fourcc.h"
++
++#include "pan_afbc.h"
+ #include "pan_afrc.h"
+ 
+ #include "panvk_physical_device.h"
+@@ -38,6 +41,11 @@ enum panvk_bcn_path {
+    PANVK_BCN_NONE = 0,
+    /* Decoded by vk_texcompress_bcn into the exact formats, bit-exact. */
+    PANVK_BCN_EXACT,
++   /* The same texels, in lossless compression (AFBC) and only as much memory
++    * as that takes, which the driver has outside of the image's own
++    * (panvk_bcn_afbc.h; drirc panvk_bcn_pack).
++    */
++   PANVK_BCN_AFBC,
+    /* Transcoded by vk_texcompress_bcn into 4x4 blocks that the GPU samples:
+     *
+     *  - BC1 into ASTC (twice the blocks, a quarter of the exact plane's
+@@ -225,6 +233,7 @@ panvk_bcn_hidden_format(enum panvk_bcn_path path, VkFormat format)
+ {
+    switch (path) {
+    case PANVK_BCN_EXACT:
++   case PANVK_BCN_AFBC:
+       return vk_texcompress_bcn_emulation_format(format);
+    case PANVK_BCN_AFRC:
+       if (format == VK_FORMAT_BC4_UNORM_BLOCK ||
+@@ -254,6 +263,8 @@ panvk_bcn_store_format(enum panvk_bcn_path path, VkFormat image_format)
+    switch (path) {
+    case PANVK_BCN_EXACT:
+       return vk_texcompress_bcn_store_format(image_format);
++   case PANVK_BCN_AFBC:
++      return vk_texcompress_bcn_draw_format(image_format);
+    case PANVK_BCN_BLOCKS:
+       return vk_texcompress_bcn_transcode_store_format(
+          image_format, VK_TEXCOMPRESS_BCN_TO_BLOCKS);
+@@ -268,6 +279,21 @@ panvk_bcn_store_format(enum panvk_bcn_path path, VkFormat image_format)
+    }
+ }
+ 
++/* PANVK_BCN_AFBC: the modifier of the hidden plane and of what the decode is
++ * rendered into. They have to be the same to the bit, for sRGB and UINT
++ * formats too: superblocks are moved from one to the other.
++ */
++static inline uint64_t
++panvk_bcn_afbc_modifier(enum pipe_format format)
++{
++   return DRM_FORMAT_MOD_ARM_AFBC(
++      AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 | AFBC_FORMAT_MOD_SPARSE |
++      (util_format_get_blocksize(format) == 4 &&
++             util_format_get_nr_components(format) == 4
++          ? AFBC_FORMAT_MOD_YTR
++          : 0));
++}
++
+ /* AFRC's rate for an image in the BC format, in bits per component. BC4 and
+  * BC5 are halved: normals and masks show errors that colours hide.
+  */
+@@ -326,6 +352,7 @@ panvk_bcn_zeros_need_fill(enum panvk_bcn_path path, VkFormat format)
+ {
+    switch (path) {
+    case PANVK_BCN_EXACT:
++   case PANVK_BCN_AFBC:
+       switch (format) {
+       case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+       case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+diff --git a/src/panfrost/vulkan/panvk_bcn_afbc.c b/src/panfrost/vulkan/panvk_bcn_afbc.c
+new file mode 100644
+index 00000000000..406e505420f
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_bcn_afbc.c
+@@ -0,0 +1,679 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* The CPU's part of PANVK_BCN_AFBC, see panvk_bcn_afbc.h. */
++
++#include <sched.h>
++#include <inttypes.h>
++#include <sys/mman.h>
++
++#include "util/bitset.h"
++#include "util/log.h"
++#include "util/os_time.h"
++#include "util/u_math.h"
++
++#include "vk_alloc.h"
++#include "vk_log.h"
++
++#include "kmod/pan_kmod.h"
++
++#include "panvk_bcn_afbc.h"
++#include "panvk_device.h"
++#include "panvk_image.h"
++#include "panvk_macros.h"
++
++/* How long a submission that finds no memory waits for an earlier one. */
++#define ELASTIC_WAIT_NS (200 * 1000 * 1000ll)
++
++/* How long memory that is used now and then stays. */
++#define ELASTIC_IDLE_NS (1000 * 1000 * 1000ll)
++
++static int
++elastic_commit(struct panvk_device *dev, struct panvk_elastic_mem *mem,
++               uint64_t bytes)
++{
++   bytes = MIN2(ALIGN_POT(bytes, 4096), mem->size);
++   if (bytes == mem->committed_B)
++      return 0;
++
++   int ret = pan_kmod_bo_commit(mem->bo, bytes);
++   if (ret)
++      return ret;
++
++   panvk_bcn_stats_resize(dev, mem->is_image,
++                          (int64_t)bytes - (int64_t)mem->committed_B);
++   mem->committed_B = bytes;
++   return 0;
++}
++
++static VkResult
++elastic_init(struct panvk_device *dev, struct panvk_elastic_mem *mem,
++             uint64_t size, const char *label)
++{
++   *mem = (struct panvk_elastic_mem){
++      .size = ALIGN_POT(size, 4096),
++   };
++
++   mem->bo = pan_kmod_bo_alloc(
++      dev->kmod.dev, dev->kmod.vm, mem->size,
++      PAN_KMOD_BO_FLAG_RESERVE | PAN_KMOD_BO_FLAG_UNINITIALIZED);
++   if (!mem->bo)
++      return panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++
++   pan_kmod_set_bo_label(dev->kmod.dev, mem->bo, label);
++
++   struct pan_kmod_vm_op op = {
++      .type = PAN_KMOD_VM_OP_TYPE_MAP,
++      .va = {
++         .start = PAN_KMOD_VM_MAP_AUTO_VA,
++         .size = pan_kmod_bo_size(mem->bo),
++      },
++      .map = {
++         .bo = mem->bo,
++      },
++   };
++   if (pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &op, 1)) {
++      pan_kmod_bo_put(mem->bo);
++      mem->bo = NULL;
++      return panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   }
++
++   mem->addr = op.va.start;
++   return VK_SUCCESS;
++}
++
++/* The GPU is done with it, but its submission may not have been looked at. */
++static void
++elastic_finish(struct panvk_device *dev, struct panvk_elastic_mem *mem)
++{
++   if (!mem->bo)
++      return;
++
++   simple_mtx_lock(&dev->bcn_afbc.lock);
++   list_for_each_entry(struct panvk_elastic_submission, sub,
++                       &dev->bcn_afbc.submissions, link) {
++      for (uint32_t i = 0; i < sub->use_count; i++) {
++         if (sub->uses[i].mem == mem)
++            sub->uses[i].mem = NULL;
++      }
++   }
++   simple_mtx_unlock(&dev->bcn_afbc.lock);
++
++   panvk_bcn_stats_resize(dev, mem->is_image, -(int64_t)mem->committed_B);
++   pan_kmod_bo_put(mem->bo);
++   mem->bo = NULL;
++}
++
++#ifndef NDEBUG
++/* What a shrink relies on: every superblock is inside of what stays, and no
++ * larger than its place. An error of the shader would be a fault of the GPU
++ * some time later.
++ */
++static bool
++elastic_image_is_sound(const struct panvk_elastic_mem *mem)
++{
++   const struct panvk_image *image =
++      container_of(mem, struct panvk_image, bcn_afbc.mem);
++   const struct pan_image_plane *plane = &image->planes[PANVK_BCN_PLANE].plane;
++   const uint32_t texel_B = util_format_get_blocksize(
++      image->planes[PANVK_BCN_PLANE].image.props.format);
++   const uint8_t *cpu = (const uint8_t *)mem->counter;
++
++   for (uint32_t i = 0; i < image->vk.array_layers * image->vk.mip_levels; i++) {
++      const struct pan_image_slice_layout *slice =
++         &plane->layout.slices[i % image->vk.mip_levels];
++      const uint64_t at =
++         slice->offset_B +
++         i / image->vk.mip_levels * plane->layout.array_stride_B;
++      const uint8_t *slots =
++         cpu + image->bcn_afbc.slots + (at - PANVK_BCN_AFBC_HEADERS) / 16;
++
++      for (uint32_t s = 0; s < slice->afbc.header.surface_size_B / 16; s++) {
++         const uint32_t have = slots[s] * 16;
++         uint32_t header[4], bytes = 0;
++
++         memcpy(header, cpu + at + s * 16, sizeof(header));
++         for (uint32_t p = 0; p < 16 && (header[1] & 63); p++) {
++            const uint32_t size = BITSET_EXTRACT(header, 32 + p * 6, 6);
++
++            bytes += size == 1 ? 16 * texel_B : size * (texel_B == 8 ? 2 : 1);
++         }
++
++         if (bytes > have ||
++             (have && (at + header[0] < image->bcn_afbc.front ||
++                       at + header[0] + have > mem->used_B))) {
++            mesa_loge("BC image %ux%u: superblock %u of level %u is %u bytes "
++                      "at %" PRIu64 ", has %u, the image %" PRIu64,
++                      image->vk.extent.width, image->vk.extent.height, s,
++                      i % image->vk.mip_levels, bytes, at + header[0], have,
++                      mem->used_B);
++            return false;
++         }
++      }
++   }
++   return true;
++}
++#endif
++
++/* Under the lock. The memory back that a finished submission had for its
++ * worst case.
++ */
++static void
++elastic_release(struct panvk_device *dev, struct panvk_elastic_submission *sub)
++{
++   for (uint32_t i = 0; i < sub->use_count; i++) {
++      struct panvk_elastic_mem *mem = sub->uses[i].mem;
++
++      if (!mem)
++         continue;
++
++      mem->pending_B -= sub->uses[i].bytes;
++      if (--mem->pending_count)
++         continue;
++
++      if (!mem->counter)
++         continue;
++
++      mem->used_B = (uint64_t)p_atomic_read_relaxed(mem->counter) * 16;
++      assert(elastic_image_is_sound(mem));
++
++      /* If the kernel cannot take it back it just stays. */
++      elastic_commit(dev, mem, mem->used_B);
++   }
++
++   list_del(&sub->link);
++   vk_free(&dev->vk.alloc, sub);
++
++   if (list_is_empty(&dev->bcn_afbc.submissions))
++      panvk_bcn_stats_settled(dev);
++}
++
++static bool
++elastic_is_done(struct panvk_device *dev,
++                const struct panvk_elastic_submission *sub)
++{
++   struct util_sync_provider *sync = dev->kmod.dev->sync_ops;
++
++   if (!sub->submitted)
++      return false;
++
++   for (uint32_t i = 0; i < sub->sync_count; i++) {
++      uint32_t handle = sub->syncs[i];
++      uint64_t point = 0;
++
++      if (sync->query(sync, &handle, &point, 1, 0) || point < sub->points[i])
++         return false;
++   }
++   return true;
++}
++
++static void
++elastic_release_done(struct panvk_device *dev)
++{
++   list_for_each_entry_safe(struct panvk_elastic_submission, sub,
++                            &dev->bcn_afbc.submissions, link) {
++      if (elastic_is_done(dev, sub))
++         elastic_release(dev, sub);
++   }
++}
++
++static int
++elastic_wait(struct panvk_device *dev, struct panvk_elastic_submission *sub,
++             int64_t abs_timeout_ns)
++{
++   return pan_kmod_sync_timeline_wait(
++      dev->kmod.dev, sub->syncs, sub->points, sub->sync_count, abs_timeout_ns,
++      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
++}
++
++/* A command buffer may be pending on two queues at a time, but it has only one
++ * scratch memory. On one queue its barriers keep the uses apart.
++ */
++static void
++elastic_wait_for_other_queues(struct panvk_device *dev,
++                              const struct panvk_elastic_mem *mem,
++                              const void *queue)
++{
++   bool again = mem->pending_count != 0;
++
++   while (again) {
++      again = false;
++      list_for_each_entry(struct panvk_elastic_submission, sub,
++                          &dev->bcn_afbc.submissions, link) {
++         bool uses = false;
++
++         for (uint32_t i = 0; i < sub->use_count; i++)
++            uses |= sub->uses[i].mem == mem;
++         if (!uses || sub->queue == queue)
++            continue;
++
++         if (!sub->submitted) {
++            simple_mtx_unlock(&dev->bcn_afbc.lock);
++            sched_yield();
++            simple_mtx_lock(&dev->bcn_afbc.lock);
++            again = true;
++         } else if (!elastic_wait(dev, sub, OS_TIMEOUT_INFINITE)) {
++            elastic_release(dev, sub);
++            again = true;
++         }
++         break;
++      }
++   }
++}
++
++/* The scratch memory back that nothing used for a while. */
++static void
++scratch_trim(struct panvk_device *dev, int64_t idle_ns)
++{
++   if (list_is_empty(&dev->bcn_afbc.all_scratch))
++      return;
++
++   const int64_t now = os_time_get_nano();
++
++   list_for_each_entry(struct panvk_bcn_scratch, scratch,
++                       &dev->bcn_afbc.all_scratch, all_link) {
++      if (!scratch->mem.pending_count &&
++          now - scratch->mem.last_use >= idle_ns)
++         elastic_commit(dev, &scratch->mem, 0);
++   }
++}
++
++/* Memory for the worst case of one use. If there is none, unused scratch memory
++ * may help, and earlier submissions may have more than they need.
++ */
++static int
++elastic_grow(struct panvk_device *dev, const struct panvk_elastic_use *use)
++{
++   struct panvk_elastic_mem *mem = use->mem;
++
++   while (true) {
++      const uint64_t need =
++         mem->counter ? mem->used_B + mem->pending_B : use->bytes;
++
++      if (need <= mem->committed_B || !elastic_commit(dev, mem, need))
++         return 0;
++
++      scratch_trim(dev, 0);
++      if (!elastic_commit(dev, mem, need))
++         return 0;
++
++      struct panvk_elastic_submission *first =
++         list_first_entry(&dev->bcn_afbc.submissions,
++                          struct panvk_elastic_submission, link);
++      if (!first->submitted ||
++          elastic_wait(dev, first,
++                       os_time_get_absolute_timeout(ELASTIC_WAIT_NS)))
++         return -1;
++      elastic_release(dev, first);
++   }
++}
++
++VkResult
++panvk_elastic_begin(struct panvk_device *dev, const void *queue, uint32_t count,
++                    struct panvk_bcn_afbc_cmd_state *const *states,
++                    struct panvk_elastic_submission **out)
++{
++   uint32_t use_count = 0;
++
++   *out = NULL;
++   for (uint32_t i = 0; i < count; i++) {
++      use_count +=
++         util_dynarray_num_elements(&states[i]->uses, struct panvk_elastic_use);
++   }
++
++   if (!use_count) {
++      simple_mtx_lock(&dev->bcn_afbc.lock);
++      elastic_release_done(dev);
++      scratch_trim(dev, ELASTIC_IDLE_NS);
++      simple_mtx_unlock(&dev->bcn_afbc.lock);
++      return VK_SUCCESS;
++   }
++
++   struct panvk_elastic_submission *sub =
++      vk_zalloc(&dev->vk.alloc, sizeof(*sub) + use_count * sizeof(sub->uses[0]),
++                8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!sub)
++      return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++   sub->queue = queue;
++
++   VkResult result = VK_SUCCESS;
++
++   simple_mtx_lock(&dev->bcn_afbc.lock);
++   elastic_release_done(dev);
++   for (uint32_t i = 0; i < count; i++) {
++      util_dynarray_foreach(&states[i]->uses, struct panvk_elastic_use, use) {
++         if (!use->mem->counter) {
++            elastic_wait_for_other_queues(dev, use->mem, queue);
++            use->mem->last_use = os_time_get_nano();
++         }
++         sub->uses[sub->use_count++] = *use;
++         use->mem->pending_B += use->bytes;
++         use->mem->pending_count++;
++      }
++   }
++   list_addtail(&sub->link, &dev->bcn_afbc.submissions);
++   for (uint32_t i = 0; i < sub->use_count; i++) {
++      if (elastic_grow(dev, &sub->uses[i])) {
++         elastic_release(dev, sub);
++         sub = NULL;
++         result = panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                               "no memory to decode BC images");
++         break;
++      }
++   }
++   simple_mtx_unlock(&dev->bcn_afbc.lock);
++
++   *out = sub;
++   return result;
++}
++
++void
++panvk_elastic_end(struct panvk_device *dev,
++                  struct panvk_elastic_submission *sub, uint32_t sync_count,
++                  const uint32_t *syncs, const uint64_t *points)
++{
++   if (!sub)
++      return;
++
++   assert(sync_count <= ARRAY_SIZE(sub->syncs));
++
++   simple_mtx_lock(&dev->bcn_afbc.lock);
++   memcpy(sub->syncs, syncs, sync_count * sizeof(*syncs));
++   memcpy(sub->points, points, sync_count * sizeof(*points));
++   sub->sync_count = sync_count;
++   sub->submitted = true;
++   if (!sync_count)
++      elastic_release(dev, sub);
++   simple_mtx_unlock(&dev->bcn_afbc.lock);
++}
++
++VkResult
++panvk_bcn_afbc_alloc_image(struct panvk_device *dev, struct panvk_image *image)
++{
++   struct panvk_elastic_mem *mem = &image->bcn_afbc.mem;
++
++   VkResult result =
++      elastic_init(dev, mem, image->bcn_afbc.size, "BC images in AFBC");
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* No texel written yet: every superblock is of one colour, zero */
++   mem->is_image = true;
++   mem->used_B = image->bcn_afbc.front;
++   if (elastic_commit(dev, mem, mem->used_B)) {
++      elastic_finish(dev, mem);
++      return panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   }
++
++   uint32_t *cpu =
++      pan_kmod_bo_mmap(mem->bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
++   if (cpu == MAP_FAILED) {
++      elastic_finish(dev, mem);
++      return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++   memset(cpu, 0, image->bcn_afbc.front);
++   *cpu = image->bcn_afbc.front / 16;
++   mem->counter = cpu;
++
++   image->planes[PANVK_BCN_PLANE].plane.base = mem->addr;
++   return VK_SUCCESS;
++}
++
++void
++panvk_bcn_afbc_free_image(struct panvk_device *dev, struct panvk_image *image)
++{
++   elastic_finish(dev, &image->bcn_afbc.mem);
++}
++
++static VkResult
++scratch_create(struct panvk_device *dev, struct panvk_bcn_scratch **out)
++{
++   struct panvk_bcn_scratch *scratch =
++      vk_zalloc(&dev->vk.alloc, sizeof(*scratch), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!scratch)
++      return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   const VkResult result = elastic_init(
++      dev, &scratch->mem, 2 * PANVK_BCN_SCRATCH_HALF, "Scratch for BC images");
++   if (result != VK_SUCCESS) {
++      vk_free(&dev->vk.alloc, scratch);
++      return result;
++   }
++
++   simple_mtx_lock(&dev->bcn_afbc.lock);
++   list_add(&scratch->all_link, &dev->bcn_afbc.all_scratch);
++   simple_mtx_unlock(&dev->bcn_afbc.lock);
++
++   *out = scratch;
++   return VK_SUCCESS;
++}
++
++static void
++scratch_destroy(struct panvk_device *dev, struct panvk_bcn_scratch *scratch)
++{
++   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
++   VkDevice _dev = panvk_device_to_handle(dev);
++
++   for (uint32_t i = 0; i < PANVK_BCN_SCRATCH_FORMATS; i++) {
++      for (uint32_t half = 0; half < 2; half++) {
++         struct panvk_bcn_scratch_target *t = &scratch->targets[i][half];
++
++         disp->DestroyImageView(_dev, t->attachment, NULL);
++         disp->DestroyImage(_dev, t->afbc, NULL);
++         disp->DestroyImageView(_dev, t->load, NULL);
++         disp->DestroyImageView(_dev, t->store, NULL);
++         disp->DestroyImage(_dev, t->texels, NULL);
++      }
++   }
++   elastic_finish(dev, &scratch->mem);
++   vk_free(&dev->vk.alloc, scratch);
++}
++
++static VkResult
++scratch_create_view(struct panvk_device *dev, VkImage image, VkFormat format,
++                    VkImageUsageFlags usage, VkImageView *view)
++{
++   const VkImageViewUsageCreateInfo usage_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
++      .usage = usage,
++   };
++   const VkImageViewCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++      .pNext = &usage_info,
++      .image = image,
++      .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
++      .format = format,
++      .subresourceRange = {
++         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++         .levelCount = 1,
++         .layerCount = 1,
++      },
++   };
++
++   return dev->vk.dispatch_table.CreateImageView(panvk_device_to_handle(dev),
++                                                 &info, NULL, view);
++}
++
++/* What was made when something fails goes with the scratch memory. */
++static VkResult
++scratch_create_target(struct panvk_device *dev, uint64_t addr, VkFormat format,
++                      struct panvk_bcn_scratch_target *t)
++{
++   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
++   VkDevice _dev = panvk_device_to_handle(dev);
++   const uint64_t mod =
++      panvk_bcn_afbc_modifier(vk_format_to_pipe_format(format));
++   const uint32_t rows =
++      panvk_bcn_scratch_rows(256 * vk_format_get_blocksize(format));
++   const VkImageDrmFormatModifierListCreateInfoEXT mod_info = {
++      .sType =
++         VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
++      .drmFormatModifierCount = 1,
++      .pDrmFormatModifiers = &mod,
++   };
++   VkImageCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++      .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
++      .imageType = VK_IMAGE_TYPE_2D,
++      .format = format,
++      .extent = {PANVK_BCN_SCRATCH_ROW * 16, rows * 16, 1},
++      .mipLevels = 1,
++      .arrayLayers = 1,
++      .samples = VK_SAMPLE_COUNT_1_BIT,
++      .tiling = VK_IMAGE_TILING_OPTIMAL,
++      .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
++   };
++
++   VkResult result = disp->CreateImage(_dev, &info, NULL, &t->texels);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VK_FROM_HANDLE(panvk_image, texels, t->texels);
++   assert(texels->planes[0].plane.layout.data_size_B <=
++          PANVK_BCN_SCRATCH_TEXELS);
++   texels->planes[0].plane.base = addr;
++
++   result = scratch_create_view(
++      dev, t->texels,
++      format == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_UINT : format,
++      VK_IMAGE_USAGE_STORAGE_BIT, &t->store);
++   if (result != VK_SUCCESS)
++      return result;
++   result = scratch_create_view(dev, t->texels, format,
++                                VK_IMAGE_USAGE_SAMPLED_BIT, &t->load);
++   if (result != VK_SUCCESS)
++      return result;
++
++   info.pNext = &mod_info;
++   info.flags = 0;
++   info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++   info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++   result = disp->CreateImage(_dev, &info, NULL, &t->afbc);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VK_FROM_HANDLE(panvk_image, afbc, t->afbc);
++   assert(afbc->vk.drm_format_mod == mod);
++   assert(afbc->planes[0].plane.layout.slices[0].afbc.surface_stride_B <=
++          PANVK_BCN_SCRATCH_AFBC);
++   /* its memory has no room for a CRC, and nobody would read it */
++   afbc->planes[0].image.props.crc = false;
++   afbc->planes[0].plane.base = addr + PANVK_BCN_SCRATCH_TEXELS;
++
++   return scratch_create_view(dev, t->afbc, format,
++                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
++                              &t->attachment);
++}
++
++VkResult
++panvk_bcn_afbc_get_scratch(struct panvk_device *dev,
++                           struct panvk_bcn_afbc_cmd_state *state,
++                           VkFormat format, uint32_t index, uint32_t halves,
++                           const struct panvk_bcn_scratch_target **targets)
++{
++   if (!state->scratch) {
++      simple_mtx_lock(&dev->bcn_afbc.lock);
++      if (!list_is_empty(&dev->bcn_afbc.scratch)) {
++         state->scratch = list_first_entry(&dev->bcn_afbc.scratch,
++                                           struct panvk_bcn_scratch, link);
++         list_del(&state->scratch->link);
++      }
++      simple_mtx_unlock(&dev->bcn_afbc.lock);
++   }
++   if (!state->scratch) {
++      VkResult result = scratch_create(dev, &state->scratch);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   for (uint32_t half = 0; half < halves; half++) {
++      struct panvk_bcn_scratch_target *t =
++         &state->scratch->targets[index][half];
++
++      if (t->attachment)
++         continue;
++
++      VkResult result = scratch_create_target(
++         dev, state->scratch->mem.addr + half * PANVK_BCN_SCRATCH_HALF, format,
++         t);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   panvk_bcn_afbc_cmd_use(state, &state->scratch->mem,
++                          halves * PANVK_BCN_SCRATCH_HALF);
++   *targets = state->scratch->targets[index];
++   return VK_SUCCESS;
++}
++
++void
++panvk_bcn_afbc_cmd_use(struct panvk_bcn_afbc_cmd_state *state,
++                       struct panvk_elastic_mem *mem, uint64_t bytes)
++{
++   /* The scratch is used again and again, the last use is the largest. */
++   const bool scratch = state->scratch && mem == &state->scratch->mem;
++
++   util_dynarray_foreach(&state->uses, struct panvk_elastic_use, use) {
++      if (use->mem != mem)
++         continue;
++      use->bytes = scratch ? MAX2(use->bytes, bytes) : use->bytes + bytes;
++      return;
++   }
++
++   const struct panvk_elastic_use use = {mem, bytes};
++   util_dynarray_append(&state->uses, use);
++}
++
++void
++panvk_bcn_afbc_cmd_execute(struct panvk_bcn_afbc_cmd_state *primary,
++                           const struct panvk_bcn_afbc_cmd_state *sec)
++{
++   util_dynarray_append_dynarray(&primary->uses, &sec->uses);
++}
++
++void
++panvk_bcn_afbc_cmd_reset(struct panvk_device *dev,
++                         struct panvk_bcn_afbc_cmd_state *state)
++{
++   util_dynarray_fini(&state->uses);
++   state->uses = UTIL_DYNARRAY_INIT;
++   state->pending = false;
++   for (uint32_t i = 0; i < ARRAY_SIZE(state->collected); i++) {
++      util_dynarray_fini(&state->collected[i].pieces);
++      state->collected[i] = (struct panvk_bcn_collected){0};
++   }
++
++   if (state->scratch) {
++      simple_mtx_lock(&dev->bcn_afbc.lock);
++      list_add(&state->scratch->link, &dev->bcn_afbc.scratch);
++      simple_mtx_unlock(&dev->bcn_afbc.lock);
++      state->scratch = NULL;
++   }
++}
++
++void
++panvk_bcn_afbc_init(struct panvk_device *dev)
++{
++   simple_mtx_init(&dev->bcn_afbc.lock, mtx_plain);
++   list_inithead(&dev->bcn_afbc.submissions);
++   list_inithead(&dev->bcn_afbc.scratch);
++   list_inithead(&dev->bcn_afbc.all_scratch);
++}
++
++/* The queues are gone, and with them the objects of the submissions. */
++void
++panvk_bcn_afbc_finish(struct panvk_device *dev)
++{
++   list_for_each_entry_safe(struct panvk_elastic_submission, sub,
++                            &dev->bcn_afbc.submissions, link)
++      vk_free(&dev->vk.alloc, sub);
++   list_inithead(&dev->bcn_afbc.submissions);
++
++   list_for_each_entry_safe(struct panvk_bcn_scratch, scratch,
++                            &dev->bcn_afbc.scratch, link)
++      scratch_destroy(dev, scratch);
++   simple_mtx_destroy(&dev->bcn_afbc.lock);
++}
+diff --git a/src/panfrost/vulkan/panvk_bcn_afbc.h b/src/panfrost/vulkan/panvk_bcn_afbc.h
+new file mode 100644
+index 00000000000..5aafa613691
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_bcn_afbc.h
+@@ -0,0 +1,207 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef PANVK_BCN_AFBC_H
++#define PANVK_BCN_AFBC_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include <vulkan/vulkan_core.h>
++
++#include "util/list.h"
++#include "util/simple_mtx.h"
++#include "util/u_dynarray.h"
++
++struct pan_kmod_bo;
++struct panvk_device;
++struct panvk_image;
++
++/* The exact decode of emulated BC images in lossless compression, moved
++ * together (PANVK_BCN_AFBC, drirc panvk_bcn_pack).
++ *
++ * AFBC only saves bandwidth as the GPU renders it: every superblock (16x16
++ * texels) has its place, as large as if it were not compressed. But a header
++ * says where each superblock is, so they can be put next to each other. How
++ * much memory that takes is known only when the GPU has done it. The hidden
++ * plane is therefore in memory of the driver's own, elastic memory: an
++ * address range as large as the plane can ever get, of which only the first
++ * part has memory. The image's memory requirements are those of the blocks.
++ *
++ * Copies into such images (cmd_bcn_fill_afbc()) are collected until something
++ * could wait for one of them (cmd_bcn_flush()). Then, as many at a time as fit:
++ *  1. the compute shaders of the exact mode decode them into scratch memory;
++ *  2. a render pass copies that to other scratch memory, as AFBC with a place
++ *     for each superblock;
++ *  3. a compute shader (panlib_afbc_pack) moves the superblocks to the end of
++ *     what their image already has, or to their old place if they fit, and
++ *     writes their headers.
++ *
++ * The CPU's part, around the submission (panvk_elastic_begin(), _end()):
++ *  - before it, every image it writes gets memory for the worst case, and the
++ *    scratch its own. That can fail, and then the submission does;
++ *  - when it is done, seen at a later submission, the image keeps what it
++ *    uses, and the scratch nothing after a second without use.
++ * Memory is only ever taken from behind the last superblock of an image
++ * nothing writes any more, so nothing the GPU may still read goes away.
++ *
++ * The range of an image:
++ *    0      uint32_t: the end of the superblocks, in 16 bytes
++ *    128    the headers (16 bytes each), linear, of all levels of layer 0,
++ *           then of layer 1, ...; a level starts at a multiple of 128
++ *    slots  a byte for every header: the 16 bytes its superblock has. The
++ *           place is the header's first word, which the GPU does not look at
++ *           if the superblock is of one colour
++ *    front  the superblocks, at multiples of 16
++ */
++#define PANVK_BCN_AFBC_HEADERS 128
++
++/* An address range whose first part has memory. */
++struct panvk_elastic_mem {
++   struct pan_kmod_bo *bo;
++   uint64_t addr;
++   uint64_t size;
++
++   /* Where the GPU counts what it uses, in 16 bytes, NULL if it does not. */
++   const uint32_t *counter;
++
++   /* What has to stay when nothing is pending, what has memory now, and the
++    * worst case the pending submissions add.
++    */
++   uint64_t used_B;
++   uint64_t committed_B;
++   uint64_t pending_B;
++   uint32_t pending_count;
++
++   /* Without a counter: when it was used, in ns. */
++   int64_t last_use;
++
++   /* Of an image: for PANVK_DEBUG=bcn */
++   bool is_image;
++};
++
++/* What a command buffer may add to one of them. */
++struct panvk_elastic_use {
++   struct panvk_elastic_mem *mem;
++   uint64_t bytes;
++};
++
++/* The scratch memory of one command buffer: two halves, so that the steps of one
++ * batch overlap those of the next. Each half has room for the texels of a batch,
++ * 2048 in a row and as many rows as fit, and for their AFBC with its headers.
++ * The images for the four sizes of texel are over the same memory.
++ */
++#define PANVK_BCN_SCRATCH_ROW     (2048 / 16)
++#define PANVK_BCN_SCRATCH_TEXELS  (4u << 20)
++#define PANVK_BCN_SCRATCH_AFBC    (PANVK_BCN_SCRATCH_TEXELS + (128u << 10))
++#define PANVK_BCN_SCRATCH_HALF    (PANVK_BCN_SCRATCH_TEXELS + PANVK_BCN_SCRATCH_AFBC)
++#define PANVK_BCN_SCRATCH_FORMATS 4
++
++struct panvk_bcn_scratch_target {
++   /* the decoded texels: the decoder's view, and the render pass's */
++   VkImage texels;
++   VkImageView store, load;
++   /* what the render pass makes of them */
++   VkImage afbc;
++   VkImageView attachment;
++};
++
++struct panvk_bcn_scratch {
++   struct list_head link;     /* panvk_bcn_afbc_dev_state::scratch */
++   struct list_head all_link; /* panvk_bcn_afbc_dev_state::all_scratch */
++   struct panvk_elastic_mem mem;
++   struct panvk_bcn_scratch_target targets[PANVK_BCN_SCRATCH_FORMATS][2];
++};
++
++/* The rows of superblocks in a half of it. */
++static inline uint32_t
++panvk_bcn_scratch_rows(uint32_t superblock_B)
++{
++   return PANVK_BCN_SCRATCH_TEXELS / (PANVK_BCN_SCRATCH_ROW * superblock_B);
++}
++
++/* The copies collected for one size of texel. */
++struct panvk_bcn_collected {
++   struct util_dynarray pieces; /* struct panvk_bcn_piece */
++   /* the batch that is being filled, and the shelf in it */
++   uint32_t batch, shelf_x, shelf_y, shelf_h;
++};
++
++/* In a command buffer. */
++struct panvk_bcn_afbc_cmd_state {
++   struct util_dynarray uses; /* struct panvk_elastic_use */
++   struct panvk_bcn_scratch *scratch;
++   bool pending;
++   struct panvk_bcn_collected collected[PANVK_BCN_SCRATCH_FORMATS];
++};
++
++/* In the device. */
++struct panvk_bcn_afbc_dev_state {
++   simple_mtx_t lock;
++   struct list_head submissions; /* struct panvk_elastic_submission */
++   struct list_head scratch;     /* those no command buffer has */
++   struct list_head all_scratch;
++};
++
++/* One submission that uses elastic memory. */
++struct panvk_elastic_submission {
++   struct list_head link;
++   const void *queue;
++   /* The objects that say it is done, and the points they reach then. Nobody
++    * can wait for it before panvk_elastic_end() filled them in.
++    */
++   bool submitted;
++   uint32_t syncs[3];
++   uint64_t points[3];
++   uint32_t sync_count;
++
++   uint32_t use_count;
++   struct panvk_elastic_use uses[];
++};
++
++void panvk_bcn_afbc_init(struct panvk_device *dev);
++void panvk_bcn_afbc_finish(struct panvk_device *dev);
++
++/* The memory of an image's hidden plane, when it is bound. */
++VkResult panvk_bcn_afbc_alloc_image(struct panvk_device *dev,
++                                    struct panvk_image *image);
++void panvk_bcn_afbc_free_image(struct panvk_device *dev,
++                               struct panvk_image *image);
++
++/* The place of a format in the arrays above, by the size of a texel. */
++static inline uint32_t
++panvk_bcn_scratch_format(uint32_t texel_B, bool four_bytes)
++{
++   return texel_B == 2 ? 0 : texel_B == 8 ? 1 : four_bytes ? 2 : 3;
++}
++
++/* The targets for one of vk_texcompress_bcn_draw_format()'s formats in a command
++ * buffer's scratch memory: both halves, or the first one.
++ */
++VkResult panvk_bcn_afbc_get_scratch(
++   struct panvk_device *dev, struct panvk_bcn_afbc_cmd_state *state,
++   VkFormat format, uint32_t index, uint32_t halves,
++   const struct panvk_bcn_scratch_target **targets);
++void panvk_bcn_afbc_cmd_use(struct panvk_bcn_afbc_cmd_state *state,
++                            struct panvk_elastic_mem *mem, uint64_t bytes);
++void panvk_bcn_afbc_cmd_execute(struct panvk_bcn_afbc_cmd_state *primary,
++                                const struct panvk_bcn_afbc_cmd_state *sec);
++void panvk_bcn_afbc_cmd_reset(struct panvk_device *dev,
++                              struct panvk_bcn_afbc_cmd_state *state);
++
++/* Around a submission of command buffers with these states: gives their
++ * memory the worst case (*sub is NULL if there is nothing to do), then says
++ * when it is done, or that it was not submitted (sync_count 0).
++ */
++VkResult panvk_elastic_begin(struct panvk_device *dev, const void *queue,
++                             uint32_t count,
++                             struct panvk_bcn_afbc_cmd_state *const *states,
++                             struct panvk_elastic_submission **sub);
++void panvk_elastic_end(struct panvk_device *dev,
++                       struct panvk_elastic_submission *sub,
++                       uint32_t sync_count, const uint32_t *syncs,
++                       const uint64_t *points);
++
++#endif
+diff --git a/src/panfrost/vulkan/panvk_cmd_meta.h b/src/panfrost/vulkan/panvk_cmd_meta.h
+index e1f69e0d210..466a70595a9 100644
+--- a/src/panfrost/vulkan/panvk_cmd_meta.h
++++ b/src/panfrost/vulkan/panvk_cmd_meta.h
+@@ -80,4 +80,13 @@ void panvk_per_arch(cmd_meta_resolve_attachments)(
+ void panvk_per_arch(cmd_bcn_zero_init)(struct panvk_cmd_buffer *cmdbuf,
+                                        const VkDependencyInfo *info);
+ 
++#if defined(PANVK_HAVE_BCN_DECODER) && PAN_ARCH >= 10
++void panvk_per_arch(cmd_bcn_flush)(struct panvk_cmd_buffer *cmdbuf);
++#else
++static inline void
++panvk_per_arch(cmd_bcn_flush)(struct panvk_cmd_buffer *cmdbuf)
++{
++}
++#endif
++
+ #endif
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index 4ee65d1cb6a..ae18deeb959 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -14,6 +14,7 @@
+ #include "vk_texcompress_bcn.h"
+ 
+ #include "panvk_bcn.h"
++#include "panvk_bcn_afbc.h"
+ #include "panvk_blend.h"
+ #include "panvk_instance.h"
+ #include "panvk_macros.h"
+@@ -82,6 +83,8 @@ struct panvk_device {
+    /* BC emulation's decoder (panvk_bcn.h), pipelines made on first use. */
+    struct vk_texcompress_bcn_state bcn;
+ 
++   struct panvk_bcn_afbc_dev_state bcn_afbc;
++
+    /* PANVK_DEBUG=bcn: the emulated BC images alive and their memory, by
+     * path (panvk_image.c), logged as they grow and at device destruction.
+     */
+@@ -89,6 +92,8 @@ struct panvk_device {
+       simple_mtx_t lock;
+       uint32_t images[PANVK_BCN_PATH_COUNT];
+       uint64_t blocks_B, plane_B[PANVK_BCN_PATH_COUNT];
++      uint64_t scratch_B, scratch_peak_B;
++      uint64_t settled_B;
+       uint64_t peak_B, logged_B;
+    } bcn_stats;
+ 
+diff --git a/src/panfrost/vulkan/panvk_drirc_gen.py b/src/panfrost/vulkan/panvk_drirc_gen.py
+index b65256b885b..bd15955a59c 100644
+--- a/src/panfrost/vulkan/panvk_drirc_gen.py
++++ b/src/panfrost/vulkan/panvk_drirc_gen.py
+@@ -45,6 +45,11 @@ def declare_options():
+           "Expose textureCompressionBC on GPUs without BC by decoding BC images "
+           "into a hidden plane after every write (exact, bit for bit)",
+           c_name="bcn_emulation"),
++        B("panvk_bcn_pack", False,
++          "Keep the exact decode of emulated BC images in lossless compression "
++          "(AFBC), in no more memory than that takes; the driver has it outside "
++          "of the images' own memory, and more of it while images are written",
++          c_name="bcn_pack"),
+         B("panvk_bcn_lowmem", False,
+           "Keep emulated BC images in less memory than the exact decode: BC1 as "
+           "ASTC 4x4 that also holds the blocks (twice their size; texels at most "
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index e26d883c6af..5a5a2691831 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -527,6 +527,9 @@ panvk_image_bcn_plane_mod(struct panvk_image *image,
+    if (util_format_is_compressed(props->format))
+       return DRM_FORMAT_MOD_LINEAR;
+ 
++   if (image->bcn_path == PANVK_BCN_AFBC)
++      return panvk_bcn_afbc_modifier(props->format);
++
+    /* AFRC at the drirc rate (BC4/BC5: 4 bits per component), the refill renders it and views sample it
+     * (rot layout, the first one: clumps in paging tiles). Should the GPU
+     * refuse it for this image, U-interleaved texels hold the same decode.
+@@ -567,6 +570,87 @@ panvk_image_bcn_is_packed(const struct panvk_image *image)
+                                       VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR));
+ }
+ 
++/* PANVK_BCN_AFBC: where the hidden plane has what, see panvk_bcn_afbc.h. The
++ * offsets are into the driver's memory, none of it is the image's.
++ */
++static void
++panvk_image_bcn_afbc_layout(struct panvk_image *image)
++{
++   const struct pan_image_props *props =
++      &image->planes[PANVK_BCN_PLANE].image.props;
++   struct pan_image_layout *layout =
++      &image->planes[PANVK_BCN_PLANE].plane.layout;
++   const uint32_t superblock_B = 256 * util_format_get_blocksize(props->format);
++   uint64_t layer_B = 0;
++
++   for (uint32_t l = 0; l < props->nr_slices; l++) {
++      const uint32_t w =
++         DIV_ROUND_UP(u_minify(props->extent_px.width, l), 16);
++      const uint32_t h =
++         DIV_ROUND_UP(u_minify(props->extent_px.height, l), 16);
++      struct pan_image_slice_layout *slice = &layout->slices[l];
++
++      slice->offset_B = PANVK_BCN_AFBC_HEADERS + layer_B;
++      slice->afbc.header.row_stride_B = w * 16;
++      slice->afbc.header.surface_size_B = w * h * 16;
++      layer_B += ALIGN_POT((uint64_t)w * h * 16, 128);
++   }
++
++   const uint64_t headers_B = layer_B * props->array_size;
++   const uint64_t slots = PANVK_BCN_AFBC_HEADERS + headers_B;
++   const uint64_t front = ALIGN_POT(slots + headers_B / 16, 16);
++
++   /* A superblock that grows out of its place gets one of the next power of
++    * two: all it ever had is less than twice its texels.
++    */
++   image->bcn_afbc.size = front + 2 * (headers_B / 16) * superblock_B;
++   image->bcn_afbc.slots = slots;
++   image->bcn_afbc.front = front;
++
++   for (uint32_t l = 0; l < props->nr_slices; l++) {
++      struct pan_image_slice_layout *slice = &layout->slices[l];
++
++      slice->size_B = image->bcn_afbc.size - slice->offset_B;
++      slice->afbc.surface_stride_B = slice->size_B;
++   }
++   layout->array_stride_B = layer_B;
++   layout->data_size_B = 0;
++}
++
++/* PANVK_BCN_EXACT's image can be in AFBC instead. A small one would take more
++ * than it does now: memory comes in pages. The places in the headers are 32
++ * bits.
++ */
++#define PANVK_BCN_AFBC_MIN_BYTES (64 * 1024)
++
++static bool
++panvk_image_bcn_can_afbc(const struct panvk_image *image)
++{
++   const struct panvk_physical_device *phys_dev =
++      to_panvk_physical_device(image->vk.base.device->physical);
++   uint64_t texels = 0;
++
++   if (!phys_dev->bcn_afbc || image->vk.image_type != VK_IMAGE_TYPE_2D ||
++       image->vk.external_handle_types ||
++       (image->vk.create_flags & (VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR |
++                                  VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR |
++                                  VK_IMAGE_CREATE_2_ALIAS_BIT_KHR)))
++      return false;
++
++   for (uint32_t l = 0; l < image->vk.mip_levels; l++) {
++      const VkExtent3D mip = vk_image_mip_level_extent(&image->vk, l);
++
++      texels += (uint64_t)ALIGN_POT(mip.width, 16) *
++                ALIGN_POT(mip.height, 16) * image->vk.array_layers;
++   }
++
++   const uint64_t bytes =
++      texels * vk_format_get_blocksize(
++                  vk_texcompress_bcn_emulation_format(image->vk.format));
++
++   return bytes >= PANVK_BCN_AFBC_MIN_BYTES && bytes < (3ull << 29);
++}
++
+ static VkResult
+ panvk_image_init_layouts(struct panvk_image *image,
+                          const VkImageCreateInfo *pCreateInfo)
+@@ -645,6 +729,10 @@ panvk_image_init_layouts(struct panvk_image *image,
+       struct pan_image *pan_img = PAN_IMAGE_FROM(arch, image, plane);
+       const uint8_t pan_plane = PAN_IMAGE_PLANE_INDEX_FROM(arch, image, plane);
+ 
++      /* memory of its own */
++      if (image->bcn_path == PANVK_BCN_AFBC && plane == PANVK_BCN_PLANE)
++         plane_layout.offset_B = 0;
++
+       pan_img->planes[pan_plane] = &image->planes[plane].plane;
+       if (!pan_image_layout_init(arch, pan_img, pan_plane, &plane_layout)) {
+          return panvk_error(image->vk.base.device,
+@@ -661,6 +749,11 @@ panvk_image_init_layouts(struct panvk_image *image,
+             layout->array_stride_B * (uint64_t)image->vk.array_layers;
+       }
+ 
++      if (image->bcn_path == PANVK_BCN_AFBC && plane == PANVK_BCN_PLANE) {
++         panvk_image_bcn_afbc_layout(image);
++         continue;
++      }
++
+       /* Emulated BC without the blocks: the hidden plane takes their place */
+       if (image->bcn_no_blocks && plane != PANVK_BCN_PLANE)
+          continue;
+@@ -757,6 +850,13 @@ panvk_image_get_total_size(const struct panvk_image *image)
+ {
+    uint64_t size = 0;
+ 
++   /* The driver has the hidden plane. Without the blocks nothing is left, but
++    * memory for an image has a size.
++    */
++   if (image->bcn_path == PANVK_BCN_AFBC)
++      return image->bcn_no_blocks ? PANVK_BCN_PACKED_ALIGN
++                                  : panvk_image_plane_size(image, 0);
++
+    if (image->bcn_no_blocks)
+       return panvk_image_plane_size(image, PANVK_BCN_PLANE);
+ 
+@@ -859,6 +959,8 @@ panvk_image_init(struct panvk_image *image,
+       to_panvk_physical_device(image->vk.base.device->physical);
+    image->bcn_path = panvk_bcn_select_path(
+       phys_dev, image->vk.format, image->vk.usage, image->vk.create_flags);
++   if (image->bcn_path == PANVK_BCN_EXACT && panvk_image_bcn_can_afbc(image))
++      image->bcn_path = PANVK_BCN_AFBC;
+    image->bcn_no_blocks =
+       image->bcn_path != PANVK_BCN_NONE &&
+       !panvk_bcn_keeps_blocks(image->bcn_path, image->vk.format,
+@@ -883,6 +985,11 @@ panvk_image_init(struct panvk_image *image,
+     * starts it when the image does not keep its blocks.
+     */
+    if (image->bcn_path != PANVK_BCN_NONE) {
++      /* The decode into AFBC reads the blocks from memory. */
++      if (image->bcn_path == PANVK_BCN_AFBC && !image->bcn_no_blocks &&
++          image->vk.drm_format_mod != DRM_FORMAT_MOD_LINEAR)
++         image->bcn_path = PANVK_BCN_EXACT;
++
+       assert(image->plane_count == 1);
+       image->plane_count = PANVK_BCN_PLANE + 1;
+       image->bcn_afrc_rate = panvk_bcn_afrc_rate(phys_dev, image->vk.format);
+@@ -1129,14 +1236,16 @@ err_destroy_image:
+ }
+ 
+ /* PANVK_DEBUG=bcn: logs the memory of the emulated BC images alive, by
+- * path, whenever it grew by another 64 MiB since the last line, and at
+- * device destruction (panvk_bcn_stats_log()).
++ * path, whenever it grew by another 64 MiB since the last line, at device
++ * destruction (panvk_bcn_stats_log()), and with PANVK_BCN_AFBC what it is once
++ * no copy is pending (panvk_bcn_stats_settled()).
+  */
+ void
+ panvk_bcn_stats_log(struct panvk_device *dev, const char *why)
+ {
+    static const char *names[PANVK_BCN_PATH_COUNT] = {
+       [PANVK_BCN_EXACT] = "exact",
++      [PANVK_BCN_AFBC] = "exact in AFBC",
+       [PANVK_BCN_BLOCKS] = "4x4 blocks",
+       [PANVK_BCN_BC45_R8] = "BC4/5->R8",
+       [PANVK_BCN_AFRC] = "AFRC",
+@@ -1146,8 +1255,12 @@ panvk_bcn_stats_log(struct panvk_device *dev, const char *why)
+       to_panvk_physical_device(dev->vk.physical);
+    char line[256];
+    int n = 0;
+-   uint64_t total = dev->bcn_stats.blocks_B;
++   uint64_t total = dev->bcn_stats.blocks_B + dev->bcn_stats.scratch_B;
+    uint32_t images = 0;
++   uint64_t all;
++
++   if (!pan_kmod_dev_query_process_mem_usage(pdev->kmod.dev, &all))
++      all = vk_memory_budget_used(pdev->memory.budget, 0);
+ 
+    for (unsigned p = PANVK_BCN_EXACT; p < PANVK_BCN_PATH_COUNT; p++) {
+       total += dev->bcn_stats.plane_B[p];
+@@ -1159,11 +1272,64 @@ panvk_bcn_stats_log(struct panvk_device *dev, const char *why)
+    }
+    if (!n)
+       line[0] = 0;
+-   mesa_logi("panvk bcn (%s): %u images, blocks %.1f MiB%s; total %.1f MiB, "
+-             "peak %.1f MiB; device memory %.1f MiB",
++   mesa_logi("panvk bcn (%s): %u images, blocks %.1f MiB%s, scratch %.1f MiB "
++             "(peak %.1f); total %.1f MiB, peak %.1f MiB; all of the driver "
++             "%.1f MiB",
+              why, images, dev->bcn_stats.blocks_B / 1048576.0, line,
++             dev->bcn_stats.scratch_B / 1048576.0,
++             dev->bcn_stats.scratch_peak_B / 1048576.0,
+              total / 1048576.0, dev->bcn_stats.peak_B / 1048576.0,
+-             vk_memory_budget_used(pdev->memory.budget, 0) / 1048576.0);
++             all / 1048576.0);
++}
++
++/* Under the lock. */
++static void
++panvk_bcn_stats_changed(struct panvk_device *dev)
++{
++   uint64_t total = dev->bcn_stats.blocks_B + dev->bcn_stats.scratch_B;
++
++   for (unsigned p = 0; p < PANVK_BCN_PATH_COUNT; p++)
++      total += dev->bcn_stats.plane_B[p];
++   dev->bcn_stats.peak_B = MAX2(dev->bcn_stats.peak_B, total);
++   if (total >= dev->bcn_stats.logged_B + (64ull << 20)) {
++      dev->bcn_stats.logged_B = total;
++      panvk_bcn_stats_log(dev, "growing");
++   } else if (total < dev->bcn_stats.logged_B) {
++      dev->bcn_stats.logged_B = total;
++   }
++}
++
++void
++panvk_bcn_stats_resize(struct panvk_device *dev, bool image, int64_t by)
++{
++   if (!PANVK_DEBUG(BCN))
++      return;
++
++   simple_mtx_lock(&dev->bcn_stats.lock);
++   if (image) {
++      dev->bcn_stats.plane_B[PANVK_BCN_AFBC] += by;
++   } else {
++      dev->bcn_stats.scratch_B += by;
++      dev->bcn_stats.scratch_peak_B =
++         MAX2(dev->bcn_stats.scratch_peak_B, dev->bcn_stats.scratch_B);
++   }
++   panvk_bcn_stats_changed(dev);
++   simple_mtx_unlock(&dev->bcn_stats.lock);
++}
++
++void
++panvk_bcn_stats_settled(struct panvk_device *dev)
++{
++   if (!PANVK_DEBUG(BCN))
++      return;
++
++   simple_mtx_lock(&dev->bcn_stats.lock);
++   const uint64_t now = dev->bcn_stats.plane_B[PANVK_BCN_AFBC];
++   if (llabs((int64_t)(now - dev->bcn_stats.settled_B)) >= 1 << 20) {
++      dev->bcn_stats.settled_B = now;
++      panvk_bcn_stats_log(dev, "no copy pending");
++   }
++   simple_mtx_unlock(&dev->bcn_stats.lock);
+ }
+ 
+ static void
+@@ -1189,16 +1355,7 @@ panvk_bcn_stats_update(struct panvk_device *dev,
+       dev->bcn_stats.plane_B[image->bcn_path] -= plane;
+    }
+ 
+-   uint64_t total = dev->bcn_stats.blocks_B;
+-   for (unsigned p = 0; p < PANVK_BCN_PATH_COUNT; p++)
+-      total += dev->bcn_stats.plane_B[p];
+-   dev->bcn_stats.peak_B = MAX2(dev->bcn_stats.peak_B, total);
+-   if (total >= dev->bcn_stats.logged_B + (64ull << 20)) {
+-      dev->bcn_stats.logged_B = total;
+-      panvk_bcn_stats_log(dev, "growing");
+-   } else if (total < dev->bcn_stats.logged_B) {
+-      dev->bcn_stats.logged_B = total;
+-   }
++   panvk_bcn_stats_changed(dev);
+    simple_mtx_unlock(&dev->bcn_stats.lock);
+ }
+ 
+@@ -1213,6 +1370,8 @@ panvk_DestroyImage(VkDevice _device, VkImage _image,
+       return;
+ 
+    panvk_bcn_stats_update(device, image, false);
++   if (image->bcn_path == PANVK_BCN_AFBC)
++      panvk_bcn_afbc_free_image(device, image);
+ 
+    if (image->vk.create_flags &
+        VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) {
+@@ -1748,6 +1907,12 @@ panvk_image_bind(struct panvk_device *dev,
+    } else {
+       for (unsigned plane = 0; plane < image->plane_count; plane++)
+          panvk_image_plane_bind_mem(dev, &image->planes[plane], mem, offset);
++      if (image->bcn_path == PANVK_BCN_AFBC) {
++         const VkResult result = panvk_bcn_afbc_alloc_image(dev, image);
++
++         if (result != VK_SUCCESS)
++            return result;
++      }
+       panvk_image_report_binding(dev, image,
+                                  VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
+    }
+diff --git a/src/panfrost/vulkan/panvk_image.h b/src/panfrost/vulkan/panvk_image.h
+index aa450678de2..44a0d7f94e8 100644
+--- a/src/panfrost/vulkan/panvk_image.h
++++ b/src/panfrost/vulkan/panvk_image.h
+@@ -15,6 +15,7 @@
+ #include "pan_image.h"
+ 
+ #include "panvk_bcn.h"
++#include "panvk_bcn_afbc.h"
+ 
+ #define PANVK_MAX_PLANES 3
+ 
+@@ -61,6 +62,16 @@ struct panvk_image {
+     */
+    uint8_t bcn_afrc_rate;
+ 
++   /* PANVK_BCN_AFBC: the hidden plane's memory, its size at the most, and in it
++    * the bytes per superblock and the first superblock.
++    */
++   struct {
++      struct panvk_elastic_mem mem;
++      uint64_t size;
++      uint32_t slots;
++      uint32_t front;
++   } bcn_afbc;
++
+    /* One image each for 2x 4x 8x 16x. We don't support more than 16x. */
+    VkImage ms_imgs[4];
+ 
+@@ -74,6 +85,9 @@ struct panvk_image {
+ 
+ struct panvk_device;
+ void panvk_bcn_stats_log(struct panvk_device *dev, const char *why);
++/* PANVK_BCN_AFBC's memory, of an image or for the decode, by so much more */
++void panvk_bcn_stats_resize(struct panvk_device *dev, bool image, int64_t by);
++void panvk_bcn_stats_settled(struct panvk_device *dev);
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_image, vk.base, VkImage,
+                                VK_OBJECT_TYPE_IMAGE)
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index d63c6dd9d23..0dfaf2da964 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -558,6 +558,10 @@ init_common(struct panvk_physical_device *device,
+       vk_warn_non_conformant_implementation("panvk");
+ 
+    device->bcn_emulation = bcn_needs_emulation(device, instance, arch);
++   device->bcn_afbc =
++      device->bcn_emulation && instance->drirc.misc.bcn_pack &&
++      pan_query_afbc(&device->kmod.dev->props) &&
++      (device->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_RESERVE);
+ 
+    static const enum pipe_format astc[] = {PIPE_FORMAT_ASTC_4x4,
+                                            PIPE_FORMAT_ASTC_4x4_SRGB};
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index 29e2da7a41b..8b100770c9e 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -68,6 +68,12 @@ struct panvk_physical_device {
+     */
+    bool bcn_emulation;
+ 
++   /* The exact decode in lossless compression, with no more memory than that
++    * takes (drirc panvk_bcn_pack, the kernel back-end has memory that grows
++    * and shrinks).
++    */
++   bool bcn_afbc;
++
+    /* Emulated BC images may keep ASTC 4x4 in the hidden plane (drirc
+     * panvk_bcn_lowmem, the GPU samples ASTC LDR).
+     */
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index 2555cfd7c41..ffeee5814bc 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -372,6 +372,456 @@ fail:
+    vk_command_buffer_set_error(&cmdbuf->vk, result);
+ }
+ 
++static void
++cmd_bcn_barrier(struct panvk_cmd_buffer *cmdbuf, VkPipelineStageFlags2 src,
++                VkAccessFlags2 src_access, VkPipelineStageFlags2 dst,
++                VkAccessFlags2 dst_access)
++{
++   const VkMemoryBarrier2 barrier = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++      .srcStageMask = src,
++      .srcAccessMask = src_access,
++      .dstStageMask = dst,
++      .dstAccessMask = dst_access,
++   };
++   const VkDependencyInfo dep_info = {
++      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++      .memoryBarrierCount = 1,
++      .pMemoryBarriers = &barrier,
++   };
++
++   panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf),
++                                       &dep_info);
++}
++
++#if PAN_ARCH >= 10
++/* A rectangle of superblocks of one level and layer that a copy writes to an
++ * image in PANVK_BCN_AFBC, and what of it the copy gives, in texels.
++ */
++struct panvk_bcn_piece {
++   uint32_t level, layer;
++   /* in superblocks */
++   uint32_t x, y, w, h;
++   /* in texels */
++   uint32_t x0, y0, x1, y1;
++   /* The copy leaves something of the superblocks as it is. */
++   bool partial;
++   VkImageLayout layout;
++   struct vk_texcompress_bcn_source src;
++   /* where it is in the scratch memory, in superblocks */
++   uint32_t batch, at_x, at_y;
++   struct panvk_image *img;
++};
++
++/* The piece's texels in the scratch memory's images. */
++static VkRect2D
++bcn_piece_rect(const struct panvk_bcn_piece *p)
++{
++   return (VkRect2D){
++      {(p->at_x - p->x) * 16 + p->x0, (p->at_y - p->y) * 16 + p->y0},
++      {p->x1 - p->x0, p->y1 - p->y0},
++   };
++}
++
++/* Decode the pieces of a batch. */
++static VkResult
++cmd_bcn_decode_batch(struct panvk_cmd_buffer *cmdbuf,
++                     const struct panvk_bcn_scratch_target *target,
++                     const struct panvk_bcn_piece *pieces, uint32_t count)
++{
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   struct panvk_cmd_meta_compute_save_ctx save = {0};
++   VkResult result = VK_SUCCESS;
++
++   meta_compute_start(cmdbuf, &save);
++   for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
++      const VkRect2D rect = bcn_piece_rect(&pieces[i]);
++
++      result = vk_texcompress_bcn_decode(
++         &dev->vk, &dev->bcn, panvk_cmd_buffer_to_handle(cmdbuf),
++         pieces[i].img->vk.format, VK_IMAGE_TYPE_2D, &pieces[i].src,
++         target->store, (VkOffset3D){rect.offset.x, rect.offset.y, 0},
++         (VkExtent3D){rect.extent.width, rect.extent.height, 1});
++   }
++   meta_compute_end(cmdbuf, &save);
++
++   return result;
++}
++
++/* Make AFBC of them. */
++static VkResult
++cmd_bcn_render_batch(struct panvk_cmd_buffer *cmdbuf,
++                     const struct panvk_bcn_scratch_target *target,
++                     const struct panvk_bcn_piece *pieces, uint32_t count)
++{
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   VkCommandBuffer cmd = panvk_cmd_buffer_to_handle(cmdbuf);
++   struct panvk_cmd_meta_graphics_save_ctx save = {0};
++   VkResult result = VK_SUCCESS;
++   uint32_t rows = 0;
++
++   for (uint32_t i = 0; i < count; i++)
++      rows = MAX2(rows, pieces[i].at_y + pieces[i].h);
++
++   const VkRenderingAttachmentInfo att = {
++      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
++      .imageView = target->attachment,
++      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++      .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
++   };
++   const VkRenderingInfo rendering = {
++      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
++      .renderArea = {.extent = {PANVK_BCN_SCRATCH_ROW * 16, rows * 16}},
++      .layerCount = 1,
++      .colorAttachmentCount = 1,
++      .pColorAttachments = &att,
++   };
++
++   meta_gfx_start(cmdbuf, &save);
++   dev->vk.dispatch_table.CmdBeginRendering(cmd, &rendering);
++
++   for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
++      const struct panvk_bcn_piece *p = &pieces[i];
++      const VkExtent3D mip = vk_image_mip_level_extent(&p->img->vk, p->level);
++
++      /* what the image has around the copy */
++      if (p->partial) {
++         const VkOffset2D at = {p->at_x * 16, p->at_y * 16};
++         const VkImageViewUsageCreateInfo usage = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
++            .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
++         };
++         const VkImageViewCreateInfo info = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++            .pNext = &usage,
++            .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA |
++                     PANVK_IMAGE_VIEW_CREATE_BCN_HIDDEN_PLANE_BIT,
++            .image = panvk_image_to_handle(p->img),
++            .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
++            .format = vk_texcompress_bcn_draw_format(p->img->vk.format),
++            .subresourceRange = {
++               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++               .baseMipLevel = p->level,
++               .levelCount = 1,
++               .baseArrayLayer = p->layer,
++               .layerCount = 1,
++            },
++         };
++         VkImageView view;
++
++         result =
++            vk_meta_create_image_view(&cmdbuf->vk, &dev->meta, &info, &view);
++         if (result == VK_SUCCESS)
++            result = vk_texcompress_bcn_draw_image(
++               &dev->vk, &dev->bcn, cmd, p->img->vk.format, view, p->layout,
++               (VkOffset2D){(int32_t)(p->x * 16) - at.x,
++                            (int32_t)(p->y * 16) - at.y},
++               (VkExtent2D){mip.width, mip.height},
++               (VkRect2D){at, {p->w * 16, p->h * 16}});
++         if (result != VK_SUCCESS)
++            break;
++      }
++
++      /* The copy's texels. Up to the level's edge they go on to the end of the
++       * superblock.
++       */
++      const VkRect2D rect = bcn_piece_rect(p);
++      VkRect2D area = rect;
++      if (p->x1 >= mip.width)
++         area.extent.width = (p->x + p->w) * 16 - p->x0;
++      if (p->y1 >= mip.height)
++         area.extent.height = (p->y + p->h) * 16 - p->y0;
++
++      result = vk_texcompress_bcn_draw_image(
++         &dev->vk, &dev->bcn, cmd, p->img->vk.format, target->load,
++         VK_IMAGE_LAYOUT_GENERAL, (VkOffset2D){0, 0},
++         (VkExtent2D){rect.offset.x + rect.extent.width,
++                      rect.offset.y + rect.extent.height},
++         area);
++   }
++
++   dev->vk.dispatch_table.CmdEndRendering(cmd);
++   meta_gfx_end(cmdbuf, &save);
++
++   return result;
++}
++
++/* Move their superblocks to the images. */
++static void
++cmd_bcn_pack_batch(struct panvk_cmd_buffer *cmdbuf,
++                   const struct panvk_bcn_scratch_target *target,
++                   const struct panvk_bcn_piece *pieces, uint32_t count)
++{
++   VK_FROM_HANDLE(panvk_image, scratch, target->afbc);
++   const uint64_t from = scratch->planes[0].plane.base;
++   const uint32_t texel_B = vk_format_get_blocksize(scratch->vk.format);
++   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
++
++   for (uint32_t i = 0; i < count; i++) {
++      const struct panvk_bcn_piece *p = &pieces[i];
++      const struct pan_image_plane *to =
++         &p->img->planes[PANVK_BCN_PLANE].plane;
++      const struct pan_image_slice_layout *slice =
++         &to->layout.slices[p->level];
++      const uint32_t to_row = slice->afbc.header.row_stride_B / 16;
++      const uint32_t level_at =
++         slice->offset_B + p->layer * to->layout.array_stride_B;
++      const uint32_t header = level_at + (p->y * to_row + p->x) * 16;
++      const uint32_t slot = (header - PANVK_BCN_AFBC_HEADERS) / 16;
++
++      panlib_afbc_pack(
++         &ctx, panlib_1d(DIV_ROUND_UP(p->w * p->h, 32)), PANLIB_BARRIER_NONE,
++         from + (p->at_y * PANVK_BCN_SCRATCH_ROW + p->at_x) * 16, from,
++         to->base + header, to->base + p->img->bcn_afbc.slots + slot, to->base,
++         level_at, PANVK_BCN_SCRATCH_ROW, to_row, p->w, p->w * p->h,
++         16 * texel_B, texel_B == 8 ? 2 : 1);
++   }
++}
++
++/* Record the copies collected for a size of texel, in batches that each fill a
++ * half of the scratch memory.
++ *
++ * The steps of one batch wait for each other, but overlap those of the next: it
++ * is decoded while this one is rendered, and rendered while this one is packed.
++ * What a half still is needed for is over by then: the decode of a batch comes
++ * after the pack of the last but one, which waited for its render, and its
++ * render waits for the decode and so for that pack.
++ */
++static VkResult
++cmd_bcn_flush_collected(struct panvk_cmd_buffer *cmdbuf, uint32_t index)
++{
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   struct panvk_bcn_collected *collected = &cmdbuf->bcn_afbc.collected[index];
++
++   if (!collected->pieces.size)
++      return VK_SUCCESS;
++
++   /* The barriers below must not flush what else is collected: that would
++    * render before they are recorded.
++    */
++   const bool pending = cmdbuf->bcn_afbc.pending;
++   cmdbuf->bcn_afbc.pending = false;
++
++   struct util_dynarray list = collected->pieces;
++   const uint32_t batches = collected->batch + 1;
++   *collected = (struct panvk_bcn_collected){0};
++
++   const struct panvk_bcn_piece *pieces = util_dynarray_begin(&list);
++   const uint32_t count =
++      util_dynarray_num_elements(&list, struct panvk_bcn_piece);
++   const VkFormat format =
++      vk_texcompress_bcn_draw_format(pieces[0].img->vk.format);
++   const uint32_t superblock_B = 256 * vk_format_get_blocksize(format);
++   const struct panvk_bcn_scratch_target *targets;
++
++   VkResult result =
++      panvk_bcn_afbc_get_scratch(dev, &cmdbuf->bcn_afbc, format, index,
++                                 MIN2(batches, 2), &targets);
++   if (result != VK_SUCCESS)
++      goto out;
++
++   for (uint32_t i = 0; i < count; i++) {
++      panvk_bcn_afbc_cmd_use(&cmdbuf->bcn_afbc, &pieces[i].img->bcn_afbc.mem,
++                             (uint64_t)pieces[i].w * pieces[i].h * superblock_B);
++   }
++
++   /* The same command buffer may be running already. */
++   if (cmdbuf->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) {
++      cmd_bcn_barrier(cmdbuf,
++                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
++                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
++                      0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0);
++   }
++
++   uint32_t first = 0, next = 0;
++   for (uint32_t b = 0; b <= batches && result == VK_SUCCESS; b++) {
++      const uint32_t last = first, last_count = next - first;
++
++      if (b) {
++         result = cmd_bcn_render_batch(cmdbuf, &targets[(b - 1) % 2],
++                                       &pieces[last], last_count);
++         if (result != VK_SUCCESS)
++            break;
++      }
++
++      if (b < batches) {
++         for (first = next; next < count && pieces[next].batch == b; next++)
++            ;
++         result = cmd_bcn_decode_batch(cmdbuf, &targets[b % 2], &pieces[first],
++                                       next - first);
++         cmd_bcn_barrier(cmdbuf, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
++                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
++                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++      }
++
++      if (b) {
++         cmd_bcn_barrier(cmdbuf,
++                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
++                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
++                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                         VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
++                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++         cmd_bcn_pack_batch(cmdbuf, &targets[(b - 1) % 2], &pieces[last],
++                            last_count);
++      }
++   }
++
++out:
++   cmdbuf->bcn_afbc.pending = pending;
++   util_dynarray_fini(&list);
++   return result;
++}
++
++/* Record what cmd_bcn_fill_afbc() collected. For every command that can make
++ * something wait for the copies before it, and those that begin what this
++ * cannot be recorded in: barriers, events, timestamps, render passes, secondary
++ * command buffers, the end.
++ */
++void
++panvk_per_arch(cmd_bcn_flush)(struct panvk_cmd_buffer *cmdbuf)
++{
++   if (!cmdbuf->bcn_afbc.pending || cmdbuf->state.gfx.vk_meta)
++      return;
++
++   cmdbuf->bcn_afbc.pending = false;
++   for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->bcn_afbc.collected); i++) {
++      const VkResult result = cmd_bcn_flush_collected(cmdbuf, i);
++
++      if (result != VK_SUCCESS)
++         vk_command_buffer_set_error(&cmdbuf->vk, result);
++   }
++}
++
++/* cmd_bcn_fill() for regions of an image in PANVK_BCN_AFBC: later, together
++ * with other copies (cmd_bcn_flush()). An application that copies the levels of
++ * its images one by one would get a render pass for each.
++ */
++static void
++cmd_bcn_fill_afbc(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
++                  uint32_t region_count, const struct panvk_bcn_region *regions)
++{
++   const uint32_t block_B = vk_format_get_blocksize(img->vk.format);
++   const VkFormat format = vk_texcompress_bcn_draw_format(img->vk.format);
++   const uint32_t texel_B = vk_format_get_blocksize(format);
++   const uint32_t max_w = PANVK_BCN_SCRATCH_ROW;
++   const uint32_t max_h = panvk_bcn_scratch_rows(256 * texel_B);
++   const uint32_t index =
++      panvk_bcn_scratch_format(texel_B, format == VK_FORMAT_R8G8B8A8_UNORM);
++   struct panvk_bcn_collected *collected = &cmdbuf->bcn_afbc.collected[index];
++
++   for (uint32_t i = 0; i < region_count; i++) {
++      const struct panvk_bcn_region *r = &regions[i];
++      const VkExtent3D mip =
++         vk_image_mip_level_extent(&img->vk, r->sub.mipLevel);
++      const uint32_t layers = vk_image_subresource_layer_count(&img->vk, &r->sub);
++
++      if (r->offset.x >= (int32_t)mip.width ||
++          r->offset.y >= (int32_t)mip.height || !r->extent.width ||
++          !r->extent.height)
++         continue;
++
++      const uint32_t rx0 = r->offset.x, ry0 = r->offset.y;
++      const uint32_t rx1 = MIN2(rx0 + r->extent.width, mip.width);
++      const uint32_t ry1 = MIN2(ry0 + r->extent.height, mip.height);
++
++      for (uint32_t l = 0; l < layers; l++) {
++         struct vk_texcompress_bcn_source src = {
++            .address = r->address,
++            .row_blocks = r->row_blocks,
++         };
++
++         if (r->address) {
++            src.address += (uint64_t)l * r->slice_blocks * block_B;
++         } else {
++            /* the image's own blocks */
++            const struct pan_image_plane *blocks = &img->planes[0].plane;
++            const struct pan_image_slice_layout *slice =
++               &blocks->layout.slices[r->sub.mipLevel];
++            const uint32_t stride_B = slice->tiled_or_linear.row_stride_B;
++
++            src.address = blocks->base + slice->offset_B +
++                          (r->sub.baseArrayLayer + l) *
++                             blocks->layout.array_stride_B +
++                          (uint64_t)(ry0 / 4) * stride_B + (rx0 / 4) * block_B;
++            src.row_blocks = stride_B / block_B;
++         }
++
++         for (uint32_t y = ry0 / 16; y < DIV_ROUND_UP(ry1, 16); y += max_h) {
++            for (uint32_t x = rx0 / 16; x < DIV_ROUND_UP(rx1, 16); x += max_w) {
++               struct panvk_bcn_piece p = {
++                  .level = r->sub.mipLevel,
++                  .layer = r->sub.baseArrayLayer + l,
++                  .x = x,
++                  .y = y,
++                  .w = MIN2(DIV_ROUND_UP(rx1, 16) - x, max_w),
++                  .h = MIN2(DIV_ROUND_UP(ry1, 16) - y, max_h),
++                  .layout = r->layout,
++                  .src = src,
++                  .img = img,
++               };
++               p.x0 = MAX2(x * 16, rx0);
++               p.y0 = MAX2(y * 16, ry0);
++               p.x1 = MIN2((x + p.w) * 16, rx1);
++               p.y1 = MIN2((y + p.h) * 16, ry1);
++               p.partial = p.x0 != x * 16 || p.y0 != y * 16 ||
++                           p.x1 < MIN2((x + p.w) * 16, mip.width) ||
++                           p.y1 < MIN2((y + p.h) * 16, mip.height);
++               p.src.address += ((uint64_t)((p.y0 - ry0) / 4) * src.row_blocks +
++                                 (p.x0 - rx0) / 4) * block_B;
++
++               /* Copies do not overlap, but may be in one superblock. The limit
++                * keeps the search for those short.
++                */
++               bool flush = util_dynarray_num_elements(
++                               &collected->pieces, struct panvk_bcn_piece) >= 1024;
++               if (p.partial && !flush) {
++                  util_dynarray_foreach(&collected->pieces,
++                                        struct panvk_bcn_piece, q) {
++                     flush |= q->partial && q->img == img &&
++                              q->level == p.level && q->layer == p.layer &&
++                              q->x < p.x + p.w && p.x < q->x + q->w &&
++                              q->y < p.y + p.h && p.y < q->y + q->h;
++                  }
++               }
++               if (flush) {
++                  const VkResult result =
++                     cmd_bcn_flush_collected(cmdbuf, index);
++
++                  if (result != VK_SUCCESS) {
++                     vk_command_buffer_set_error(&cmdbuf->vk, result);
++                     return;
++                  }
++               }
++
++               if (collected->shelf_x + p.w > max_w) {
++                  collected->shelf_x = 0;
++                  collected->shelf_y += collected->shelf_h;
++                  collected->shelf_h = 0;
++               }
++               if (collected->shelf_y + p.h > max_h) {
++                  collected->batch++;
++                  collected->shelf_x = 0;
++                  collected->shelf_y = 0;
++                  collected->shelf_h = 0;
++               }
++
++               p.batch = collected->batch;
++               p.at_x = collected->shelf_x;
++               p.at_y = collected->shelf_y;
++               collected->shelf_x += p.w;
++               collected->shelf_h = MAX2(collected->shelf_h, p.h);
++               util_dynarray_append(&collected->pieces, p);
++               cmdbuf->bcn_afbc.pending = true;
++            }
++         }
++      }
++   }
++}
++#endif /* PAN_ARCH >= 10 */
++
+ /* Fill the hidden plane of an emulated BC image (panvk_bcn.h) over the
+  * regions of a copy, as part of that copy command.
+  *
+@@ -392,6 +842,11 @@ fail:
+  * the application's barriers name COPY, a stage of both subqueues, so they
+  * wait for and invalidate around the render as they do for the copy.
+  *
++ * PANVK_BCN_AFBC does both, a decode as the first, a render into the driver's own
++ * memory and a compute shader last, with barriers of its own between them, and
++ * not here but before the next command that could wait for the copy
++ * (cmd_bcn_flush()).
++ *
+  * src_stages and src_access name what wrote the blocks, 0 if nothing in
+  * this command did.
+  */
+@@ -404,23 +859,21 @@ cmd_bcn_refill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+       return;
+ 
+    const bool render = img->bcn_path == PANVK_BCN_AFRC;
+-   const VkMemoryBarrier2 barrier = {
+-      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+-      .srcStageMask = src_stages,
+-      .srcAccessMask = src_access,
+-      .dstStageMask = render ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+-                             : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+-      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+-                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+-   };
+-   const VkDependencyInfo dep_info = {
+-      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+-      .memoryBarrierCount = 1,
+-      .pMemoryBarriers = &barrier,
+-   };
+-   if (src_stages)
+-      panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf),
+-                                          &dep_info);
++   if (src_stages) {
++      cmd_bcn_barrier(cmdbuf, src_stages, src_access,
++                      render
++                         ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
++                         : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
++                         VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++   }
++
++#if PAN_ARCH >= 10
++   if (img->bcn_path == PANVK_BCN_AFBC) {
++      cmd_bcn_fill_afbc(cmdbuf, img, region_count, regions);
++      return;
++   }
++#endif
+ 
+    struct panvk_cmd_meta_compute_save_ctx save = {0};
+    struct panvk_cmd_meta_graphics_save_ctx gfx_save = {0};
+@@ -983,7 +1436,9 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
+ #ifdef PANVK_HAVE_BCN_DECODER
+    if (img->bcn_path != PANVK_BCN_NONE) {
+       cmd_bcn_fill_from_memory(cmdbuf, img, pCopyMemoryInfo);
+-      return;
++      /* The others write the blocks an image keeps as they decode them. */
++      if (img->bcn_path != PANVK_BCN_AFBC || img->bcn_no_blocks)
++         return;
+    }
+ #endif
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index e3f7356c2d4..18431c8bf0b 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -290,6 +290,7 @@ panvk_meta_init(struct panvk_device *device)
+    device->bcn.allocator = &device->vk.alloc;
+    vk_texcompress_bcn_init(&device->vk, &device->bcn);
+    simple_mtx_init(&device->bcn_stats.lock, mtx_plain);
++   panvk_bcn_afbc_init(device);
+ #endif
+ 
+    return VK_SUCCESS;
+@@ -299,6 +300,7 @@ static void
+ panvk_meta_cleanup(struct panvk_device *device)
+ {
+ #ifdef PANVK_HAVE_BCN_DECODER
++   panvk_bcn_afbc_finish(device);
+    if (PANVK_DEBUG(BCN))
+       panvk_bcn_stats_log(device, "device destroyed");
+    simple_mtx_destroy(&device->bcn_stats.lock);

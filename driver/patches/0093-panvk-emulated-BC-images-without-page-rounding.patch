@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:41:03 +0100
+Subject: [PATCH 093/106] panvk: emulated BC images without page rounding
+
+What: The planes of an emulated BC image follow each other without gaps, and
+ its memory needs an alignment of 64 bytes instead of 4096.
+Why: Each plane was rounded to a page. Of a small image, and games have many,
+ that is much of its memory.
+How: The size of a plane is that of its layers. Linear and U-interleaved
+ levels need nothing beyond the cache line they start at. AFRC keeps its
+ paging tiles and sparse images their pages.
+Reference: docs/PLAN-FEDORA-PANVK.md D-0017 and docs/BCN-2X.md.
+Tested: Mali-G1-Ultra, release build, tools/bcn-test. Memory with
+ panvk_bcn_lowmem and TRANSFER_SRC as a multiple of the blocks: 256x256 with
+ mips 2.00, 128x128 2.02, 64x64 2.08, 16x16 3.13. Planes aligned to 4096
+ bytes were 0.3 to 1% faster to upload, not worth their size. bcn_upload
+ exact and lowmem, with and without TRANSFER_SRC, 32 images each, 0 wrong. BC
+ CTS list (6389 cases), default mode: 0 fail; with panvk_bcn_lowmem as
+ before.
+No functional change on: every other image; GPUs that sample BC.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_image.c | 28 +++++++++++++++++++++++++++-
+ 1 file changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 4454c67aae9..389725a6ac2 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -552,6 +552,21 @@ panvk_image_bcn_plane_mod(struct panvk_image *image,
+    return DRM_FORMAT_MOD_LINEAR;
+ }
+ 
++/* Whether the planes of an emulated BC image follow each other without gaps, in
++ * memory aligned to a cache line: linear and U-interleaved levels do within a
++ * plane, AFRC wants its paging tiles and sparse memory its pages.
++ */
++#define PANVK_BCN_PACKED_ALIGN 64
++
++static bool
++panvk_image_bcn_is_packed(const struct panvk_image *image)
++{
++   return image->bcn_path != PANVK_BCN_NONE &&
++          image->bcn_path != PANVK_BCN_AFRC &&
++          !(image->vk.create_flags & (VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR |
++                                      VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR));
++}
++
+ static VkResult
+ panvk_image_init_layouts(struct panvk_image *image,
+                          const VkImageCreateInfo *pCreateInfo)
+@@ -636,6 +651,16 @@ panvk_image_init_layouts(struct panvk_image *image,
+                             VK_ERROR_INITIALIZATION_FAILED);
+       }
+ 
++      /* A plane's size is rounded to a page. Emulated BC images are many and
++       * often small, and their planes need no more than a mip level does.
++       */
++      if (panvk_image_bcn_is_packed(image)) {
++         struct pan_image_layout *layout = &image->planes[plane].plane.layout;
++
++         layout->data_size_B =
++            layout->array_stride_B * (uint64_t)image->vk.array_layers;
++      }
++
+       /* Emulated BC without the blocks: the hidden plane takes their place */
+       if (image->bcn_no_blocks && plane != PANVK_BCN_PLANE)
+          continue;
+@@ -1317,7 +1342,8 @@ panvk_GetImageMemoryRequirements2(VkDevice device,
+    const uint64_t alignment =
+       image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR
+          ? panvk_image_get_sparse_binding_granularity(image)
+-         : 4096;
++      : panvk_image_bcn_is_packed(image) ? PANVK_BCN_PACKED_ALIGN
++                                         : 4096;
+    const VkImagePlaneMemoryRequirementsInfo *plane_info =
+       vk_find_struct_const(pInfo->pNext, IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO);
+    const bool disjoint = is_disjoint(image);

@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 19:46:53 +0100
-Subject: [PATCH 61/83] panvk: expose VK_EXT_transform_feedback and primitives
- generated query
+Subject: [PATCH 061/106] panvk: expose VK_EXT_transform_feedback and
+ primitives generated query
 
 What: VK_EXT_transform_feedback and VK_EXT_primitives_generated_query, with
 their features and limits, are exposed on v10+ when panvk_enable_gs_xfb is

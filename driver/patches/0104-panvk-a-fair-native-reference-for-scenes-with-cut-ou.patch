@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:25:29 +0100
+Subject: [PATCH 104/106] panvk: a fair native reference for scenes with
+ cut-outs
+
+What: PANVK_DEBUG=bcn_measure_native_wrong_colours together with
+ panvk_bcn_lowmem=true reads only the BC formats without alpha as raw blocks;
+ those with alpha stay in the lowmem mode. BC1_RGB blocks are read as
+ ETC2_RGB8, not as RGB8A1.
+Why: The raw blocks of BC2, BC3 and BC7 are mostly no ASTC blocks. The GPU gives
+ opaque magenta for them, so every tree of 0 A.D. becomes a solid quad and the
+ scene is another, lighter one: 92 fps, where no way with the right alpha gets
+ more than 87. BC1_RGB read as RGB8A1 had holes (10 to 19 % of the texels of
+ three terrain textures).
+How: panvk_bcn_select_path() keeps the lowmem path for formats with alpha, the
+ view takes the measuring format only for images without a path.
+Reference: docs/BCN-2X.md, "Step 6".
+Tested: Mali-G1-Ultra, 0 A.D., static camera, three rounds in turns: this
+ reference 81.2, 80.2, 80.5 fps; lowmem 82.2, 82.4, 82.5; all ASTC 81.8, 81.7,
+ 81.3. The BC images of the reference take 54.5 MiB at the peak instead of
+ 116.2: the ones without alpha are gone from the emulation.
+No functional change on: anything without this measuring switch.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_bcn.h           | 12 +++++++++---
+ src/panfrost/vulkan/panvk_vX_image_view.c |  1 +
+ 2 files changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_bcn.h b/src/panfrost/vulkan/panvk_bcn.h
+index 2b2d3ad9a25..16069fb696c 100644
+--- a/src/panfrost/vulkan/panvk_bcn.h
++++ b/src/panfrost/vulkan/panvk_bcn.h
+@@ -119,16 +119,21 @@ panvk_bcn_needs_blocks(VkImageUsageFlags2KHR usage,
+  * emulated BC images cost: the GPU reads their blocks as they are, as a format
+  * it samples natively whose blocks are as large. That is the time and memory
+  * of a native format, and the colours are wrong (unless the application's
+- * blocks are of that format).
++ * blocks are of that format). So is the alpha: BC2, BC3 and BC7 blocks are
++ * mostly none of ASTC, opaque magenta, and a scene with cut-outs is another,
++ * lighter one. With panvk_bcn_lowmem=true too, formats with alpha are left to
++ * that mode, whose ASTC blocks the GPU samples as it would these.
+  */
+ static inline enum pipe_format
+ panvk_bcn_measure_format(VkFormat format)
+ {
+    switch (format) {
+    case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
++      return PIPE_FORMAT_ETC2_RGB8;
++   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
++      return PIPE_FORMAT_ETC2_SRGB8;
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+       return PIPE_FORMAT_ETC2_RGB8A1;
+-   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+       return PIPE_FORMAT_ETC2_SRGB8A1;
+    case VK_FORMAT_BC4_UNORM_BLOCK:
+@@ -154,7 +159,8 @@ panvk_bcn_select_path(const struct panvk_physical_device *pdev,
+                       VkImageCreateFlags2KHR create_flags)
+ {
+    if (!panvk_bcn_is_emulated(pdev, format) ||
+-       PANVK_DEBUG(BCN_MEASURE_NATIVE_WRONG_COLOURS))
++       (PANVK_DEBUG(BCN_MEASURE_NATIVE_WRONG_COLOURS) &&
++        !(pdev->bcn_astc && vk_format_has_alpha(format))))
+       return PANVK_BCN_NONE;
+ 
+    const bool blocks = panvk_bcn_needs_blocks(usage, create_flags);
+diff --git a/src/panfrost/vulkan/panvk_vX_image_view.c b/src/panfrost/vulkan/panvk_vX_image_view.c
+index 56176108de8..aaced486ba5 100644
+--- a/src/panfrost/vulkan/panvk_vX_image_view.c
++++ b/src/panfrost/vulkan/panvk_vX_image_view.c
+@@ -475,6 +475,7 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
+    }
+ 
+    if (PANVK_DEBUG(BCN_MEASURE_NATIVE_WRONG_COLOURS) &&
++       image->bcn_path == PANVK_BCN_NONE &&
+        panvk_bcn_is_emulated(to_panvk_physical_device(device->vk.physical),
+                              view->vk.view_format)) {
+       view->pview.format = panvk_bcn_measure_format(view->vk.view_format);

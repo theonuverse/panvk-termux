@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:41:03 +0100
+Subject: [PATCH 096/106] pan/kmod: kbase, memory whose size changes behind a
+ fixed address
+
+What: PAN_KMOD_BO_FLAG_RESERVE allocates a range of addresses without memory,
+ and pan_kmod_bo_commit() sets how much of it, from the start, has memory.
+Why: The driver can keep data whose size only the GPU knows once it has
+ written it: memory for the worst case before the submission, and what is not
+ needed goes back afterwards, while every address stays as it is.
+How: kbase has it already: an allocation has a size and a number of committed
+ pages, and KBASE_IOCTL_MEM_COMMIT changes the latter. The flag asks for 0 of
+ them. The pages count for the process (VK_EXT_memory_budget) as they come and
+ go. Such memory cannot be shared, and it is not zeroed for the caller.
+Reference: docs/BCN-2X.md, "E2"; include/uapi/gpu/arm/midgard
+ mali_kbase_ioctl.h, KBASE_IOCTL_MEM_COMMIT.
+Tested: Mali-G1-Ultra, tools/bcn-test/kbase_commit.c: a commit takes 30 to
+ 350 us to grow, 25 to 80 us to shrink by up to 4 MiB, 183 us by 16 MiB. With
+ the commits after this one: the use an application is told
+ (IDXGIAdapter3::QueryVideoMemoryInfo of DXVK) follows the commits.
+No functional change on: everything, nothing uses it yet; panthor and
+ panfrost do not support the flag.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 48 ++++++++++++++++++++++++++----
+ src/panfrost/lib/kmod/pan_kmod.h   | 23 ++++++++++++++
+ 2 files changed, 66 insertions(+), 5 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 3412981b8ee..8c026eafa07 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -159,6 +159,9 @@ struct kbase_kmod_bo {
+ 
+    /* In kbase_fault_bos, for ALLOC_ON_FAULT memory. */
+    struct list_head fault_link;
++
++   /* How much of a RESERVE range has memory. */
++   uint64_t committed;
+ };
+ 
+ /* The properties kbase reports, indexed by KBASE_GPUPROP_*. */
+@@ -271,7 +274,8 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
+                             PAN_KMOD_BO_FLAG_NO_MMAP |
+                             PAN_KMOD_BO_FLAG_GPU_UNCACHED |
+                             PAN_KMOD_BO_FLAG_WB_MMAP |
+-                            PAN_KMOD_BO_FLAG_CS_SYNC,
++                            PAN_KMOD_BO_FLAG_CS_SYNC |
++                            PAN_KMOD_BO_FLAG_RESERVE,
+ 
+       /* See kbase_vm_map_repeat(). */
+       .supported_vm_op_flags = PAN_KMOD_VM_OP_MAP_REPEAT,
+@@ -672,7 +676,7 @@ kbase_bo_init(struct kbase_kmod_bo *bo, struct pan_kmod_dev *dev,
+       simple_mtx_lock(&kbase_fault_bos_lock);
+       list_addtail(&bo->fault_link, &kbase_fault_bos);
+       simple_mtx_unlock(&kbase_fault_bos_lock);
+-   } else {
++   } else if (!(flags & PAN_KMOD_BO_FLAG_RESERVE)) {
+       p_atomic_add(&kbase_process_bo_bytes, size);
+    }
+ }
+@@ -807,6 +811,11 @@ kbase_bo_alloc_native(struct pan_kmod_dev *dev,
+       pages = align64(pages, grow_pages);
+    }
+ 
++   if (flags & PAN_KMOD_BO_FLAG_RESERVE) {
++      assert(flags & PAN_KMOD_BO_FLAG_UNINITIALIZED);
++      commit_pages = 0;
++   }
++
+    struct kbase_kmod_bo *bo = kbase_bo_new(dev);
+    if (!bo)
+       return NULL;
+@@ -1013,8 +1022,8 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+       return NULL;
+    }
+ 
+-   if (flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT) {
+-      mesa_loge("kbase: memory allocated on fault cannot be shared");
++   if (flags & (PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT | PAN_KMOD_BO_FLAG_RESERVE)) {
++      mesa_loge("kbase: memory allocated later cannot be shared");
+       return NULL;
+    }
+ 
+@@ -1031,6 +1040,31 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+    return kbase_bo_from_dmabuf(dev, NULL, heap.fd, flags);
+ }
+ 
++/* The kernel unmaps the pages it takes back, waits until the GPU does not use
++ * the old translations any more, and leaves the others alone.
++ */
++static int
++kbase_kmod_bo_commit(struct pan_kmod_bo *bo, uint64_t size)
++{
++   struct kbase_kmod_bo *kbase_bo =
++      container_of(bo, struct kbase_kmod_bo, base);
++   struct kbase_ioctl_mem_commit req = {
++      .gpu_addr = kbase_bo->gpu_va,
++      .pages = DIV_ROUND_UP(size, 4096),
++   };
++
++   if (req.pages * 4096 == kbase_bo->committed)
++      return 0;
++
++   if (pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_COMMIT, &req))
++      return -1;
++
++   p_atomic_add(&kbase_process_bo_bytes,
++                (int64_t)(req.pages * 4096) - (int64_t)kbase_bo->committed);
++   kbase_bo->committed = req.pages * 4096;
++   return 0;
++}
++
+ static struct pan_kmod_bo *
+ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
+ {
+@@ -1073,7 +1107,10 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
+       list_del(&kbase_bo->fault_link);
+       simple_mtx_unlock(&kbase_fault_bos_lock);
+    } else {
+-      p_atomic_add(&kbase_process_bo_bytes, -(int64_t)bo->size);
++      p_atomic_add(&kbase_process_bo_bytes,
++                   bo->flags & PAN_KMOD_BO_FLAG_RESERVE
++                      ? -(int64_t)kbase_bo->committed
++                      : -(int64_t)bo->size);
+    }
+ 
+    kbase_free_region(bo->dev->fd, kbase_bo->gpu_va, kbase_bo->region_map,
+@@ -2557,6 +2594,7 @@ const struct pan_kmod_ops kbase_kmod_ops = {
+    .query_process_mem_usage = kbase_kmod_query_process_mem_usage,
+    .bo_alloc = kbase_kmod_bo_alloc,
+    .bo_free = kbase_kmod_bo_free,
++   .bo_commit = kbase_kmod_bo_commit,
+    .bo_import = kbase_kmod_bo_import,
+    .bo_export = kbase_kmod_bo_export,
+    .bo_mmap = kbase_kmod_bo_mmap,
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 25029a4c354..1f05712284a 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -145,6 +145,13 @@ enum pan_kmod_bo_flags {
+     * back-end whose kernel hands out used pages has to clear them.
+     */
+    PAN_KMOD_BO_FLAG_UNINITIALIZED = BITFIELD_BIT(9),
++
++   /* The buffer object starts as an address range without memory, and
++    * pan_kmod_bo_commit() says how much of it, from its start, has memory.
++    * An access past that is a fault. Only for private BOs, with
++    * PAN_KMOD_BO_FLAG_UNINITIALIZED: new memory holds anything.
++    */
++   PAN_KMOD_BO_FLAG_RESERVE = BITFIELD_BIT(10),
+ };
+ 
+ /* Allowed group priority flags. */
+@@ -847,6 +854,12 @@ struct pan_kmod_ops {
+     */
+    struct pan_kmod_bo *(*bo_import)(struct pan_kmod_dev *dev, int fd);
+ 
++   /* Give the first `size` bytes of a PAN_KMOD_BO_FLAG_RESERVE buffer object
++    * memory, and the rest none. What had memory and keeps it stays as it is.
++    * Only back-ends that list the flag have this method.
++    */
++   int (*bo_commit)(struct pan_kmod_bo *bo, uint64_t size);
++
+    /* Export buffer object. */
+    int (*bo_export)(struct pan_kmod_bo *bo);
+ 
+@@ -1097,6 +1110,16 @@ pan_kmod_bo_wait(struct pan_kmod_bo *bo, int64_t timeout_ns,
+    return bo->dev->ops->bo_wait(bo, timeout_ns, for_read_only_access);
+ }
+ 
++/* See pan_kmod_ops::bo_commit. */
++static inline int
++pan_kmod_bo_commit(struct pan_kmod_bo *bo, uint64_t size)
++{
++   assert(bo->flags & PAN_KMOD_BO_FLAG_RESERVE);
++   assert(size <= bo->size);
++
++   return bo->dev->ops->bo_commit(bo, size);
++}
++
+ static inline void
+ pan_kmod_bo_make_evictable(struct pan_kmod_bo *bo)
+ {

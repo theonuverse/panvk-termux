@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 00:59:11 +0100
-Subject: [PATCH 34/83] vulkan: device loss when a sync provider fails with EIO
+Subject: [PATCH 034/106] vulkan: device loss when a sync provider fails with
+ EIO
 
 What: vk_drm_syncobj turns an EIO from the provider's wait or query
 into device loss: it asks the driver's check_status first, for its

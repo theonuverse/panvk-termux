@@ -1,0 +1,1084 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:18:48 +0100
+Subject: [PATCH 106/106] vulkan/runtime/bcn: BC6H to ASTC HDR without wrong
+ colours
+
+What: The transcode of BC6H UFLOAT to ASTC 4x4 HDR (lowmem) may use two lines
+ of colours per block, weighs the channels nearly alike and really rounds the
+ ends in the best two of the eight ways the format has to store them. The
+ memory stays: as large as the blocks, 2x with them.
+Why: Anyone could see its errors: a stroke of a letter yellow instead of white,
+ green and red spots at dark edges, blue ones in dark grass, up to 253 of 255.
+ Most blocks of BC6H have two lines of colours and the shader put all texels
+ on one. And it weighed a texel's channel by how much of it a screen shows: a
+ nearly black one counted for nothing and became the mean of the others.
+How: Texels are taken as logarithms, as ASTC interpolates them, in bytes. A
+ channel that is dark in the whole block counts a little less (a quarter of
+ what it is darker, in stops), or the bright channel of a pure colour would
+ pay for the dark ones. The error of one line with 12 or 16 levels and of two
+ with 3 or 6 is estimated: beside the line, from the levels, from rounding the
+ ends. Two patterns are tried, the one nearest to BC6H's shape and, of 64, the
+ one nearest to a cut through the middle of the single line
+ (bcn_astc_tables.py finds the 64 that serve most edges). Only the best is
+ fitted. Loops, integers and turned words keep all but 25 values in registers.
+Reference: Khronos Data Format Specification 1.3, ASTC (HDR endpoint mode 11,
+ partition patterns) and BC6H; docs/BCN-2X.md, "BC6H without wrong colours".
+Tested: Ten HDR textures against BC6H, tone mapped and with a screen's gamma:
+ mean 45.6 dB before, 49.8 now, largest error 253 and 61. BC6H itself is at
+ 49.5 dB and 112 from the pictures it was made of. 4194304 random blocks on
+ lavapipe: none is illegal. Mali-G1-Ultra, before
+ and now: 2048x2048 with mips takes 2.2 and 3.0 ms (smooth sky) to 2.3 and
+ 6.6 ms (photo, two lines nearly everywhere). D3D11 scene with BC6H textures
+ 239 fps, 98 % of a native format, no frame over 50 ms while streaming.
+ bcn_upload, four ways: 0 wrong. BC list of the CTS (6389 cases): exact and
+ packed 0 fail, lowmem 511, the same cases as before. dxbc11 check, dxbc12
+ and bcn_border pass.
+No functional change on: other formats, the exact decode.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/vulkan/runtime/bcn/bcn_astc_tables.py |  56 +-
+ src/vulkan/runtime/bcn/bcn_bc6_astc.comp  | 778 +++++++++++++++-------
+ src/vulkan/runtime/bcn/bcn_bptc_tables.py |   6 +
+ src/vulkan/runtime/bcn/meson.build        |   1 +
+ src/vulkan/runtime/vk_texcompress_bcn.h   |   4 +-
+ 5 files changed, 607 insertions(+), 238 deletions(-)
+
+diff --git a/src/vulkan/runtime/bcn/bcn_astc_tables.py b/src/vulkan/runtime/bcn/bcn_astc_tables.py
+index 8ccb3f46a24..9e4002a3471 100644
+--- a/src/vulkan/runtime/bcn/bcn_astc_tables.py
++++ b/src/vulkan/runtime/bcn/bcn_astc_tables.py
+@@ -9,12 +9,14 @@ They come from the Khronos Data Format Specification, ASTC chapter:
+ - the 2-partition patterns of a 4x4 block: the spec's partition hash for
+   seeds 0 to 1023, one 16-bit mask per seed (bit t: texel t is in
+   partition 1), and the distinct sets of texels they can put in one
+-  partition, smallest first.
++  partition, smallest first; and those that come nearest to edges.
+ 
+ The output is GLSL: packed constant arrays.
+ """
+ 
+ import argparse
++import itertools
++import math
+ 
+ 
+ def trit_decode(T):
+@@ -122,6 +124,55 @@ def sets(m):
+     return [w for _, _, w in sorted(out)]
+ 
+ 
++def splits(m):
++    """The distinct ways the patterns cut a block in two, whichever half is
++    partition 1. Each word: mask | seed << 16."""
++    seen, out = set(), []
++    for seed, mask in enumerate(m):
++        if mask in (0, 0xffff) or mask in seen:
++            continue
++        seen |= {mask, ~mask & 0xffff}
++        out.append(mask | seed << 16)
++    return out
++
++
++def wrong(a, b):
++    """How many texels two cuts put in different halves."""
++    n = bin((a ^ b) & 0xffff).count("1")
++    return min(n, 16 - n)
++
++
++def nearest(cuts, mask):
++    return min(cuts, key=lambda c: wrong(c, mask))
++
++
++def edges(cuts, count):
++    """The patterns that are the nearest to most cuts by an edge: a gradient over
++    the block in every direction, straight or a bit curved, cut between any two
++    texels."""
++    best, use = {}, {}
++    curves = (-0.2, 0.0, 0.2)
++    at = [((t & 3) - 1.5, (t >> 2) - 1.5) for t in range(16)]
++    for i in range(48):
++        dx, dy = math.cos(math.pi * i / 48), math.sin(math.pi * i / 48)
++        for a, b, c in itertools.product(curves, repeat=3):
++            v = [dx * x + dy * y + a * x * x + b * x * y + c * y * y for x, y in at]
++            order = sorted(range(16), key=lambda t: (round(v[t], 9), t))
++            mask = 0xffff
++            for t in order[:-1]:
++                mask &= ~(1 << t)
++                if mask not in best:
++                    best[mask] = nearest(cuts, mask)
++                use[best[mask]] = use.get(best[mask], 0) + 1
++    return sorted(use, key=lambda c: (-use[c], c >> 16))[:count]
++
++
++def glsl_uvec4(name, values):
++    rows = ["uvec4(%s)" % ", ".join("0x%08xu" % x for x in values[i:i + 4])
++            for i in range(0, len(values), 4)]
++    return "const uvec4 %s[%d] = uvec4[](\n   %s);\n" % (name, len(rows), ",\n   ".join(rows))
++
++
+ def glsl_array(name, values):
+     lines = []
+     for i in range(0, len(values), 8):
+@@ -146,6 +197,9 @@ def main():
+         f.write(glsl_array("bcn_astc_trit_T", trit_words))
+         f.write("\n/* 2-partition masks of 4x4 blocks, seed 2i in the low half */\n")
+         f.write(glsl_array("bcn_astc_part2", mask_words))
++        cuts = edges(splits(m), 64)
++        f.write("\n/* the patterns nearest to most cuts by an edge: mask | seed << 16 */\n")
++        f.write(glsl_uvec4("bcn_astc_edges", cuts))
+         cand = sets(m)
+         words = (len(cand) + 31) // 32
+         f.write("\n/* the %d distinct sets of texels a pattern can put in one partition,\n"
+diff --git a/src/vulkan/runtime/bcn/bcn_bc6_astc.comp b/src/vulkan/runtime/bcn/bcn_bc6_astc.comp
+index dc1fbbf7019..a227337386b 100644
+--- a/src/vulkan/runtime/bcn/bcn_bc6_astc.comp
++++ b/src/vulkan/runtime/bcn/bcn_bc6_astc.comp
+@@ -8,11 +8,24 @@
+  * show this next to them.
+  *
+  * ASTC interpolates logarithms with 12 bits at the ends (x below: 128 is a
+- * factor of two). The texels are taken there, and the best line through them
+- * found by least squares, with 16 levels. (A second plane for a channel alone
+- * leaves 4 levels to each: it gained 0.25 dB for 1 ms per 2048x2048.)
+- * What a step of the logarithm changes on a screen depends on the brightness,
+- * so texels count by that: black next to light must not cost the light.
++ * factor of two). The texels are taken there, and lines through them found by
++ * least squares: one line with 12 or 16 levels, or two for the two halves of
++ * one of ASTC's patterns, with 3 or 6. Most blocks of BC6H have two lines, and
++ * a single one mixes their colours. The patterns tried are the one that is (or
++ * comes nearest to) BC6H's own and the one nearest to a cut through the middle
++ * of the single line. What rounding will cost each is estimated, and the best
++ * alone is packed.
++ *
++ * 64 registers are few for this, and what does not fit goes to memory. So the words
++ * of texels turn in place in loops (an array with the loop's index would go to memory
++ * as well), the loops stay loops (unrolled, the compiler's scheduler starts on all
++ * rounds at once), and one half comes after the other.
++ *
++ * All texels count the same. If a dark channel of a bright texel counted less, as
++ * a screen shows less of it, it would become the mean of the others, and that shows:
++ * yellow in place of white, green in place of black. Only a channel that is dark in
++ * the whole block counts a little less, or the bright one of a pure colour would pay
++ * for it. And what is almost black is taken for black.
+  */
+ 
+ #extension GL_GOOGLE_include_directive : require
+@@ -25,12 +38,13 @@
+ #include "bcn_astc_fit.h"
+ #include "bcn_bptc_weights.h"
+ 
+-/* The texels as bytes between the least and the largest logarithm in a channel,
+- * and what they count. Loops turn such words by one in each of four rounds, in
+- * place: with copies of them registers do not suffice, and unrolled the
+- * compiler's scheduler starts on all four at once.
++/* The texels as bytes above the least logarithm in each channel. A byte is worth
++ * unit / share: errors of all channels are alike in units.
+  */
+-uvec4 red, green, blue, count;
++uvec4 red, green, blue;
++i16vec3 low;
++f16vec3 share;
++float unit;
+ 
+ /* the subsets' first ends and the way for a weight of 1, as bits of half floats */
+ vec3 first0, way0, first1, way1;
+@@ -43,212 +57,447 @@ logarithm(vec3 h)
+    return o * 128.0 + min(min(m * (1.0 / 6.0), m * 0.125 + 8.0), m * 0.1 + 25.6);
+ }
+ 
+-/* how much v / (1 + v) changes with the logarithm, 1 for v = 1 */
+-float
+-change(float v)
++/* Black is as good as this: 1.6 of 255 on a screen, where v is shown as v / (1 + v).
++ * And 8 stops below the brightest nothing needs to be exact.
++ */
++#define BLACK 512.0
++#define DEPTH (8.0 * 128.0)
++
++/* "texels" below are some of the 16: a bit for each, and the same again above, so that
++ * four turns by 4 bits lead back to the start. The lowest four are the mask of a word.
++ */
++uint
++twice(uint bits)
+ {
+-   const float r = 1.0 / (1.0 + v);
+-   return 4.0 * v * r * r;
++   return bits * 0x10001u;
+ }
+ 
+-/* what an error of the logarithms x counts */
+-vec3
+-visible(vec3 x)
++uint
++byte_mask(uint texels)
+ {
+-   const vec3 v = exp2(x * (1.0 / 128.0) - 15.0), d = vec3(change(v.r), change(v.g), change(v.b));
+-   return d * d + 1e-4;
++   return ((texels & 15u) * 0x00204081u & ONES) * 255u;
+ }
+ 
+-/* four texels' counts from their changes, both in the order of astc_bytes() */
+-f16vec4
+-counts(uint c)
++uint
++turned(uint texels)
+ {
+-   const f16vec4 d = astc_bytes(c) * float16_t(1.0 / 255.0);
+-   return d * d + float16_t(1e-4);
++   return texels >> 4u | texels << 28u;
+ }
+ 
+-/* the main direction; var: variances, cov: rg, rb, gb */
+-vec3
+-main_direction(vec3 var, vec3 cov)
++float
++count(uint texels)
++{
++   return float(bitCount(texels & 0xffffu));
++}
++
++/* The line through some texels that fits best, and the squared error left beside it. */
++void
++line_through(inout uint texels, out vec3 mean, out vec3 dir, out float rest)
+ {
+-   const vec3 r = vec3(var.r, cov.xy), g = vec3(cov.x, var.g, cov.z), b = vec3(cov.yz, var.b);
++   /* the sums of the bytes, of their squares and of their products (rg, rb, gb) */
++   uvec3 sx = uvec3(0u), sxx = uvec3(0u), sxy = uvec3(0u);
++   [[dont_unroll]] for (int i = 0; i < 4; i++) {
++      const uint in_it = byte_mask(texels), r = red.x & in_it, g = green.x & in_it, b = blue.x & in_it;
++      sx += uvec3(dotPacked4x8EXT(r, ONES), dotPacked4x8EXT(g, ONES), dotPacked4x8EXT(b, ONES));
++      sxx += uvec3(dotPacked4x8EXT(r, r), dotPacked4x8EXT(g, g), dotPacked4x8EXT(b, b));
++      sxy += uvec3(dotPacked4x8EXT(r, g), dotPacked4x8EXT(r, b), dotPacked4x8EXT(g, b));
++      red = red.yzwx;
++      green = green.yzwx;
++      blue = blue.yzwx;
++      texels = turned(texels);
++   }
++   const vec3 x = vec3(sx), u = x * (1.0 / count(texels)), var = vec3(sxx) - x * u, cov = vec3(sxy) - x.rrg * u.gbb;
+    const float most = max(var.r, max(var.g, var.b));
+-   vec3 dir = most == var.r ? r : most == var.g ? g : b;
+-   [[unroll]] for (int i = 0; i < 3; i++) {
+-      dir *= inversesqrt(max(dot(dir, dir), 1e-10));
+-      dir = vec3(dot(r, dir), dot(g, dir), dot(b, dir));
++   vec3 d = most == var.r ? vec3(var.r, cov.xy) : most == var.g ? vec3(cov.x, var.g, cov.z) : vec3(cov.yz, var.b);
++   [[unroll]] for (int i = 0; i < 4; i++) {
++      d *= inversesqrt(max(dot(d, d), 1e-10));
++      const vec3 to = vec3(dot(vec3(var.r, cov.xy), d), dot(vec3(cov.x, var.g, cov.z), d), dot(vec3(cov.yz, var.b), d));
++      if (i < 3)
++         d = to;
++      else
++         rest = max(var.r + var.g + var.b - dot(d, to), 0.0);
+    }
+-   return dir * inversesqrt(max(dot(dir, dir), 1e-10));
++   mean = u;
++   dir = d;
+ }
+ 
+-/* 16 texels' places on a line as bytes, byte 0 at from; and the line through the
+- * levels 0..15 that fits these best: its ends
++/* All texels' places on that line, as bytes: 0 at from (the mean is 0), in steps, both
++ * in dir's length, which changes. Returns the least and the largest place of these
++ * texels. In integers, two texels at once: the channels' parts are 256 together.
++ * Some may be less than 0, but no sum is.
+  */
+-struct places {
+-   uvec4 n;
+-   float from, unit;
+-   vec2 ends;
+-};
++uvec4 places;
+ 
+-places
+-places_on(f16vec3 mean, f16vec3 to)
++uvec2
++places_on(inout uint texels, vec3 mean, inout vec3 dir, out float from, out float steps)
+ {
+-   const float16_t o = float16_t(-dot(vec3(mean), vec3(to)));
+-   f16vec4 v[4], l = f16vec4(20000.0), h = f16vec4(-20000.0);
++   ivec3 k;
++   {
++      vec3 part = abs(dir);
++      part = floor(part * (256.0 / max(part.r + part.g + part.b, 0.5)) + 0.5); /* all 0 if all texels are the same */
++      const float over = part.r + part.g + part.b - 256.0;
++      if (part.r >= max(part.g, part.b))
++         part.r -= over;
++      else if (part.g >= part.b)
++         part.g -= over;
++      else
++         part.b -= over;
++      k = ivec3(mix(part, -part, lessThan(dir, vec3(0.0))));
++   }
++   const int o = -255 * (min(k.r, 0) + min(k.g, 0) + min(k.b, 0));
++   const uint plus = uint(o + 128) * 0x10001u;
++   u16vec2 l = u16vec2(255us), h = u16vec2(0us);
++   places = uvec4(0u);
+    [[dont_unroll]] for (int i = 0; i < 4; i++) {
+-      v[0] = v[1];
+-      v[1] = v[2];
+-      v[2] = v[3];
+-      v[3] = astc_bytes(red.x) * to.r + (astc_bytes(green.x) * to.g + (astc_bytes(blue.x) * to.b + o));
+-      l = min(l, v[3]);
+-      h = max(h, v[3]);
++      uint x = ((red.x & LANES) * uint(k.r) + (green.x & LANES) * uint(k.g) + (blue.x & LANES) * uint(k.b) + plus) >> 8u & LANES;
++      x |= (red.x >> 8u & LANES) * uint(k.r) + (green.x >> 8u & LANES) * uint(k.g) + (blue.x >> 8u & LANES) * uint(k.b) + plus & ~LANES;
++      places = uvec4(places.yzw, x);
++      const uint in_it = byte_mask(texels), a = x | ~in_it, b = x & in_it;
++      l = min(l, min(unpack16(a & LANES), unpack16(a >> 8u & LANES)));
++      h = max(h, max(unpack16(b & LANES), unpack16(b >> 8u & LANES)));
+       red = red.yzwx;
+       green = green.yzwx;
+       blue = blue.yzwx;
++      texels = turned(texels);
+    }
+-   places p;
+-   const float16_t first = min(min(l.x, l.y), min(l.z, l.w));
+-   const float span = max(float(max(max(h.x, h.y), max(h.z, h.w)) - first), 0.01);
+-   const float16_t k = float16_t(255.0 / span), s = float16_t(0.5) - first * k, step = float16_t(15.0 / 255.0);
+-   p.from = float(first);
+-   p.unit = span * (1.0 / 255.0);
+-   /* sums of the counts, times bytes; and of the counts times levels, their
+-    * squares, times levels and bytes
+-    */
+-   vec2 all = vec2(0.0);
+-   vec3 sums = vec3(0.0);
+-   [[dont_unroll]] for (int i = 0; i < 4; i++) {
+-      const f16vec4 n = clamp(floor(v[0] * k + s), f16vec4(0.0), f16vec4(255.0)), c = counts(count.x), level = floor(n * step + float16_t(0.5)), cl = c * level;
+-      all += vec2(dot(vec4(c), vec4(1.0)), dot(vec4(c), vec4(n)));
+-      sums += vec3(dot(vec4(cl), vec4(1.0)), dot(vec4(cl), vec4(level)), dot(vec4(cl), vec4(n)));
+-      p.n = uvec4(p.n.yzw, astc_to_bytes(n));
+-      v[0] = v[1];
+-      v[1] = v[2];
+-      v[2] = v[3];
+-      count = count.yzwx;
+-   }
+-   const float m = 1.0 / all.x;
+-   const float ll = sums.y - sums.x * sums.x * m, ln = sums.z - sums.x * all.y * m, rise = ln / max(ll, 1e-3 * all.x);
+-   p.ends.x = (all.y - rise * sums.x) * m;
+-   p.ends.y = p.ends.x + rise * 15.0;
+-   return p;
++   dir = vec3(k);
++   steps = 256.0 / dot(dir, dir);
++   from = -steps * (1.0 / 256.0) * (dot(mean, dir) + float(o));
++   return uvec2(min(l.x, l.y), max(h.x, h.y));
+ }
+ 
+-/* ---- the ends: the largest channel, and differences from it ---------------------- */
+-
+-/* The level nearest to v (0..255) that keeps the bits 5 to 7: its rank, and
+- * how far it is from v.
++/* The nearest levels to four places of which none is less than 0 or more than span:
++ * k is top / span in 1/4096.
+  */
+ uint
+-level(int range, uint v, inout float by)
++per_4096(uint top, uvec2 ends)
+ {
+-   const bool up = v > 127u;
+-   const uint x = up ? 255u - v : v;
+-   uint rank, value;
+-   if (range == LEVELS_192) {
+-      value = (x & 3u) == 3u ? x - 1u : x;
+-      rank = value - (value >> 2u);
+-   } else {
+-      const uint i = ((x & 7u) * 5u + 4u) >> 3u;
+-      rank = (x >> 3u) * 5u + i;
+-      value = (x & ~7u) + (i * 6u + 1u >> 2u);
++   return uint(float(top) * 4096.0 / max(float(ends.y - ends.x), 1.0) + 0.5);
++}
++
++uint
++levels_of(uint x, uint k)
++{
++   return ((x & LANES) * k + 0x08000800u) >> 12u & 0x000f000fu | ((x >> 8u & LANES) * k + 0x08000800u) >> 4u & 0x0f000f00u;
++}
++
++/* The levels 0..top nearest to these texels' places between the ends, and through
++ * them the line that fits best: its error in steps squared, the place of level 0 and
++ * the way for each level. For two tops.
++ */
++struct fit {
++   vec2 error, start, rise;
++   uvec2 l, ll;         /* the sums of the levels and of their squares */
++};
++
++fit
++fit_levels(inout uint texels, uvec2 ends, uvec2 top)
++{
++   const uint k0 = per_4096(top.x, ends), k1 = per_4096(top.y, ends), least = ends.x * ONES;
++   uvec2 v = uvec2(0u);
++   uint sl = 0u, sll = 0u, slx = 0u; /* 16 bits for each top */
++   [[dont_unroll]] for (int i = 0; i < 4; i++) {
++      /* from the least on; the others are at 0 there, and add nothing */
++      const uint in_it = byte_mask(texels), x = ((places.x & in_it) | (least & ~in_it)) - least, a = levels_of(x, k0), b = levels_of(x, k1);
++      v += uvec2(dotPacked4x8EXT(x, ONES), dotPacked4x8EXT(x, x));
++      sl += dotPacked4x8EXT(a, ONES) + (dotPacked4x8EXT(b, ONES) << 16u);
++      sll += dotPacked4x8EXT(a, a) + (dotPacked4x8EXT(b, b) << 16u);
++      slx += dotPacked4x8EXT(a, x) + (dotPacked4x8EXT(b, x) << 16u);
++      places = places.yzwx;
++      texels = turned(texels);
+    }
+-   const int d = int(value) - int(x);
+-   by += float(up ? -d : d);
+-   return up ? uint(astc_levels(range)) - 1u - rank : rank;
++   fit f;
++   f.l = uvec2(sl & 0xffffu, sl >> 16u);
++   f.ll = uvec2(sll & 0xffffu, sll >> 16u);
++   const uvec2 lx = uvec2(slx & 0xffffu, slx >> 16u);
++   const float n = 1.0 / count(texels), x = float(v.x) * n;
++   const vec2 l = vec2(f.l), away = vec2(lx) - l * x;
++   f.rise = away / max(vec2(f.ll) - l * l * n, vec2(0.05));
++   f.start = float(ends.x) + x - f.rise * l * n;
++   f.error = max(float(v.y) - float(v.x) * x - f.rise * away, vec2(0.0));
++   return f;
+ }
+ 
++/* ---- the ends: the largest channel, and differences from it ---------------------- */
++
+ /* The bits of the fields b, c and d in the eight modes; a has 9 + mode / 2, and
+  * a step is 8 >> mode / 2.
+  */
+ #define B_BITS 0x67687687u
+ #define C_BITS 0x77867766u
+ #define D_BITS 0x65656767u
++/* 8 bits for red and green, 7 for blue */
++#define DIRECT 8
+ 
+ float
+ limit(uint bits, int mode)
+ {
+-   return float(1u << (bits >> (4 * mode) & 15u));
++   return float(1u << (bits >> (4 * (mode & 7)) & 15u));
++}
++
++/* the largest channel first, and back */
++vec3
++major_first(vec3 v, int major)
++{
++   return major == 1 ? v.grb : major == 2 ? v.bgr : v;
++}
++
++int
++major_of(vec3 e1)
++{
++   return e1.r >= e1.g && e1.r >= e1.b ? 0 : e1.g >= e1.b ? 1 : 2;
+ }
+ 
+-/* The ends as codes (ranks in the order r0 r1 g0 g1 b0 b1 of CEM 11's values) and
+- * what they are then. count: how much each end's channels count
++/* What rounding the ends costs on average, squared, in each channel (if all have a
++ * full share): by the steps, and by how far they are out of a mode's reach. each: that
++ * for a step of 1 in the bytes the ends are stored in, for two sets of levels. The best
++ * two modes for the first. The largest channel of x1 comes first in both.
+  */
+-void
+-put_ends(int range, inout vec3 e0, inout vec3 e1, vec3 count0, vec3 count1, out uvec4 q, out uvec2 r)
++vec2
++rounding(vec3 x0, vec3 x1, vec2 each, out ivec2 modes)
++{
++   const float c = x1.x - x0.x;
++   const vec3 reach = vec3(x1.x - min(x1.y, x1.z), c, max(abs(x1.y - x0.y - c), abs(x1.z - x0.z - c)));
++   const float below = min(c, 0.0);
++   vec2 best = 512.0 * each;
++   float second = 1e30;
++   modes = ivec2(DIRECT);
++   [[unroll]] for (int i = 7; i >= 0; i--) {
++      const float s = float(8 >> (i >> 1));
++      const vec3 out_by = max(reach - s * (vec3(limit(B_BITS, i), limit(C_BITS, i), limit(D_BITS, i) * 0.5) - 1.0), vec3(0.0));
++      const vec2 e = s * s * each + (dot(out_by, out_by) + below * below);
++      if (e.x < best.x) {
++         second = best.x;
++         modes = ivec2(i, modes.x);
++      } else if (e.x < second) {
++         second = e.x;
++         modes.y = i;
++      }
++      best = min(best, e);
++   }
++   return best;
++}
++
++/* The largest channel of all in the second end, and there the first. Which it is, and
++ * 4 more if the ends changed places.
++ */
++int
++sort_ends(inout vec3 e0, inout vec3 e1)
++{
++   const bool turn = max(e0.r, max(e0.g, e0.b)) > max(e1.r, max(e1.g, e1.b));
++   const vec3 x = turn ? e1 : e0, y = turn ? e0 : e1;
++   const int major = major_of(y);
++   e0 = major_first(x, major);
++   e1 = major_first(y, major);
++   return major + (turn ? 4 : 0);
++}
++
++/* The levels of ends: the largest rank, and how much a rank in the lower half is
++ * worth, rounded down; the upper half mirrors it.
++ */
++vec2
++levels_for(uint top)
+ {
+-   e0 = clamp(e0, 0.0, 4095.0);
+-   e1 = clamp(e1, 0.0, 4095.0);
+-   /* the largest channel first */
+-   const int major = e1.r >= e1.g && e1.r >= e1.b ? 0 : e1.g >= e1.b ? 1 : 2;
+-   vec3 x0 = major == 1 ? e0.grb : major == 2 ? e0.bgr : e0, x1 = major == 1 ? e1.grb : major == 2 ? e1.bgr : e1;
+-   const vec3 c0 = major == 1 ? count0.grb : major == 2 ? count0.bgr : count0,
+-              c1 = major == 1 ? count1.grb : major == 2 ? count1.bgr : count1;
+-
+-   /* 8 bits for red and green, 7 for blue; else the mode with the least error */
+-   int mode = -1;
+-   float best;
++   return top == 2u ? vec2(63.0, 4.0625) : top == 5u ? vec2(23.0, 11.0) : top == 11u ? vec2(255.0, 1.0) : vec2(191.0, 4.0 / 3.0);
++}
++
++float
++level_value(vec2 levels, float rank)
++{
++   const bool up = rank > 0.5 * levels.x;
++   const float v = floor(levels.y * (up ? levels.x - rank : rank) + 0.02);
++   return up ? 255.0 - v : v;
++}
++
++/* The level nearest to v + part (0..255, and what rounding took) that has the
++ * same bits as v above the low ones: its rank, and in by how far it is from v.
++ */
++uint
++level(vec2 levels, uint v, uint low_bits, float part, inout float by)
++{
++   const float x = float(v), least = float(v & ~low_bits), most = float(v | low_bits);
++   const float rank = floor(x * levels.x * (1.0 / 255.0) + 0.5), value = level_value(levels, rank);
++   const bool must = value < least || value > most;
++   const float next = clamp(rank + (value < (must ? x : x + part) ? 1.0 : -1.0), 0.0, levels.x), value2 = level_value(levels, next);
++   const bool other = must || (value2 >= least && value2 <= most && abs(value2 - x - part) < abs(value - x - part));
++   by += (other ? value2 : value) - x;
++   return uint(other ? next : rank);
++}
++
++/* A half's line: its ends in quarters; at which places these are; and the sums of the
++ * levels (0..1) and of their squares.
++ */
++struct half_line {
++   i16vec3 e0, e1;
++   f16vec2 on, sums;
++};
++
++/* Its ends as codes: bytes, the ranks in the order r0 r1 g0 g1 b0 b1 of CEM 11's
++ * values. Returns how a place becomes a level 0..top: times x, plus y (0.5 for
++ * rounding included). n: how many texels
++ */
++f16vec2
++put_ends(half_line h, uint top, float n, out uvec2 q)
++{
++   const vec2 levels = levels_for(top);
++   vec3 x0 = clamp(vec3(h.e0) * 0.25, 0.0, 4095.0), x1 = clamp(vec3(h.e1) * 0.25, 0.0, 4095.0);
++   const int sorted = sort_ends(x0, x1), major = sorted & 3;
++   /* what moving the ends by x and y adds: the factors of x^2, 2 x y and y^2 */
++   vec3 moving;
++   vec2 on = vec2(h.on);
+    {
+-      const vec3 s = vec3(16.0, 16.0, 32.0), t = vec3(255.0, 255.0, 127.0);
+-      const vec3 d0 = min(floor(e0 / s + 0.5), t) * s - e0, d1 = min(floor(e1 / s + 0.5), t) * s - e1;
+-      best = dot(count0, d0 * d0) + dot(count1, d1 * d1);
++      const float c = float(h.sums.y), b = float(h.sums.x) - c;
++      moving = vec3(n - c - 2.0 * b, b, c);
+    }
+-   [[unroll]] for (int i = 0; i < 8; i++) {
+-      const float s = float(8 >> (i >> 1)), n = 1.0 / s;
+-      const vec2 bs = vec2(limit(B_BITS, i) - 1.0);
+-      const float d_top = limit(D_BITS, i) * 0.5;
+-      const float a = min(floor(x1.x * n + 0.5), 4096.0 * n - 1.0);
+-      const vec2 b = clamp(floor(a - x1.yz * n + 0.5), vec2(0.0), bs);
+-      const float c = clamp(floor(a - x0.x * n + 0.5), 0.0, limit(C_BITS, i) - 1.0);
+-      const vec2 d = clamp(floor(a - b - c - x0.yz * n + 0.5), vec2(-d_top), vec2(d_top - 1.0));
+-      const vec3 g1 = vec3(a, a - b) * s - x1, g0 = vec3(a - c, a - b - c - d) * s - x0;
+-      const float e = dot(c0, g0 * g0) + dot(c1, g1 * g1);
++   if (sorted > 3) {
++      moving = moving.zyx;
++      on = on.yx;
++   }
++   ivec2 modes;
++   {
++      const float each = 255.0 / levels.x;
++      rounding(x0, x1, vec2(each * each * (1.0 / 12.0)), modes);
++   }
++   const vec3 counts = major_first(vec3(share), major);
++
++   f16vec2 scale;
++   float best = 1e30;
++   [[dont_unroll]] for (int i = 0; i < 2; i++) {
++      /* Without a mode the ends are r, g (8 bits) and b (7), and the major component
++       * is 3. With one: a, c, b0, b1, d0, d1, one after the other, so that each makes
++       * up for what the levels moved the ones before.
++       */
++      const int mode = i == 0 ? modes.x : modes.y;
++      const bool direct = mode == DIRECT;
++      const uint o = 1u << mode, um = uint(mode);
++      const float s = direct ? 16.0 : float(8 >> (mode >> 1)), r = 1.0 / s;
++      const float d_top = limit(D_BITS, mode) * 0.5, b_top = limit(B_BITS, mode) - 1.0;
++
++      float t = (direct ? major == 0 ? x0.x : major == 1 ? x0.y : x0.z : x1.x) * r;
++      float a = min(floor(t + 0.5), direct ? 255.0 : 4096.0 * r - 1.0);
++      const uint ua = uint(a);
++      uvec2 u;
++      u.x = level(levels, ua & 255u, 255u, t - a, a);
++
++      t = direct ? (major == 0 ? x1.x : major == 1 ? x1.y : x1.z) * r : a - x0.x * r;
++      float c = clamp(floor(t + 0.5), 0.0, direct ? 255.0 : limit(C_BITS, mode) - 1.0);
++      const uint uc = uint(c);
++      u.x |= level(levels, direct ? uc : (um & 1u) << 7u | (ua >> 8u & 1u) << 6u | (uc & 63u), direct ? 255u : 63u, t - c, c) << 8u;
++
++      const bool long_b = (o & 0x5bu) != 0u;
++      vec2 b;
++      t = direct ? (major == 1 ? x0.x : x0.y) * r : a - x1.y * r;
++      b.x = clamp(floor(t + 0.5), 0.0, direct ? 255.0 : b_top);
++      const uint ub0 = uint(b.x);
++      u.x |= level(levels, direct ? ub0 : (um >> 1u & 1u) << 7u | ((long_b ? ub0 >> 6u : ua >> 9u) & 1u) << 6u | (ub0 & 63u),
++                   direct ? 255u : 63u, t - b.x, b.x) << 16u;
++      t = direct ? (major == 1 ? x1.x : x1.y) * r : a - x1.z * r;
++      b.y = clamp(floor(t + 0.5), 0.0, direct ? 255.0 : b_top);
++      const uint ub1 = uint(b.y);
++      u.x |= level(levels, direct ? ub1 : (um >> 2u) << 7u | ((long_b ? ub1 >> 6u : o == 4u ? uc >> 6u : ua >> 10u) & 1u) << 6u | (ub1 & 63u),
++                   direct ? 255u : 63u, t - b.y, b.y) << 24u;
++
++      const bool b8 = (o & 0x12u) != 0u, d7 = (o & 0x05u) != 0u, a11 = (o & 0x50u) != 0u;
++      const uint low = direct ? 127u : d_top == 16.0 ? 15u : 31u; /* the sign stays */
++      vec2 d;
++      t = direct ? (major == 2 ? x0.x : x0.z) * (0.5 * r) : a - b.x - c - x0.y * r;
++      d.x = clamp(floor(t + 0.5), direct ? 0.0 : -d_top, direct ? 127.0 : d_top - 1.0);
++      uint ud = uint(int(d.x));
++      u.y = level(levels, direct ? 128u | ud : uint(major & 1) << 7u |
++                     ((b8 ? ub0 >> 7u : d7 ? ud >> 6u : o == 8u ? ua >> 9u : o == 0x20u ? uc >> 7u : ua >> 11u) & 1u) << 6u |
++                     ((a11 ? ua >> 9u : ud >> 5u) & 1u) << 5u | (ud & 31u), low, t - d.x, d.x);
++      t = direct ? (major == 2 ? x1.x : x1.z) * (0.5 * r) : a - b.y - c - x0.z * r;
++      d.y = clamp(floor(t + 0.5), direct ? 0.0 : -d_top, direct ? 127.0 : d_top - 1.0);
++      ud = uint(int(d.y));
++      u.y |= level(levels, direct ? 128u | ud : uint(major >> 1) << 7u | ((b8 ? ub1 >> 7u : d7 ? ud >> 6u : uc >> 6u) & 1u) << 6u |
++                      ((a11 ? ua >> 10u : ud >> 5u) & 1u) << 5u | (ud & 31u), low, t - d.y, d.y) << 8u;
++
++      const vec3 z0 = clamp((direct ? major_first(vec3(a, b.x, 2.0 * d.x), major) : vec3(a - c, a - b - c - d)) * s, 0.0, 4095.0),
++                 z1 = clamp((direct ? major_first(vec3(c, b.y, 2.0 * d.y), major) : vec3(a, a - b)) * s, 0.0, 4095.0);
++      const vec3 by0 = (z0 - x0) * counts, by1 = (z1 - x1) * counts;
++      const float e = dot(moving, vec3(dot(by0, by0), 2.0 * dot(by0, by1), dot(by1, by1)));
+       if (e < best) {
+          best = e;
+-         mode = i;
++         q = u;
++         /* a place's color on the line before, seen from the line now */
++         const vec3 way = (z1 - z0) * counts;
++         const float k = float(top) / max(dot(way, way), 1e-3), from = dot(by0, way) * -k, apart = on.y - on.x,
++                     rise = abs(apart) > 0.5 ? (dot((x1 - z0) * counts, way) * k - from) / apart : 0.0;
++         scale = f16vec2(rise, from - rise * on.x + 0.5);
+       }
+    }
+-   float by[6] = float[](0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+-   e0 = major == 1 ? x0.grb : major == 2 ? x0.bgr : x0;
+-   e1 = major == 1 ? x1.grb : major == 2 ? x1.bgr : x1;
+-   if (mode < 0) {
+-      const uvec3 v0 = uvec3(min(floor(e0 * vec3(0.0625, 0.0625, 0.03125) + 0.5), vec3(255.0, 255.0, 127.0))),
+-                  v1 = uvec3(min(floor(e1 * vec3(0.0625, 0.0625, 0.03125) + 0.5), vec3(255.0, 255.0, 127.0)));
+-      q = uvec4(level(range, v0.r, by[0]), level(range, v1.r, by[1]), level(range, v0.g, by[2]), level(range, v1.g, by[3]));
+-      r = uvec2(level(range, v0.b | 128u, by[4]), level(range, v1.b | 128u, by[5]));
+-      e0 = (vec3(v0) + vec3(by[0], by[2], by[4])) * vec3(16.0, 16.0, 32.0);
+-      e1 = (vec3(v1) + vec3(by[1], by[3], by[5])) * vec3(16.0, 16.0, 32.0);
+-      return;
++   return scale;
++}
++
++/* ---- the block ---------------------------------------------------------------- */
++
++uvec4
++codes(uint bytes)
++{
++   return uvec4(bytes, bytes >> 8u, bytes >> 16u, bytes >> 24u) & 0xffu;
++}
++
++/* The ends of two halves, from bit 29: 64 levels are 6 bits each, 24 are a trit
++ * and 3 bits. In the order r0 r1 g0 g1 b0 b1.
++ */
++uint
++five_of_24(uvec4 a, uint a4)
++{
++   uvec4 m, m4;
++   const uvec4 t = astc_digit_bits(a, 24u, 3u, m), t4 = astc_digit_bits(uvec4(a4), 24u, 3u, m4);
++   const uint T = astc_T(t, t4.x);
++   return m.x | (T & 3u) << 3u | m.y << 5u | (T & 12u) << 6u | m.z << 10u | (T & 16u) << 9u | m.w << 14u | (T & 0x60u) << 12u |
++          m4.x << 19u | (T & 0x80u) << 15u;
++}
++
++void
++put_two_ends(inout uvec4 blk, bool fine, uvec2 a, uvec2 b)
++{
++   const uvec4 q0 = codes(a.x), r0 = codes(a.y), q1 = codes(b.x), r1 = codes(b.y);
++   if (fine) {
++      bcn_put(blk, 29u, 24u, q0.x | q0.y << 6u | q0.z << 12u | q0.w << 18u);
++      bcn_put(blk, 53u, 24u, r0.x | r0.y << 6u | q1.x << 12u | q1.y << 18u);
++      bcn_put(blk, 77u, 24u, q1.z | q1.w << 6u | r1.x << 12u | r1.y << 18u);
++   } else {
++      bcn_put(blk, 29u, 23u, five_of_24(q0, r0.x));
++      bcn_put(blk, 52u, 23u, five_of_24(uvec4(r0.y, q1.xyz), q1.w));
++      bcn_put(blk, 75u, 10u, five_of_24(r1, 0u));
+    }
+-   /* One value after the other: each makes up for what the levels moved the ones
+-    * before.
+-    */
+-   const uint o = 1u << mode, um = uint(mode);
+-   const float s = float(8 >> (mode >> 1)), n = 1.0 / s;
+-   const float bs = limit(B_BITS, mode) - 1.0, d_top = limit(D_BITS, mode) * 0.5;
+-   float a = min(floor(x1.x * n + 0.5), 4096.0 * n - 1.0);
+-   const uint ua = uint(a);
+-   q.x = level(range, ua & 255u, a);
+-   float c = clamp(floor(a - x0.x * n + 0.5), 0.0, limit(C_BITS, mode) - 1.0);
+-   const uint uc = uint(c);
+-   q.y = level(range, (um & 1u) << 7u | (ua >> 8u & 1u) << 6u | (uc & 63u), c);
+-   vec2 b = clamp(floor(a - x1.yz * n + 0.5), 0.0, bs);
+-   const uvec2 ub = uvec2(b);
+-   const bool long_b = (o & 0x5bu) != 0u;
+-   const uint f0 = long_b ? ub.x >> 6u : ua >> 9u, f1 = long_b ? ub.y >> 6u : o == 4u ? uc >> 6u : ua >> 10u;
+-   q.z = level(range, (um >> 1u & 1u) << 7u | (f0 & 1u) << 6u | (ub.x & 63u), b.x);
+-   q.w = level(range, (um >> 2u) << 7u | (f1 & 1u) << 6u | (ub.y & 63u), b.y);
+-   vec2 d = clamp(floor(a - b - c - x0.yz * n + 0.5), -d_top, d_top - 1.0);
+-   const uvec2 ud = uvec2(ivec2(d));
+-   const bool b8 = (o & 0x12u) != 0u, d7 = (o & 0x05u) != 0u, a11 = (o & 0x50u) != 0u;
+-   const uint f2 = b8 ? ub.x >> 7u : d7 ? ud.x >> 6u : o == 8u ? ua >> 9u : o == 0x20u ? uc >> 7u : ua >> 11u,
+-              f3 = b8 ? ub.y >> 7u : d7 ? ud.y >> 6u : uc >> 6u, f4 = a11 ? ua >> 9u : ud.x >> 5u, f5 = a11 ? ua >> 10u : ud.y >> 5u;
+-   r.x = level(range, uint(major & 1) << 7u | (f2 & 1u) << 6u | (f4 & 1u) << 5u | (ud.x & 31u), d.x);
+-   r.y = level(range, uint(major >> 1) << 7u | (f3 & 1u) << 6u | (f5 & 1u) << 5u | (ud.y & 31u), d.y);
+-   x1 = clamp(vec3(a, a - b) * s, 0.0, 4095.0);
+-   x0 = clamp(vec3(a - c, a - b - c - d) * s, 0.0, 4095.0);
+-   e1 = major == 1 ? x1.grb : major == 2 ? x1.bgr : x1;
+-   e0 = major == 1 ? x0.grb : major == 2 ? x0.bgr : x0;
++}
++
++/* Weights of 3, 6 or 12 levels at the block's top: a trit each and 0 to 2 bits. */
++void
++put_trit_weights(inout uvec4 blk, uvec4 l, uint top)
++{
++   const uint n = top == 2u ? 0u : top == 5u ? 1u : 2u;
++   uvec4 bits = uvec4(0u);
++   if (n > 0u) {
++      /* the upper half mirrors the lower: bit 0; with 12 levels twice three */
++      const uvec4 up = (l + (8u - (top + 1u) / 2u) * ONES) >> 3u & ONES, all = up * 255u;
++      l = (l & ~all) | ((top * ONES - l) & all);
++      const uvec4 high = n == 2u ? (l + 5u * ONES) >> 3u & ONES : uvec4(0u);
++      l -= high * 3u;
++      bits = up | high << 1u;
++   }
++   #define POWERS 0x1b090301u /* 1, 3, 9, 27 */
++   const uvec4 T = uvec4(astc_trit_T(dotPacked4x8EXT(l.x, POWERS) + 81u * (l.y & 3u)),
++                         astc_trit_T(dotPacked4x8EXT(l.y >> 8u | l.z << 24u, POWERS) + 81u * (l.z >> 8u & 3u)),
++                         astc_trit_T(dotPacked4x8EXT(l.z >> 16u | l.w << 16u, POWERS) + 81u * (l.w >> 16u & 3u)), astc_trit_T(l.w >> 24u));
++   /* five: a value's bits, then those of T that belong to it */
++   const uvec4 m0 = uvec4(bits.x, bits.y >> 8u | bits.z << 24u, bits.z >> 16u | bits.w << 16u, bits.w >> 24u) & 0x03030303u,
++               m4 = uvec4(bits.y, bits.z >> 8u, bits.w >> 16u, 0u) & 3u;
++   const uvec4 s = (m0 & 3u) | (T & 3u) << n | (m0 >> 8u & 3u) << (n + 2u) | (T & 12u) << (2u * n) | (m0 >> 16u & 3u) << (2u * n + 4u) |
++                   (T & 16u) << (3u * n) | m0 >> 24u << (3u * n + 5u) | (T & 0x60u) << (4u * n) | m4 << (4u * n + 7u) | (T & 0x80u) << (5u * n);
++   const uint size = 5u * n + 8u;
++   uvec2 w = uvec2(s.x | s.y << size, 0u);
++   if (n == 0u) {
++      w.x |= s.z << 16u | s.w << 24u;
++   } else {
++      w.x |= n == 1u ? s.z << 26u : 0u;
++      w.y = n == 1u ? s.z >> 6u | s.w << 7u : s.y >> 14u | s.z << 4u | s.w << 22u;
++   }
++   blk.w |= bitfieldReverse(w.x);
++   blk.z |= bitfieldReverse(w.y);
+ }
+ 
+ void
+@@ -263,11 +512,13 @@ main()
+    const int mode = (p.x & 2u) == 0u ? int(p.x & 1u) : 2 + int(((p.x >> 1) & 0xeu) | (p.x & 1u));
+    const uint m = bcn_bc6_modes[mode];
+    uvec4 w = uvec4(0u); /* the weights, 0..64; 128 more in the second subset */
++   bool two = false;
++   uint shape = 0u;
+    first0 = first1 = way0 = way1 = vec3(0.0); /* reserved modes: black */
+    if ((m & 1u) != 0u) {
+       const int epb = int((m >> 2) & 31u);
+       const uint ib = (m >> 7) & 7u;
+-      const bool two = (m & (1u << 10)) != 0u;
++      two = (m & (1u << 10)) != 0u;
+       const ivec3 db = ivec3((uvec3(m) >> uvec3(11, 16, 21)) & 31u);
+       ivec3 e[4];
+       bcn_bc6_fields(p, mode, e[0], e[1], e[2], e[3]);
+@@ -283,101 +534,158 @@ main()
+       }
+       first0 = v[0];
+       way0 = (v[1] - v[0]) * (1.0 / 64.0);
+-      first1 = v[2];
+-      way1 = (v[3] - v[2]) * (1.0 / 64.0);
+-      const uint n = 16u * ib - (two ? 2u : 1u), part = two ? bcn_bits(p, 128u - n - 5u, 5u) : 0u;
++      first1 = two ? v[2] : v[0];
++      way1 = two ? (v[3] - v[2]) * (1.0 / 64.0) : way0;
++      const uint n = 16u * ib - (two ? 2u : 1u);
++      const uint part = two ? bcn_bits(p, 128u - n - 5u, 5u) : 0u;
++      shape = part;
+       w = bptc_weights(p, 128u - n, ib, two ? bcn_anchor[part] & 15u : 0u, 0u);
+       if (two)
+          w += bptc_subsets(bcn_part2[part]) * 128u;
+    }
+ 
+    /* the texels: a channel's least and largest are those of ends */
+-   vec3 low, unit;
+    {
+       const vec3 a = logarithm(first0), b = logarithm(first0 + way0 * 64.0), c = logarithm(first1), d = logarithm(first1 + way1 * 64.0);
+-      low = min(min(a, b), min(c, d));
+-      const vec3 span = max(max(max(a, b), max(c, d)) - low, 0.1), to_bytes = 255.0 / span;
+-      unit = span * (1.0 / 255.0);
++      const vec3 high = max(max(a, b), max(c, d));
++      const float most = max(high.r, max(high.g, high.b)), black = clamp(most - DEPTH, 0.0, BLACK);
++      const vec3 least = floor(max(min(min(a, b), min(c, d)), black));
++      low = i16vec3(least);
++      /* a quarter of what it is darker, in stops */
++      share = f16vec3(exp2(max(high - most, -DEPTH) * (1.0 / 512.0)));
++      const vec3 span = (high - least) * vec3(share);
++      unit = max(max(span.r, max(span.g, span.b)), 1.0) * (1.0 / 255.0);
++      const vec3 to_bytes = vec3(share) * (1.0 / unit);
+       [[unroll]] for (int i = 0; i < 4; i++) {
+-         f16vec4 r, g, b, c;
++         f16vec4 r, g, b;
+          [[unroll]] for (int k = 0; k < 4; k++) {
+             /* in the order of astc_bytes() */
+             const int at = (k & 1) * 16 + (k & 2) * 4;
+             const float x = float(w[i] >> at & 0x7fu);
+             const bool second = (w[i] >> at & 0x80u) != 0u;
+-            const vec3 h = second ? first1 + way1 * x : first0 + way0 * x, l = (logarithm(h) - low) * to_bytes + 0.5;
+-            r[k] = float16_t(l.r);
+-            g[k] = float16_t(l.g);
+-            b[k] = float16_t(l.b);
+-            c[k] = float16_t(change(float(uint16BitsToFloat16(uint16_t(max(h.r, max(h.g, h.b)))))) * 255.0 + 0.5);
++            const vec3 h = second ? first1 + way1 * x : first0 + way0 * x, t = max(logarithm(h) - least, vec3(0.0)) * to_bytes + 0.5;
++            r[k] = float16_t(t.r);
++            g[k] = float16_t(t.g);
++            b[k] = float16_t(t.b);
+          }
+          red[i] = astc_to_bytes(r);
+          green[i] = astc_to_bytes(g);
+          blue[i] = astc_to_bytes(b);
+-         count[i] = astc_to_bytes(c);
+       }
+    }
+ 
+-   /* Mean, variances and covariances. A channel counts by its own brightness:
+-    * scaled by that all count the same.
++   /* One line, then two for the pattern nearest to BC6H's own, and for the one
++    * nearest to a cut through the middle of the one line: what error is to expect?
++    * One half after the other (half 0 with all texels, if there is no other), to need
++    * few registers. Patterns are the mask of half 1 | seed << 16, the best's also
++    * | top << 26.
+     */
+-   f16vec3 mean, scale;
+-   vec3 var = vec3(0.0), cov = vec3(0.0);
+-   {
+-      vec3 x = vec3(0.0);
+-      float all = 0.0;
+-      [[dont_unroll]] for (int i = 0; i < 4; i++) {
+-         const vec4 r = vec4(astc_bytes(red.x)), g = vec4(astc_bytes(green.x)), b = vec4(astc_bytes(blue.x)), c = vec4(counts(count.x));
+-         red = red.yzwx;
+-         green = green.yzwx;
+-         blue = blue.yzwx;
+-         count = count.yzwx;
+-         const vec4 cr = c * r, cg = c * g, cb = c * b;
+-         all += dot(c, vec4(1.0));
+-         x += vec3(dot(cr, vec4(1.0)), dot(cg, vec4(1.0)), dot(cb, vec4(1.0)));
+-         var += vec3(dot(cr, r), dot(cg, g), dot(cb, b));
+-         cov += vec3(dot(cr, g), dot(cr, b), dot(cg, b));
++   uint pattern1 = two ? bcn_part2_astc[shape] : 0u, pattern2 = 0u, best_pattern = 0u;
++   float best = 1e30;
++   vec2 error = vec2(0.0);
++   [[dont_unroll]] for (int i = 0; i < (two ? 5 : 1); i++) {
++      const uint pattern = i == 0 ? 0u : i < 3 ? pattern1 : pattern2;
++      const bool second = (i & 1) == 0; /* 0, then 1 0, 1 0 */
++      uint texels = twice((second ? ~pattern : pattern) & 0xffffu);
++      const uvec2 tops = i == 0 ? uvec2(11u, 15u) : uvec2(2u, 5u);
++      uvec2 ends;
++      float scale;
++      {
++         vec3 mean, dir;
++         float from, steps, rest;
++         line_through(texels, mean, dir, rest);
++         ends = places_on(texels, mean, dir, from, steps);
++         scale = steps * unit;
++         scale *= scale * dot(dir, dir);
++         /* beside the line, from rounding the ends, and from the levels */
++         const vec3 to_log = unit / vec3(share), c = vec3(low) + to_log * mean, d = to_log * dir;
++         vec3 x = c + d * (from + steps * float(ends.x)), y = c + d * (from + steps * float(ends.y));
++         sort_ends(x, y);
++         ivec2 modes;
++         const vec2 e = rounding(x, y, i == 0 ? vec2(1.0 / 12.0, 0.1485) : vec2(1.365, 10.24), modes) * (0.7 * dot(vec3(share), vec3(share)) * count(texels)) + rest * unit * unit;
++         error = second && i > 0 ? error + e : e;
++      }
++      error += fit_levels(texels, ends, tops).error * scale;
++      if (second && min(error.x, error.y) < best) {
++         best = min(error.x, error.y);
++         best_pattern = pattern | (error.x <= error.y ? tops.x : tops.y) << 26u;
++      }
++      if (i == 0 && two) {
++         /* less than rounding the ends of two lines costs at least: stop */
++         if (best < 1.365 * 0.7 * 16.0 * dot(vec3(share), vec3(share)))
++            break;
++         const uint k = per_4096(1u, ends);
++         uint cut = 0u, least = 99u;
++         [[unroll]] for (int j = 0; j < 4; j++)
++            cut |= (levels_of(places[j] - ends.x * ONES, k) * 0x10204080u >> 28u) << (4 * j);
++         [[dont_unroll]] for (uint j = 0u; j < 16u; j++) {
++            const uvec4 c = bcn_astc_edges[j], n = 8u - uvec4(abs(bitCount((c ^ cut) & 0xffffu) - 8));
++            const uint l = min(min(n.x, n.y), min(n.z, n.w));
++            if (l < least) {
++               least = l;
++               pattern2 = l == n.x ? c.x : l == n.y ? c.y : l == n.z ? c.z : c.w;
++            }
++         }
+       }
+-      const vec3 m = x * (1.0 / all);
+-      var -= x * m;
+-      cov -= x.rrg * m.gbb;
+-      mean = f16vec3(m);
+-      const vec3 v = visible(low + unit * m), k = sqrt(v * (1.0 / max(v.r, max(v.g, v.b)))) * unit;
+-      scale = f16vec3(k);
+-      var *= k * k;
+-      cov *= k.rrg * k.gbb;
+    }
+ 
+-   /* The best line, and its ends: the one with the largest channel of all is the
+-    * second.
+-    */
+-   const f16vec3 way = f16vec3(main_direction(var, cov)) * scale;
+-   const places p1 = places_on(mean, way);
+-   vec2 on = p1.from + p1.unit * p1.ends;
+-   const vec3 center = low + unit * vec3(mean), dir = vec3(way) / vec3(scale) / vec3(scale) * unit;
+-   vec3 e0 = center + dir * on.x, e1 = center + dir * on.y;
+-   if (max(e0.r, max(e0.g, e0.b)) > max(e1.r, max(e1.g, e1.b))) {
+-      const vec3 x = e0;
+-      e0 = e1;
+-      e1 = x;
++   /* the best's lines again */
++   const uint half1 = best_pattern & 0xffffu, top = best_pattern >> 26u;
++   const float ft = float(top);
++   const int halves = half1 == 0u ? 1 : 2;
++   half_line h, h1;
++   uvec4 kept = uvec4(0u);
++   [[dont_unroll]] for (int i = 0; i < halves; i++) {
++      uint texels = twice(i == 0 ? half1 ^ 0xffffu : half1);
++      vec3 mean, dir;
++      float from, steps, rest;
++      line_through(texels, mean, dir, rest);
++      const uvec2 ends = places_on(texels, mean, dir, from, steps);
++      const fit f = fit_levels(texels, ends, uvec2(top));
++      kept |= places & uvec4(byte_mask(texels), byte_mask(texels >> 4), byte_mask(texels >> 8), byte_mask(texels >> 12));
++      /* not far beyond the texels */
++      const float more = 0.12 * float(ends.y - ends.x);
++      const vec2 on = clamp(vec2(f.start.x, f.start.x + f.rise.x * ft), float(ends.x) - more, float(ends.y) + more), at = from + steps * on;
++      const vec3 to_log = unit / vec3(share), c = vec3(low) + to_log * mean, d = to_log * dir;
++      h1 = h;
++      h = half_line(i16vec3(round(4.0 * (c + d * at.x))), i16vec3(round(4.0 * (c + d * at.y))), f16vec2(on),
++                    f16vec2(vec2(f.l.x, f.ll.x) * vec2(1.0 / ft, 1.0 / (ft * ft))));
++   }
++
++   /* the ends rounded, the last half first */
++   uvec2 q = uvec2(0u), q1;
++   f16vec2 scale = f16vec2(0.0), scale1;
++   [[dont_unroll]] for (int i = halves - 1; i >= 0; i--) {
++      q1 = q;
++      scale1 = scale;
++      scale = put_ends(h, top, count(i == 0 ? half1 ^ 0xffffu : half1), q);
++      h = h1;
+    }
+-   /* where an end lies among the bytes */
+-   const vec3 to = vec3(way) / unit;
+-   const vec4 place = vec4(to, -dot(center, to) - p1.from) * (1.0 / p1.unit);
+-   uvec4 q;
+-   uvec2 r;
+-   put_ends(LEVELS_192, e0, e1, visible(e0), visible(e1), q, r);
+-
+-   /* the levels nearest to the numbers between what the ends are now */
+    uvec4 l;
+-   on = vec2(dot(e0, place.xyz), dot(e1, place.xyz)) + place.w;
+-   const float k = abs(on.y - on.x) > 0.5 ? 15.0 / (on.y - on.x) : 0.0;
+-   const f16vec2 by = f16vec2(k, 0.5 - on.x * k);
+-   [[unroll]] for (int i = 0; i < 4; i++)
+-      l[i] = astc_levels_between(p1.n[i], by.x, by.y, float16_t(15.0));
+-
+-   uvec4 b = uvec4(11u << 13u, 0u, 0u, 0u);
+-   astc_put_ends(b, LEVELS_192, q, uvec4(r, 0u, 0u));
+-   astc_put_weights(b, l, uvec4(0u), false, 15u, 0u);
++   uint bits = half1;
++   [[dont_unroll]] for (int i = 0; i < 4; i++) {
++      const bvec4 other = notEqual(uvec4(bits) & uvec4(1u, 4u, 2u, 8u), uvec4(0u));
++      l = uvec4(l.yzw, astc_to_bytes(clamp(astc_bytes(kept.x) * mix(scale.xxxx, scale1.xxxx, other) + mix(scale.yyyy, scale1.yyyy, other),
++                                           f16vec4(0.0), f16vec4(ft))));
++      kept = kept.yzwx;
++      bits >>= 4;
++   }
++
++   uvec4 b;
++   if (half1 == 0u) {
++      b = uvec4(11u << 13u, 0u, 0u, 0u);
++      if (top == 15u) {
++         astc_put_ends(b, LEVELS_192, codes(q.x), codes(q.y));
++         astc_put_weights(b, l, uvec4(0u), false, 15u, 0u);
++      } else {
++         b.x |= 0x251u;
++         astc_put_ends(b, LEVELS_256, codes(q.x), codes(q.y));
++      }
++   } else {
++      b = uvec4(11u << 25u | (best_pattern >> 16u & 0x3ffu) << 13u | 1u << 11u | (top == 2u ? 0x51u : 0x43u), 0u, 0u, 0u);
++      put_two_ends(b, top == 2u, q, q1);
++   }
++   if (top != 15u)
++      put_trit_weights(b, l, top);
+    bcn_block_end(at, b);
+ }
+diff --git a/src/vulkan/runtime/bcn/bcn_bptc_tables.py b/src/vulkan/runtime/bcn/bcn_bptc_tables.py
+index 6bf59120d45..f9804fd365e 100644
+--- a/src/vulkan/runtime/bcn/bcn_bptc_tables.py
++++ b/src/vulkan/runtime/bcn/bcn_bptc_tables.py
+@@ -17,6 +17,8 @@ decode is straight-line code instead of a loop over a table.
+ import argparse
+ import re
+ 
++import bcn_astc_tables
++
+ 
+ def parse(text):
+     def block(name):
+@@ -101,6 +103,10 @@ def emit(unorm, floats, part2, part3, anchors):
+     out.append("/* Subset of each texel, 2 bits per texel (texel 0 in bits 0-1). */")
+     arr("bcn_part2", part2)
+     arr("bcn_part3", part3)
++    cuts = bcn_astc_tables.splits(bcn_astc_tables.masks())
++    shapes = [sum((s >> (2 * t) & 1) << t for t in range(16)) for s in part2[:32]]
++    out.append("/* The ASTC pattern of 2 partitions nearest to each shape BC6H has: mask | seed << 16. */")
++    arr("bcn_part2_astc", [bcn_astc_tables.nearest(cuts, s) for s in shapes])
+     out.append("/* Anchor texels: bits 0-3 second subset of 2, 4-7 second of 3, 8-11 third of 3. */")
+     arr("bcn_anchor", [anchors[i] | anchors[64 + i] << 4 | anchors[128 + i] << 8 for i in range(64)], "0x%03xu")
+ 
+diff --git a/src/vulkan/runtime/bcn/meson.build b/src/vulkan/runtime/bcn/meson.build
+index 4770b644478..bfa61f49273 100644
+--- a/src/vulkan/runtime/bcn/meson.build
++++ b/src/vulkan/runtime/bcn/meson.build
+@@ -16,6 +16,7 @@ bcn_bptc_tables = custom_target(
+   'bcn_bptc_tables.h',
+   input : ['bcn_bptc_tables.py', files('../../../util/format/texcompress_bptc_tmp.h')],
+   output : 'bcn_bptc_tables.h',
++  depend_files : files('bcn_astc_tables.py'),
+   command : [prog_python, '@INPUT0@', '@INPUT1@', '@OUTPUT@'],
+ )
+ 
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.h b/src/vulkan/runtime/vk_texcompress_bcn.h
+index a1653da4a60..0ee6fef3328 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.h
++++ b/src/vulkan/runtime/vk_texcompress_bcn.h
+@@ -194,8 +194,8 @@ VkResult vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompre
+  *    GPU that ignores the bits an ASTC block's layout leaves over (Mali
+  *    does). BC4 SNORM and BC5 to EAC R11 and RG11 (bcn/bcn_eac.comp), as
+  *    large as the BC blocks, the nearest of 16 tables of values. BC6H UFLOAT
+- *    to ASTC HDR (bcn/bcn_bc6_astc.comp), as large as the BC blocks, one line
+- *    of colours per block. BC2 and BC3 to ASTC (bcn/bcn_bc3_astc.comp), as
++ *    to ASTC HDR (bcn/bcn_bc6_astc.comp), as large as the BC blocks, one or
++ *    two lines of colours per block. BC2 and BC3 to ASTC (bcn/bcn_bc3_astc.comp), as
+  *    large as the BC blocks, a line of colours and one of alphas per block,
+  *    for the decode mode of BC1. BC7 to ASTC (bcn/bcn_bc7_astc.comp), the
+  *    same, or one line of colours with their alpha.

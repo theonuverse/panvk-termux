@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 18:59:48 +0100
-Subject: [PATCH 57/83] panvk: PANVK_XFB_WIP exposes VK_EXT_transform_feedback
- for compile tests
+Subject: [PATCH 057/106] panvk: PANVK_XFB_WIP exposes
+ VK_EXT_transform_feedback for compile tests
 
 What: with PANVK_XFB_WIP set, the driver reports VK_EXT_transform_feedback
 (feature bits, limits) and builds the passthrough GS when a VS with XFB is

@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:41:03 +0100
+Subject: [PATCH 094/106] panvk: panvk_bcn_lowmem takes AFRC only where it fits
+
+What: A BC2, BC3 or BC7 image that would be more than 2.05x its blocks in AFRC
+ gets the next lower rate, down to 12 bits per texel, and if that is too
+ large as well ASTC.
+Why: AFRC compresses in units and paging tiles, which small images and those
+ of odd sizes do not fill.
+How: panvk_image_bcn_fit() lays the image out again until it fits. The rate is
+ a part of the image now.
+Reference: docs/PLAN-FEDORA-PANVK.md D-0017 and docs/BCN-2X.md.
+Tested: Mali-G1-Ultra, release build, tools/bcn-test. Memory without
+ TRANSFER_SRC as a multiple of the blocks, all formats with mips: 1024x512 at
+ most 2.02, 256x256 2.02, 1000x600 2.06, 128x128 2.08, 64x64 2.33.
+ bcn_upload exact and lowmem, with and without TRANSFER_SRC, 32 images each, 0
+ wrong. BC CTS list (6389 cases), default mode: 0 fail; with
+ panvk_bcn_lowmem as before.
+No functional change on: the default (exact) path; images with TRANSFER_SRC;
+ GPUs that sample BC.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_image.c | 50 +++++++++++++++++++++++++++++--
+ src/panfrost/vulkan/panvk_image.h |  5 ++++
+ 2 files changed, 53 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 389725a6ac2..e26d883c6af 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -537,7 +537,7 @@ panvk_image_bcn_plane_mod(struct panvk_image *image,
+       };
+ 
+       if (pan_afrc_get_modifiers(
+-             props->format, panvk_bcn_afrc_rate(phys_dev, image->vk.format), 1,
++             props->format, image->bcn_afrc_rate, 1,
+              &tprops.modifier) &&
+           pan_image_test_props(&phys_dev->kmod.dev->props, &tprops,
+                                &afrc_usage) == PAN_MOD_OPTIMAL)
+@@ -765,6 +765,48 @@ panvk_image_get_total_size(const struct panvk_image *image)
+    return size;
+ }
+ 
++/* AFRC compresses in units and paging tiles, which a small image or one of an
++ * odd size does not fill: with 16 bits per texel it can take more than twice
++ * the blocks, the most panvk_bcn_lowmem gives a format. Then the next lower
++ * rate, down to 12 bits (at most 0.13 dB), and after that ASTC, which always
++ * fits, have it. Only for images without their blocks: the others are not in
++ * AFRC.
++ */
++static VkResult
++panvk_image_bcn_fit(struct panvk_image *image,
++                    const VkImageCreateInfo *pCreateInfo)
++{
++   const struct panvk_physical_device *phys_dev =
++      to_panvk_physical_device(image->vk.base.device->physical);
++   uint64_t blocks_B = 0;
++
++   /* BC5 has no ASTC, and AFRC only at half the size (panvk_bcn_afrc_bpp=8) */
++   if (!phys_dev->bcn_astc || image->vk.format == VK_FORMAT_BC5_UNORM_BLOCK)
++      return VK_SUCCESS;
++
++   for (uint32_t l = 0; l < image->vk.mip_levels; l++) {
++      const VkExtent3D blocks = vk_image_extent_to_elements(
++         &image->vk, vk_image_mip_level_extent(&image->vk, l));
++
++      blocks_B += (uint64_t)blocks.width * blocks.height * blocks.depth *
++                  image->vk.array_layers *
++                  vk_format_get_blocksize(image->vk.format);
++   }
++
++   while (image->bcn_path == PANVK_BCN_AFRC &&
++          panvk_image_get_total_size(image) * 100 > blocks_B * 205) {
++      if (image->bcn_afrc_rate > PAN_AFRC_RATE_3BPC)
++         image->bcn_afrc_rate--;
++      else
++         image->bcn_path = PANVK_BCN_BLOCKS;
++
++      VkResult result = panvk_image_init_layouts(image, pCreateInfo);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   return VK_SUCCESS;
++}
++
+ /* Report the VA ranges of a bound non-sparse image. Disjoint images can place
+  * each plane in a different allocation, so they are reported individually.
+  * Otherwise the planes share a base and a single range covers the image.
+@@ -843,9 +885,13 @@ panvk_image_init(struct panvk_image *image,
+    if (image->bcn_path != PANVK_BCN_NONE) {
+       assert(image->plane_count == 1);
+       image->plane_count = PANVK_BCN_PLANE + 1;
++      image->bcn_afrc_rate = panvk_bcn_afrc_rate(phys_dev, image->vk.format);
+    }
+ 
+-   return panvk_image_init_layouts(image, pCreateInfo);
++   VkResult result = panvk_image_init_layouts(image, pCreateInfo);
++   if (result == VK_SUCCESS && image->bcn_path == PANVK_BCN_AFRC)
++      result = panvk_image_bcn_fit(image, pCreateInfo);
++   return result;
+ }
+ 
+ static void
+diff --git a/src/panfrost/vulkan/panvk_image.h b/src/panfrost/vulkan/panvk_image.h
+index b368eb44692..aa450678de2 100644
+--- a/src/panfrost/vulkan/panvk_image.h
++++ b/src/panfrost/vulkan/panvk_image.h
+@@ -56,6 +56,11 @@ struct panvk_image {
+     */
+    bool bcn_no_blocks;
+ 
++   /* PANVK_BCN_AFRC: bits per component, at most what
++    * panvk_bcn_afrc_rate() says (panvk_image_bcn_fit()).
++    */
++   uint8_t bcn_afrc_rate;
++
+    /* One image each for 2x 4x 8x 16x. We don't support more than 16x. */
+    VkImage ms_imgs[4];
+ 

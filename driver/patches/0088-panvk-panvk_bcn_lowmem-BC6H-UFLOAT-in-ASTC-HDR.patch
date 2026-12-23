@@ -1,0 +1,1194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:41:02 +0100
+Subject: [PATCH 088/106] panvk: panvk_bcn_lowmem BC6H UFLOAT in ASTC HDR
+
+What: With panvk_bcn_lowmem, BC6H UFLOAT images are ASTC 4x4 HDR, next to the
+ blocks if they may be copied out of, instead of RGB9E5.
+Why: 2x the BC data instead of 5x (exact: 9x), 1x instead of 4x for images
+ without TRANSFER_SRC. There is no other format this small for HDR colours.
+How: bcn_bc6_astc.comp takes the sums of the weights in each subset, never the
+ texels: from them the best line through the logarithms of the colours, and
+ the best with one channel left out of it. It writes the nearer of two
+ layouts, one plane of 16 levels or two of 4, with colour end point mode 11.
+ bcn_astc_fit.h has what the encoders share. BC6H SFLOAT stays exact: ASTC
+ has no negative values.
+Reference: docs/PLAN-FEDORA-PANVK.md D-0017 and docs/BCN-2X.md; Khronos Data
+ Format Specification, "BPTC" and "ASTC Compressed Texture Image Formats".
+Tested: Mali-G1-Ultra, release build, tools/bcn-test. Memory of a 2048x2048
+ mip chain 5.00x to 2.00x the blocks. PSNR of v / (1 + v) against the exact
+ decode, which is further off than before (RGB9E5 had 71.8 dB): HDR images
+ 52.5 dB in the mean, dark ones 79.1, a sky 62.8, photos 36.8 to 56.6, lamps
+ 47.4, text 34.1. An upload of the chain 2.04 to 2.23 ms. 4,194,304 random
+ blocks on lavapipe: no ASTC block that is not legal. bcn_upload exact and
+ lowmem, with and without TRANSFER_SRC, 32 images each, 0 wrong. BC CTS list
+ (6389 cases), default mode: 0 fail; with panvk_bcn_lowmem all that fails are
+ colour values (not conformant by design), none copied blocks.
+No functional change on: the default (exact) path; the other formats; GPUs
+ that sample BC.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_bcn.h             |   6 +-
+ src/panfrost/vulkan/panvk_drirc_gen.py      |   3 +-
+ src/panfrost/vulkan/panvk_physical_device.c |   3 +
+ src/panfrost/vulkan/panvk_physical_device.h |   5 +-
+ src/panfrost/vulkan/panvk_vX_image_view.c   |   2 +
+ src/vulkan/runtime/bcn/bcn_astc_fit.h       | 506 ++++++++++++++++++++
+ src/vulkan/runtime/bcn/bcn_bc6_astc.comp    | 383 +++++++++++++++
+ src/vulkan/runtime/bcn/bcn_bptc_weights.h   |  54 +++
+ src/vulkan/runtime/bcn/meson.build          |   3 +-
+ src/vulkan/runtime/vk_texcompress_bcn.c     |   7 +
+ src/vulkan/runtime/vk_texcompress_bcn.h     |   7 +-
+ 11 files changed, 973 insertions(+), 6 deletions(-)
+ create mode 100644 src/vulkan/runtime/bcn/bcn_astc_fit.h
+ create mode 100644 src/vulkan/runtime/bcn/bcn_bc6_astc.comp
+ create mode 100644 src/vulkan/runtime/bcn/bcn_bptc_weights.h
+
+diff --git a/src/panfrost/vulkan/panvk_bcn.h b/src/panfrost/vulkan/panvk_bcn.h
+index 4d469a29a7d..4b751041b8a 100644
+--- a/src/panfrost/vulkan/panvk_bcn.h
++++ b/src/panfrost/vulkan/panvk_bcn.h
+@@ -49,7 +49,9 @@ enum panvk_bcn_path {
+     *    may be copied out of: R8 is as large and closer;
+     *  - BC4 SNORM into EAC R11 and BC5 into EAC RG11, as large as the blocks,
+     *    which images that may be copied out of keep. For the others R8 and
+-    *    RG8 are as large and closer.
++    *    RG8 are as large and closer;
++    *  - BC6H UFLOAT into ASTC HDR, as large as the blocks: the smallest format
++    *    with that range that is not (RGB9E5) has four times their size.
+     */
+    PANVK_BCN_BLOCKS,
+    /* BC4/BC5 transcoded by vk_texcompress_bcn into R8/R8G8 UNORM or SNORM
+@@ -131,6 +133,8 @@ panvk_bcn_select_path(const struct panvk_physical_device *pdev,
+          return PANVK_BCN_BC45_R8;
+       break;
+    case VK_FORMAT_BC6H_UFLOAT_BLOCK:
++      if (pdev->bcn_astc_hdr)
++         return PANVK_BCN_BLOCKS;
+       if (pdev->bcn_bc6h_rgb9e5)
+          return PANVK_BCN_BC6H_RGB9E5;
+       break;
+diff --git a/src/panfrost/vulkan/panvk_drirc_gen.py b/src/panfrost/vulkan/panvk_drirc_gen.py
+index ee285715712..b1358fd6a28 100644
+--- a/src/panfrost/vulkan/panvk_drirc_gen.py
++++ b/src/panfrost/vulkan/panvk_drirc_gen.py
+@@ -54,8 +54,7 @@ def declare_options():
+           "EAC next to the blocks, all of them else as R8/RG8 (values rounded to "
+           "8 bits), "
+           "BC2/BC3/BC7 with fixed-rate compression where the GPU has it "
+-          "(panvk_bcn_afrc_bpp), BC6H UFLOAT as RGB9E5 (half the memory, "
+-          "within 1/512 of a texel's largest channel); not conformant",
++          "(panvk_bcn_afrc_bpp), BC6H UFLOAT as ASTC HDR; not conformant",
+           c_name="bcn_lowmem"),
+         I("panvk_bcn_afrc_bpp", 12, 0, 16,
+           "With panvk_bcn_lowmem, the bits per texel of emulated BC2/BC3/BC7 "
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index a69c2910ecf..d63c6dd9d23 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -561,11 +561,14 @@ init_common(struct panvk_physical_device *device,
+ 
+    static const enum pipe_format astc[] = {PIPE_FORMAT_ASTC_4x4,
+                                            PIPE_FORMAT_ASTC_4x4_SRGB};
++   static const enum pipe_format astc_hdr[] = {PIPE_FORMAT_ASTC_4x4_FLOAT};
+    static const enum pipe_format eac[] = {PIPE_FORMAT_ETC2_R11_SNORM,
+                                           PIPE_FORMAT_ETC2_RG11_UNORM,
+                                           PIPE_FORMAT_ETC2_RG11_SNORM};
+    device->bcn_astc =
+       bcn_can_use_blocks(device, instance, astc, ARRAY_SIZE(astc));
++   device->bcn_astc_hdr =
++      bcn_can_use_blocks(device, instance, astc_hdr, ARRAY_SIZE(astc_hdr));
+    device->bcn_eac =
+       bcn_can_use_blocks(device, instance, eac, ARRAY_SIZE(eac));
+    device->bcn_bc45_r8 = device->bcn_emulation &&
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index 75ff7233fc4..29e2da7a41b 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -73,6 +73,9 @@ struct panvk_physical_device {
+     */
+    bool bcn_astc;
+ 
++   /* The same for emulated BC6H UFLOAT images and ASTC HDR. */
++   bool bcn_astc_hdr;
++
+    /* Emulated BC4/BC5 images may keep EAC R11/RG11 in the hidden plane
+     * (drirc panvk_bcn_lowmem, the GPU samples EAC).
+     */
+@@ -84,7 +87,7 @@ struct panvk_physical_device {
+    bool bcn_bc45_r8;
+ 
+    /* Emulated BC6H UFLOAT images keep E5B9G9R9 instead of the exact decode
+-    * (drirc panvk_bcn_lowmem).
++    * (drirc panvk_bcn_lowmem, the GPU has no ASTC HDR).
+     */
+    bool bcn_bc6h_rgb9e5;
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_image_view.c b/src/panfrost/vulkan/panvk_vX_image_view.c
+index ab38a30d90b..3cc7e3f9fa8 100644
+--- a/src/panfrost/vulkan/panvk_vX_image_view.c
++++ b/src/panfrost/vulkan/panvk_vX_image_view.c
+@@ -439,6 +439,8 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
+                util_format_compose_swizzles(r001, view->pview.swizzle,
+                                             swizzle);
+                memcpy(view->pview.swizzle, swizzle, sizeof(swizzle));
++            } else if (image->vk.format == VK_FORMAT_BC6H_UFLOAT_BLOCK) {
++               view->pview.astc.hdr = true;
+             } else {
+                /* the RGBA8 decode mode, where every endpoint of BC1's
+                 * transcode decodes exactly (sRGB is always decoded that
+diff --git a/src/vulkan/runtime/bcn/bcn_astc_fit.h b/src/vulkan/runtime/bcn/bcn_astc_fit.h
+new file mode 100644
+index 00000000000..4f647ba413b
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_astc_fit.h
+@@ -0,0 +1,506 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* ASTC 4x4 LDR blocks with one partition for any 16 texels, by least squares.
++ *
++ * A layout has one line through all channels, or two planes of weights: a
++ * line through three channels and the fourth alone. Either way the texels
++ * become one or two numbers each along the range they have, in 8 bits, four to
++ * a word: dot products of bytes then give the sums a fit needs, exactly.
++ *
++ * astc_estimate() tells what a layout's error will be: that of the best line
++ * through the levels, and what rounding the ends to the levels ASTC has for
++ * them (which depend on the bits the weights leave) costs on average. The best
++ * layout alone is then fitted once more, its ends rounded and it is packed.
++ *
++ * 64 registers are few, and a spill costs far more than arithmetic: little may
++ * live across the fits. The compiler sees through packing (it keeps the parts
++ * in registers of their own), but not through sums, hence + instead of |.
++ */
++
++#ifndef BCN_ASTC_FIT_H
++#define BCN_ASTC_FIT_H
++
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_integer_dot_product : require
++
++/* the bytes 0 and 2 of a word as two numbers of 16 bits */
++#define LANES 0x00ff00ffu
++#define ONES 0x01010101u
++
++/* the bytes 0, 2, 1, 3 of a word as numbers, and back (0..255 only) */
++f16vec4
++astc_bytes(uint v)
++{
++   return f16vec4(f16vec2(unpack16(v & LANES)), f16vec2(unpack16(v >> 8u & LANES)));
++}
++
++uint
++astc_to_bytes(f16vec4 v)
++{
++   return pack32(u16vec2(v.xy)) + (pack32(u16vec2(v.zw)) << 8u);
++}
++
++/* ---- the levels of ends ---------------------------------------------------- */
++
++/* A level's rank counts from the lowest; the upper half mirrors the lower
++ * (checked against the specification, tools/bcn-test).
++ */
++#define LEVELS_48 0
++#define LEVELS_128 1
++#define LEVELS_160 2
++#define LEVELS_192 3
++#define LEVELS_256 4
++
++float
++astc_levels(int range)
++{
++   return range == LEVELS_48 ? 48.0 : range == LEVELS_128 ? 128.0 : range == LEVELS_160 ? 160.0 : range == LEVELS_192 ? 192.0 : 256.0;
++}
++
++/* 0..255 */
++vec2
++astc_level_value(int range, vec2 rank)
++{
++   if (range == LEVELS_256)
++      return rank;
++   if (range == LEVELS_128)
++      return 2.0 * rank + floor(rank * (1.0 / 64.0));
++   const float n = astc_levels(range);
++   const vec2 up = step(vec2(0.5 * n), rank), r = mix(rank, n - 1.0 - rank, up);
++   vec2 v;
++   if (range == LEVELS_48) {
++      v = floor((r * 173.0 + 10.0) * (1.0 / 32.0));
++   } else if (range == LEVELS_160) {
++      const vec2 q = floor((r + 0.5) * 0.2);
++      v = 8.0 * q + floor(1.5 * (r - 5.0 * q) + 0.25);
++   } else {
++      v = r + floor((r + 0.5) * (1.0 / 3.0));
++   }
++   return mix(v, 255.0 - v, up);
++}
++
++/* ---- fits -------------------------------------------------------------------- */
++
++struct astc_line {
++   vec2 ends;            /* 0..255 as the numbers */
++   float error, a, b, c; /* moving the ends: + a dx^2 + 2 b dx dy + c dy^2 */
++};
++
++/* the sums of the numbers and of their squares */
++vec2
++astc_totals(uvec4 v)
++{
++   uint x = 0u, xx = 0u;
++   [[unroll]] for (int i = 0; i < 4; i++) {
++      x += dotPacked4x8EXT(v[i], ONES);
++      xx += dotPacked4x8EXT(v[i], v[i]);
++   }
++   return vec2(x, xx);
++}
++
++/* the nearest levels of 0..top between 0 and 255 */
++uint
++astc_levels_of(uint v, uint top)
++{
++   const uint e = (v & LANES) * top + 0x00800080u, o = (v >> 8u & LANES) * top + 0x00800080u;
++   return (e >> 8u & LANES) + (o & ~LANES);
++}
++
++/* the same between two ends: level = v scale + start (0.5 included) */
++uint
++astc_levels_between(uint v, float16_t scale, float16_t start, float16_t top)
++{
++   return astc_to_bytes(clamp(astc_bytes(v) * scale + start, f16vec4(0.0), f16vec4(top)));
++}
++
++/* sums of the levels, of their squares, and of levels times numbers */
++void
++astc_add(inout uvec3 s, uint l, uint v)
++{
++   s.x += dotPacked4x8EXT(l, ONES);
++   s.y += dotPacked4x8EXT(l, l);
++   s.z += dotPacked4x8EXT(l, v);
++}
++
++/* the line through the levels that fits the numbers best, from the sums */
++astc_line
++astc_solve(uvec3 sums, vec2 total, float top)
++{
++   const vec3 s = vec3(sums);
++   const float ll = s.y - s.x * s.x * (1.0 / 16.0), lv = s.z - s.x * total.x * (1.0 / 16.0),
++               vv = total.y - total.x * total.x * (1.0 / 16.0), step = lv / max(ll, 0.05), r = 1.0 / top;
++   astc_line f;
++   f.error = max(vv - step * lv, 0.0);
++   f.ends.x = (total.x - step * s.x) * (1.0 / 16.0);
++   f.ends.y = f.ends.x + step * top;
++   f.c = s.y * r * r;
++   f.b = s.x * r - f.c;
++   f.a = 16.0 - f.c - 2.0 * f.b;
++   return f;
++}
++
++/* The error with this many levels (top + 1): the numbers', and what rounding an
++ * end adds for one channel if that is 1 off.
++ */
++vec2
++astc_estimate(uvec4 v, vec2 total, uint top)
++{
++   uvec3 s = uvec3(0u);
++   [[unroll]] for (int i = 0; i < 4; i++)
++      astc_add(s, astc_levels_of(v[i], top), v[i]);
++   const astc_line f = astc_solve(s, total, float(top));
++   return vec2(f.error, f.a + f.c);
++}
++
++/* the same, with the levels nearest to that line for another round */
++astc_line
++astc_fit(uvec4 v, uint top)
++{
++   const vec2 total = astc_totals(v);
++   uvec3 s = uvec3(0u);
++   [[unroll]] for (int i = 0; i < 4; i++)
++      astc_add(s, astc_levels_of(v[i], top), v[i]);
++   astc_line f = astc_solve(s, total, float(top));
++   const float scale = f.ends.y > f.ends.x + 0.5 ? float(top) / (f.ends.y - f.ends.x) : 0.0;
++   const float16_t k = float16_t(scale), o = float16_t(0.5 - f.ends.x * scale), t = float16_t(float(top));
++   s = uvec3(0u);
++   [[unroll]] for (int i = 0; i < 4; i++)
++      astc_add(s, astc_levels_between(v[i], k, o, t), v[i]);
++   return astc_solve(s, total, float(top));
++}
++
++/* The levels' ranks to use for the ends x and y (0..255) of one channel: both
++ * next to x, and for each the nearest to where y then fits best. Returns what
++ * they add. One channel at a time needs few registers.
++ */
++float
++astc_round_end(int range, float a, float b, float c, inout float x, inout float y)
++{
++   const float top = astc_levels(range) - 1.0, scale = top * (1.0 / 255.0), lean = b / max(c, 0.01);
++   const float u0 = clamp(floor(x * scale), 0.0, top - 1.0), u1 = u0 + 1.0;
++   const vec2 d = astc_level_value(range, vec2(u0, u1)) - x;
++   const vec2 v = clamp(floor((y - lean * d) * scale + 0.5), 0.0, top);
++   const vec2 g = astc_level_value(range, v) - y;
++   const vec2 e = a * d * d + 2.0 * b * d * g + c * g * g;
++   const bool other = e.y < e.x;
++   x = other ? u1 : u0;
++   y = other ? v.y : v.x;
++   return min(e.x, e.y);
++}
++
++/* ---- the block ----------------------------------------------------------------- */
++
++/* Where the texels lie: at from (number 0) to from + way (255), 0..255. If
++ * alone >= 0 that channel is not on the line, but has its own numbers, others.
++ */
++struct astc_texels {
++   uvec4 numbers, others;
++   f16vec4 from, way;
++   float rest;            /* the squared error that is left beside the line */
++   int alone;
++};
++
++/* The layouts: levels of the weights - 1, and how many the ends have, for
++ * texels that are all opaque (CEM 8, six values) or not (CEM 12, eight).
++ */
++int
++astc_range(bool two, uint top, bool opaque)
++{
++   if (two)
++      return top == 1u ? LEVELS_256 : top == 2u ? (opaque ? LEVELS_256 : LEVELS_128) : opaque ? LEVELS_160 : LEVELS_48;
++   return top == 3u ? LEVELS_256 : top == 7u ? (opaque ? LEVELS_256 : LEVELS_192) : opaque ? LEVELS_192 : LEVELS_48;
++}
++
++/* What rounding an end to these levels adds on average, squared. Not a twelfth of
++ * a step's square: the other end makes up for some of it.
++ */
++float
++astc_rounding(int range)
++{
++   return range == LEVELS_256 ? 0.06 : range == LEVELS_192 ? 0.1 : range == LEVELS_160 ? 0.15 : range == LEVELS_128 ? 0.24 : 1.7;
++}
++
++/* Two planes of 16 levels do not exist: this stands for one colour, and alpha alone on
++ * 16 levels (CEM 10, a colour that the other end has all of, two alphas).
++ */
++#define TOP_FLAT 15u
++
++/* the best of the three layouts texels like these have: its top level, and in
++ * best the least error so far. alpha: others are the alphas
++ */
++uint
++astc_search(uvec4 numbers, uvec4 others, float size, float size2, float rest, bool two, bool opaque, bool alpha, inout float best)
++{
++   const vec2 t = astc_totals(numbers);
++   const vec2 u = two ? astc_totals(others) : vec2(0.0);
++   uint found = 0u;
++   [[unroll]] for (uint i = 0u; i < 3u; i++) {
++      const uint top = two ? 1u + i : (4u << i) - 1u;
++      const float each = astc_rounding(astc_range(two, top, opaque));
++      const vec2 f = astc_estimate(numbers, t, top);
++      float e = rest + f.x * size + f.y * each * (opaque && !two ? 3.0 : opaque ? 2.0 : two ? 3.0 : 4.0);
++      if (two) {
++         const vec2 g = astc_estimate(others, u, top);
++         e += g.x * size2 + g.y * each;
++      }
++      if (e < best) {
++         best = e;
++         found = top;
++      }
++   }
++   if (two && alpha && !opaque) {
++      const vec2 g = astc_estimate(others, u, TOP_FLAT);
++      const float e = rest + (t.y - t.x * t.x * (1.0 / 16.0)) * size + g.x * size2 + (g.y + 3.0 * 16.0) * astc_rounding(LEVELS_192);
++      if (e < best) {
++         best = e;
++         found = TOP_FLAT;
++      }
++   }
++   return found;
++}
++
++/* four bytes to n bits each */
++uint
++astc_narrow(uint l, uint n)
++{
++   const uint x = (l & LANES) | (l >> 8u & LANES) << n;
++   return (x & 0xffffu) | x >> 16u << (2u * n);
++}
++
++/* ranks to codes: the digit (trit or quint) above, the bits below */
++uvec4
++astc_digit_bits(uvec4 rank, uint levels, uint base, out uvec4 bits)
++{
++   const uvec4 up = uvec4(greaterThanEqual(rank, uvec4(levels / 2u))), r = mix(rank, levels - 1u - rank, equal(up, uvec4(1u)));
++   const uvec4 q = base == 3u ? r * 171u >> 9u : r * 205u >> 10u;
++   bits = q << 1u | up;
++   return r - base * q;
++}
++
++/* the T of the first n of five trits */
++uint
++astc_T(uvec4 t, uint t4)
++{
++   return astc_trit_T(t.x + 3u * t.y + 9u * t.z + 27u * t.w + 81u * t4);
++}
++
++/* the 7 bits of three quints */
++uint
++astc_quint_Q(uvec3 q)
++{
++   if (q.x == 4u && q.y == 4u)
++      return q.z == 4u ? 7u : q.z << 3u | 6u;
++   const uint c = q.y == 4u ? q.x << 3u | 5u : q.y << 3u | q.x;
++   return q.z == 4u ? (c & 0x18u) | 6u | (c & 1u) | (~c & 6u) << 4u : q.z << 5u | c;
++}
++
++/* Eight values' ranks in the order they are stored, from bit 17 of the block:
++ * a to b's end. With six values the last two are 0.
++ */
++void
++astc_put_ends(inout uvec4 blk, int range, uvec4 a, uvec4 b)
++{
++   if (range == LEVELS_256) {
++      const uint lo = a.x | a.y << 8u | a.z << 16u | a.w << 24u, hi = b.x | b.y << 8u | b.z << 16u | b.w << 24u;
++      blk.x |= lo << 17u;
++      blk.y |= lo >> 15u | hi << 17u;
++      blk.z |= hi >> 15u;
++      return;
++   }
++   if (range == LEVELS_128) {
++      const uint lo = a.x | a.y << 7u | a.z << 14u | a.w << 21u, hi = b.x | b.y << 7u | b.z << 14u | b.w << 21u;
++      blk.x |= lo << 17u;
++      blk.y |= lo >> 15u | hi << 13u;
++      blk.z |= hi >> 19u;
++      return;
++   }
++   uvec4 ma, mb;
++   uint lo, hi; /* 32 bits from bit 17 on, and the rest */
++   if (range == LEVELS_160) { /* only with six: 44 bits */
++      const uvec4 qa = astc_digit_bits(a, 160u, 5u, ma), qb = astc_digit_bits(b, 160u, 5u, mb);
++      const uint Q = astc_quint_Q(qa.xyz), R = astc_quint_Q(uvec3(qa.w, qb.xy));
++      const uint g = ma.x | (Q & 7u) << 5u | ma.y << 8u | (Q & 0x18u) << 10u | ma.z << 15u | (Q >> 5u) << 20u,
++                 h = ma.w | (R & 7u) << 5u | mb.x << 8u | (R & 0x18u) << 10u | mb.y << 15u | (R >> 5u) << 20u;
++      lo = g | h << 22u;
++      hi = h >> 10u;
++   } else {
++      const bool few = range == LEVELS_48;
++      uvec4 ta, tb;
++      if (few) {
++         ta = astc_digit_bits(a, 48u, 3u, ma);
++         tb = astc_digit_bits(b, 48u, 3u, mb);
++      } else {
++         ta = astc_digit_bits(a, 192u, 3u, ma);
++         tb = astc_digit_bits(b, 192u, 3u, mb);
++      }
++      const uint T = astc_T(ta, tb.x), U = astc_T(uvec4(tb.yzw, 0u), 0u);
++      if (few) {
++         /* 28 bits, then 17 */
++         const uint g = ma.x | (T & 3u) << 4u | ma.y << 6u | (T & 12u) << 8u | ma.z << 12u | (T & 16u) << 12u | ma.w << 17u |
++                        (T & 0x60u) << 16u | mb.x << 23u | (T & 0x80u) << 20u;
++         const uint h = mb.y | (U & 3u) << 4u | mb.z << 6u | (U & 12u) << 8u | mb.w << 12u | (U & 16u) << 12u;
++         lo = g | h << 28u;
++         hi = h >> 4u;
++      } else {
++         /* 31 bits, then 30 */
++         const uint g = ma.x | (T & 3u) << 6u | ma.y << 8u | (T & 12u) << 12u | ma.z << 16u | (T & 16u) << 18u | ma.w << 23u |
++                        (T & 0x60u) << 24u;
++         const uint h = mb.x | (T >> 7u) << 6u | mb.y << 7u | (U & 3u) << 13u | mb.z << 15u | (U & 12u) << 19u | mb.w << 23u |
++                        (U & 16u) << 25u;
++         lo = g | h << 31u;
++         hi = h >> 1u;
++      }
++   }
++   blk.x |= lo << 17u;
++   blk.y |= lo >> 15u | hi << 17u;
++   blk.z |= hi >> 15u;
++}
++
++/* The weights' levels, and the layout's bits: one plane, or two in turns, the
++ * second for the channel ccs. top: 3, 7 or 15; with two planes 1, 2 or 3
++ */
++void
++astc_put_weights(inout uvec4 b, uvec4 l, uvec4 m, bool two, uint top, uint ccs)
++{
++   if (!two) {
++      /* 2, 3 or 4 bits each */
++      const uint n = top == 3u ? 2u : top == 7u ? 3u : 4u;
++      const uvec2 w = uvec2(astc_narrow(l.x, n) | astc_narrow(l.y, n) << (4u * n), astc_narrow(l.z, n) | astc_narrow(l.w, n) << (4u * n));
++      if (top == 3u) {
++         b.x |= 0x42u;
++         b.w = bitfieldReverse(w.x | w.y << 16u);
++      } else if (top == 7u) {
++         b.x |= 0x53u;
++         b.w = bitfieldReverse(w.x | w.y << 24u);
++         b.z |= bitfieldReverse(w.y >> 8u);
++      } else {
++         b.x |= 0x242u;
++         b.w = bitfieldReverse(w.x);
++         b.z |= bitfieldReverse(w.y);
++      }
++      return;
++   }
++   /* the planes in turns, below the weights two bits: whose the second is */
++   if (top != 2u) {
++      const uint n = top == 1u ? 1u : 2u;
++      const uvec4 w = l | m << n;
++      const uvec2 u = uvec2(astc_narrow(w.x, 2u * n) | astc_narrow(w.y, 2u * n) << (8u * n), astc_narrow(w.z, 2u * n) | astc_narrow(w.w, 2u * n) << (8u * n));
++      if (top == 1u) {
++         b.x |= 0x441u;
++         b.w = bitfieldReverse(u.x | u.y << 16u);
++         b.z |= ccs << 30u;
++      } else {
++         b.x |= 0x442u;
++         b.w = bitfieldReverse(u.x);
++         b.z = bitfieldReverse(u.y);
++         b.y |= ccs << 30u;
++      }
++      return;
++   }
++   /* 32 trits, five in 8 bits: q has pairs of a level of each plane as bytes */
++   uint q[8];
++   [[unroll]] for (int i = 0; i < 4; i++) {
++      const uint x = (l[i] & 0xffffu) | m[i] << 16u, y = l[i] >> 16u | (m[i] & 0xffff0000u);
++      q[2 * i] = (x & 0xff0000ffu) | (x >> 8u & 0xff00u) | (x << 8u & 0xff0000u);
++      q[2 * i + 1] = (y & 0xff0000ffu) | (y >> 8u & 0xff00u) | (y << 8u & 0xff0000u);
++   }
++   #define POWERS 0x1b090301u /* 1, 3, 9, 27 */
++   const uint w0 = astc_trit_T(dotPacked4x8EXT(q[0], POWERS) + 81u * (q[1] & 3u)) |
++                   astc_trit_T(dotPacked4x8EXT(q[1] >> 8u | q[2] << 24u, POWERS) + 81u * (q[2] >> 8u & 3u)) << 8u |
++                   astc_trit_T(dotPacked4x8EXT(q[2] >> 16u | q[3] << 16u, POWERS) + 81u * (q[3] >> 16u & 3u)) << 16u |
++                   astc_trit_T(dotPacked4x8EXT(q[3] >> 24u | q[4] << 8u, POWERS) + 81u * (q[4] >> 24u)) << 24u,
++              w1 = astc_trit_T(dotPacked4x8EXT(q[5], POWERS) + 81u * (q[6] & 3u)) |
++                   astc_trit_T(dotPacked4x8EXT(q[6] >> 8u | q[7] << 24u, POWERS) + 81u * (q[7] >> 8u & 3u)) << 8u |
++                   (astc_trit_T((q[7] >> 16u & 3u) + 3u * (q[7] >> 24u)) & 15u) << 16u;
++   b.x |= 0x451u;
++   b.w = bitfieldReverse(w0);
++   b.z |= bitfieldReverse(w1) | ccs << 10u;
++}
++
++/* The block with these texels and this layout. opaque: all alphas are 255 */
++uvec4
++astc_pack(astc_texels t, uint top, bool opaque)
++{
++   const bool flat_colour = t.alone >= 0 && top == TOP_FLAT;
++   if (flat_colour) {
++      const float mean = astc_totals(t.numbers).x * (1.0 / (16.0 * 255.0));
++      t.from.rgb = f16vec3(vec3(t.from.rgb) + vec3(t.way.rgb) * mean);
++      t.way.rgb = f16vec3(0.0);
++      t.numbers = t.others;
++      t.alone = -1;
++   }
++   const bool two = t.alone >= 0;
++   const int range = flat_colour ? LEVELS_192 : astc_range(two, top, opaque);
++   const astc_line f = astc_fit(t.numbers, top);
++   astc_line g = f;
++   if (two)
++      g = astc_fit(t.others, top);
++
++   /* the ends' ranks; where these ends lie on the line, 0..255 as the numbers */
++   uvec4 r0, r1;
++   vec2 on = vec2(0.0), on2 = vec2(0.0);
++   float size = 0.0, up = 0.0, up2 = 0.0;
++   [[unroll]] for (int c = 0; c < 4; c++) {
++      const bool o = c == t.alone;
++      const float from = float(t.from[c]), way = float(t.way[c]) * (1.0 / 255.0);
++      float x = from + way * (o ? g.ends.x : f.ends.x), y = from + way * (o ? g.ends.y : f.ends.y);
++      if (flat_colour && c < 3)
++         astc_round_end(range, 16.0, 0.0, 0.0, x, y);
++      else
++         astc_round_end(range, o ? g.a : f.a, o ? g.b : f.b, o ? g.c : f.c, x, y);
++      r0[c] = uint(x);
++      r1[c] = uint(y);
++      const vec2 v = astc_level_value(range, vec2(x, y));
++      if (o) {
++         on2 = (v - from) / (abs(way) > 1e-4 ? way : 1.0);
++         up2 = c < 3 ? v.y - v.x : 0.0;
++      } else {
++         on += (v - from) * way;
++         size += way * way;
++         up += c < 3 ? v.y - v.x : 0.0;
++      }
++   }
++   on *= 1.0 / max(size, 1e-8);
++
++   /* red, green and blue must not sum to less at the second end */
++   if (flat_colour)
++      up = 0.0;
++   if (up < 0.0)
++      on = on.yx;
++   if (up2 < 0.0)
++      on2 = on2.yx;
++   {
++      const uvec4 x = r0;
++      const bvec4 flip = mix(bvec4(up < 0.0), bvec4(up2 < 0.0), equal(ivec4(t.alone), ivec4(0, 1, 2, 3)));
++      r0 = mix(r0, r1, flip);
++      r1 = mix(r1, x, flip);
++   }
++
++   /* the levels nearest to the numbers between them */
++   uvec4 l, m = uvec4(0u);
++   {
++      const float k = abs(on.y - on.x) > 0.5 ? float(top) / (on.y - on.x) : 0.0, k2 = abs(on2.y - on2.x) > 0.5 ? float(top) / (on2.y - on2.x) : 0.0;
++      const float16_t s = float16_t(k), o = float16_t(0.5 - on.x * k), s2 = float16_t(k2), o2 = float16_t(0.5 - on2.x * k2), n = float16_t(float(top));
++      [[unroll]] for (int i = 0; i < 4; i++) {
++         l[i] = astc_levels_between(t.numbers[i], s, o, n);
++         if (two)
++            m[i] = astc_levels_between(t.others[i], s2, o2, n);
++      }
++   }
++
++   uvec4 b = uvec4((opaque ? 8u : flat_colour ? 10u : 12u) << 13u, 0u, 0u, 0u), e0 = uvec4(r0.r, r1.r, r0.g, r1.g),
++         e1 = uvec4(r0.b, r1.b, opaque ? 0u : r0.a, opaque ? 0u : r1.a);
++   if (flat_colour) {
++      e0 = uvec4(r0.rgb, 191u);
++      e1 = uvec4(r0.a, r1.a, 0u, 0u);
++   }
++   astc_put_ends(b, range, e0, e1);
++   astc_put_weights(b, l, m, two, top, uint(t.alone));
++   return b;
++}
++
++#endif
+diff --git a/src/vulkan/runtime/bcn/bcn_bc6_astc.comp b/src/vulkan/runtime/bcn/bcn_bc6_astc.comp
+new file mode 100644
+index 00000000000..dc1fbbf7019
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_bc6_astc.comp
+@@ -0,0 +1,383 @@
++#version 450
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* BC6H unsigned to ASTC 4x4 HDR (CEM 11), for drivers that keep the blocks and
++ * show this next to them.
++ *
++ * ASTC interpolates logarithms with 12 bits at the ends (x below: 128 is a
++ * factor of two). The texels are taken there, and the best line through them
++ * found by least squares, with 16 levels. (A second plane for a channel alone
++ * leaves 4 levels to each: it gained 0.25 dB for 1 ms per 2048x2048.)
++ * What a step of the logarithm changes on a screen depends on the brightness,
++ * so texels count by that: black next to light must not cost the light.
++ */
++
++#extension GL_GOOGLE_include_directive : require
++
++#define BCN_OUT_FORMAT rgba32ui
++#define BCN_BLOCK_BYTES 16
++#include "bcn_astc.h"
++#include "bcn_bptc.h"
++#include "bcn_bptc_tables.h"
++#include "bcn_astc_fit.h"
++#include "bcn_bptc_weights.h"
++
++/* The texels as bytes between the least and the largest logarithm in a channel,
++ * and what they count. Loops turn such words by one in each of four rounds, in
++ * place: with copies of them registers do not suffice, and unrolled the
++ * compiler's scheduler starts on all four at once.
++ */
++uvec4 red, green, blue, count;
++
++/* the subsets' first ends and the way for a weight of 1, as bits of half floats */
++vec3 first0, way0, first1, way1;
++
++/* the logarithm of half floats' bits (concave between powers of two) */
++vec3
++logarithm(vec3 h)
++{
++   const vec3 o = floor(h * (1.0 / 1024.0)), m = h - 1024.0 * o;
++   return o * 128.0 + min(min(m * (1.0 / 6.0), m * 0.125 + 8.0), m * 0.1 + 25.6);
++}
++
++/* how much v / (1 + v) changes with the logarithm, 1 for v = 1 */
++float
++change(float v)
++{
++   const float r = 1.0 / (1.0 + v);
++   return 4.0 * v * r * r;
++}
++
++/* what an error of the logarithms x counts */
++vec3
++visible(vec3 x)
++{
++   const vec3 v = exp2(x * (1.0 / 128.0) - 15.0), d = vec3(change(v.r), change(v.g), change(v.b));
++   return d * d + 1e-4;
++}
++
++/* four texels' counts from their changes, both in the order of astc_bytes() */
++f16vec4
++counts(uint c)
++{
++   const f16vec4 d = astc_bytes(c) * float16_t(1.0 / 255.0);
++   return d * d + float16_t(1e-4);
++}
++
++/* the main direction; var: variances, cov: rg, rb, gb */
++vec3
++main_direction(vec3 var, vec3 cov)
++{
++   const vec3 r = vec3(var.r, cov.xy), g = vec3(cov.x, var.g, cov.z), b = vec3(cov.yz, var.b);
++   const float most = max(var.r, max(var.g, var.b));
++   vec3 dir = most == var.r ? r : most == var.g ? g : b;
++   [[unroll]] for (int i = 0; i < 3; i++) {
++      dir *= inversesqrt(max(dot(dir, dir), 1e-10));
++      dir = vec3(dot(r, dir), dot(g, dir), dot(b, dir));
++   }
++   return dir * inversesqrt(max(dot(dir, dir), 1e-10));
++}
++
++/* 16 texels' places on a line as bytes, byte 0 at from; and the line through the
++ * levels 0..15 that fits these best: its ends
++ */
++struct places {
++   uvec4 n;
++   float from, unit;
++   vec2 ends;
++};
++
++places
++places_on(f16vec3 mean, f16vec3 to)
++{
++   const float16_t o = float16_t(-dot(vec3(mean), vec3(to)));
++   f16vec4 v[4], l = f16vec4(20000.0), h = f16vec4(-20000.0);
++   [[dont_unroll]] for (int i = 0; i < 4; i++) {
++      v[0] = v[1];
++      v[1] = v[2];
++      v[2] = v[3];
++      v[3] = astc_bytes(red.x) * to.r + (astc_bytes(green.x) * to.g + (astc_bytes(blue.x) * to.b + o));
++      l = min(l, v[3]);
++      h = max(h, v[3]);
++      red = red.yzwx;
++      green = green.yzwx;
++      blue = blue.yzwx;
++   }
++   places p;
++   const float16_t first = min(min(l.x, l.y), min(l.z, l.w));
++   const float span = max(float(max(max(h.x, h.y), max(h.z, h.w)) - first), 0.01);
++   const float16_t k = float16_t(255.0 / span), s = float16_t(0.5) - first * k, step = float16_t(15.0 / 255.0);
++   p.from = float(first);
++   p.unit = span * (1.0 / 255.0);
++   /* sums of the counts, times bytes; and of the counts times levels, their
++    * squares, times levels and bytes
++    */
++   vec2 all = vec2(0.0);
++   vec3 sums = vec3(0.0);
++   [[dont_unroll]] for (int i = 0; i < 4; i++) {
++      const f16vec4 n = clamp(floor(v[0] * k + s), f16vec4(0.0), f16vec4(255.0)), c = counts(count.x), level = floor(n * step + float16_t(0.5)), cl = c * level;
++      all += vec2(dot(vec4(c), vec4(1.0)), dot(vec4(c), vec4(n)));
++      sums += vec3(dot(vec4(cl), vec4(1.0)), dot(vec4(cl), vec4(level)), dot(vec4(cl), vec4(n)));
++      p.n = uvec4(p.n.yzw, astc_to_bytes(n));
++      v[0] = v[1];
++      v[1] = v[2];
++      v[2] = v[3];
++      count = count.yzwx;
++   }
++   const float m = 1.0 / all.x;
++   const float ll = sums.y - sums.x * sums.x * m, ln = sums.z - sums.x * all.y * m, rise = ln / max(ll, 1e-3 * all.x);
++   p.ends.x = (all.y - rise * sums.x) * m;
++   p.ends.y = p.ends.x + rise * 15.0;
++   return p;
++}
++
++/* ---- the ends: the largest channel, and differences from it ---------------------- */
++
++/* The level nearest to v (0..255) that keeps the bits 5 to 7: its rank, and
++ * how far it is from v.
++ */
++uint
++level(int range, uint v, inout float by)
++{
++   const bool up = v > 127u;
++   const uint x = up ? 255u - v : v;
++   uint rank, value;
++   if (range == LEVELS_192) {
++      value = (x & 3u) == 3u ? x - 1u : x;
++      rank = value - (value >> 2u);
++   } else {
++      const uint i = ((x & 7u) * 5u + 4u) >> 3u;
++      rank = (x >> 3u) * 5u + i;
++      value = (x & ~7u) + (i * 6u + 1u >> 2u);
++   }
++   const int d = int(value) - int(x);
++   by += float(up ? -d : d);
++   return up ? uint(astc_levels(range)) - 1u - rank : rank;
++}
++
++/* The bits of the fields b, c and d in the eight modes; a has 9 + mode / 2, and
++ * a step is 8 >> mode / 2.
++ */
++#define B_BITS 0x67687687u
++#define C_BITS 0x77867766u
++#define D_BITS 0x65656767u
++
++float
++limit(uint bits, int mode)
++{
++   return float(1u << (bits >> (4 * mode) & 15u));
++}
++
++/* The ends as codes (ranks in the order r0 r1 g0 g1 b0 b1 of CEM 11's values) and
++ * what they are then. count: how much each end's channels count
++ */
++void
++put_ends(int range, inout vec3 e0, inout vec3 e1, vec3 count0, vec3 count1, out uvec4 q, out uvec2 r)
++{
++   e0 = clamp(e0, 0.0, 4095.0);
++   e1 = clamp(e1, 0.0, 4095.0);
++   /* the largest channel first */
++   const int major = e1.r >= e1.g && e1.r >= e1.b ? 0 : e1.g >= e1.b ? 1 : 2;
++   vec3 x0 = major == 1 ? e0.grb : major == 2 ? e0.bgr : e0, x1 = major == 1 ? e1.grb : major == 2 ? e1.bgr : e1;
++   const vec3 c0 = major == 1 ? count0.grb : major == 2 ? count0.bgr : count0,
++              c1 = major == 1 ? count1.grb : major == 2 ? count1.bgr : count1;
++
++   /* 8 bits for red and green, 7 for blue; else the mode with the least error */
++   int mode = -1;
++   float best;
++   {
++      const vec3 s = vec3(16.0, 16.0, 32.0), t = vec3(255.0, 255.0, 127.0);
++      const vec3 d0 = min(floor(e0 / s + 0.5), t) * s - e0, d1 = min(floor(e1 / s + 0.5), t) * s - e1;
++      best = dot(count0, d0 * d0) + dot(count1, d1 * d1);
++   }
++   [[unroll]] for (int i = 0; i < 8; i++) {
++      const float s = float(8 >> (i >> 1)), n = 1.0 / s;
++      const vec2 bs = vec2(limit(B_BITS, i) - 1.0);
++      const float d_top = limit(D_BITS, i) * 0.5;
++      const float a = min(floor(x1.x * n + 0.5), 4096.0 * n - 1.0);
++      const vec2 b = clamp(floor(a - x1.yz * n + 0.5), vec2(0.0), bs);
++      const float c = clamp(floor(a - x0.x * n + 0.5), 0.0, limit(C_BITS, i) - 1.0);
++      const vec2 d = clamp(floor(a - b - c - x0.yz * n + 0.5), vec2(-d_top), vec2(d_top - 1.0));
++      const vec3 g1 = vec3(a, a - b) * s - x1, g0 = vec3(a - c, a - b - c - d) * s - x0;
++      const float e = dot(c0, g0 * g0) + dot(c1, g1 * g1);
++      if (e < best) {
++         best = e;
++         mode = i;
++      }
++   }
++   float by[6] = float[](0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
++   e0 = major == 1 ? x0.grb : major == 2 ? x0.bgr : x0;
++   e1 = major == 1 ? x1.grb : major == 2 ? x1.bgr : x1;
++   if (mode < 0) {
++      const uvec3 v0 = uvec3(min(floor(e0 * vec3(0.0625, 0.0625, 0.03125) + 0.5), vec3(255.0, 255.0, 127.0))),
++                  v1 = uvec3(min(floor(e1 * vec3(0.0625, 0.0625, 0.03125) + 0.5), vec3(255.0, 255.0, 127.0)));
++      q = uvec4(level(range, v0.r, by[0]), level(range, v1.r, by[1]), level(range, v0.g, by[2]), level(range, v1.g, by[3]));
++      r = uvec2(level(range, v0.b | 128u, by[4]), level(range, v1.b | 128u, by[5]));
++      e0 = (vec3(v0) + vec3(by[0], by[2], by[4])) * vec3(16.0, 16.0, 32.0);
++      e1 = (vec3(v1) + vec3(by[1], by[3], by[5])) * vec3(16.0, 16.0, 32.0);
++      return;
++   }
++   /* One value after the other: each makes up for what the levels moved the ones
++    * before.
++    */
++   const uint o = 1u << mode, um = uint(mode);
++   const float s = float(8 >> (mode >> 1)), n = 1.0 / s;
++   const float bs = limit(B_BITS, mode) - 1.0, d_top = limit(D_BITS, mode) * 0.5;
++   float a = min(floor(x1.x * n + 0.5), 4096.0 * n - 1.0);
++   const uint ua = uint(a);
++   q.x = level(range, ua & 255u, a);
++   float c = clamp(floor(a - x0.x * n + 0.5), 0.0, limit(C_BITS, mode) - 1.0);
++   const uint uc = uint(c);
++   q.y = level(range, (um & 1u) << 7u | (ua >> 8u & 1u) << 6u | (uc & 63u), c);
++   vec2 b = clamp(floor(a - x1.yz * n + 0.5), 0.0, bs);
++   const uvec2 ub = uvec2(b);
++   const bool long_b = (o & 0x5bu) != 0u;
++   const uint f0 = long_b ? ub.x >> 6u : ua >> 9u, f1 = long_b ? ub.y >> 6u : o == 4u ? uc >> 6u : ua >> 10u;
++   q.z = level(range, (um >> 1u & 1u) << 7u | (f0 & 1u) << 6u | (ub.x & 63u), b.x);
++   q.w = level(range, (um >> 2u) << 7u | (f1 & 1u) << 6u | (ub.y & 63u), b.y);
++   vec2 d = clamp(floor(a - b - c - x0.yz * n + 0.5), -d_top, d_top - 1.0);
++   const uvec2 ud = uvec2(ivec2(d));
++   const bool b8 = (o & 0x12u) != 0u, d7 = (o & 0x05u) != 0u, a11 = (o & 0x50u) != 0u;
++   const uint f2 = b8 ? ub.x >> 7u : d7 ? ud.x >> 6u : o == 8u ? ua >> 9u : o == 0x20u ? uc >> 7u : ua >> 11u,
++              f3 = b8 ? ub.y >> 7u : d7 ? ud.y >> 6u : uc >> 6u, f4 = a11 ? ua >> 9u : ud.x >> 5u, f5 = a11 ? ua >> 10u : ud.y >> 5u;
++   r.x = level(range, uint(major & 1) << 7u | (f2 & 1u) << 6u | (f4 & 1u) << 5u | (ud.x & 31u), d.x);
++   r.y = level(range, uint(major >> 1) << 7u | (f3 & 1u) << 6u | (f5 & 1u) << 5u | (ud.y & 31u), d.y);
++   x1 = clamp(vec3(a, a - b) * s, 0.0, 4095.0);
++   x0 = clamp(vec3(a - c, a - b - c - d) * s, 0.0, 4095.0);
++   e1 = major == 1 ? x1.grb : major == 2 ? x1.bgr : x1;
++   e0 = major == 1 ? x0.grb : major == 2 ? x0.bgr : x0;
++}
++
++void
++main()
++{
++   uvec4 p;
++   ivec3 at;
++   if (!bcn_block_begin(p, at))
++      return;
++
++   /* the ends as in bcn_bc6.comp, but as half floats' bits with a fraction */
++   const int mode = (p.x & 2u) == 0u ? int(p.x & 1u) : 2 + int(((p.x >> 1) & 0xeu) | (p.x & 1u));
++   const uint m = bcn_bc6_modes[mode];
++   uvec4 w = uvec4(0u); /* the weights, 0..64; 128 more in the second subset */
++   first0 = first1 = way0 = way1 = vec3(0.0); /* reserved modes: black */
++   if ((m & 1u) != 0u) {
++      const int epb = int((m >> 2) & 31u);
++      const uint ib = (m >> 7) & 7u;
++      const bool two = (m & (1u << 10)) != 0u;
++      const ivec3 db = ivec3((uvec3(m) >> uvec3(11, 16, 21)) & 31u);
++      ivec3 e[4];
++      bcn_bc6_fields(p, mode, e[0], e[1], e[2], e[3]);
++      vec3 v[4];
++      const int top = (1 << epb) - 1;
++      [[unroll]] for (int i = 0; i < 4; i++) {
++         if (i > 0 && (m & 2u) != 0u)
++            e[i] = (e[0] + ivec3(bitfieldExtract(e[i].x, 0, db.x), bitfieldExtract(e[i].y, 0, db.y), bitfieldExtract(e[i].z, 0, db.z))) & top;
++         v[i] = vec3(e[i]);
++         if (epb < 15)
++            v[i] = mix(mix((v[i] + 0.5) * (65536.0 / float(top + 1)), vec3(65535.0), equal(e[i], ivec3(top))), vec3(0.0), equal(e[i], ivec3(0)));
++         v[i] *= 31.0 / 64.0;
++      }
++      first0 = v[0];
++      way0 = (v[1] - v[0]) * (1.0 / 64.0);
++      first1 = v[2];
++      way1 = (v[3] - v[2]) * (1.0 / 64.0);
++      const uint n = 16u * ib - (two ? 2u : 1u), part = two ? bcn_bits(p, 128u - n - 5u, 5u) : 0u;
++      w = bptc_weights(p, 128u - n, ib, two ? bcn_anchor[part] & 15u : 0u, 0u);
++      if (two)
++         w += bptc_subsets(bcn_part2[part]) * 128u;
++   }
++
++   /* the texels: a channel's least and largest are those of ends */
++   vec3 low, unit;
++   {
++      const vec3 a = logarithm(first0), b = logarithm(first0 + way0 * 64.0), c = logarithm(first1), d = logarithm(first1 + way1 * 64.0);
++      low = min(min(a, b), min(c, d));
++      const vec3 span = max(max(max(a, b), max(c, d)) - low, 0.1), to_bytes = 255.0 / span;
++      unit = span * (1.0 / 255.0);
++      [[unroll]] for (int i = 0; i < 4; i++) {
++         f16vec4 r, g, b, c;
++         [[unroll]] for (int k = 0; k < 4; k++) {
++            /* in the order of astc_bytes() */
++            const int at = (k & 1) * 16 + (k & 2) * 4;
++            const float x = float(w[i] >> at & 0x7fu);
++            const bool second = (w[i] >> at & 0x80u) != 0u;
++            const vec3 h = second ? first1 + way1 * x : first0 + way0 * x, l = (logarithm(h) - low) * to_bytes + 0.5;
++            r[k] = float16_t(l.r);
++            g[k] = float16_t(l.g);
++            b[k] = float16_t(l.b);
++            c[k] = float16_t(change(float(uint16BitsToFloat16(uint16_t(max(h.r, max(h.g, h.b)))))) * 255.0 + 0.5);
++         }
++         red[i] = astc_to_bytes(r);
++         green[i] = astc_to_bytes(g);
++         blue[i] = astc_to_bytes(b);
++         count[i] = astc_to_bytes(c);
++      }
++   }
++
++   /* Mean, variances and covariances. A channel counts by its own brightness:
++    * scaled by that all count the same.
++    */
++   f16vec3 mean, scale;
++   vec3 var = vec3(0.0), cov = vec3(0.0);
++   {
++      vec3 x = vec3(0.0);
++      float all = 0.0;
++      [[dont_unroll]] for (int i = 0; i < 4; i++) {
++         const vec4 r = vec4(astc_bytes(red.x)), g = vec4(astc_bytes(green.x)), b = vec4(astc_bytes(blue.x)), c = vec4(counts(count.x));
++         red = red.yzwx;
++         green = green.yzwx;
++         blue = blue.yzwx;
++         count = count.yzwx;
++         const vec4 cr = c * r, cg = c * g, cb = c * b;
++         all += dot(c, vec4(1.0));
++         x += vec3(dot(cr, vec4(1.0)), dot(cg, vec4(1.0)), dot(cb, vec4(1.0)));
++         var += vec3(dot(cr, r), dot(cg, g), dot(cb, b));
++         cov += vec3(dot(cr, g), dot(cr, b), dot(cg, b));
++      }
++      const vec3 m = x * (1.0 / all);
++      var -= x * m;
++      cov -= x.rrg * m.gbb;
++      mean = f16vec3(m);
++      const vec3 v = visible(low + unit * m), k = sqrt(v * (1.0 / max(v.r, max(v.g, v.b)))) * unit;
++      scale = f16vec3(k);
++      var *= k * k;
++      cov *= k.rrg * k.gbb;
++   }
++
++   /* The best line, and its ends: the one with the largest channel of all is the
++    * second.
++    */
++   const f16vec3 way = f16vec3(main_direction(var, cov)) * scale;
++   const places p1 = places_on(mean, way);
++   vec2 on = p1.from + p1.unit * p1.ends;
++   const vec3 center = low + unit * vec3(mean), dir = vec3(way) / vec3(scale) / vec3(scale) * unit;
++   vec3 e0 = center + dir * on.x, e1 = center + dir * on.y;
++   if (max(e0.r, max(e0.g, e0.b)) > max(e1.r, max(e1.g, e1.b))) {
++      const vec3 x = e0;
++      e0 = e1;
++      e1 = x;
++   }
++   /* where an end lies among the bytes */
++   const vec3 to = vec3(way) / unit;
++   const vec4 place = vec4(to, -dot(center, to) - p1.from) * (1.0 / p1.unit);
++   uvec4 q;
++   uvec2 r;
++   put_ends(LEVELS_192, e0, e1, visible(e0), visible(e1), q, r);
++
++   /* the levels nearest to the numbers between what the ends are now */
++   uvec4 l;
++   on = vec2(dot(e0, place.xyz), dot(e1, place.xyz)) + place.w;
++   const float k = abs(on.y - on.x) > 0.5 ? 15.0 / (on.y - on.x) : 0.0;
++   const f16vec2 by = f16vec2(k, 0.5 - on.x * k);
++   [[unroll]] for (int i = 0; i < 4; i++)
++      l[i] = astc_levels_between(p1.n[i], by.x, by.y, float16_t(15.0));
++
++   uvec4 b = uvec4(11u << 13u, 0u, 0u, 0u);
++   astc_put_ends(b, LEVELS_192, q, uvec4(r, 0u, 0u));
++   astc_put_weights(b, l, uvec4(0u), false, 15u, 0u);
++   bcn_block_end(at, b);
++}
+diff --git a/src/vulkan/runtime/bcn/bcn_bptc_weights.h b/src/vulkan/runtime/bcn/bcn_bptc_weights.h
+new file mode 100644
+index 00000000000..3fec625e6e0
+--- /dev/null
++++ b/src/vulkan/runtime/bcn/bcn_bptc_weights.h
+@@ -0,0 +1,54 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* The weights of all texels of a BC6H or BC7 block at once, as bytes. */
++
++#ifndef BCN_BPTC_WEIGHTS_H
++#define BCN_BPTC_WEIGHTS_H
++
++/* a zero bit at bit pos of s, those from there on move up */
++uvec2
++with_zero(uvec2 s, uint pos)
++{
++   const uvec2 below = pos < 32u ? uvec2((1u << pos) - 1u, 0u) : uvec2(~0u, (1u << (pos & 31u)) - 1u);
++   const uvec2 up = s & ~below;
++   return (s & below) | uvec2(up.x << 1u, up.y << 1u | up.x >> 31u);
++}
++
++/* The weights (0..64) of the indices from bit start on, four to a word. first, last:
++ * the anchor texels but texel 0, whose indices are a bit shorter (0: none).
++ */
++uvec4
++bptc_weights(uvec4 p, uint start, uint bits, uint first, uint last)
++{
++   uvec2 s = with_zero(bcn_indices_init(p, start, bits, 0u, 0), bits - 1u);
++   if (first != 0u)
++      s = with_zero(s, first * bits + bits - 1u);
++   if (last != 0u)
++      s = with_zero(s, last * bits + bits - 1u);
++   const uint one = (1u << bits) - 1u, two = (1u << (2u * bits)) - 1u, k = bits == 2u ? 1365u : bits == 3u ? 585u : 273u;
++   uvec4 w;
++   [[unroll]] for (int i = 0; i < 4; i++) {
++      const uint x = (s.x & two) | (s.x >> (2u * bits) & two) << 16u, one2 = one * 0x10001u;
++      w[i] = (((x & one2) * k + 0x00200020u) >> 6u & LANES) + (((x >> bits & one2) * k + 0x00200020u) >> 6u & LANES) * 256u;
++      s = uvec2(s.x >> (4u * bits) | s.y << (32u - 4u * bits), s.y >> (4u * bits));
++   }
++   return w;
++}
++
++/* the texels' subsets (two bits each) as bytes */
++uvec4
++bptc_subsets(uint s)
++{
++   uvec4 r;
++   [[unroll]] for (int i = 0; i < 4; i++) {
++      uint x = s >> (8 * i) & 0xffu;
++      x = (x | x << 12u) & 0x000f000fu;
++      r[i] = (x | x << 6u) & 0x03030303u;
++   }
++   return r;
++}
++
++#endif
+diff --git a/src/vulkan/runtime/bcn/meson.build b/src/vulkan/runtime/bcn/meson.build
+index 5d4b3718f95..09c8e74a24f 100644
+--- a/src/vulkan/runtime/bcn/meson.build
++++ b/src/vulkan/runtime/bcn/meson.build
+@@ -47,6 +47,7 @@ foreach s : [
+   ['bc4_astc', 'bcn_bc4_astc.comp', []],
+   ['eac_r11', 'bcn_eac.comp', []],
+   ['eac_rg11', 'bcn_eac.comp', ['-DBCN_RGTC_DUAL']],
++  ['bc6_astc', 'bcn_bc6_astc.comp', []],
+ ]
+   foreach d : bcn_variants
+     name = 'bcn_@0@_@1@_spv'.format(s[0], d[0])
+@@ -55,7 +56,7 @@ foreach s : [
+       input : files(s[1]),
+       output : name + '.h',
+       command : [
+-        prog_glslang, '-V', '-S', 'comp', '--vn', name, s[2], d[1],
++        prog_glslang, '-V', '--target-env', 'vulkan1.1', '-S', 'comp', '--vn', name, s[2], d[1],
+         '-I' + meson.current_build_dir(), '-o', '@OUTPUT@', '@INPUT@', glslang_quiet, glslang_depfile,
+       ],
+       depends : [bcn_bptc_tables, bcn_astc_tables],
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.c b/src/vulkan/runtime/vk_texcompress_bcn.c
+index 604174f15b2..2e0601987c8 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.c
++++ b/src/vulkan/runtime/vk_texcompress_bcn.c
+@@ -63,6 +63,10 @@
+ #include "bcn_eac_rg11_2d_buf_spv.h"
+ #include "bcn_eac_rg11_3d_spv.h"
+ #include "bcn_eac_rg11_3d_buf_spv.h"
++#include "bcn_bc6_astc_2d_spv.h"
++#include "bcn_bc6_astc_2d_buf_spv.h"
++#include "bcn_bc6_astc_3d_spv.h"
++#include "bcn_bc6_astc_3d_buf_spv.h"
+ #include "bcn_s3tc_frag_2d_spv.h"
+ #include "bcn_s3tc_frag_2d_buf_spv.h"
+ #include "bcn_s3tc_frag_3d_spv.h"
+@@ -120,6 +124,7 @@ static const struct bcn_shader bcn_bc4_astc = BCN_SHADER(bc4_astc, 32);
+ static const struct bcn_shader bcn_astc_bc4 = BCN_RESTORE_SHADER(astc_bc4);
+ static const struct bcn_shader bcn_eac_r11 = BCN_SHADER(eac_r11, 32);
+ static const struct bcn_shader bcn_eac_rg11 = BCN_SHADER(eac_rg11, 32);
++static const struct bcn_shader bcn_bc6_astc = BCN_SHADER(bc6_astc, 32);
+ 
+ /* Each kind is a shader and the values of its specialization constants
+  * 0 and 1 (see the shaders: USE_ALPHA/BC_VERSION for s3tc, SIGNED for the
+@@ -152,6 +157,7 @@ static const struct {
+    [VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_EAC] = {&bcn_eac_r11, {true, 0}},
+    [VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_EAC] = {&bcn_eac_rg11, {false, 0}},
+    [VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_EAC] = {&bcn_eac_rg11, {true, 0}},
++   [VK_TEXCOMPRESS_BCN_BC6H_UFLOAT_TO_ASTC] = {&bcn_bc6_astc, {0, 0}},
+    [VK_TEXCOMPRESS_BCN_BC4_UNORM_TO_R8] = {&bcn_rgtc1_8, {false, 0}},
+    [VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_R8] = {&bcn_rgtc1_8, {true, 0}},
+    [VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_RG8] = {&bcn_rgtc2_8, {false, 0}},
+@@ -455,6 +461,7 @@ vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcompress_bcn
+       [VK_TEXCOMPRESS_BCN_BC4_SNORM] = VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_EAC,
+       [VK_TEXCOMPRESS_BCN_BC5_UNORM] = VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_EAC,
+       [VK_TEXCOMPRESS_BCN_BC5_SNORM] = VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_EAC,
++      [VK_TEXCOMPRESS_BCN_BC6H_UFLOAT] = VK_TEXCOMPRESS_BCN_BC6H_UFLOAT_TO_ASTC,
+    };
+    static const enum vk_texcompress_bcn_kind to_texels[] = {
+       [VK_TEXCOMPRESS_BCN_BC4_UNORM] = VK_TEXCOMPRESS_BCN_BC4_UNORM_TO_R8,
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.h b/src/vulkan/runtime/vk_texcompress_bcn.h
+index ec41555d107..3359c57e0cc 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.h
++++ b/src/vulkan/runtime/vk_texcompress_bcn.h
+@@ -62,6 +62,7 @@ enum vk_texcompress_bcn_kind {
+    VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_EAC,
+    VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_EAC,
+    VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_EAC,
++   VK_TEXCOMPRESS_BCN_BC6H_UFLOAT_TO_ASTC,
+    VK_TEXCOMPRESS_BCN_BC4_UNORM_TO_R8,
+    VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_R8,
+    VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_RG8,
+@@ -157,7 +158,9 @@ VkResult vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompre
+  *    the BC block, vk_texcompress_bcn_restore() gives them back. They need a
+  *    GPU that ignores the bits an ASTC block's layout leaves over (Mali
+  *    does). BC4 SNORM and BC5 to EAC R11 and RG11 (bcn/bcn_eac.comp), as
+- *    large as the BC blocks, the nearest of 16 tables of values.
++ *    large as the BC blocks, the nearest of 16 tables of values. BC6H UFLOAT
++ *    to ASTC HDR (bcn/bcn_bc6_astc.comp), as large as the BC blocks, one line
++ *    of colours per block.
+  *  - texels: smaller ones than the exact decode's, half its memory. BC4/BC5
+  *    to R8/R8G8 UNORM or SNORM (bcn/bcn_rgtc.comp), each value the spec's
+  *    rounded to 8 bits; BC6H UFLOAT to E5B9G9R9_UFLOAT (bcn/bcn_bc6.comp),
+@@ -192,6 +195,8 @@ vk_texcompress_bcn_transcode_format(VkFormat format, enum vk_texcompress_bcn_tar
+          return VK_FORMAT_EAC_R11G11_UNORM_BLOCK;
+       case VK_FORMAT_BC5_SNORM_BLOCK:
+          return VK_FORMAT_EAC_R11G11_SNORM_BLOCK;
++      case VK_FORMAT_BC6H_UFLOAT_BLOCK:
++         return VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK;
+       default:
+          return VK_FORMAT_UNDEFINED;
+       }

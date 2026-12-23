@@ -1,0 +1,594 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:41:02 +0100
+Subject: [PATCH 085/106] panvk, vulkan/runtime: name the targets of the BC
+ transcodes
+
+What: vk_texcompress_bcn_transcode() and its format queries take a target:
+ blocks (what BC1's ASTC was) or texels (R8/RG8, RGB9E5). PanVK's path for
+ BC1 in ASTC becomes the one for any 4x4 blocks, PANVK_BCN_BLOCKS, and code
+ that only asks whether a format is emulated has a function of its own
+ instead of the choice of a path.
+Why: BC4, BC5 and BC6H are about to have a transcode of each kind, chosen by
+ the usage of the image, which callers without an image do not know.
+How: an enum in vk_texcompress_bcn.h; tables from the decode's kind to the
+ transcode's; panvk_bcn_is_emulated(), panvk_bcn_needs_blocks().
+Reference: docs/PLAN-FEDORA-PANVK.md D-0017 and docs/BCN-2X.md.
+Tested: Mali-G1-Ultra, together with the next patch (BC4 as ASTC).
+No functional change on: everything.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_bcn.h             | 83 ++++++++++++------
+ src/panfrost/vulkan/panvk_drirc_gen.py      |  4 +-
+ src/panfrost/vulkan/panvk_image.c           |  6 +-
+ src/panfrost/vulkan/panvk_physical_device.c | 19 ++--
+ src/panfrost/vulkan/panvk_physical_device.h |  4 +-
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c     | 13 +--
+ src/panfrost/vulkan/panvk_vX_image_view.c   |  6 +-
+ src/vulkan/runtime/vk_texcompress_bcn.c     | 50 +++++------
+ src/vulkan/runtime/vk_texcompress_bcn.h     | 97 ++++++++++++---------
+ 9 files changed, 156 insertions(+), 126 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_bcn.h b/src/panfrost/vulkan/panvk_bcn.h
+index 6bf3c469bee..875476fa403 100644
+--- a/src/panfrost/vulkan/panvk_bcn.h
++++ b/src/panfrost/vulkan/panvk_bcn.h
+@@ -27,10 +27,7 @@
+  *
+  * The path decides the hidden plane's format and how it is filled: exact
+  * (D-0016, the default), or one of the low-memory paths of D-0017 (drirc
+- * panvk_bcn_lowmem): BC1 to ASTC 4x4, BC2/BC3/BC7 to AFRC, BC4/BC5 to
+- * R8/RG8, BC6H UFLOAT to RGB9E5 (SFLOAT stays exact: no smaller format has
+- * a sign). BC4/BC5 UNORM go to AFRC too at its lowest rate
+- * (panvk_bcn_afrc_bpp=8).
++ * panvk_bcn_lowmem, panvk_bcn_select_path()).
+  *
+  * A new path is a value here, a case in panvk_bcn_select_path(),
+  * panvk_bcn_hidden_format() and panvk_bcn_store_format(), and a case where
+@@ -41,13 +38,15 @@ enum panvk_bcn_path {
+    PANVK_BCN_NONE = 0,
+    /* Decoded by vk_texcompress_bcn into the exact formats, bit-exact. */
+    PANVK_BCN_EXACT,
+-   /* BC1 transcoded by vk_texcompress_bcn into ASTC 4x4 (twice the blocks, a
+-    * quarter of the exact plane's memory), sampled with the RGBA8 decode mode:
+-    * transparent texels exact, colours at most 2/255 off, except some opaque
+-    * texels of blocks with black ones that fit no ASTC partition pattern.
+-    * Reversible: copies out of the image restore the blocks from it.
++   /* Transcoded by vk_texcompress_bcn into 4x4 blocks that the GPU samples:
++    *
++    *  - BC1 into ASTC (twice the blocks, a quarter of the exact plane's
++    *    memory), sampled with the RGBA8 decode mode: transparent texels exact,
++    *    colours at most 2/255 off, except some opaque texels of blocks with
++    *    black ones that fit no ASTC partition pattern. Reversible: copies out
++    *    of the image restore the blocks from it.
+     */
+-   PANVK_BCN_BC1_ASTC,
++   PANVK_BCN_BLOCKS,
+    /* BC4/BC5 transcoded by vk_texcompress_bcn into R8/R8G8 UNORM or SNORM
+     * (half the exact plane's memory): each value the spec's rounded to 8
+     * bits.
+@@ -72,11 +71,31 @@ enum panvk_bcn_path {
+ 
+ #define PANVK_BCN_PLANE 1
+ 
++/* Whether BC images are emulated in this format, by whatever path. */
++static inline bool
++panvk_bcn_is_emulated(const struct panvk_physical_device *pdev,
++                      VkFormat format)
++{
++   return pdev->bcn_emulation && vk_texcompress_bcn_is_bcn(format);
++}
++
++/* Whether commands may read an image's blocks (or its binding is laid out for
++ * them, as a sparse image's): then they have to be somewhere.
++ */
++static inline bool
++panvk_bcn_needs_blocks(VkImageUsageFlags2KHR usage,
++                       VkImageCreateFlags2KHR create_flags)
++{
++   return (usage & VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR) ||
++          (create_flags & (VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR |
++                           VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR));
++}
++
+ static inline enum panvk_bcn_path
+ panvk_bcn_select_path(const struct panvk_physical_device *pdev,
+                       VkFormat format)
+ {
+-   if (!pdev->bcn_emulation || !vk_texcompress_bcn_is_bcn(format))
++   if (!panvk_bcn_is_emulated(pdev, format))
+       return PANVK_BCN_NONE;
+ 
+    switch (format) {
+@@ -84,8 +103,8 @@ panvk_bcn_select_path(const struct panvk_physical_device *pdev,
+    case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+-      if (pdev->bcn_bc1_astc)
+-         return PANVK_BCN_BC1_ASTC;
++      if (pdev->bcn_astc)
++         return PANVK_BCN_BLOCKS;
+       break;
+    case VK_FORMAT_BC4_UNORM_BLOCK:
+    case VK_FORMAT_BC5_UNORM_BLOCK:
+@@ -120,9 +139,9 @@ panvk_bcn_select_path(const struct panvk_physical_device *pdev,
+ /* Whether the hidden plane gives the blocks back (vk_texcompress_bcn_restore).
+  */
+ static inline bool
+-panvk_bcn_is_reversible(enum panvk_bcn_path path)
++panvk_bcn_is_reversible(enum panvk_bcn_path path, VkFormat format)
+ {
+-   return path == PANVK_BCN_BC1_ASTC;
++   return path == PANVK_BCN_BLOCKS && vk_texcompress_bcn_can_restore(format);
+ }
+ 
+ /* Whether an emulated image has its blocks (plane 0). Only a command that
+@@ -131,15 +150,15 @@ panvk_bcn_is_reversible(enum panvk_bcn_path path)
+  * Sparse images keep them: their binding is laid out for both planes.
+  */
+ static inline bool
+-panvk_bcn_keeps_blocks(enum panvk_bcn_path path, VkImageUsageFlags2KHR usage,
++panvk_bcn_keeps_blocks(enum panvk_bcn_path path, VkFormat format,
++                       VkImageUsageFlags2KHR usage,
+                        VkImageCreateFlags2KHR create_flags)
+ {
+-   if (create_flags & (VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR |
+-                       VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR))
+-      return true;
++   if (!panvk_bcn_needs_blocks(0, create_flags) &&
++       panvk_bcn_is_reversible(path, format))
++      return false;
+ 
+-   return (usage & VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR) &&
+-          !panvk_bcn_is_reversible(path);
++   return panvk_bcn_needs_blocks(usage, create_flags);
+ }
+ 
+ /* The format of the hidden plane for an image or view in the BC format
+@@ -157,10 +176,13 @@ panvk_bcn_hidden_format(enum panvk_bcn_path path, VkFormat format)
+           format == VK_FORMAT_BC5_UNORM_BLOCK)
+          return vk_texcompress_bcn_render_format(format);
+       return vk_texcompress_bcn_emulation_format(format);
+-   case PANVK_BCN_BC1_ASTC:
++   case PANVK_BCN_BLOCKS:
++      return vk_texcompress_bcn_transcode_format(format,
++                                                 VK_TEXCOMPRESS_BCN_TO_BLOCKS);
+    case PANVK_BCN_BC45_R8:
+    case PANVK_BCN_BC6H_RGB9E5:
+-      return vk_texcompress_bcn_transcode_format(format);
++      return vk_texcompress_bcn_transcode_format(format,
++                                                 VK_TEXCOMPRESS_BCN_TO_TEXELS);
+    default:
+       return VK_FORMAT_UNDEFINED;
+    }
+@@ -168,7 +190,7 @@ panvk_bcn_hidden_format(enum panvk_bcn_path path, VkFormat format)
+ 
+ /* The format of the driver's view that fills the hidden plane: storage in
+  * a UINT format of the texel size (exact, R8/RG8, RGB9E5) or of the block size
+- * (ASTC: one texel per block), or a colour attachment in RGBA8, R8 or R8G8
++ * (blocks: one texel per block), or a colour attachment in RGBA8, R8 or R8G8
+  * UNORM (AFRC: the bytes kept for sRGB).
+  */
+ static inline VkFormat
+@@ -177,10 +199,13 @@ panvk_bcn_store_format(enum panvk_bcn_path path, VkFormat image_format)
+    switch (path) {
+    case PANVK_BCN_EXACT:
+       return vk_texcompress_bcn_store_format(image_format);
+-   case PANVK_BCN_BC1_ASTC:
++   case PANVK_BCN_BLOCKS:
++      return vk_texcompress_bcn_transcode_store_format(
++         image_format, VK_TEXCOMPRESS_BCN_TO_BLOCKS);
+    case PANVK_BCN_BC45_R8:
+    case PANVK_BCN_BC6H_RGB9E5:
+-      return vk_texcompress_bcn_transcode_store_format(image_format);
++      return vk_texcompress_bcn_transcode_store_format(
++         image_format, VK_TEXCOMPRESS_BCN_TO_TEXELS);
+    case PANVK_BCN_AFRC:
+       return vk_texcompress_bcn_render_format(image_format);
+    default:
+@@ -234,8 +259,8 @@ panvk_bcn_view_sees_hidden_plane(enum panvk_bcn_path path,
+  * image that starts out in VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT needs a
+  * decode of its zeroed blocks first. A zero block of BC1 and BC6H is opaque
+  * black, which is not zero in RGBA8 and RGBA16F (it is in RGB9E5, which has
+- * no alpha), and zeros are no ASTC or AFRC encoding to rely on. The zero blocks of BC2, BC3, BC4, BC5 and BC7
+- * decode to zeros.
++ * no alpha), and zeros are no ASTC or AFRC encoding to rely on. The
++ * zero blocks of BC2, BC3, BC4, BC5 and BC7 decode to zeros.
+  */
+ static inline bool
+ panvk_bcn_zeros_need_fill(enum panvk_bcn_path path, VkFormat format)
+@@ -253,7 +278,7 @@ panvk_bcn_zeros_need_fill(enum panvk_bcn_path path, VkFormat format)
+       default:
+          return false;
+       }
+-   case PANVK_BCN_BC1_ASTC:
++   case PANVK_BCN_BLOCKS:
+    case PANVK_BCN_AFRC:
+       return true;
+    default:
+diff --git a/src/panfrost/vulkan/panvk_drirc_gen.py b/src/panfrost/vulkan/panvk_drirc_gen.py
+index 47626620f96..8c7af3b8dab 100644
+--- a/src/panfrost/vulkan/panvk_drirc_gen.py
++++ b/src/panfrost/vulkan/panvk_drirc_gen.py
+@@ -49,8 +49,8 @@ def declare_options():
+           "Keep emulated BC images in less memory than the exact decode: BC1 as "
+           "ASTC 4x4 that also holds the blocks (twice their size; texels at most "
+           "2/255 off and transparent ones exact, except some opaque texels of "
+-          "blocks whose black texels fit no ASTC partition pattern), BC4/BC5 as R8/RG8 (half the memory; values "
+-          "rounded to 8 bits), "
++          "blocks whose black texels fit no ASTC partition pattern), BC4/BC5 as "
++          "R8/RG8 (half the memory; values rounded to 8 bits), "
+           "BC2/BC3/BC7 with fixed-rate compression where the GPU has it "
+           "(panvk_bcn_afrc_bpp), BC6H UFLOAT as RGB9E5 (half the memory, "
+           "within 1/512 of a texel's largest channel); not conformant",
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 447a251af1f..0374270d1c7 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -793,8 +793,8 @@ panvk_image_init(struct panvk_image *image,
+    image->bcn_path = panvk_bcn_select_path(phys_dev, image->vk.format);
+    image->bcn_no_blocks =
+       image->bcn_path != PANVK_BCN_NONE &&
+-      !panvk_bcn_keeps_blocks(image->bcn_path, image->vk.usage,
+-                              image->vk.create_flags);
++      !panvk_bcn_keeps_blocks(image->bcn_path, image->vk.format,
++                              image->vk.usage, image->vk.create_flags);
+ 
+    /* Add any create/usage flags that might be needed for meta operations.
+     * This is run before the modifier selection because some
+@@ -1065,7 +1065,7 @@ panvk_bcn_stats_log(struct panvk_device *dev, const char *why)
+ {
+    static const char *names[PANVK_BCN_PATH_COUNT] = {
+       [PANVK_BCN_EXACT] = "exact",
+-      [PANVK_BCN_BC1_ASTC] = "BC1->ASTC",
++      [PANVK_BCN_BLOCKS] = "4x4 blocks",
+       [PANVK_BCN_BC45_R8] = "BC4/5->R8",
+       [PANVK_BCN_AFRC] = "AFRC",
+       [PANVK_BCN_BC6H_RGB9E5] = "BC6H->RGB9E5",
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 0f11b866d72..bed7e8955bb 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -422,7 +422,7 @@ bcn_needs_emulation(const struct panvk_physical_device *device,
+ #endif
+ }
+ 
+-/* The low-memory BC1 path needs ASTC 4x4 LDR textures, UNORM and sRGB. */
++/* The low-memory ASTC path needs 4x4 LDR textures, UNORM and sRGB. */
+ static bool
+ bcn_can_use_astc(const struct panvk_physical_device *device)
+ {
+@@ -555,9 +555,9 @@ init_common(struct panvk_physical_device *device,
+       vk_warn_non_conformant_implementation("panvk");
+ 
+    device->bcn_emulation = bcn_needs_emulation(device, instance, arch);
+-   device->bcn_bc1_astc = device->bcn_emulation &&
+-                          instance->drirc.misc.bcn_lowmem &&
+-                          bcn_can_use_astc(device);
++   device->bcn_astc = device->bcn_emulation &&
++                      instance->drirc.misc.bcn_lowmem &&
++                      bcn_can_use_astc(device);
+    device->bcn_bc45_r8 = device->bcn_emulation &&
+                          instance->drirc.misc.bcn_lowmem;
+    device->bcn_bc6h_rgb9e5 = device->bcn_emulation &&
+@@ -1079,7 +1079,7 @@ get_image_format_features(struct panvk_physical_device *physical_device,
+    const struct vk_format_ycbcr_info *ycbcr_info =
+          vk_format_get_ycbcr_info(format);
+ 
+-   if (panvk_bcn_select_path(physical_device, format) != PANVK_BCN_NONE) {
++   if (panvk_bcn_is_emulated(physical_device, format)) {
+       /* The hidden plane's format supports min/max filtering like every
+        * sampled format on v10+.
+        */
+@@ -1283,8 +1283,7 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
+    /* Emulated BC is optimal tiling only: no linear, no modifiers
+     * (panvk_bcn.h).
+     */
+-   const bool bcn =
+-      panvk_bcn_select_path(physical_device, format) != PANVK_BCN_NONE;
++   const bool bcn = panvk_bcn_is_emulated(physical_device, format);
+    VkFormatFeatureFlags2 linear = bcn ? 0 : tex;
+ 
+    VkFormatFeatureFlags tex_legacy = vk_format_features2_to_features(tex);
+@@ -1492,8 +1491,7 @@ get_image_format_properties(struct panvk_physical_device *physical_device,
+    /* Emulated BC: what panvk_bcn.h supports and nothing a view format could
+     * add (EXTENDED_USAGE), as RADV and ANV do for their emulated formats.
+     */
+-   if (panvk_bcn_select_path(physical_device, info->format) !=
+-       PANVK_BCN_NONE) {
++   if (panvk_bcn_is_emulated(physical_device, info->format)) {
+       if (info->tiling != VK_IMAGE_TILING_OPTIMAL ||
+           info->type == VK_IMAGE_TYPE_1D ||
+           (image_flags & (VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR |
+@@ -1685,8 +1683,7 @@ panvk_get_external_image_format_properties(
+       panvk_get_external_memory_handle_types(physical_device);
+ 
+    /* The hidden plane of emulated BC has no place in shared memory. */
+-   if (panvk_bcn_select_path(physical_device, pImageFormatInfo->format) !=
+-       PANVK_BCN_NONE) {
++   if (panvk_bcn_is_emulated(physical_device, pImageFormatInfo->format)) {
+       return panvk_errorf(physical_device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                           "emulated BC formats cannot be external");
+    }
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index 35efa0e9328..bbf7b6ac166 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -68,10 +68,10 @@ struct panvk_physical_device {
+     */
+    bool bcn_emulation;
+ 
+-   /* Emulated BC1 images keep ASTC 4x4 in the hidden plane (drirc
++   /* Emulated BC images may keep ASTC 4x4 in the hidden plane (drirc
+     * panvk_bcn_lowmem, the GPU samples ASTC LDR).
+     */
+-   bool bcn_bc1_astc;
++   bool bcn_astc;
+ 
+    /* Emulated BC4/BC5 images keep R8/RG8 in the hidden plane (drirc
+     * panvk_bcn_lowmem).
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index 4e792459982..7ea580bc342 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -271,8 +271,8 @@ struct panvk_bcn_region {
+    uint32_t slice_blocks;
+ };
+ 
+-/* Decode (exact, AFRC) or transcode (ASTC, R8/RG8, RGB9E5) one region into the
+- * hidden plane.
++/* Decode (exact, AFRC) or transcode (blocks, R8/RG8, RGB9E5) one region into
++ * the hidden plane.
+  */
+ static void
+ cmd_bcn_fill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+@@ -336,12 +336,15 @@ cmd_bcn_fill(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+          &dev->vk, &dev->bcn, panvk_cmd_buffer_to_handle(cmdbuf),
+          img->vk.format, img->vk.image_type, &src, dst, offset, extent);
+       break;
+-   case PANVK_BCN_BC1_ASTC:
++   case PANVK_BCN_BLOCKS:
+    case PANVK_BCN_BC45_R8:
+    case PANVK_BCN_BC6H_RGB9E5:
+       result = vk_texcompress_bcn_transcode(
+          &dev->vk, &dev->bcn, panvk_cmd_buffer_to_handle(cmdbuf),
+-         img->vk.format, img->vk.image_type, &src, dst, offset, extent);
++         img->vk.format,
++         img->bcn_path == PANVK_BCN_BLOCKS ? VK_TEXCOMPRESS_BCN_TO_BLOCKS
++                                           : VK_TEXCOMPRESS_BCN_TO_TEXELS,
++         img->vk.image_type, &src, dst, offset, extent);
+       break;
+    case PANVK_BCN_AFRC:
+       result = vk_texcompress_bcn_render(
+@@ -515,7 +518,7 @@ cmd_bcn_restore(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+    const bool is_3d = img->vk.image_type == VK_IMAGE_TYPE_3D;
+    struct panvk_cmd_meta_compute_save_ctx save = {0};
+ 
+-   assert(panvk_bcn_is_reversible(img->bcn_path));
++   assert(panvk_bcn_is_reversible(img->bcn_path, img->vk.format));
+    meta_compute_start(cmdbuf, &save);
+    for (uint32_t i = 0; i < copy->regionCount; i++) {
+       const VkDeviceMemoryImageCopyKHR *c = &copy->pRegions[i];
+diff --git a/src/panfrost/vulkan/panvk_vX_image_view.c b/src/panfrost/vulkan/panvk_vX_image_view.c
+index 3a75828a066..9bdd8555324 100644
+--- a/src/panfrost/vulkan/panvk_vX_image_view.c
++++ b/src/panfrost/vulkan/panvk_vX_image_view.c
+@@ -428,10 +428,10 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
+          /* ASTC: the RGBA8 decode mode, where every endpoint of the
+           * transcode decodes exactly (sRGB is always decoded that way)
+           */
+-         if (image->bcn_path == PANVK_BCN_BC1_ASTC)
++         if (image->bcn_path == PANVK_BCN_BLOCKS)
+             view->pview.astc.narrow = true;
+-      } else if (image->bcn_path != PANVK_BCN_BC1_ASTC) {
+-         /* ASTC's store view is one texel per block, as measured */
++      } else if (image->bcn_path != PANVK_BCN_BLOCKS) {
++         /* a store view of blocks is one texel per block, as measured */
+          view->vk.extent =
+             vk_image_mip_level_extent(&image->vk, view->vk.base_mip_level);
+          if (image->bcn_path == PANVK_BCN_AFRC) {
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.c b/src/vulkan/runtime/vk_texcompress_bcn.c
+index c856a6e8969..77abfd57dd5 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.c
++++ b/src/vulkan/runtime/vk_texcompress_bcn.c
+@@ -420,37 +420,27 @@ vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompress_bcn_st
+ 
+ VkResult
+ vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcompress_bcn_state *bcn, VkCommandBuffer cmd,
+-                             VkFormat format, VkImageType image_type, const struct vk_texcompress_bcn_source *src,
+-                             VkImageView dst_view, VkOffset3D offset, VkExtent3D extent)
++                             VkFormat format, enum vk_texcompress_bcn_target target, VkImageType image_type,
++                             const struct vk_texcompress_bcn_source *src, VkImageView dst_view, VkOffset3D offset,
++                             VkExtent3D extent)
+ {
+-   assert(vk_texcompress_bcn_can_transcode(format));
+-   enum vk_texcompress_bcn_kind kind;
+-   switch (bcn_kind(format)) {
+-   case VK_TEXCOMPRESS_BCN_BC1_RGB:
+-      kind = VK_TEXCOMPRESS_BCN_BC1_RGB_TO_ASTC;
+-      break;
+-   case VK_TEXCOMPRESS_BCN_BC1_RGBA:
+-      kind = VK_TEXCOMPRESS_BCN_BC1_RGBA_TO_ASTC;
+-      break;
+-   case VK_TEXCOMPRESS_BCN_BC4_UNORM:
+-      kind = VK_TEXCOMPRESS_BCN_BC4_UNORM_TO_R8;
+-      break;
+-   case VK_TEXCOMPRESS_BCN_BC4_SNORM:
+-      kind = VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_R8;
+-      break;
+-   case VK_TEXCOMPRESS_BCN_BC5_UNORM:
+-      kind = VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_RG8;
+-      break;
+-   case VK_TEXCOMPRESS_BCN_BC5_SNORM:
+-      kind = VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_RG8;
+-      break;
+-   case VK_TEXCOMPRESS_BCN_BC6H_UFLOAT:
+-      kind = VK_TEXCOMPRESS_BCN_BC6H_UFLOAT_TO_RGB9E5;
+-      break;
+-   default:
+-      UNREACHABLE("no transcode for this format");
+-   }
+-   return bcn_record(device, bcn, cmd, kind, image_type, src, dst_view, offset, extent);
++   /* by the kind of the exact decode */
++   static const enum vk_texcompress_bcn_kind to_blocks[] = {
++      [VK_TEXCOMPRESS_BCN_BC1_RGB] = VK_TEXCOMPRESS_BCN_BC1_RGB_TO_ASTC,
++      [VK_TEXCOMPRESS_BCN_BC1_RGBA] = VK_TEXCOMPRESS_BCN_BC1_RGBA_TO_ASTC,
++   };
++   static const enum vk_texcompress_bcn_kind to_texels[] = {
++      [VK_TEXCOMPRESS_BCN_BC4_UNORM] = VK_TEXCOMPRESS_BCN_BC4_UNORM_TO_R8,
++      [VK_TEXCOMPRESS_BCN_BC4_SNORM] = VK_TEXCOMPRESS_BCN_BC4_SNORM_TO_R8,
++      [VK_TEXCOMPRESS_BCN_BC5_UNORM] = VK_TEXCOMPRESS_BCN_BC5_UNORM_TO_RG8,
++      [VK_TEXCOMPRESS_BCN_BC5_SNORM] = VK_TEXCOMPRESS_BCN_BC5_SNORM_TO_RG8,
++      [VK_TEXCOMPRESS_BCN_BC6H_UFLOAT] = VK_TEXCOMPRESS_BCN_BC6H_UFLOAT_TO_RGB9E5,
++   };
++   const enum vk_texcompress_bcn_kind kind = bcn_kind(format);
++
++   assert(vk_texcompress_bcn_can_transcode(format, target));
++   return bcn_record(device, bcn, cmd, target == VK_TEXCOMPRESS_BCN_TO_BLOCKS ? to_blocks[kind] : to_texels[kind],
++                     image_type, src, dst_view, offset, extent);
+ }
+ 
+ VkResult
+diff --git a/src/vulkan/runtime/vk_texcompress_bcn.h b/src/vulkan/runtime/vk_texcompress_bcn.h
+index 41617f026b6..ef7ae28b22d 100644
+--- a/src/vulkan/runtime/vk_texcompress_bcn.h
++++ b/src/vulkan/runtime/vk_texcompress_bcn.h
+@@ -140,42 +140,48 @@ VkResult vk_texcompress_bcn_decode(struct vk_device *device, struct vk_texcompre
+                                    VkOffset3D offset, VkExtent3D extent);
+ 
+ /* The transcoders, for drivers that keep emulated BC images in less memory
+- * than the exact decode:
++ * than the exact decode. To
+  *
+- *  - BC1 to ASTC 4x4 (bcn/bcn_bc1_astc.comp), near exact when sampled with
+- *    the R8G8B8A8_UNORM decode mode of VK_EXT_astc_decode_mode, transparent
+- *    texels exact. Reversible: the ASTC block holds the 64 bits of the BC1
+- *    block, vk_texcompress_bcn_restore() gives them back. It needs a GPU
+- *    that ignores the bits an ASTC block's layout leaves over (Mali does).
+- *  - BC4/BC5 to R8/R8G8 UNORM or SNORM (bcn/bcn_rgtc.comp): each value is
+- *    the spec's rounded to 8 bits, half the memory of the exact decode.
+- *  - BC6H UFLOAT to E5B9G9R9_UFLOAT (bcn/bcn_bc6.comp): half the memory of
+- *    the exact decode, within 1/512 of the texel's largest channel.
++ *  - blocks: 4x4 blocks that other GPUs sample, one per BC block and no
++ *    larger than 16 bytes. BC1 to ASTC (bcn/bcn_bc1_astc.comp), near exact
++ *    when sampled with the R8G8B8A8_UNORM decode mode of
++ *    VK_EXT_astc_decode_mode, transparent texels exact. Reversible: the ASTC
++ *    block holds the 64 bits of the BC1 block, vk_texcompress_bcn_restore()
++ *    gives them back. It needs a GPU that ignores the bits an ASTC block's
++ *    layout leaves over (Mali does).
++ *  - texels: smaller ones than the exact decode's, half its memory. BC4/BC5
++ *    to R8/R8G8 UNORM or SNORM (bcn/bcn_rgtc.comp), each value the spec's
++ *    rounded to 8 bits; BC6H UFLOAT to E5B9G9R9_UFLOAT (bcn/bcn_bc6.comp),
++ *    within 1/512 of the texel's largest channel.
+  *
+  * Same views and rules as the decode, except the destination: a view of
+  * the image in vk_texcompress_bcn_transcode_format(), through
+- * vk_texcompress_bcn_transcode_store_format() (ASTC: R32G32B32A32_UINT,
+- * one texel per block), storage, GENERAL layout. Offsets and extents are in
+- * texels of the BC image.
++ * vk_texcompress_bcn_transcode_store_format() (blocks: a UINT format of
++ * their size, one texel per block), storage, GENERAL layout. Offsets and
++ * extents are in texels of the BC image.
+  */
+-static inline bool
+-vk_texcompress_bcn_can_transcode(VkFormat format)
+-{
+-   return (format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK) ||
+-          (format >= VK_FORMAT_BC4_UNORM_BLOCK && format <= VK_FORMAT_BC5_SNORM_BLOCK) ||
+-          format == VK_FORMAT_BC6H_UFLOAT_BLOCK;
+-}
++enum vk_texcompress_bcn_target {
++   VK_TEXCOMPRESS_BCN_TO_BLOCKS,
++   VK_TEXCOMPRESS_BCN_TO_TEXELS,
++};
+ 
+ static inline VkFormat
+-vk_texcompress_bcn_transcode_format(VkFormat format)
++vk_texcompress_bcn_transcode_format(VkFormat format, enum vk_texcompress_bcn_target target)
+ {
++   if (target == VK_TEXCOMPRESS_BCN_TO_BLOCKS) {
++      switch (format) {
++      case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
++      case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
++         return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
++      case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
++      case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
++         return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
++      default:
++         return VK_FORMAT_UNDEFINED;
++      }
++   }
++
+    switch (format) {
+-   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+-   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+-      return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+-   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+-   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+-      return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+    case VK_FORMAT_BC4_UNORM_BLOCK:
+       return VK_FORMAT_R8_UNORM;
+    case VK_FORMAT_BC4_SNORM_BLOCK:
+@@ -191,28 +197,37 @@ vk_texcompress_bcn_transcode_format(VkFormat format)
+    }
+ }
+ 
++static inline bool
++vk_texcompress_bcn_can_transcode(VkFormat format, enum vk_texcompress_bcn_target target)
++{
++   return vk_texcompress_bcn_transcode_format(format, target) != VK_FORMAT_UNDEFINED;
++}
++
+ static inline VkFormat
+-vk_texcompress_bcn_transcode_store_format(VkFormat format)
++vk_texcompress_bcn_transcode_store_format(VkFormat format, enum vk_texcompress_bcn_target target)
+ {
+-   switch (vk_texcompress_bcn_transcode_format(format)) {
+-   case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
+-   case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
+-      return VK_FORMAT_R32G32B32A32_UINT;
+-   case VK_FORMAT_R8_UNORM:
+-   case VK_FORMAT_R8_SNORM:
++   const VkFormat to = vk_texcompress_bcn_transcode_format(format, target);
++
++   if (to == VK_FORMAT_UNDEFINED)
++      return VK_FORMAT_UNDEFINED;
++
++   switch (vk_format_get_blocksize(to)) {
++   case 1:
+       return VK_FORMAT_R8_UINT;
+-   case VK_FORMAT_R8G8_UNORM:
+-   case VK_FORMAT_R8G8_SNORM:
++   case 2:
+       return VK_FORMAT_R8G8_UINT;
+-   case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
++   case 4:
+       return VK_FORMAT_R32_UINT;
++   case 8:
++      return VK_FORMAT_R32G32_UINT;
+    default:
+-      return VK_FORMAT_UNDEFINED;
++      return VK_FORMAT_R32G32B32A32_UINT;
+    }
+ }
+ 
+ VkResult vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcompress_bcn_state *bcn,
+-                                      VkCommandBuffer cmd, VkFormat format, VkImageType image_type,
++                                      VkCommandBuffer cmd, VkFormat format,
++                                      enum vk_texcompress_bcn_target target, VkImageType image_type,
+                                       const struct vk_texcompress_bcn_source *src, VkImageView dst_view,
+                                       VkOffset3D offset, VkExtent3D extent);
+ 
+@@ -220,8 +235,8 @@ VkResult vk_texcompress_bcn_transcode(struct vk_device *device, struct vk_texcom
+  * from an image that only vk_texcompress_bcn_transcode() wrote. So the image
+  * need not keep the blocks next to it to be copied from.
+  *
+- * src_view is a view in vk_texcompress_bcn_transcode_store_format() as a
+- * sampled image in src_layout; the blocks of the texels
++ * src_view is a view of the image of blocks (VK_TEXCOMPRESS_BCN_TO_BLOCKS)
++ * in its store format as a sampled image in src_layout; the blocks of the texels
+  * offset..offset+extent go to dst's memory (address, a multiple of the block
+  * size; row_blocks and slice_blocks as for a source).
+  */

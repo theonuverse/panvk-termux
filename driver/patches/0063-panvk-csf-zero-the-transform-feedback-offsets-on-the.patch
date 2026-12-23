@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:06:20 +0100
-Subject: [PATCH 63/83] panvk/csf: zero the transform feedback offsets on the
+Subject: [PATCH 063/106] panvk/csf: zero the transform feedback offsets on the
  GPU, refresh all query reports
 
 What: vkCmdBeginTransformFeedbackEXT zeroes the offsets slot with CS stores
