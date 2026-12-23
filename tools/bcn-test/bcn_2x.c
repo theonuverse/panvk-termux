@@ -2,9 +2,11 @@
  * docs/BCN-2X.md, step 2, on the PC: proofs and quality of the encoders that
  * keep BC textures at twice their blocks. Our own code.
  *   bcn_2x proof-bc1 | proof-bc4 [million random blocks]
+ *   SPV=<directory> bcn_2x legal bc2 | bc3 | bc6 | bc7 [million random blocks]
  *   bcn_2x quality <format> <file.dds | kind_name.rgba | hdr_name.rgbaf> ...
  *     every way of the format (today's and the new ones) against the exact
  *     decode: PSNR over everything, the worst texture, the largest error
+ *   bcn_2x blocks <format> <out> <files>: their blocks in the format, as a file
  *   bcn_2x encoders <files>: the test encoders against their sources
  * Build: tools/bcn-test/bcn_2x.sh
  */
@@ -30,6 +32,39 @@ _util_cpu_detect_once(void)
 #include "astc_fit.h"
 #include "bcn_ref.h"
 #include "bcn_lowmem_ref.h"
+#include "bcn_shader.h"
+
+/* With SPV=<directory of the driver's shaders as .spv> the new ways are what
+ * those shaders make (on lavapipe, or DEVICE=<name>), not the references
+ * here.
+ */
+static struct sh
+shader(const char *name, uint32_t spec)
+{
+   char path[512];
+   if (!sh.dev)
+      sh_init(getenv("DEVICE") ? getenv("DEVICE") : "llvmpipe");
+   snprintf(path, sizeof(path), "%s/%s.spv", getenv("SPV"), name);
+   return sh_load(path, spec, 0);
+}
+
+/* what shader `name` makes of blocks (in bytes each): nb of `out` bytes; NULL
+ * without SPV or when the directory does not have it
+ */
+static void *
+made_by(const char *name, uint32_t spec, const void *blocks, size_t in, size_t nb, size_t out)
+{
+   char path[512];
+   snprintf(path, sizeof(path), "%s/%s.spv", getenv("SPV") ? getenv("SPV") : "", name);
+   FILE *f = getenv("SPV") ? fopen(path, "rb") : NULL;
+   if (!f)
+      return NULL;
+   fclose(f);
+   const struct sh s = shader(name, spec);
+   void *made = malloc(nb * out);
+   sh_encode(&s, blocks, in, nb, made, out);
+   return made;
+}
 
 static inline uint64_t
 mix(uint64_t x) /* splitmix64: a random block per index, in any order */
@@ -244,6 +279,104 @@ load(const char *path, struct texture *t)
    return true;
 }
 
+/* The BC blocks of a texture in a format: a DDS file's own where they are of
+ * that format, else from the test encoders. bc1 (RGB), bc1a, bc4, bc5, bc2,
+ * bc3, bc7, bc6.
+ */
+static size_t
+block_bytes(const char *fmt)
+{
+   return !strncmp(fmt, "bc1", 3) || !strcmp(fmt, "bc4") ? 8 : 16;
+}
+
+static bool
+has_format(const struct texture *t, const char *fmt)
+{
+   if (!strcmp(fmt, "bc6"))
+      return true;
+   if (t->hdr)
+      return false;
+   if (!strncmp(fmt, "bc1", 3))
+      return !t->bc3;
+   return !strcmp(fmt, "bc5") || !strcmp(fmt, "bc7") || !t->bc1;
+}
+
+static void
+bc_block(const struct texture *t, const char *fmt, size_t i, uint8_t *b)
+{
+   const float(*px)[4] = (const float(*)[4])t->px[i];
+   float v[2][16];
+   for (unsigned k = 0; k < 16; k++)
+      v[0][k] = px[k][0], v[1][k] = px[k][1];
+   if (!strncmp(fmt, "bc1", 3)) {
+      if (t->bc1)
+         memcpy(b, t->blocks + 8 * i, 8);
+      else
+         enc_bc1(px, !strcmp(fmt, "bc1a") && t->alpha, false, b);
+   } else if (!strcmp(fmt, "bc4")) {
+      if (t->bc3)
+         memcpy(b, t->blocks + 16 * i, 8);
+      else
+         enc_bc4(v[0], b);
+   } else if (!strcmp(fmt, "bc5")) {
+      enc_bc4(v[0], b);
+      enc_bc4(v[1], b + 8);
+   } else if (!strcmp(fmt, "bc7")) {
+      enc_bc7(px, 0xff, b);
+   } else if (!strcmp(fmt, "bc6")) {
+      float src[16][4];
+      for (unsigned k = 0; k < 16; k++)
+         for (unsigned c = 0; c < 4; c++)
+            src[k][c] = fminf(_mesa_float_to_half(fminf(fmaxf(t->hdr ? px[k][c] : powf(px[k][c] / 255, 2.2f), 0), 65504)),
+                              0x7bff);
+      enc_bc6h((const float(*)[4])src, b);
+   } else if (t->bc3) {
+      memcpy(b, t->blocks + 16 * i, 16);
+   } else {
+      for (unsigned k = 0; k < 16; k++)
+         v[0][k] = px[k][3];
+      enc_bc4(v[0], b);
+      enc_bc1(px, false, true, b + 8);
+      if (!strcmp(fmt, "bc2"))
+         for (unsigned k = 0; k < 16; k += 2)
+            b[k / 2] = (int)(v[0][k] / 17 + 0.5f) | (int)(v[0][k + 1] / 17 + 0.5f) << 4;
+   }
+}
+
+static uint8_t *
+bc_blocks(const struct texture *t, const char *fmt)
+{
+   const size_t nb = (size_t)t->w * t->h, bb = block_bytes(fmt);
+   uint8_t *b = malloc(nb * bb);
+#pragma omp parallel for schedule(dynamic, 64)
+   for (size_t i = 0; i < nb; i++)
+      bc_block(t, fmt, i, b + i * bb);
+   return b;
+}
+
+/* writes the blocks of all the files after each other */
+static int
+write_blocks(const char *fmt, const char *out, int n, char **files)
+{
+   FILE *f = fopen(out, "wb");
+   if (!f)
+      return perror(out), 1;
+   for (int i = 0; i < n; i++) {
+      struct texture t;
+      if (!load(files[i], &t))
+         continue;
+      if (has_format(&t, fmt)) {
+         uint8_t *b = bc_blocks(&t, fmt);
+         fwrite(b, block_bytes(fmt), (size_t)t.w * t.h, f);
+         free(b);
+      }
+      free(t.px);
+      free(t.blocks);
+   }
+   printf("%s: %ld blocks\n", out, ftell(f) / (long)block_bytes(fmt));
+   return fclose(f) != 0;
+}
+
 /* ---- errors ------------------------------------------------------------------- */
 
 struct way {
@@ -300,13 +433,11 @@ quality_bc1(const struct texture *t, bool alpha, struct way *w, unsigned long *k
 {
    double ek[2][BC1_KINDS] = {{0}};
    const size_t nb = (size_t)t->w * t->h;
+   uint8_t(*blocks)[8] = (uint8_t(*)[8])bc_blocks(t, alpha ? "bc1a" : "bc1");
+   a4_u128 *made = made_by("bcn_bc1_astc", alpha, blocks, 8, nb, 16);
 #pragma omp parallel for reduction(+ : kinds[:BC1_KINDS], ek[:2][:BC1_KINDS])
    for (size_t i = 0; i < nb; i++) {
-      uint8_t b[8], ref[16][4], o[16], model[16][4];
-      if (t->bc1)
-         memcpy(b, t->blocks + 8 * i, 8);
-      else
-         enc_bc1((const float(*)[4])t->px[i], alpha && t->alpha, false, b);
+      uint8_t ref[16][4], o[16], model[16][4], *b = blocks[i];
       for (int k = 0; k < 16; k++)
          ref_s3tc_color(b, k, false, alpha, ref[k]);
       float e[16][4], v[16][4];
@@ -314,7 +445,8 @@ quality_bc1(const struct texture *t, bool alpha, struct way *w, unsigned long *k
       lm_bc1_to_astc(b, alpha, o, model, &st);
       unsigned kind;
       uint16_t d[16][4];
-      a4_decode(bc1_to_astc(b, alpha, &kind), A4_UNORM8, d, NULL);
+      const a4_u128 a = bc1_to_astc(b, alpha, &kind);
+      a4_decode(made ? made[i] : a, A4_UNORM8, d, NULL);
       kinds[kind]++;
       for (unsigned k = 0; k < 16; k++)
          for (unsigned c = 0; c < 4; c++)
@@ -343,6 +475,8 @@ quality_bc1(const struct texture *t, bool alpha, struct way *w, unsigned long *k
             printf("%s%7.3f", k ? " " : p ? "  | reversible " : "  today ", 1e6 * ek[p][k] / nb / 16 / (alpha ? 4 : 3));
       printf("\n");
    }
+   free(blocks);
+   free(made);
 }
 
 /* the channel a BC4 texture is made of: a mask's red, a BC3 file's alpha */
@@ -350,23 +484,18 @@ static void
 quality_bc4(const struct texture *t, struct way *w, unsigned long *kinds)
 {
    const size_t nb = (size_t)t->w * t->h;
+   uint8_t(*blocks)[8] = (uint8_t(*)[8])bc_blocks(t, "bc4");
+   a4_u128 *made = made_by("bcn_bc4_astc", 0, blocks, 8, nb, 16);
 #pragma omp parallel for schedule(dynamic, 64) reduction(+ : kinds[:BC4_KINDS])
    for (size_t i = 0; i < nb; i++) {
-      uint8_t b[8], o[8];
-      if (t->bc3) {
-         memcpy(b, t->blocks + 16 * i, 8);
-      } else {
-         float v[16];
-         for (unsigned k = 0; k < 16; k++)
-            v[k] = t->px[i][k][0];
-         enc_bc4(v, b);
-      }
+      uint8_t *b = blocks[i], o[8];
       double ref[16], eac[16];
       for (int k = 0; k < 16; k++)
          ref[k] = ref_rgtc(b, k, false);
       unsigned kind;
       uint16_t d[2][16][4];
       a4_u128 a = bc4_to_astc(b, &kind);
+      a = made ? made[i] : a;
       a4_decode(a, A4_RAW16, d[0], NULL), a4_decode(a, A4_UNORM8, d[1], NULL);
       kinds[kind]++;
       lm_eac_encode(ref, false, o, eac);
@@ -380,6 +509,8 @@ quality_bc4(const struct texture *t, struct way *w, unsigned long *kinds)
       for (unsigned k = 0; k < 4; k++)
          way_block(&w[k], e[k], 1);
    }
+   free(blocks);
+   free(made);
 }
 
 /* the two ends and a level each for 16 values in 0..1 with `n` levels of range
@@ -425,21 +556,22 @@ quality_bc5(const struct texture *t, struct way *w)
    const size_t nb = (size_t)t->w * t->h;
    struct a4_layout l5, l6;
    bcn2x_must(&l5, W5, 1, 1, 4, 0), bcn2x_must(&l6, W6, 1, 1, 4, 0);
+   uint8_t(*blocks)[16] = (uint8_t(*)[16])bc_blocks(t, "bc5");
+   uint8_t(*made)[16] = made_by("bcn_eac_rg11", 0, blocks, 16, nb, 16);
 #pragma omp parallel for schedule(dynamic, 64)
    for (size_t i = 0; i < nb; i++) {
-      uint8_t b[16], o[8];
+      uint8_t *b = blocks[i], o[8];
       float e[5][16][4];
       double ref[2][16], best[2] = {0};
       uint8_t code[2][18], wt[2][32];
       for (unsigned c = 0; c < 2; c++) {
-         float v[16];
-         for (unsigned k = 0; k < 16; k++)
-            v[k] = t->px[i][k][c];
-         enc_bc4(v, b + 8 * c);
          double eac[16];
          for (int k = 0; k < 16; k++)
             ref[c][k] = ref_rgtc(b + 8 * c, k, false);
-         lm_eac_encode(ref[c], false, o, eac);
+         if (made)
+            lm_eac_decode(made[i] + 8 * c, false, eac);
+         else
+            lm_eac_encode(ref[c], false, o, eac);
          for (unsigned k = 0; k < 16; k++)
             e[0][k][c] = floor(ref[c][k] * 255 + 0.5) / 255 - ref[c][k], e[1][k][c] = eac[k] - ref[c][k];
          for (unsigned p = 0; p < 2; p++) {
@@ -462,64 +594,119 @@ quality_bc5(const struct texture *t, struct way *w)
       for (unsigned k = 0; k < 5; k++)
          way_block(&w[k], e[k], 2);
    }
+   free(blocks);
+   free(made);
 }
 
-/* BC2, BC3 and BC7 next to ASTC, by the thorough encoder, on every STEP-th
- * block. HIST=1: which layouts it took
+/* a texture's block as BC2, BC3 or BC7, and what it holds */
+static void
+astc_source(const struct texture *t, size_t i, const char *fmt, uint8_t b[16], float px[16][4])
+{
+   if (!strcmp(fmt, "bc7")) {
+      enc_bc7((const float(*)[4])t->px[i], 0xff, b);
+      for (int k = 0; k < 16; k++) {
+         uint8_t o[4];
+         fetch_rgba_unorm_from_block(b, o, k);
+         for (unsigned c = 0; c < 4; c++)
+            px[k][c] = o[c];
+      }
+      return;
+   }
+   if (t->bc3) {
+      memcpy(b, t->blocks + 16 * i, 16);
+   } else {
+      float v[16];
+      for (unsigned k = 0; k < 16; k++)
+         v[k] = t->px[i][k][3];
+      enc_bc4(v, b);
+      enc_bc1((const float(*)[4])t->px[i], false, true, b + 8);
+      if (!strcmp(fmt, "bc2"))
+         for (unsigned k = 0; k < 16; k += 2)
+            b[k / 2] = (int)(v[k] / 17 + 0.5f) | (int)(v[k + 1] / 17 + 0.5f) << 4;
+   }
+   for (int k = 0; k < 16; k++) {
+      uint8_t o[4];
+      ref_s3tc_color(b + 8, k, true, true, o);
+      for (unsigned c = 0; c < 3; c++)
+         px[k][c] = o[c];
+      px[k][3] = !strcmp(fmt, "bc2") ? (b[k / 2] >> (k % 2 * 4) & 15) * 17 : ref_rgtc(b, k, false) * 255;
+   }
+}
+
+/* the ASTC block `o` as a way: what it is off the texels, m: view RGBA8 */
+static void
+astc_way(struct way *w, a4_u128 o, const float px[16][4], unsigned m)
+{
+   float e[16][4];
+   uint16_t d[16][4];
+   a4_decode(o, m ? A4_UNORM8 : A4_RAW16, d, NULL);
+   for (unsigned k = 0; k < 16; k++)
+      for (unsigned c = 0; c < 4; c++)
+         e[k][c] = d[k][c] / (m ? 255.0f : 65535.0f) - px[k][c] / 255;
+   way_block(w, e, 4);
+}
+
+/* WORST=1: how much more squared error the shader has, by the best layout */
+static double excess[256];
+
+/* BC2, BC3 and BC7 next to ASTC, by the thorough encoder and with SPV by the
+ * shader, on every STEP-th block. HIST=1: which layouts it took. SEEDS=0
+ * leaves the thorough one out, WORST=1: the shader's worst blocks,
+ * TEXELS=1: with their texels
  */
 static void
 quality_astc(const struct texture *t, const char *fmt, struct way *w, unsigned long *hist)
 {
-   const size_t nb = (size_t)t->w * t->h, step = getenv("STEP") ? atoi(getenv("STEP")) : 16;
+   const size_t step = getenv("STEP") ? atoi(getenv("STEP")) : 16, nb = ((size_t)t->w * t->h + step - 1) / step;
    const unsigned seeds = getenv("SEEDS") ? atoi(getenv("SEEDS")) : 8;
-#pragma omp parallel for schedule(dynamic, 8) reduction(+ : hist[:256])
-   for (size_t i = 0; i < nb; i += step) {
-      uint8_t b[16];
-      float px[16][4];
-      if (!strcmp(fmt, "bc7")) {
-         enc_bc7((const float(*)[4])t->px[i], 0xff, b);
-         for (int k = 0; k < 16; k++) {
-            uint8_t o[4];
-            fetch_rgba_unorm_from_block(b, o, k);
-            for (unsigned c = 0; c < 4; c++)
-               px[k][c] = o[c];
-         }
-      } else {
-         if (t->bc3) {
-            memcpy(b, t->blocks + 16 * i, 16);
-         } else {
-            float v[16];
-            for (unsigned k = 0; k < 16; k++)
-               v[k] = t->px[i][k][3];
-            enc_bc4(v, b);
-            enc_bc1((const float(*)[4])t->px[i], false, true, b + 8);
-            if (!strcmp(fmt, "bc2"))
-               for (unsigned k = 0; k < 16; k += 2)
-                  b[k / 2] = (int)(v[k] / 17 + 0.5f) | (int)(v[k + 1] / 17 + 0.5f) << 4;
-         }
-         for (int k = 0; k < 16; k++) {
-            uint8_t o[4];
-            ref_s3tc_color(b + 8, k, true, true, o);
-            for (unsigned c = 0; c < 3; c++)
-               px[k][c] = o[c];
-            px[k][3] = !strcmp(fmt, "bc2") ? (b[k / 2] >> (k % 2 * 4) & 15) * 17 : ref_rgtc(b, k, false) * 255;
-         }
-      }
+   uint8_t(*blocks)[16] = malloc(nb * 16);
+   float(*px)[16][4] = malloc(nb * sizeof(*px));
+#pragma omp parallel for schedule(dynamic, 8)
+   for (size_t i = 0; i < nb; i++)
+      astc_source(t, i * step, fmt, blocks[i], px[i]);
+   a4_u128 *made = made_by(!strcmp(fmt, "bc7") ? "bcn_bc7_astc" : !strcmp(fmt, "bc2") ? "bcn_bc2_astc" : "bcn_bc3_astc", 0,
+                           blocks, 16, nb, 16);
+   double worst = 0, *more_by = excess;
+#pragma omp parallel for schedule(dynamic, 8) reduction(+ : hist[:256], more_by[:256])
+   for (size_t i = 0; i < nb; i++) {
+      const float(*x)[4] = (const float(*)[4])px[i];
       struct fit f;
-      for (unsigned p = 0; p < 2; p++) {
-         float e[16][4];
-         uint16_t d[2][16][4];
-         fit_best((const float(*)[4])px, p ? seeds : 0, &f);
-         a4_decode(f.blk, A4_RAW16, d[0], NULL), a4_decode(f.blk, A4_UNORM8, d[1], NULL);
-         for (unsigned m = 0; m < 2; m++) {
-            for (unsigned k = 0; k < 16; k++)
-               for (unsigned c = 0; c < 4; c++)
-                  e[k][c] = d[m][k][c] / (m ? 255.0f : 65535.0f) - px[k][c] / 255;
-            way_block(&w[2 * p + m], e, 4);
+      for (unsigned p = 0; p < 2 && seeds; p++) {
+         fit_best(x, p ? seeds : 0, &f);
+         astc_way(&w[2 * p], f.blk, x, 0), astc_way(&w[2 * p + 1], f.blk, x, 1);
+      }
+      if (seeds)
+         hist[f.how]++;
+      if (made) {
+         astc_way(&w[4], made[i], x, 0), astc_way(&w[5], made[i], x, 1);
+         if (seeds && getenv("WORST")) {
+            uint16_t d[16][4];
+            a4_decode(made[i], A4_RAW16, d, NULL);
+            const double more = fit_err(x, d) - f.err;
+            more_by[f.how] += more;
+#pragma omp critical
+            if (more > worst) {
+               worst = more;
+               printf("   %s block %zu: %.1f, best %.1f by%s:", t->name, i * step, fit_err(x, d), f.err, fit_layouts[f.how].name);
+               for (unsigned k = 0; k < 4; k++)
+                  printf(" 0x%08x", ((const uint32_t *)blocks[i])[k]);
+               printf(" made");
+               for (unsigned k = 0; k < 4; k++)
+                  printf(" 0x%08x", ((const uint32_t *)&made[i])[k]);
+               printf("\n");
+               uint16_t g[16][4];
+               a4_decode(f.blk, A4_RAW16, g, NULL);
+               for (unsigned k = 0; k < 16 && getenv("TEXELS"); k++) {
+                  printf("     ");
+                  for (unsigned c = 0; c < 4; c++)
+                     printf(" %3.0f (%+3.0f, best %+3.0f)", x[k][c], d[k][c] / 257.0f - x[k][c], g[k][c] / 257.0f - x[k][c]);
+                  printf("\n");
+               }
+            }
          }
       }
-      hist[f.how]++;
    }
+   free(blocks), free(px), free(made);
 }
 
 static inline double
@@ -546,20 +733,26 @@ rgb9e5(const float in[3], float out[3])
 static void
 quality_bc6(const struct texture *t, struct way *w, unsigned long *hist)
 {
-   const size_t nb = (size_t)t->w * t->h, step = getenv("STEP") ? atoi(getenv("STEP")) : 16;
+   const size_t step = getenv("STEP") ? atoi(getenv("STEP")) : 16, nb = ((size_t)t->w * t->h + step - 1) / step;
    const unsigned seeds = getenv("SEEDS") ? atoi(getenv("SEEDS")) : 8;
-#pragma omp parallel for schedule(dynamic, 8) reduction(+ : hist[:256])
-   for (size_t i = 0; i < nb; i += step) {
-      uint8_t b[16];
-      float px[16][4], ref[16][4], e[16][4], src[16][4];
+   uint8_t(*blocks)[16] = malloc(nb * 16);
+#pragma omp parallel for schedule(dynamic, 8)
+   for (size_t i = 0; i < nb; i++) {
+      float src[16][4];
       for (unsigned k = 0; k < 16; k++)
          for (unsigned c = 0; c < 4; c++) {
-            const float v = t->hdr ? t->px[i][k][c] : powf(t->px[i][k][c] / 255, 2.2f);
+            const float v = t->hdr ? t->px[i * step][k][c] : powf(t->px[i * step][k][c] / 255, 2.2f);
             src[k][c] = fminf(_mesa_float_to_half(fminf(fmaxf(v, 0), 65504)), 0x7bff);
          }
-      enc_bc6h((const float(*)[4])src, b);
+      enc_bc6h((const float(*)[4])src, blocks[i]);
+   }
+   a4_u128 *made = made_by("bcn_bc6_astc", 0, blocks, 16, nb, 16);
+   double worst = 0;
+#pragma omp parallel for schedule(dynamic, 8) reduction(+ : hist[:256])
+   for (size_t i = 0; i < nb; i++) {
+      float px[16][4], ref[16][4], e[16][4];
       for (int k = 0; k < 16; k++) {
-         fetch_rgb_float_from_block(b, ref[k], k, false);
+         fetch_rgb_float_from_block(blocks[i], ref[k], k, false);
          float o[3];
          rgb9e5(ref[k], o);
          for (unsigned c = 0; c < 3; c++) {
@@ -570,17 +763,42 @@ quality_bc6(const struct texture *t, struct way *w, unsigned long *hist)
       }
       way_block(&w[0], e, 3);
       struct fit f;
-      for (unsigned p = 0; p < 2; p++) {
+      double by[3] = {0};
+      for (unsigned p = 0; p < 3; p++) {
          uint16_t d[16][4];
-         fit_best_hdr((const float(*)[4])px, p ? seeds : 0, &f);
-         a4_decode(f.blk, A4_RAW16, d, NULL);
+         if (p == 2 ? !made : !seeds)
+            continue;
+         if (p < 2)
+            fit_best_hdr((const float(*)[4])px, p ? seeds : 0, &f);
+         a4_decode(p == 2 ? made[i] : f.blk, A4_RAW16, d, NULL);
          for (unsigned k = 0; k < 16; k++)
-            for (unsigned c = 0; c < 3; c++)
+            for (unsigned c = 0; c < 3; c++) {
                e[k][c] = tone(_mesa_half_to_float(a4_lns_to_half(d[k][c]))) - tone(ref[k][c]);
+               by[p] += e[k][c] * e[k][c] * 65025;
+            }
          way_block(&w[1 + p], e, 3);
       }
-      hist[f.how]++;
+      if (seeds)
+         hist[f.how]++;
+      if (seeds && made && getenv("WORST"))
+#pragma omp critical
+         if (by[2] - by[0] > worst) {
+            worst = by[2] - by[0];
+            printf("   %s block %zu: %.1f, best %.1f:", t->name, i * step, by[2], by[0]);
+            for (unsigned k = 0; k < 4; k++)
+               printf(" 0x%08x", ((const uint32_t *)blocks[i])[k]);
+            printf(" made");
+            for (unsigned k = 0; k < 4; k++)
+               printf(" 0x%08x", ((const uint32_t *)&made[i])[k]);
+            printf("\n");
+            uint16_t d[16][4];
+            a4_decode(made[i], A4_RAW16, d, NULL);
+            for (unsigned k = 0; k < 16 && getenv("TEXELS"); k++)
+               printf("      %6.0f %6.0f %6.0f   %+6.0f %+6.0f %+6.0f\n", px[k][0] / 16, px[k][1] / 16, px[k][2] / 16,
+                      (d[k][0] - px[k][0]) / 16, (d[k][1] - px[k][1]) / 16, (d[k][2] - px[k][2]) / 16);
+         }
    }
+   free(blocks), free(made);
 }
 
 static int
@@ -624,19 +842,23 @@ quality(const char *fmt, int n, char **files)
             way_texture_done(&w[k], t.name);
       }
       if ((!strcmp(fmt, "bc7") || ((!strcmp(fmt, "bc3") || !strcmp(fmt, "bc2")) && !t.bc1)) && !t.hdr) {
-         static const char *const nm[4] = {"ASTC, one partition", "  the same, RGBA8", "ASTC, up to three", "  the same, RGBA8"};
-         for (unsigned k = 0; k < 4; k++)
-            w[k].name = nm[k];
+         static const char *const nm[6] = {"ASTC, one partition", "  the same, RGBA8", "ASTC, up to three", "  the same, RGBA8",
+                                           "ASTC, the shader", "  the same, RGBA8"};
+         const bool made = getenv("SPV"), thorough = !getenv("SEEDS") || atoi(getenv("SEEDS"));
          quality_astc(&t, fmt, w, hist);
-         for (unsigned k = 0; k < 4; k++)
-            way_texture_done(&w[k], t.name);
+         for (unsigned k = 0; k < 6; k++) {
+            if (k < 4 ? thorough : made) {
+               w[k].name = nm[k];
+               way_texture_done(&w[k], t.name);
+            }
+         }
       }
       if (!strcmp(fmt, "bc6")) {
-         static const char *const nm[3] = {"today (RGB9E5)", "ASTC HDR, one partition", "ASTC HDR, up to two"};
-         for (unsigned k = 0; k < 3; k++)
+         static const char *const nm[4] = {"today (RGB9E5)", "ASTC HDR, one partition", "ASTC HDR, up to two", "ASTC HDR, the shader"};
+         for (unsigned k = 0; k < 4; k++)
             w[k].name = nm[k];
          quality_bc6(&t, w, hist);
-         for (unsigned k = 0; k < 3; k++)
+         for (unsigned k = 0; k < 4; k++)
             way_texture_done(&w[k], t.name);
       }
       free(t.px);
@@ -646,6 +868,9 @@ quality(const char *fmt, int n, char **files)
       for (unsigned k = 0; k < 256; k++)
          if (hist[k])
             printf("   %-32s %lu\n", (strcmp(fmt, "bc6") ? fit_layouts : fit_hdr_layouts)[k].name, hist[k]);
+   for (unsigned k = 0; k < 256; k++)
+      if (excess[k])
+         printf("   more error: %-32s %.0f\n", fit_layouts[k].name, excess[k]);
    for (unsigned k = 0; k < 8; k++)
       way_print(&w[k]);
    if (!strncmp(fmt, "bc1", 3)) {
@@ -732,6 +957,82 @@ encoders(int n, char **files)
    return 0;
 }
 
+/* Any BC2, BC3, BC6H or BC7 block at all: the shader's must be a legal ASTC block
+ * (an illegal one shows as magenta), and with SPV not far off. The errors are
+ * those of random blocks, which have nothing in common with textures.
+ */
+static int
+legal(const char *fmt, unsigned long millions)
+{
+   char name[32];
+   snprintf(name, sizeof(name), "bcn_%s_astc", fmt);
+   const bool hdr = !strcmp(fmt, "bc6");
+   unsigned long bad = 0, n = 0;
+   double sum = 0;
+   const size_t nb = 1 << 20;
+   uint64_t(*b)[2] = malloc(nb * 16);
+   for (unsigned long r = 0; r < millions; r++) {
+      for (size_t i = 0; i < nb; i++) {
+         const uint64_t k = r << 20 | i, m = mix(3 * k + 2);
+         b[i][0] = mix(3 * k), b[i][1] = mix(3 * k + 1);
+         /* half of them with structure: bytes that are 0 or 255, or the same */
+         if (m & 1)
+            for (unsigned j = 0; j < 16; j++) {
+               const unsigned what = m >> (2 + 3 * j) & 7;
+               if (what < 3)
+                  ((uint8_t *)b[i])[j] = what == 0 ? 0 : what == 1 ? 255 : ((uint8_t *)b[i])[j & 1];
+            }
+         if (!strcmp(fmt, "bc7") && m & 2) /* every mode as often */
+            ((uint8_t *)b[i])[0] = 1u << (m >> 60 & 7) | (((uint8_t *)b[i])[0] & -(2u << (m >> 60 & 7)));
+      }
+      a4_u128 *made = made_by(name, 0, b, 16, nb, 16);
+      if (!made)
+         return printf("SPV=<directory> is missing\n"), 1;
+#pragma omp parallel for reduction(+ : bad, sum, n)
+      for (size_t i = 0; i < nb; i++) {
+         uint16_t d[16][4];
+         float px[16][4];
+         if (!a4_decode(made[i], A4_RAW16, d, NULL)) {
+            if (!bad++)
+               printf("   illegal: %016lx %016lx\n", b[i][0], b[i][1]);
+            continue;
+         }
+         n++;
+         if (hdr) {
+            for (int k = 0; k < 16; k++) {
+               fetch_rgb_float_from_block((const uint8_t *)b[i], px[k], k, false);
+               for (unsigned c = 0; c < 3; c++) {
+                  const double e = tone(_mesa_half_to_float(a4_lns_to_half(d[k][c]))) - tone(px[k][c]);
+                  sum += e * e / 48;
+               }
+            }
+         } else {
+            for (int k = 0; k < 16; k++) {
+               if (!strcmp(fmt, "bc7")) {
+                  uint8_t o[4];
+                  fetch_rgba_unorm_from_block((const uint8_t *)b[i], o, k);
+                  for (unsigned c = 0; c < 4; c++)
+                     px[k][c] = o[c];
+               } else {
+                  uint8_t o[4];
+                  ref_s3tc_color((const uint8_t *)b[i] + 8, k, true, true, o);
+                  for (unsigned c = 0; c < 3; c++)
+                     px[k][c] = o[c];
+                  px[k][3] = !strcmp(fmt, "bc2") ? (((const uint8_t *)b[i])[k / 2] >> (k % 2 * 4) & 15) * 17
+                                                 : ref_rgtc((const uint8_t *)b[i], k, false) * 255;
+               }
+               for (unsigned c = 0; c < 4; c++)
+                  sum += pow(d[k][c] / 65535.0 - px[k][c] / 255, 2) / 64;
+            }
+         }
+      }
+      free(made);
+   }
+   free(b);
+   printf("%s: %lu random blocks, %lu illegal, %.2f dB\n", fmt, millions << 20, bad, -10 * log10(sum / n));
+   return bad != 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -740,8 +1041,12 @@ main(int argc, char **argv)
       return proof_bc1(argc > 2 ? atol(argv[2]) : 100);
    if (argc > 1 && !strcmp(argv[1], "proof-bc4"))
       return proof_bc4(argc > 2 ? strtoul(argv[2], NULL, 10) : 100);
+   if (argc > 2 && !strcmp(argv[1], "legal"))
+      return legal(argv[2], argc > 3 ? strtoul(argv[3], NULL, 10) : 4);
    if (argc > 3 && !strcmp(argv[1], "quality"))
       return quality(argv[2], argc - 3, argv + 3);
+   if (argc > 4 && !strcmp(argv[1], "blocks"))
+      return write_blocks(argv[2], argv[3], argc - 4, argv + 4);
    if (argc > 2 && !strcmp(argv[1], "encoders"))
       return encoders(argc - 2, argv + 2);
    return 1;

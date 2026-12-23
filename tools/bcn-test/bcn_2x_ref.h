@@ -27,6 +27,10 @@
  * (blue contraction must not fire); which one was c0 follows from the BC1
  * mode (c0 > c1 with four colours, c0 <= c1 with three), the indices from the
  * weights.
+ *
+ * BC4 has two cases here that the shader (bcn_bc4_astc.comp) does not have:
+ * BC4_HIDE and weights with 20 levels. They cost time there and brought
+ * nothing on real textures. bcn_shader.h runs the shaders themselves.
  */
 
 #ifndef BCN_2X_REF_H

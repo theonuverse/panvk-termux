@@ -41,3 +41,17 @@ Inside Plasma (Konsole) the environment is already right. On bare Pave:
 Vsync is off by default (D3D12: IMMEDIATE or MAILBOX present mode; DXVK: `dxgi.syncInterval = 0`
 and `d3d9.presentInterval = 0` through `DXVK_CONFIG`), so the printed rate is what the GPU and
 the compositor allow. `DXCUBE_VSYNC=1` turns vsync on.
+
+## BC textures (`dxbc11`)
+
+Direct3D 11 through DXVK native without a window, for the BC formats (docs/BCN-2X.md):
+
+- `dxbc11 check`: 13 BC formats, random blocks: given at the creation, CopyResource, UpdateSubresource of a region,
+  CopySubresourceRegion between textures and from a UINT texture, each read back and compared byte for byte.
+- `dxbc11 show <out> <dds>...`: draws the first level of each file as RGBA8 into `<out><n>.rgba`.
+- `dxbc11 scene <blocks dir> <set>`: 48 textures with mips, anisotropic and trilinear, drawn offscreen as fast as
+  possible. `FMT=mix|bc1..bc7`, `SECONDS`, `COUNT`, `LAYERS`, `STREAM=<textures replaced per frame>`,
+  `FT=<file with the frame times>`, `SHOT=<file>`.
+
+`PANVK_DEBUG=bcn_measure_native_wrong_colours` (only for measuring) reads the raw blocks as ASTC, ETC2 or EAC: the
+colours are wrong, the speed is that of a format the GPU has.

@@ -235,7 +235,10 @@ fit_init(void)
             const struct a4_range *r = &a4_ranges[wr];
             snprintf(f->name, sizeof(f->name), "%up cem %u+%u w%u%s c%u", parts, cems[c][0], parts > 1 ? cems[c][1] : 0,
                      (r->trit ? 3 : r->quint ? 5 : 1) << r->bits, ccs < 0 ? "" : ccs == 3 ? " dual a" : " dual rgb", f->l.crange);
-            fit_nlayouts++;
+            /* ONLY=",1:8:w4,1:12:w4a,2:8:w3,": these layouts alone */
+            char id[32];
+            snprintf(id, sizeof(id), ",%u:%u:w%u%s,", parts, cems[c][0], (r->trit ? 3 : r->quint ? 5 : 1) << r->bits, ccs < 0 ? "" : ccs == 3 ? "a" : "c");
+            fit_nlayouts += !getenv("ONLY") || strstr(getenv("ONLY"), id) != NULL;
          }
 }
 
@@ -597,7 +600,9 @@ fit_init_hdr(void)
             const struct a4_range *r = &a4_ranges[wr];
             snprintf(f->name, sizeof(f->name), "%up cem %u+%u w%u%s c%u", parts, cems[c][0], parts > 1 ? cems[c][1] : 0,
                      (r->trit ? 3 : r->quint ? 5 : 1) << r->bits, ccs < 0 ? "" : " dual", f->l.crange);
-            fit_nhdr++;
+            char id[32];
+            snprintf(id, sizeof(id), ",%u:%u:w%u%s,", parts, cems[c][0], (r->trit ? 3 : r->quint ? 5 : 1) << r->bits, ccs < 0 ? "" : "c");
+            fit_nhdr += !getenv("ONLY") || strstr(getenv("ONLY"), id) != NULL;
          }
 }
 

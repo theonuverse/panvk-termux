@@ -14,7 +14,7 @@
 #   upload-lowmem: bcn_upload on PanVK with panvk_bcn_lowmem=true (D-0017)
 #   upload-bench: copy-into-BC timing against the copy of the blocks alone
 #   upload-bench-lowmem: the same with panvk_bcn_lowmem=true (ASTC, R8/RG8, AFRC at
-#     panvk_bcn_afrc_bpp, default 12)
+#     panvk_bcn_afrc_bpp, default 16)
 #   bench: the timing run on PanVK (bcn_test Mali bench), random blocks
 #   uniform: the same with every BC6H/BC7 block in one mode
 #   coop: BC7's per-texel slot is bc7_coop.comp (research): test, bench,
@@ -31,7 +31,7 @@
 #     wallpaper crops rendered into AFRC (PANVK_AFRC_RATE) at 8/12/16 bpp,
 #     PSNR, memory, render-pass time (needs phone-sync.sh first)
 #   afrc-driver: PanVK's AFRC path (panvk_bcn_lowmem=true, the rate of
-#     panvk_bcn_afrc_bpp, default 12) on the same images, crops, partial
+#     panvk_bcn_afrc_bpp, default 16) on the same images, crops, partial
 #     updates and an sRGB image, against the measurement's renders: the same
 #     bytes expected
 set -eu

@@ -32,13 +32,16 @@ fi
 # D3D10/11 shaders: shader model 4.0 DXBC from our HLSL
 for s in vs ps; do
    vkd3d-compiler -x hlsl -b dxbc-tpf -p ${s}_4_0 -e $s -o cube_$s.dxbc "$src/cube.hlsl"
+   vkd3d-compiler -x hlsl -b dxbc-tpf -p ${s}_4_0 -e $s -o bcscene_$s.dxbc "$src/bcscene.hlsl"
 done
+vkd3d-compiler -x hlsl -b dxbc-tpf -p ps_4_0 -e show -o bcscene_show.dxbc "$src/bcscene.hlsl"
 
 inc=$(find "$dxvk/include" -maxdepth 1 -type d -name dxvk | head -1)
 lib=$(dirname "$(find "$dxvk" -name 'libdxvk_d3d11.so' | head -1)")
 cxx="c++ -O2 -std=c++17 -DDXVK_WSI_WAYLAND -I. -I$src -I$inc -I$inc/windows -I$inc/directx -I$inc/wsi"
 link="$win -L$lib -Wl,--disable-new-dtags,-rpath,$lib -lm"
 $cxx "$src/dxcube11.cpp" -o dxcube11 $link -ldxvk_d3d11 -ldxvk_dxgi && echo "built dxcube11"
+$cxx "$src/dxbc11.cpp" -o dxbc11 $link -ldxvk_d3d11 -ldxvk_dxgi && echo "built dxbc11"
 $cxx "$src/dxcube10.cpp" -o dxcube10 $link -ldxvk_d3d10core -ldxvk_d3d11 -ldxvk_dxgi && echo "built dxcube10"
 $cxx "$src/dxcube9.cpp" -o dxcube9 $link -ldxvk_d3d9 && echo "built dxcube9"
 if [ -e "$lib/libdxvk_d3d8.so" ]; then

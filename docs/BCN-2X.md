@@ -7,23 +7,24 @@ Read this file first when you continue in a new chat; it is updated after every 
 - **Goal 2, exact mode:** as little memory and GPU time as possible, not one pixel changed.
 
 ## State
-- **Done:** steps 0, 1 and 2; E0.3 and E0.4.
-- **Next step:** 3, the shaders in GLSL (first on the PC with lavapipe, judged with `astc4x4.h`), then the driver. E0.1 and E0.2 are still open.
-- **For the owner to decide at the end:** BC5, BC6H UFLOAT and hard-edged BC4 masks are at 2x with a worse picture than today's lowmem.
+- **Done:** steps 0 to 4 (driver, one patch per format), step 5 for D3D11, E0.2 to E0.4.
+- **Next step:** exact mode (E2: the decoded copy packed with AFBC), then 0 A.D., streaming, D3D12, clean commit messages, final report. E0.1 is still open.
+- **For the owner to decide at the end:** BC5, BC6H UFLOAT, BC2 with noisy alpha and hard-edged BC4 masks are at 2x with a worse picture than today's lowmem. BC4 alone reaches 68 % of the native speed (92 % in a mixed scene).
 
-## Per format (lowmem, with TRANSFER_SRC)
-| Format | Before | Way chosen | Memory now | Quality before (mean / worst) | Quality now | State |
+## Per format (lowmem, with TRANSFER_SRC, 2048x2048 with mips)
+| Format | Before | Way chosen | Memory now | Quality before (mean / worst) | Quality now | Upload now |
 |---|---|---|---|---|---|---|
-| BC1 | 3x | reversible ASTC | 2.0x | 57.6 / 54.0 dB | 59.6 / 55.3 dB | proven on the PC |
-| BC2, BC3 | 2.5x | blocks + ASTC | 2.0x | 45.5 / 36.4 dB | about 47.5 / 39.2 dB | upper bound known |
-| BC4 | 3x | reversible ASTC | 2.0x | 69.9 / 61.7 dB | 68.5 / 57.3 dB | proven on the PC |
-| BC4 SNORM | 3x | blocks + EAC R11 SNORM | 2.0x | | | |
-| BC5 | 3x | blocks + EAC RG11 | 2.0x | 62.1 / 61.6 dB | 52.8 / 47.3 dB | CPU encoder exists |
-| BC6H UFLOAT | 5x | blocks + ASTC HDR | 2.0x | 71.8 / 70.2 dB | about 50 / 43 dB | upper bound known |
-| BC6H SFLOAT | 9x | stays exact | 9x | exact | exact | no way known |
-| BC7 | 2.5x | blocks + ASTC | 2.0x | 54.8 / 40.2 dB | about 54.4 / 39.5 dB | upper bound known |
+| BC1 | 3x | reversible ASTC | 2.00x | 57.6 / 54.0 dB | 59.6 / 55.3 dB | 0.78 ms |
+| BC2 | 2.5x | blocks + ASTC | 2.00x | | 38.2 / 30.5 dB | |
+| BC3 | 2.5x | blocks + ASTC | 2.00x | 45.5 / 36.4 dB | 47.5 / 40.1 dB | 1.16 ms |
+| BC4 | 3x | reversible ASTC | 2.00x | 69.9 / 61.7 dB | 68.5 / 57.3 dB | 0.85 ms |
+| BC4 SNORM | 3x | blocks + EAC R11 SNORM | 2.00x | | | |
+| BC5 | 3x | blocks + EAC RG11 | 2.00x | 62.1 / 61.6 dB | 51.1 / 47.0 dB | 2.15 ms |
+| BC6H UFLOAT | 5x | blocks + ASTC HDR | 2.00x | 71.8 / 70.2 dB | 52.5 dB mean on HDR photos | 2.23 ms |
+| BC6H SFLOAT | 9x | stays exact | 9.00x | exact | exact | |
+| BC7 | 2.5x | blocks + ASTC | 2.00x | 54.8 / 40.2 dB | 53.6 / 40.3 dB | 2.79 ms |
 
-The numbers are from the 0 A.D. textures, as in the prompt. Photos, normal maps, text and masks are in the log.
+The numbers are from the 0 A.D. textures unless named. Photos, normal maps, text and masks are in the log.
 
 ## Log
 ### Step 1: spare bits of an ASTC block, 2026-12-22: ignored, plan A is open for BC1 and BC4
@@ -38,7 +39,7 @@ The numbers are from the 0 A.D. textures, as in the prompt. Photos, normal maps,
 - So in all three the driver cannot tell from the bindings which texture a submit reads. What it can see: that a descriptor of a view was ever made. That is enough for "never used", not for "not used any more" (E3).
 
 ### E0.4: `KBASE_IOCTL_MEM_COMMIT`, 2026-12-22 [measured, `build/handoff/commit_probe.c`]
-- Works on the memory PanVK already uses (SAME_VA, CPU and GPU mapped): a region shrinks to any size, 0 included, and grows back at the same address. What stays committed keeps its contents, what comes back is zero.
+- Works on the memory PanVK already uses (SAME_VA, CPU and GPU mapped): a region shrinks to any size, 0 included, and grows back at the same address. What stays committed keeps its contents. What comes back was zero in this probe, but not in the later test (`tools/bcn-test/kbase_commit.c`): do not rely on it.
 - 21.9 MB (RGBA8 2048x2048 with mips): about 0.5 ms per call while the pages stay in the kernel's pool, 4 to 7 ms when they really go back to the system. 40 regions (875 MB) shrunk to nothing raised MemFree by about 465 MB at once.
 
 ### Step 2: encoders on the PC, 2026-12-22
@@ -93,3 +94,46 @@ The numbers are from the 0 A.D. textures, as in the prompt. Photos, normal maps,
 | HDR photos, lamps, text | 71.49 / 67.68 | 43.47 / 37.16 | 44.85 / 38.07 |
 
 - 2x costs quality here, there is no other HDR format this small. For comparison: BC6H itself is about 42 dB from its source.
+
+### Steps 3 and 4: the driver, 2026-12-22 and 23
+Commits on `pave/bcn-2x`, one per format, then AFRC at 16 bits per texel, the decode shader writes the kept blocks itself, no page rounding, AFRC only where it fits.
+
+- **Gates** (driver with asserts): `bcn_upload` exact, exact noread, lowmem, lowmem noread, 32 images each: 0 wrong. CTS exact 6,389 cases: 0 failed. CTS lowmem: 511 failed, the same as before, all on colour values of blits.
+- **There and back:** BC1 on the phone 318,111,744 blocks and BC4 63,307,776 blocks: 0 wrong. BC2, BC3, BC6H, BC7: 4,194,304 random blocks each on the PC give no illegal ASTC block.
+- **Memory** (with / without TRANSFER_SRC): 1024x512 2.00 / 2.02; 256x256 2.00 / at most 2.02; 128x128 2.02 / at most 2.08 (BC4 SNORM 2.07); 64x64 2.08 / at most 2.33 (BC4 SNORM 2.29); 16x16 3.13 / at most 6.96 (alignment of tiny images); 1000x600 2.02 / at most 2.06.
+- **Exact mode got faster on the way** (2048x2048 with mips, old to new): BC1 1.15 to 1.12, BC3 1.19 to 1.11, BC4 1.11 to 0.95, BC5 1.12 to 1.08, BC6H 1.63 to 1.37, BC7 1.40 to 1.21 ms.
+- **Failed:** real loops in the BC7 shader (`[[dont_unroll]]`): 75 to 84 spills and 5.6 to 7 ms. A second weight plane in BC6H: spills and 0.25 dB only. Hidden plane aligned to 4096: 0.3 to 1 %, not worth a rule.
+
+### Step 5: D3D11 through DXVK, 2026-12-23 (`tools/dxcube/dxbc11.cpp`)
+- `dxbc11 check`: 13 formats, 25,790 blocks each, created with data, CopyResource, UpdateSubresource, regions and from a UINT texture, read back: 0 wrong, exact and lowmem. (The first version copied regions between textures without looking at the result; fixed and run again.)
+- `dxbc11 scene`, 48 textures, three alternating rounds. "Native" is the measuring switch `PANVK_DEBUG=bcn_measure_native_wrong_colours`: the raw blocks read as ASTC or EAC, so wrong colours and the speed of a real compressed format.
+
+| Scene | Exact | Lowmem | Native | Lowmem / native |
+|---|---|---|---|---|
+| mix | 95.7 | 285.8 | 309.5 | 92 % |
+| BC1 | 95.6 | 298.2 | 311.9 | 96 % |
+| BC2 | 95.7 | 292.0 | 306.7 | 95 % |
+| BC3 | 95.7 | 292.0 | 305.7 | 96 % |
+| BC4 | 228.5 | 239.5 | 353.3 | 68 % |
+| BC5 | 95.6 | 293.6 | 305.2 | 96 % |
+| BC6H | 45.8 | 238.5 | 242.7 | 98 % |
+| BC7 | 95.6 | 296.3 | 307.2 | 96 % |
+
+- BC4 is slow because FP16 decode of ASTC filters at half rate. The two other ways: ASTC with 8-bit decode about 83 % of native and 2 to 8 dB worse, EAC R11 100 % and 13 dB worse.
+- Streaming (1024x1024 textures replaced every frame), exact / lowmem / native fps: mix 1 per frame 90.7 / 216.6 / 264.4; mix 4 per frame 82.6 / 145.3 / 246.9; BC7 2 per frame 85.6 / 143.6 / 254.3. No frame over 50 ms anywhere.
+
+### E0.2: AFBC size of the exact decode, 2026-12-23 (`tools/bcn-test/bcn_afbc.c`)
+120 real textures, sizes read from the headers and checked against the memory (0 wrote past them). Decoded copy as a multiple of the blocks:
+
+| Format | Today | Packed | With kept blocks: today to packed |
+|---|---|---|---|
+| BC1 | 8 | 3.96 | 9 to 5.0 |
+| BC3 | 4 | 1.91 | 5 to 2.9 |
+| BC4 | 4 | 2.21 | 5 to 3.2 |
+| BC5 | 4 | 3.47 | 5 to 4.5 |
+| BC6H | 8 | 3.64 | 9 to 4.6 |
+| BC7 | 4 | 1.79 | 5 to 2.8 |
+
+- **Speed:** a throw-away driver change that used AFBC without packing (same pixels) went from 95 to 180 to 190 fps in the scene (native 306 to 311). Uploads through the fragment decoders: BC1 1.39, BC3 2.01, BC7 2.53 ms.
+- That change also caused one GPU fault (exception 0xc3, device lost) in `exact noread`, probably by drawing past the edge of small textures. It is gone; the phone was fine afterwards.
+- **MEM_COMMIT again** (`kbase_commit.c`): shrinking takes 25 to 80 us up to 4 MiB and 183 us for 16 MiB, growing 30 to 350 us, and 767 of 768 MiB came back to the system at once.

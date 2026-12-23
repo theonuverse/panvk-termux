@@ -766,4 +766,17 @@ lm_eac_encode(const double tgt[16], bool snorm, uint8_t out[8], double model[16]
       out[2 + k] = ind >> (40 - 8 * k);
 }
 
+/* what an EAC block decodes to */
+static void
+lm_eac_decode(const uint8_t b[8], bool snorm, double out[16])
+{
+   uint64_t ind = 0;
+   for (unsigned k = 0; k < 6; k++)
+      ind = ind << 8 | b[2 + k];
+   for (unsigned i = 0; i < 16; i++) {
+      const unsigned k = ind >> (45 - 3 * ((i & 3) * 4 + (i >> 2))) & 7;
+      out[i] = lm_eac_real(lm_eac_value(snorm ? (int8_t)b[0] : b[0], b[1] >> 4, b[1] & 15, k, snorm), snorm);
+   }
+}
+
 #endif
