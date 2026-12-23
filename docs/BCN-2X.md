@@ -158,8 +158,22 @@ Commits on `pave/bcn-2x`, one per format, then AFRC at 16 bits per texel, the de
 | BC6H | 45.8 | 238.5 | 242.7 | 98 % |
 | BC7 | 95.6 | 296.3 | 307.2 | 96 % |
 
+1 % low (fps) / p99 (ms) of the same runs, median of three; exact and packed from the runs after E4, where the native reference had 236 / 3.74 in the mix:
+| Scene | Exact | Packed | Lowmem | Native |
+|---|---|---|---|---|
+| mix | 88 / 10.59 | 134 / 7.08 | 204 / 4.00 | 243 / 3.68 |
+| BC1 | 83 / 11.30 | 137 / 6.11 | 233 / 3.78 | 233 / 3.62 |
+| BC3 | 76 / 11.17 | 127 / 6.57 | 211 / 3.85 | 223 / 3.75 |
+| BC4 | 170 / 5.04 | 173 / 4.83 | 180 / 4.66 | 263 / 3.27 |
+| BC5 | 88 / 11.12 | 107 / 8.83 | 220 / 3.87 | 260 / 3.63 |
+| BC6H | 56 / 17.47 | 78 / 11.30 | 196 / 4.67 | 198 / 4.59 |
+| BC7 | 84 / 11.04 | 127 / 6.41 | 211 / 3.85 | 204 / 3.74 |
+| mix, 1 texture replaced per frame | | | 173 / 5.48 | 207 / 4.24 |
+| mix, 4 per frame | | | 113 / 8.26 | 192 / 4.56 |
+
 - BC4 is slow because FP16 decode of ASTC filters at half rate. The two other ways: ASTC with 8-bit decode about 83 % of native and 2 to 8 dB worse, EAC R11 100 % and 13 dB worse.
 - Streaming (1024x1024 textures replaced every frame), exact / lowmem / native fps: mix 1 per frame 90.7 / 216.6 / 264.4; mix 4 per frame 82.6 / 145.3 / 246.9; BC7 2 per frame 85.6 / 143.6 / 254.3. No frame over 50 ms anywhere.
+- **So the goal of 90 % is met for drawing, but not for BC4 (68 %) and not while a new texture arrives in every frame** (82 %, with four 59 %): turning the blocks into ASTC takes GPU time that a native format does not need.
 
 ### E0.2: AFBC size of the exact decode, 2026-12-23 (`tools/bcn-test/bcn_afbc.c`)
 120 real textures, sizes read from the headers and checked against the memory (0 wrote past them). Decoded copy as a multiple of the blocks:
