@@ -12,3 +12,9 @@ __pycache__/
 wayland/smoke/device/uimouse
 .gradle/
 .kotlin/
+# Private: addresses and paths of one phone, dumps of a phone's properties (serial numbers, IMEI)
+scripts/phone/phone.local
+docs/phone-snapshot/
+*getprop*.txt
+*bugreport*
+.claude/
