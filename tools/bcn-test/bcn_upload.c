@@ -1183,12 +1183,16 @@ bench(void)
                                .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
    VkQueryPool qp;
    CHECK(vkCreateQueryPool(dev, &qi, NULL, &qp));
-   /* BC1_RGB_UNORM, BC1_RGBA_UNORM, BC3_UNORM, BC4_UNORM, BC5_UNORM, BC6H_UFLOAT, BC7_UNORM */
-   const struct fmt *which[] = {&fmts[0], &fmts[2], &fmts[6], &fmts[8], &fmts[10], &fmts[12], &fmts[14]};
-   /* BENCH_BLK=<dir>/<set>: the blocks of <dir>/<format>.<set> (raw blocks, tools/bcn-test/blocks.sh), repeated;
+   /* BC1_RGB_UNORM, BC1_RGBA_UNORM, BC2_UNORM, BC3_UNORM, BC4_UNORM, BC4_SNORM, BC5_UNORM, BC6H_UFLOAT, BC6H_SFLOAT,
+    * BC7_UNORM
+    */
+   const struct fmt *which[] = {&fmts[0],  &fmts[2],  &fmts[4],  &fmts[6],  &fmts[8],
+                                &fmts[9],  &fmts[10], &fmts[12], &fmts[13], &fmts[14]};
+   /* BENCH_BLK=<dir>/<set>: the blocks of <dir>/<format>.<set> (raw blocks, tools/bcn-test/blocks.sh), repeated
+    * (BC2, BC4_SNORM and BC6H_SFLOAT take those of BC3, BC4_UNORM and BC6H_UFLOAT);
     * BENCH_FMT=<name>: only the formats whose name starts so
     */
-   static const char *const files[] = {"bc1a", "bc1a", "bc3", "bc4", "bc5", "bc6", "bc7"};
+   static const char *const files[] = {"bc1a", "bc1a", "bc3", "bc3", "bc4", "bc4", "bc5", "bc6", "bc6", "bc7"};
    const char *blk = getenv("BENCH_BLK"), *only = getenv("BENCH_FMT");
    printf("bench: vkCmdCopyBufferToImage of a %dx%d mip chain, %d images per command buffer, ms per image, "
           "best of 5\n",

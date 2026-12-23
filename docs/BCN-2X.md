@@ -7,24 +7,63 @@ Read this file first when you continue in a new chat; it is updated after every 
 - **Goal 2, exact mode:** as little memory and GPU time as possible, not one pixel changed.
 
 ## State
-- **Done:** steps 0 to 5 (driver, one patch per format, D3D11 and D3D12), exact mode E0.2 to E0.4, E2 (behind `panvk_bcn_pack`), E4 and E5 (on by default). Mesa commits are clean, 20 of them on `pave/bcn-native`.
-- **Next step:** 0 A.D. (with E0.1, the share of textures used), streaming, then pictures and the final report.
-- **For the owner to decide at the end:** BC5, BC6H UFLOAT, BC2 with noisy alpha and hard-edged BC4 masks are at 2x with a worse picture than the lowmem of before. BC4 alone reaches 68 % of the native speed (92 % in a mixed scene). Whether `panvk_bcn_pack` becomes the exact mode's default.
+- **Done:** all steps (0 to 6) and all stages of the exact mode (E0 to E6: built and measured, or measured and given up). 21 Mesa commits on `pave/bcn-native`. Nothing is installed, nothing is pushed.
+- **Still open: the connection to the phone broke on 2026-12-23 at about 11:00**, before the last checks:
+  1. Whether each Mesa commit builds alone: the first 12 of 21 do, the other 9 are not checked. The last state as a whole is built and was measured.
+  2. All gates once more on the last commit. They passed on the one before it; the last one only changes the measuring switch.
+  3. The upload times of BC2, BC4 SNORM and BC6H SFLOAT, and the new `bench_table.sh` and `sample.sh` on the phone (tested on the PC only).
+  4. The guest's `~/src/mesa` is at a commit in the middle and has to be synced to `pave/bcn-2x` before the next build. On the phone "stay awake" is still on (`svc power stayon false`) and the Plasma session runs (`pave stop`).
+- **For the owner to decide:**
+  1. Whether `panvk_bcn_pack` becomes the exact mode's default (same pixels, about 60 % less memory while playing, uploads 2 to 4 times longer).
+  2. BC6H UFLOAT in lowmem: 2x with errors one can see, or 5x as before.
+  3. BC5, BC4 masks, BC2 and BC7 with noisy alpha in lowmem: 2x with a lower score than before, no difference seen at five times the size.
+  4. BC4 in lowmem: 68 % of the native speed with the best picture (chosen), about 83 % or 100 % with a worse one.
+  5. BC2, BC3, BC7 without TRANSFER_SRC in lowmem (0 A.D.): AFRC at 2x, nearly exact (chosen), or ASTC at 1x (`panvk_bcn_afrc_bpp=0`), the same speed.
 
-## Per format (lowmem, with TRANSFER_SRC, 2048x2048 with mips)
-| Format | Before | Way chosen | Memory now | Quality before (mean / worst) | Quality now | Upload now |
+## Results per format
+2048x2048 with mips. Memory is a multiple of the blocks, **with / without TRANSFER_SRC**. DirectX games always have it, 0 A.D. does not. Upload: GPU time in ms, with TRANSFER_SRC, 0 A.D.'s blocks, median of 5 in turns on a quiet phone (`tools/bcn-test/bench_table.sh`). "Before" is `pave/bcn-native`.
+
+**Lowmem**
+| Format | Way chosen (with TRANSFER_SRC) | Memory before | Memory now | Upload before | Upload now |
+|---|---|---|---|---|---|
+| BC1 | reversible ASTC, no blocks kept | 3.00 / 2.00 | **2.00** / 2.00 | 0.39 | 0.44 |
+| BC1 with cut-outs, text | the same | 3.00 / 2.00 | **2.00** / 2.00 | 1.04 | **0.58** |
+| BC2 | blocks + ASTC | 2.50 / 1.50 | **2.00** / 2.02 | not measured | not measured |
+| BC3 | blocks + ASTC | 2.50 / 1.50 | **2.00** / 2.02 | 2.23 | **0.97** |
+| BC4 | reversible ASTC, no blocks kept | 3.00 / 2.00 | **2.00** / 2.00 | 0.76 | **0.42** |
+| BC4 SNORM | blocks + EAC R11 SNORM | 3.00 / 2.00 | **2.00** / 2.00 | not measured | not measured |
+| BC5 | blocks + EAC RG11 | 3.00 / 2.00 | **2.00** / 2.00 | **0.85** | 2.05 |
+| BC6H UFLOAT | blocks + ASTC HDR | 5.00 / 4.00 | **2.00** / 1.00 | **1.97** | 2.15 |
+| BC6H SFLOAT | exact, there is no signed HDR format this small | 9.00 / 8.00 | 7.00 / 6.00 | as exact | as exact |
+| BC7 | blocks + ASTC | 2.50 / 1.50 | **2.00** / 2.02 | 2.73 | 2.66 |
+
+- Smaller images: 256x256 at most 2.02, 128x128 2.08, 64x64 2.33, 16x16 6.96 (alignment of tiny images).
+- BC2, BC3 and BC7 without TRANSFER_SRC went from 1.5x to 2x for a better picture (AFRC at 16 bits per texel, 2x is the goal). `panvk_bcn_afrc_bpp=0` gives 1x.
+
+**Quality of lowmem**, 163 textures on the phone, read by a D3D11 shader (`dxbc11 show`) and compared with the exact mode (`tools/dxcube/show_compare.py`): 0 A.D., photos, gradients, text, cut-outs, masks, normal maps, HDR. PSNR in dB over the format's channels, a texture without any error counts as 80; the largest error is of 255.
+| Format | Textures | Before: mean / worst / largest | Now: mean / worst / largest | Seen at five times the size |
+|---|---|---|---|---|
+| BC1 | 38 | 60.3 / 39.7 / 165 | **63.5 / 40.6 / 138** | no difference but single texels, fewer than before |
+| BC2 | 18 | 54.8 / **36.8** / 89 | **55.7** / 33.2 / **64** | none (noisy alpha is worse by the score) |
+| BC3 | 39 | 52.1 / 38.7 / 59 | **53.2 / 40.6 / 40** | none |
+| BC4 | 6 | **exact** to 8 bits | 66.3 / 53.0 / 17 | none |
+| BC5 | 10 | **exact** to 8 bits | 54.0 / 46.7 / 10 | none |
+| BC6H, clipped to 8 bits | 9 | **63.4 / 57.8 / 4** | 45.1 / 28.4 / 255 | **yes: a stroke of a letter turns yellow, green spots at dark edges** |
+| BC7 | 43 | **55.3 / 38.9 / 59** | 53.7 / 34.1 / 76 | none |
+
+**Exact mode** (not one texel changed)
+| Format | Memory before | Memory now | Packed, 0 A.D. textures | Upload before | Upload now | Upload packed |
 |---|---|---|---|---|---|---|
-| BC1 | 3x | reversible ASTC | 2.00x | 57.6 / 54.0 dB | 59.6 / 55.3 dB | 0.78 ms |
-| BC2 | 2.5x | blocks + ASTC | 2.00x | | 38.2 / 30.5 dB | |
-| BC3 | 2.5x | blocks + ASTC | 2.00x | 45.5 / 36.4 dB | 47.5 / 40.1 dB | 1.16 ms |
-| BC4 | 3x | reversible ASTC | 2.00x | 69.9 / 61.7 dB | 68.5 / 57.3 dB | 0.85 ms |
-| BC4 SNORM | 3x | blocks + EAC R11 SNORM | 2.00x | | | |
-| BC5 | 3x | blocks + EAC RG11 | 2.00x | 62.1 / 61.6 dB | 51.1 / 47.0 dB | 2.15 ms |
-| BC6H UFLOAT | 5x | blocks + ASTC HDR | 2.00x | 71.8 / 70.2 dB | 52.5 dB mean on HDR photos | 2.23 ms |
-| BC6H SFLOAT | 9x | stays exact | 7.00x (packed about 4.6x) | exact | exact | |
-| BC7 | 2.5x | blocks + ASTC | 2.00x | 54.8 / 40.2 dB | 53.6 / 40.3 dB | 2.79 ms |
+| BC1 with alpha | 9.00 / 8.00 | 9.00 / 8.00 | 5.0 / 4.0 | 0.73 | **0.61** | 2.04 |
+| BC1 without | 9.00 / 8.00 | **7.00 / 6.00** | 5.0 / 4.0 | 0.70 | **0.47** | not measured |
+| BC3 | 5.00 / 4.00 | 5.00 / 4.00 | 3.1 / 1.9 | 0.94 | **0.74** | 2.11 |
+| BC4 | 5.00 / 4.00 | 5.00 / 4.00 | 1.9 / 2.2 | 0.72 | **0.41** | 1.00 |
+| BC5 | 5.00 / 4.00 | 5.00 / 4.00 | 4.4 / 3.5 | 0.87 | **0.70** | 2.67 |
+| BC6H | 9.00 / 8.00 | **7.00 / 6.00** | 5.0 / 3.6 | 1.53 | **0.97** | 4.13 |
+| BC7 | 5.00 / 4.00 | 5.00 / 4.00 | 3.0 / 1.8 | 1.31 | **0.66** | 2.08 |
 
-The numbers are from the 0 A.D. textures unless named. Photos, normal maps, text and masks are in the log.
+- The packed numbers depend on the textures and the two of a row come from different sets (with: the scene's own, without: the 120 of E0.2).
+- BC1 without alpha: from E4, another day than the rest of the column.
 
 ## Log
 ### Step 1: spare bits of an ASTC block, 2026-12-22: ignored, plan A is open for BC1 and BC4
@@ -106,7 +145,7 @@ Commits on `pave/bcn-2x`, one per format, then AFRC at 16 bits per texel, the de
 
 ### Step 5: D3D11 through DXVK, 2026-12-23 (`tools/dxcube/dxbc11.cpp`)
 - `dxbc11 check`: 13 formats, 25,790 blocks each, created with data, CopyResource, UpdateSubresource, regions and from a UINT texture, read back: 0 wrong, exact and lowmem. (The first version copied regions between textures without looking at the result; fixed and run again.)
-- `dxbc11 scene`, 48 textures, three alternating rounds. "Native" is the measuring switch `PANVK_DEBUG=bcn_measure_native_wrong_colours`: the raw blocks read as ASTC or EAC, so wrong colours and the speed of a real compressed format.
+- `dxbc11 scene`, 48 textures, three alternating rounds. "Native" is the measuring switch `PANVK_DEBUG=bcn_measure_native_wrong_colours`: the raw blocks read as ASTC or EAC, so wrong colours and the speed of a real compressed format. (The opacity of this scene is a constant, not a texture's alpha, so what Step 6 says about this reference does not matter here.)
 
 | Scene | Exact | Lowmem | Native | Lowmem / native |
 |---|---|---|---|---|
@@ -221,3 +260,38 @@ How it works is written at the top of `panvk_bcn_afbc.h`. In short: the shaders 
 - The packed mode keeps four channels: AFBC has no R16G16B16_SFLOAT, and R8G8B8 was only 1.2 % smaller there.
 - **Border colours, a bug found on the way:** outside of a BC1_RGB or BC6H image a transparent border gave alpha 0, Vulkan wants 1 (all modes, also the installed driver). Fixed with the view's swizzle, new test `tools/bcn-test/bcn_border.c`: 12 formats, 3 border colours, 4 wrong before, 0 now in every mode.
 - **Checks after E4 and E5:** `bcn_upload` in four ways and packed: 0 wrong. CTS 6,389 cases: exact 0 failed, packed 0 failed, lowmem 511 as before. `dxbc11 check` PASS, `dxbc12` PASS with the same texels as before in every mode.
+
+### Step 6: 0 A.D., 2026-12-23
+`tools/bcn-test/game-0ad.sh`, map arcadia, camera still, its own 60 fps limit lifted, seconds 20 to 42, every way three times in turns, the third time in the opposite order (the old driver once).
+
+| Way | fps | Of the fair reference | 1 % low | p99 | BC memory, settled / peak |
+|---|---|---|---|---|---|
+| Exact, before | 87.0 | | 41 | 21.2 ms | 426 / 466 MiB |
+| **Exact** | 86.0, 87.4, 85.8 | 107 % | 43 to 45 | 21.0 to 21.7 ms | 400 / 404 MiB |
+| **Exact, packed** | 83.6, 84.7, 84.8 | 105 % | 42 to 45 | 21.0 to 22.0 ms | **163** / 318 MiB |
+| Lowmem, before | 82.6 | | 40 | 22.8 ms | 128 / 145 MiB |
+| **Lowmem** | 82.2, 82.4, 82.5 | 102 % | 41 to 43 | 22.1 to 22.4 ms | 138 / 168 MiB |
+| Lowmem, only ASTC (`panvk_bcn_afrc_bpp=0`) | 81.8, 81.7, 81.3 | 101 % | 40 to 42 | 21.7 to 22.3 ms | **64** / 116 MiB |
+| Fair reference | 81.2, 80.2, 80.5 | 100 % | 41 to 43 | 22.3 to 23.0 ms | |
+| Raw reference (92 fps, on another run) | 92.6, 91.8 | | 45 | 21.3 ms | |
+
+No frame over 50 ms in the window of any run, 5 to 7 while the map loads, also with the references. When the phone is hot all ways lose about 20 % (exact 69, lowmem 64, raw reference 72).
+
+**Why lowmem looked slower than native.** Against the raw reference lowmem has 89 %, just under the goal of 90 %. That reference draws another scene:
+- It reads the blocks of BC3 as ASTC. They are mostly not legal, and the GPU gives opaque magenta: 99 to 100 % of the texels of every tree and palm tested, where 38 to 77 % should be transparent. Leaves become solid quads and hide what is behind them. BC1 without alpha was read as a format with holes.
+- **The fair reference** (now part of the measuring switch, together with `panvk_bcn_lowmem=true`) reads only the formats without alpha raw. It is as fast as lowmem.
+- Its limit: BC3 goes through the same ASTC blocks in both, so for BC3 it is equal by design. The raw reference samples BC3 as ASTC too, there is no faster format of that size to compare with.
+
+**Why exact is 5 % faster than all compressed formats here.** Not the reading of textures: eight images per pixel, between mips, at an angle, 2x anisotropic, ASTC needs 16.5 ms, native 16.4 ms and exact 62 ms (BC3, `tools/bcn-test/sample.sh`; 20 seconds of load change nothing). The GPU is 100 % busy in every way (`tools/bcn-test/gpu_clock.py`). In the hot runs the GPU clock was 631 to 666 MHz with ASTC and with the native format against 662 to 668 with exact, and a frame took about 2 to 3 % more cycles. It is the same with a format the hardware knows, so it is not the transcoding. The reason behind it is **not found**.
+
+**Tried for it, no gain:**
+- ASTC blocks in Mali's U-interleaved tiles instead of rows: 0 A.D. 81.6 and 82.1 against 82.0 and 82.1 fps, reading at random places 60 % slower.
+- Writing the blocks of BC1 and BC4 by address: 26 % and 10 % faster in four measurements in a row, then 0 % in seven others on the same phone with the same files. Not kept. In the first four the untouched driver was slow too (0.67 to 0.76 instead of 0.42 ms), so the phone's memory was in another state then. Uploads are only compared when the old driver gives its usual time.
+- GPU timestamps while a game runs are of no use (0.00 ms for a whole upload).
+
+### E0.1, E1, E3 and E6: textures nobody looks at, 2026-12-23 (not built)
+- **E0.1:** with a still camera 0 A.D. reads 50.5 of its 85.3 MiB of BC blocks per frame (59 %; 205 of 359 images), the same ones for 10 seconds.
+- **E1 (decode only what is used) and E3 (fold what is not used any more):** the driver would have to know what a submit reads. All three ways to DirectX and 0 A.D. bind through descriptor buffers or descriptor indexing (E0.3), which it cannot see. A wrong guess reads memory that is gone, a GPU fault or a wrong picture. So the 41 % of this scene stay out of reach without help from the programs, and without TRANSFER_SRC the blocks would have to be kept for it (1x more).
+- What is left of the idea is E2: packing takes more than that (60 %) and needs no guess.
+- **E6 (the shader reads the blocks itself):** an estimate only: every filtered read becomes 4 to 8 block decodes in the shader, at least 5 times slower than today. Not built.
+- **Where the limit of the exact mode is:** time: BC1, BC3 and BC5 decode as fast as the GPU can write the bytes, BC4 and BC7 within 10 %. Memory: AFBC packed to the byte is the smallest exact form this GPU can sample; 32x8 and split blocks gave 0 to 0.5 %. No step of 5 % or more is known that does not need E1 or E3.

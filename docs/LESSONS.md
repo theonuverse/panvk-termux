@@ -228,3 +228,31 @@ Measured on the phone (Plasma, 23 processes), before and after:
 - 0 A.D. limits itself to 60 fps (`adaptivefps.session`), whatever vsync says. Lift it before comparing drivers.
 - Wait for ninja's link step before copying a driver out of the build tree, and check with `cmp` that the copy differs from the last one. Once the old driver was measured as the new one.
 - `~/build/mesa-rel` needs `~/build/reltools` first in PATH (`mesa_clc not found` otherwise). With the compile helpers (`farm.sh start`, `~/kwin/farm/bin` in PATH) a full build takes under 4 minutes; copying one changed file into `~/src/mesa` instead of `phone-sync.sh` takes 15 seconds.
+
+## BCn at 2x, and an exact mode that is packed (2026-12-23)
+Results and tables: [BCN-2X.md](BCN-2X.md). What to remember for the next time:
+
+**Measuring**
+- **A native reference with wrong colours can be another scene.** Raw BC3 blocks read as ASTC are opaque magenta: trees became solid quads, 0 A.D. 10 % faster. Look at the reference's picture, above all at its alpha, before comparing with it.
+- **Check in the driver's log which way really ran.** A lost quote dropped a switch in three comparisons, and once the "native" driver was an old build that did not know the switch. Two ways that give the same numbers in every row are a warning, not a result.
+- **Check that the build worked before measuring.** Twice a build had failed or was cut off by a time limit, and the old binary was measured as the new one.
+- A gain must come back on a quiet phone. Writing blocks by address was 26 % faster four times in a row and 0 % seven times later. The sign: the untouched driver had changed too.
+- The phone has two states, cool and hot, 20 % apart in games. Only runs in turns can be compared; turn the order around once.
+- GPU clock and busy time without root: `tools/bcn-test/gpu_clock.py` (perfetto, `power/gpu_frequency` and `power/gpu_work_period`). GPU timestamps around an upload mean nothing while another program uses the GPU.
+
+**Mali-G1**
+- The texture unit ignores the unused bits of an ASTC block. A transcode can hide there what it needs to give the original block back.
+- ASTC in the 8-bit decode mode filters at full rate, in the FP16 mode at half. sRGB is always 8 bits. EAC has only one mode.
+- Writing whole 4x4 blocks to the U-interleaved layout by address is 20 to 50 % faster than an image store per texel, and it also reaches formats without storage support (R8G8B8, R16G16B16_SFLOAT).
+- AFBC that is packed to the byte costs nothing to unpack. Only the bytes read limit the speed. A superblock of one colour is its header only.
+- Which formats the GPU samples: ask ARM's own driver on the phone (`cmd gpu vkjson`).
+- A faster shader can make an overlapped pipeline slower: when all steps wait for memory, it takes the memory from the others.
+
+**Kraid (Mali's shader compiler in Mesa)**
+- Real loops with arrays in them cost dozens of spills and several times the run time. Unroll, or pack the array into a few integers.
+- 16-bit floats overflow silently at 65504: sums of squares of 8-bit values do.
+
+**Vulkan and tests**
+- The border colour is used in the channels the *BC format* has. When BC1_RGB is kept as RGBA8, the view's swizzle must put 1 into alpha. CTS did not notice; `tools/bcn-test/bcn_border.c` does.
+- vkd3d-proton does not clear new memory. A test that expects zeros finds "errors" of its own.
+- A test copy whose result nobody reads is not a test.

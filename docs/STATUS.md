@@ -7,7 +7,7 @@ The plan is in [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md); older session notes
 
 **DX cubes (2026-12-20 night, Opus 5.5):** `tools/dxcube` (our own D3D8 to D3D12 cubes, vsync off by default) all run on the dev driver with patch 0067: D3D8 about 600-700 fps, D3D9 about 480-590, D3D10 about 500, D3D11 about 530-590 (feature level 10_1: no tessellation), D3D12 600-900 (vkd3d); the owner was using the phone at the same time, so the numbers are rough. DXVK native is built in the guest (`~/dxvk-native`, Wayland only). The installed package has these patches now, so the cubes need no `VK_DRIVER_FILES`. The bugs of 0067 are fixed (0078 to 0080).
 
-**BCn work of 2026-12-22 (patches 0081 to 0083, item 31) is committed locally on top of the installed package.** The next BCn session follows [PROMPT-BCN-2X.md](PROMPT-BCN-2X.md): lowmem at 2x for DirectX games, then the exact mode with as little memory and time as possible.
+**BCn work of 2026-12-22 (patches 0081 to 0083, item 31) is committed locally on top of the installed package.** **The task of [PROMPT-BCN-2X.md](PROMPT-BCN-2X.md) is done (item 32, 2026-12-23), also only local.** It waits for the owner's decisions, listed under "State" in [BCN-2X.md](BCN-2X.md).
 
 **Next, in the plan's order:** the "Done when" lists of D-0019 to D-0021 (coded in 0067, fixed in 0078 to 0080; Sonnet medium), D-0022 to D-0024 (**Opus xhigh**, plan says; owner is on Sonnet medium since 2026-12-20, so split them into small tested steps), D-0030 (Sonnet high); D-0027b before Phase 8 (Opus xhigh); Phase 6 (Opus high). Open from D-0018: KWin composites about 44 % slower when it gets OpenGL ES 3.1 (item 28; worked around by drirc, cause unknown, Phase 7). The adjacency cases and the "tiny precomp kernel" flakes are solved (item 29).
 
@@ -105,9 +105,17 @@ Notes for this work are under plan 7.9 and 7.10. The install flow the owner want
    - **0 A.D., arcadia, seconds 25 to 45, its own 60 fps limit lifted** (old package once, new release build twice): exact 69.3 to 70.0 and 68.8 fps, peak BC memory 552 to 466 MiB; lowmem 65.1 to 68.9 and 62.1 fps, 231 to **145 MiB (1.7x the blocks)**. 1 % low 25 to 28 fps, p99 27 to 30 ms, 1 or 2 frames over 50 ms in every run: old and new differ by no more than two runs of the same driver. Lowmem is about 5 % behind exact on average, so texture bandwidth does not limit this game.
    - **CTS** (`vk-default/d0016.txt`, 6389 cases): default 4675 pass, 0 fail, 1714 not supported. Lowmem 372 fail (old package 360; the 12 new ones are BC6H UFLOAT, lossy by design). `bcn_upload exact` with and without TRANSFER_SRC: 0 wrong.
    - **Upload, 2048x2048 + mips, ms per image, median of 3 in turns on an idle phone** (old / new / new without TRANSFER_SRC): exact BC1 0.95 / 0.76 / 0.62, BC3 1.13 / 0.90 / 0.66, BC4 0.71 / 0.72 / 0.57, BC5 0.92 / 0.86 / 0.64, BC6H 1.56 / 1.60 / 1.37, BC7 1.51 / 1.57 / 1.20. Lowmem BC1 6.63 / 6.52 / 5.97, BC3 2.23 / 2.25 / 1.89, BC4 0.70 / 0.76 / 0.55, BC5 0.90 / 0.89 / 0.59, BC6H 1.60 / **2.04** / 1.67, BC7 2.79 / 2.78 / 2.57. Only BC6H got slower (the RGB9E5 encoding); the 3 to 5 % in 0081's message for BC3 and BC7 did not show again.
-   - **Still a stutter risk:** lowmem's BC1 transcode, 6 ms of GPU time for one 2048x2048 texture.
+   - **Lowmem's BC1 transcode was called a stutter risk here (6 ms for one 2048x2048 texture). That was with random blocks, the bench had no others then.** Real textures, measured 2026-12-23: 0.4 ms, with cut-outs and text 1.0 ms, with item 32 0.6 ms.
    - **Not tested:** a game that streams textures, a DirectX game, bandwidth, the full CTS. Native BC cannot be measured on this GPU.
-   - **Next:** (a) the owner decides whether lowmem gets switched on for games, and whether to build and install a package; (b) BC1 at 2x with TRANSFER_SRC: an ASTC encoding from which the BC1 block can be read back (design in the plan, D-0017); (c) BC6H in ASTC HDR, if the GPU has it.
+   - **Next:** item 32.
+
+32. **BC textures at 2x, and a smaller and faster exact mode, 2026-12-23 (Opus 5.6), 21 commits on the Mesa branch `pave/bcn-2x` (on `pave/bcn-native`). Not installed, not pushed, no patch files exported, no package.** Everything measured is in [BCN-2X.md](BCN-2X.md).
+   - **Lowmem:** 2.00x of the blocks with TRANSFER_SRC for every BC format but BC6H SFLOAT (exact, 7x), before 2.5 to 5x. BC1 and BC4 blocks are restored from the ASTC blocks bit for bit (318 and 63 million blocks on the phone, 0 wrong). Better pictures than before for BC1, BC2 and BC3, lower scores for BC4, BC5 and BC7 that one cannot see, visible errors for BC6H UFLOAT.
+   - **Exact (default):** not one texel changed. BC1 without alpha and BC6H 9x to 7x, uploads 16 to 53 % less GPU time. New option `panvk_bcn_pack` (off): 0 A.D. 400 to 163 MiB of BC memory at 98 % of the speed, D3D11 scene 96 to 157 fps.
+   - **0 A.D.:** exact 86, packed 84, lowmem 82 fps; a reference with a native format and the right alpha 81. The older reference (92 fps) drew the trees as solid quads.
+   - **Checks:** CTS 6,389 BC cases, exact and packed 0 failed, lowmem 511 (colour values, as before). `bcn_upload`, `dxbc11 check`, `dxbc12`, `bcn_border`: 0 wrong in every mode. A border colour bug (alpha of BC1_RGB and BC6H) is fixed; the installed package still has it.
+   - **Open:** the connection to the phone broke before the last checks; the list is under "State" in [BCN-2X.md](BCN-2X.md) (9 commits not built one by one, the gates on the very last commit, cleaning up on the phone).
+   - **Not tested:** a commercial DirectX game, GPUs other than the Mali-G1, hours of play with `panvk_bcn_pack`.
 
 ## Phase state
 | Phase | State |

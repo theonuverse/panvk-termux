@@ -1,0 +1,19 @@
+#version 450
+/* 8 reads per invocation; MODE & 1: from 8 images in turn instead of one; & 2: between two mips; & 4: seen from the side, turned */
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D u[8];
+layout(set = 0, binding = 1) buffer O { vec4 v[]; } o;
+layout(constant_id = 0) const int MODE = 0;
+void main() {
+   vec4 s = vec4(0);
+   const vec2 p = vec2(gl_GlobalInvocationID.xy);
+   const float a = (MODE & 4) != 0 ? 0.6 : 0.0, z = (MODE & 2) != 0 ? 1.45 : 1.0, q = (MODE & 4) != 0 ? 2.0 : 1.0;
+   const mat2 rot = mat2(cos(a), sin(a), -sin(a), cos(a));
+   const vec2 dx = rot * vec2(z, 0.0) / 1024.0, dy = rot * vec2(0.0, z * q) / 1024.0;
+   const vec2 c = dx * p.x + dy * p.y;
+   if ((MODE & 1) != 0) {
+      s += textureGrad(u[0], c, dx, dy); s += textureGrad(u[1], c, dx, dy); s += textureGrad(u[2], c, dx, dy); s += textureGrad(u[3], c, dx, dy);
+      s += textureGrad(u[4], c, dx, dy); s += textureGrad(u[5], c, dx, dy); s += textureGrad(u[6], c, dx, dy); s += textureGrad(u[7], c, dx, dy);
+   } else for (int i = 0; i < 8; i++) s += textureGrad(u[0], c + float(i) * vec2(37.3, 21.7) / 1024.0, dx, dy);
+   if (s.x == -1234.5) o.v[1] = s;
+}
