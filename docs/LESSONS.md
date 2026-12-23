@@ -79,7 +79,34 @@ Mesa asks that AI tools do not change `src/panfrost`, `src/poly` or `src/gallium
 - **The firmware keeps one OOM handler per kernel group**, and it runs on the fragment stream. A second `SET_EXCEPTION_HANDLER` on the vertex/tiler stream makes the first one fault (`CS_INVALID_INSTRUCTION`, 0x49).
 - **A heap of one chunk cannot make progress:** the handler ran 48,659 times inside one render pass until the kernel gave up. That looked like a rare hang (2 runs of 10) and cost a day. From 2 chunks on it works: glmark2 terrain 15 of 15 runs each with 2 and 3 chunks (peak = cap, so they did overflow), 69 to 72 FPS against 71.
 - `tiler_oom_ctx.counter` counts the handler's runs and starts at 0 in every render pass. `PANVK_HEAP_STATS=1` logs the heap's size and peak, `PANVK_HANG_WATCH=<s>` the rings, the heap context and the counters of a stuck wait. The heap context can be read by mapping its GPU address through the mali fd (words 4, 5, 7: passes started, tiled, finished).
-- **Not known:** whether the pictures drawn in parts are right in every case. Only glmark2's were looked at. That is D-0027b.
+
+### Drawing in parts, checked pixel by pixel (2026-12-23, `tools/ir-test`, patches 0107 to 0110)
+- **Three errors were in the driver, not in the hardware:** a pass suspended in one command buffer and resumed in another gave the handler the address 0 (lost device); multisampled-to-single-sampled passes that load kept garbage in tiles without geometry; both are fixed.
+- **A tile without geometry in one part is neither loaded nor stored.** That is right as long as the spill image *is* the attachment. When it is another image (ms2ss), the first part needs `always` on its store.
+- **A test of drawing in parts must prove that the heap overflowed**: the driver counts the handler's runs (`PANVK_HEAP_STATS=1`). And it must be seen to fail: with a last part that loads the wrong thing 433 of 578 cases were wrong, with middle parts that store nothing 554; the other 24 write or keep nothing.
+- **Open, not solvable from outside: the tiler can lose a chunk when the handler gives the chunks back while other programs create and destroy GPU contexts.**
+  - Seen as: a shader core reads garbage (exception 0xc0 to 0xc2) while a part is drawn, or the handler runs for ever without anything completed. Never with one program on the GPU (2,368 passes, and 30 cases 90 times each). With three neighbours that only make devices: 5 to 8 lost devices per 1,000 passes that overflow a heap of 2 or 3 chunks. With the old real limit of 64 chunks: 4 in about 2,100 with neighbours of high priority, 0 in about 2,100 with neighbours of medium priority.
+  - A trace from the handler shows it: a healthy run gets both chunks in the completed list, alternating. The failing one gets a list with one chunk; after the last release the tiler went on in the second chunk and the first was gone. The kernel's count of chunks is unchanged, the private word that counts out-of-memory events goes on normally.
+  - Tried without effect: zeroing the tiler contexts before the release; the release as the last instruction; pauses before (worse: up to 47 per 1,000) and after it; `FINISH_FRAGMENT` deferred, with a wait; drawing and releasing in two runs of the handler. Not allowed in the handler: `REQ_RESOURCE` (0x49), `PROT_REGION`; releasing chunk by chunk faults, because a chunk's header is not a plain pointer to the next.
+  - What we did instead: the limit is 256 chunks (512 MiB) since patch 0110, so that a real program hardly ever needs the handler. That is not slower.
+- **`PANVK_TILER_MAX_CHUNKS=2` tests must have the GPU for themselves.** `ir_test` takes a lock for its GPU part, so its four parts still share the CPU work.
+- **Overlapping viewports: the order of the primitives is wrong, with every heap size** (2 of 572 cases of `ir-test`). A draw that writes `gl_ViewportIndex` is rasterized once for each viewport, so in a pixel that belongs to two viewports the later viewport wins, not the later primitive. That is a limit of D-0021; programs rarely let viewports overlap.
+
+### Shaders that write memory, and tessellation (2026-12-23, `tools/gfx-test`)
+- **v14 runs the vertex shader of a visible vertex twice** (position, then varyings), and may start a run over while other programs use the GPU. So a counter in a vertex shader ended at twice the number, and even stores that only the position run may do happened twice now and then (6 processes at once show it). Such a shader has to run as a compute shader.
+- **A geometry shader ran once per emitted vertex** (and once more to count): with stores it now runs once per primitive and keeps its outputs.
+- **`nir_opt_gcm()` moves a load out of a loop, and out of the `if` in front of it.** A load through a pointer that may be null then faults although the shader asks first. The driver's own index buffer pointer was such a case (lost device in `robustness2...vertex_attribute_fetch...dontunroll`). An address that shaders may read "in vain" must be mapped or `PAN_SHADER_OOB_ADDRESS`.
+- **Compute kernels have 32-bit pointers in NIR** (`nir_get_ptr_bitsize()`), libpan's have 64-bit ones: stay `MESA_SHADER_KERNEL` until the last lowering, or a new deref cuts the address in half.
+- **Scratch memory is as large as the GPU has threads:** 2 KiB per thread are 44 MiB. One per command buffer took 774 MiB in one CTS case; now the device has one for each size.
+- **Sync objects start at 1, and a wait is "greater than":** the next sync point is `progress_seqno + relative_sync_point + 1`. A large add must not overtake older pending ones, or it releases their waiters too early. A loop on the GPU therefore must take the same number of sync points however often it runs.
+- The barriers have to know the tessellation stages, and that a compute shader can run for a vertex shader.
+- **The reference tessellator computes in 16.16 fixed point:** edges deviate by about 2e-4 from the exact ones, and odd spacing with an inner level of 1 crowds quads. Not driver errors: a test needs tolerances with a reason.
+- To read what the GPU wrote into a pool from the CPU, invalidate the cache first; else a dump shows old zeros.
+- The heap for geometry is one allocation with 128 MiB per queue. The kernel commits from its start on, so using the second queue's part takes the first one's memory too.
+
+### Test runs
+- **At most three CTS processes at once.** Eleven at the same time filled the memory, and Android ended Termux with everything in it (`LOW_MEMORY`, 2026-12-23). The phone went on.
+- A CTS case that ends with "touch interval" is often only slow: run it alone before looking for a bug.
 
 ## Device loss
 - kbase reports a GPU fault only as a notification on the device fd; nothing signals. Everything that only reads (fence status, a semaphore's value, query results) must ask the device itself (patches 0034 to 0036).

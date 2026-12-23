@@ -1,0 +1,20 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+/* Every sample of an image as four 32-bit words */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Push { uint size, layers, samples; } pc;
+layout(set = 0, binding = 0) uniform IMAGE t_img;
+layout(set = 0, binding = 1) writeonly buffer Out { uvec4 o[]; };
+#ifdef KIND_F
+#define BITS(v) floatBitsToUint(v)
+#else
+#define BITS(v) uvec4(v)
+#endif
+void main()
+{
+   const uvec3 g = gl_GlobalInvocationID;
+   if (g.x >= pc.size || g.y >= pc.size)
+      return;
+   for (uint s = 0; s < pc.samples; s++)
+      o[((g.z * pc.samples + s) * pc.size + g.y) * pc.size + g.x] = BITS(texelFetch(t_img, ivec3(g), int(s)));
+}
