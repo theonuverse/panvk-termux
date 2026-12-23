@@ -251,6 +251,24 @@ Results and tables: [BCN-2X.md](BCN-2X.md). What to remember for the next time:
 **Kraid (Mali's shader compiler in Mesa)**
 - Real loops with arrays in them cost dozens of spills and several times the run time. Unroll, or pack the array into a few integers.
 - 16-bit floats overflow silently at 65504: sums of squares of 8-bit values do.
+- An array indexed by the loop's variable goes to memory in a real loop. Turn the words in place instead (`v = v.yzwx`) and use the first.
+- Spills outside of loops cost little, spills inside cost everything. Kraid moves values out that a loop does not use. Count registers per block of the dump, not only the number of spills.
+- Bytes to 16-bit floats and back is the dear part, not the arithmetic. `(v & 0x00ff00ff) * k` handles two texels in one multiplication, also with k below 0 as long as each sum is not.
+- Written-out loops turn table lookups into constants (fast), but the scheduler starts on all rounds at once (registers). Measure both.
+- The same shader takes 6 or 7 ms from one start to the next and always the same within one: where its memory lands decides. Compare several starts.
+
+**Pipelines linked from libraries (DXVK's first picture)**
+- DXVK draws the first pictures of a new pipeline with one that is linked from libraries, and swaps in the optimised one later. A driver error that only those have shows as a flash, or not at all in a benchmark. `dxbc11 first` looks at the first picture; `DXVK_CONFIG="dxvk.enableGraphicsPipelineLibrary = False"` tells whether they are to blame.
+- What is baked into a shader must be known before it is compiled. The place of PanVK's dummy sampler depended on a count that was set after the compile, so reads without a sampler gave 0.
+- A comparison of two drivers hides an error both have: picture 0 was black in all three modes and counted as equal. Check one picture against its known contents.
+
+**Texture encoders**
+- **An error weight of nearly 0 is a licence for any colour.** Weights by "how much a screen shows" made black channels the mean of the others: green and yellow spots. Limit the darkest value instead, and never let a weight come near 0.
+- **No weights at all is wrong too:** in a nearly pure colour the bright channel then pays for the two dark ones, and that is the one a screen shows. A mild weight for a channel that is dark in the whole block solves both.
+- Test textures must contain pure colours (coloured light, neon), not only photos and grey. Mine did not, the CTS found it. Do not tune on the CTS's blocks then, make a texture that has the property.
+- A mean of decibels hides wrong colours. Look for the largest error per block, and look at that place enlarged.
+- Compare the loss with what the source format lost itself. That tells whether more work is worth it.
+- When rounding, choose by the number before it was rounded, or ties always go the same way and a whole area gets a tint.
 
 **Vulkan and tests**
 - The border colour is used in the channels the *BC format* has. When BC1_RGB is kept as RGBA8, the view's swizzle must put 1 into alpha. CTS did not notice; `tools/bcn-test/bcn_border.c` does.

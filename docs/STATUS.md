@@ -109,12 +109,13 @@ Notes for this work are under plan 7.9 and 7.10. The install flow the owner want
    - **Not tested:** a game that streams textures, a DirectX game, bandwidth, the full CTS. Native BC cannot be measured on this GPU.
    - **Next:** item 32.
 
-32. **BC textures at 2x, and a smaller and faster exact mode, 2026-12-23 (Opus 5.6), 21 commits on the Mesa branch `pave/bcn-2x` (on `pave/bcn-native`). Not installed, not pushed, no patch files exported, no package.** Everything measured is in [BCN-2X.md](BCN-2X.md).
-   - **Lowmem:** 2.00x of the blocks with TRANSFER_SRC for every BC format but BC6H SFLOAT (exact, 7x), before 2.5 to 5x. BC1 and BC4 blocks are restored from the ASTC blocks bit for bit (318 and 63 million blocks on the phone, 0 wrong). Better pictures than before for BC1, BC2 and BC3, lower scores for BC4, BC5 and BC7 that one cannot see, visible errors for BC6H UFLOAT.
+32. **BC textures at 2x, and a smaller and faster exact mode, 2026-12-23 (Opus 5.6), 23 commits on the Mesa branch `pave/bcn-2x` (on `pave/bcn-native`). Not installed, not pushed, no patch files exported, no package.** Everything measured is in [BCN-2X.md](BCN-2X.md).
+   - **Lowmem:** 2.00x of the blocks with TRANSFER_SRC for every BC format but BC6H SFLOAT (exact, 7x), before 2.5 to 5x. BC1 and BC4 blocks are restored from the ASTC blocks bit for bit (318 and 63 million blocks on the phone, 0 wrong). Better pictures than before for BC1, BC2 and BC3, lower scores for BC4, BC5 and BC7 that one cannot see. BC6H UFLOAT had wrong colours; the last commit fixes that at the same 2.00x (ten HDR textures: mean 45.6 to 49.8 dB, largest error 253 to 61 of 255; BC6H's own error against its source is 49.5 dB and 112).
    - **Exact (default):** not one texel changed. BC1 without alpha and BC6H 9x to 7x, uploads 16 to 53 % less GPU time. New option `panvk_bcn_pack` (off): 0 A.D. 400 to 163 MiB of BC memory at 98 % of the speed, D3D11 scene 96 to 157 fps.
    - **0 A.D.:** exact 86, packed 84, lowmem 82 fps; a reference with a native format and the right alpha 81. The older reference (92 fps) drew the trees as solid quads.
-   - **Checks:** CTS 6,389 BC cases, exact and packed 0 failed, lowmem 511 (colour values, as before). `bcn_upload`, `dxbc11 check`, `dxbc12`, `bcn_border`: 0 wrong in every mode. A border colour bug (alpha of BC1_RGB and BC6H) is fixed; the installed package still has it.
-   - **Checked on the last commit, 2026-12-23:** every commit builds alone, CTS exact and packed 0 failed, lowmem the same 511 as before, D3D11, D3D12, uploads and border colours pass. Details under "State" in [BCN-2X.md](BCN-2X.md).
+   - **First picture of a pipeline was wrong (Mesa since March 2026, fixed on this branch, the installed package still has it):** reads without a sampler gave 0 in pipelines linked from libraries, which DXVK uses for the first draws of every new pipeline. Test: `dxbc11 first`.
+   - **Checks:** CTS 6,389 BC cases, exact and packed 0 failed, lowmem 511 (colour values, as before). 9,913 cases with linked pipelines: 262 failed before, 1 now. `bcn_upload`, `dxbc11 check`, `dxbc12`, `bcn_border`: 0 wrong in every mode. A border colour bug (alpha of BC1_RGB and BC6H) is fixed; the installed package still has it.
+   - **Checked on the last commit, 2026-12-23:** every commit builds alone, CTS exact and packed 0 failed, lowmem the same 511 as before, D3D11, D3D12, uploads and border colours pass. 200,809 cases from all groups: 0 failed (`constant_data` left out, see CTS.md). Details under "State" in [BCN-2X.md](BCN-2X.md).
    - **Not tested:** a commercial DirectX game, GPUs other than the Mali-G1, hours of play with `panvk_bcn_pack`.
 
 ## Phase state
@@ -133,7 +134,8 @@ Notes for this work are under plan 7.9 and 7.10. The install flow the owner want
 |---|---|
 | KWin composites about 44 % slower on OpenGL ES 3.1 (Zink with geometry shaders and transform feedback) | Worked around: drirc keeps `kwin_wayland` on ES 2.0 (patch 0066). Cause unknown. Phase 7 |
 | `memory.dma_heap_memory.shader_access` and `shader_access_offset` fail, with `1.pave3` too (15 of 15 runs) | Not looked at; the GPU or the CPU reads old data ("input = 42, output = 24"), so check cache maintenance of dma-heap memory first |
-| CTS sample with offset 5: 26 multisample cases (`emulate_msrtss`, `input_attachments`, `multisampled_render_to_single_sampled`), 4 with 16 samples, 2 `descriptor_limits` fail; 9 `spirv_assembly.constant_data` cases run into the GPU watchdog | Older than patch 0068, outside D-0015 to D-0018. See CTS.md |
+| CTS sample with offset 5: 9 `spirv_assembly.constant_data` cases run into the GPU watchdog. The 32 cases that failed (multisample, 16 samples, `descriptor_limits`) pass on `pave/bcn-2x` since 2026-12-23, see "The first picture" in BCN-2X.md; `1.pave4` still fails them | Older than patch 0068, outside D-0015 to D-0018. See CTS.md |
+| CTS `pipeline.fast_linked_library.empty_fs.primitive_discard` fails | Found 2026-12-23, also with older drivers; not looked at |
 | Incremental rendering on kbase | Works with 2 heap chunks and up (D-0027a, patches 0038 to 0041); D-0027b before Phase 8 |
 | `vkCmdWaitEvents` with only `HOST` in `srcStageMask` does not wait | Not investigated; probably `cmd_wait_event` |
 | Fatal queue fault 0x88 with a slow full-screen client on a Pave build without fence waiting | 4 of 4 then, not reproduced since; cause unknown |

@@ -1184,7 +1184,8 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
   - **Lowmem** (opt-in, `panvk_bcn_lowmem`): every BC format but BC6H SFLOAT takes 2.00x of its blocks with TRANSFER_SRC. BC1 and BC4 UNORM become ASTC blocks from which the original comes back bit for bit; the others keep their blocks next to ASTC, EAC or ASTC HDR.
   - **Exact** (default): BC1 without alpha and BC6H take 7x instead of 9x, uploads 16 to 53 % less GPU time, not one texel changed.
   - **Exact and packed** (new, opt-in, `panvk_bcn_pack`): AFBC with repacked storage that the driver owns does work, against the note below. 2 to 5x with the blocks, 1.2 to 2.2 times the frame rate in the D3D11 scene.
-  - Open for the owner: whether packed becomes the default, and the picture of BC6H in lowmem.
+  - BC6H UFLOAT in lowmem got a second line of colours per block and lost its wrong colours (still 2.00x); it now adds about the error BC6H itself made.
+  - Open for the owner: whether packed becomes the default.
 - **AFBC (lossless):**
   - Decode with a **fragment** pass into an AFBC-compressed RGBA8 decoded plane instead of the compute decode into a plain image.
   - AFBC is lossless, so the result is still exact, with less bandwidth when the games sample it. **Not less memory:** the AFBC body is allocated at the full uncompressed size (`src/panfrost/lib/pan_afbc.h`: "The AFBC body is the same size as the original linear resource"), plus the headers; checked 2026-12-19. Saving RAM with AFBC would need driver-owned, repacked storage, which app-bound Vulkan image memory does not allow.

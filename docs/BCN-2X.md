@@ -7,12 +7,15 @@ Read this file first when you continue in a new chat; it is updated after every 
 - **Goal 2, exact mode:** as little memory and GPU time as possible, not one pixel changed.
 
 ## State
-- **Done:** all steps (0 to 6) and all stages of the exact mode (E0 to E6: built and measured, or measured and given up). 21 Mesa commits on `pave/bcn-native`. Nothing is installed, nothing is pushed.
-- **Last checks, 2026-12-23, all on the last commit (43698f11daa, dev and release driver built from it):** each of the 21 commits builds alone. Uploads four ways: 32 images, 0 wrong. CTS, 6389 cases with a BC format, of which 1714 are not supported: exact 0 failed, packed 0 failed, lowmem 511 failed (the same cases as before the last commits). `dxbc11 check` and `dxbc12` pass in every mode, packed gives the sums of exact. Border colours 0 wrong in every mode.
+- **Done:** all steps (0 to 6) and all stages of the exact mode (E0 to E6: built and measured, or measured and given up). 23 Mesa commits on `pave/bcn-native`. Nothing is installed, nothing is pushed.
+- **BC6H at 2x without wrong colours** (owner's wish, last commit): section "BC6H without wrong colours". Ten HDR textures: mean 45.6 to 49.8 dB, largest error 253 to 61 of 255, still 2.00x and 98 % of the native speed. The price is the upload, 1.4 to 2.9 times longer.
+- **The first picture of a new pipeline was wrong** in D3D11 programs that read a texture without a sampler (`Load`; an error in Mesa since March 2026, the installed package has it too). Found on the way and fixed: section "The first picture".
+- **Checks on the last commit, 2026-12-23, dev and release driver:** uploads four ways, 32 images each, 0 wrong. CTS, the 6389 BC cases: exact 0 failed, packed 0 failed, lowmem 511, the same cases as ever. `dxbc11 check`, `dxbc11 first` and `dxbc12` pass in every mode, packed gives the texels of exact. Border colours 0 wrong. CTS, 9913 cases with linked pipelines: 1 failed (262 before), it fails with older drivers too. CTS, 200,809 cases from all groups (dev driver): 0 failed; left out are the `constant_data` cases, which run into the GPU watchdog. Both new commits build alone.
+- **Checks before these two commits, all on commit 43698f11daa (dev and release driver built from it):** each of the 21 commits builds alone. Uploads four ways: 32 images, 0 wrong. CTS, 6389 cases with a BC format, of which 1714 are not supported: exact 0 failed, packed 0 failed, lowmem 511 failed (the same cases as before the last commits). `dxbc11 check` and `dxbc12` pass in every mode, packed gives the sums of exact. Border colours 0 wrong in every mode.
 - **Not tested:** a commercial DirectX game, hours of play, other GPUs. Not explained: why exact is 5 % faster than every compressed format in 0 A.D. (Step 6).
 - **For the owner to decide:**
   1. Whether `panvk_bcn_pack` becomes the exact mode's default (same pixels, about 60 % less memory while playing, uploads 2 to 4 times longer, noise reads up to 1.6 times slower, see "Reading").
-  2. BC6H UFLOAT in lowmem: 2x with errors one can see, or 5x as before.
+  2. ~~BC6H UFLOAT in lowmem: 2x or 5x~~ Decided: 2x at most, and the errors fixed. Done.
   3. BC5, BC4 masks, BC2 and BC7 with noisy alpha in lowmem: 2x with a lower score than before, no difference seen at five times the size.
   4. BC4 in lowmem: 68 % of the native speed with the best picture (chosen), about 83 % or 100 % with a worse one.
   5. BC2, BC3, BC7 without TRANSFER_SRC in lowmem (0 A.D.): AFRC at 2x, nearly exact (chosen), or ASTC at 1x (`panvk_bcn_afrc_bpp=0`), the same speed.
@@ -30,7 +33,7 @@ Read this file first when you continue in a new chat; it is updated after every 
 | BC4 | reversible ASTC, no blocks kept | 3.00 / 2.00 | **2.00** / 2.00 | 0.76 | **0.42** |
 | BC4 SNORM | blocks + EAC R11 SNORM | 3.00 / 2.00 | **2.00** / 2.00 | 0.93 | 0.98 |
 | BC5 | blocks + EAC RG11 | 3.00 / 2.00 | **2.00** / 2.00 | **0.85** | 2.05 |
-| BC6H UFLOAT | blocks + ASTC HDR | 5.00 / 4.00 | **2.00** / 1.00 | **1.97** | 2.15 |
+| BC6H UFLOAT | blocks + ASTC HDR | 5.00 / 4.00 | **2.00** / 1.00 | **1.97** | 6.08 (smooth pictures 3.0) |
 | BC6H SFLOAT | exact, there is no signed HDR format this small | 9.00 / 8.00 | 7.00 / 6.00 | 1.69 | **0.98** |
 | BC7 | blocks + ASTC | 2.50 / 1.50 | **2.00** / 2.02 | 2.73 | 2.66 |
 
@@ -40,12 +43,12 @@ Read this file first when you continue in a new chat; it is updated after every 
 **Quality of lowmem**, 163 textures on the phone, read by a D3D11 shader (`dxbc11 show`) and compared with the exact mode (`tools/dxcube/show_compare.py`): 0 A.D., photos, gradients, text, cut-outs, masks, normal maps, HDR. PSNR in dB over the format's channels, a texture without any error counts as 80; the largest error is of 255.
 | Format | Textures | Before: mean / worst / largest | Now: mean / worst / largest | Seen at five times the size |
 |---|---|---|---|---|
-| BC1 | 38 | 60.3 / 39.7 / 165 | **63.5 / 40.6 / 138** | no difference but single texels, fewer than before |
+| BC1 | 38 | 59.9 / 39.7 / 165 | **63.3 / 40.6 / 138** | no difference but single texels, fewer than before |
 | BC2 | 18 | 54.8 / **36.8** / 89 | **55.7** / 33.2 / **64** | none (noisy alpha is worse by the score) |
 | BC3 | 39 | 52.1 / 38.7 / 59 | **53.2 / 40.6 / 40** | none |
 | BC4 | 6 | **exact** to 8 bits | 66.3 / 53.0 / 17 | none |
 | BC5 | 10 | **exact** to 8 bits | 54.0 / 46.7 / 10 | none |
-| BC6H, clipped to 8 bits | 9 | **63.4 / 57.8 / 4** | 45.1 / 28.4 / 255 | **yes: a stroke of a letter turns yellow, green spots at dark edges** |
+| BC6H, clipped to 8 bits | 10 | **62.9 / 57.8 / 4** (at 5x the blocks) | 45.0 / 28.9 / 171 | none; before the last commit yellow strokes and coloured spots |
 | BC7 | 43 | **55.3 / 38.9 / 59** | 53.7 / 34.1 / 76 | none |
 
 **Exact mode** (not one texel changed)
@@ -143,6 +146,7 @@ So packed noise reads 1.2 to 1.6 times slower than unpacked. With real textures 
 | HDR photos, lamps, text | 71.49 / 67.68 | 43.47 / 37.16 | 44.85 / 38.07 |
 
 - 2x costs quality here, there is no other HDR format this small. For comparison: BC6H itself is about 42 dB from its source.
+- **Out of date since the evening of 2026-12-23:** see "BC6H without wrong colours".
 
 ### Steps 3 and 4: the driver, 2026-12-22 and 23
 Commits on `pave/bcn-2x`, one per format, then AFRC at 16 bits per texel, the decode shader writes the kept blocks itself, no page rounding, AFRC only where it fits.
@@ -152,6 +156,52 @@ Commits on `pave/bcn-2x`, one per format, then AFRC at 16 bits per texel, the de
 - **Memory** (with / without TRANSFER_SRC): 1024x512 2.00 / 2.02; 256x256 2.00 / at most 2.02; 128x128 2.02 / at most 2.08 (BC4 SNORM 2.07); 64x64 2.08 / at most 2.33 (BC4 SNORM 2.29); 16x16 3.13 / at most 6.96 (alignment of tiny images); 1000x600 2.02 / at most 2.06.
 - **Exact mode got faster on the way** (2048x2048 with mips, old to new): BC1 1.15 to 1.12, BC3 1.19 to 1.11, BC4 1.11 to 0.95, BC5 1.12 to 1.08, BC6H 1.63 to 1.37, BC7 1.40 to 1.21 ms.
 - **Failed:** real loops in the BC7 shader (`[[dont_unroll]]`): 75 to 84 spills and 5.6 to 7 ms. A second weight plane in BC6H: spills and 0.25 dB only. Hidden plane aligned to 4096: 0.3 to 1 %, not worth a rule.
+
+### BC6H without wrong colours, 2026-12-23
+The owner wants BC6H at 2x at most, and the errors gone. Where they came from:
+
+1. **Two lines of colours on one.** Most BC6H blocks have two subsets, a line of colours each. The shader put all 16 texels on one line. White letter on blue: yellow.
+2. **Weights that made black colourful.** The fit counted a texel's channel by how much a screen shows of it. A nearly black channel then counted for nothing and became the mean of the two others: green, red and blue spots at dark edges, up to 253 of 255.
+3. **Smaller ones:** of the eight ways ASTC's HDR mode has to store the ends, only the one with the best estimate was tried; and a line through few levels could reach far beyond its texels, brighter than anything in the block.
+
+The new shader (`bcn_bc6_astc.comp`): all texels count the same, and a channel that is dark in the whole block a little less (a quarter of what it is darker, in stops). What is nearly black (1.6 of 255 on a screen, or 8 stops below the brightest of the block) counts as black. One line with 12 or 16 levels or two lines with 3 or 6, chosen by the error to expect. Two of ASTC's patterns are tried: the one nearest to BC6H's own shape, and of 64 the one nearest to a cut through the middle of the single line. The ends stay near their texels and are really rounded in the best two of the eight ways.
+
+All blocks of ten HDR textures (512x512), tone mapped and with a screen's gamma, dB / largest error of 255:
+
+| Texture | Before | Now | BC6H itself against its source |
+|---|---|---|---|
+| text | 36.3 / 59 | **39.5 / 44** | 40.9 / 31 |
+| lamps | 48.9 / 18 | **52.2 / 13** | 47.6 / 12 |
+| sky | 66.4 / 1 | **71.6 / 0** | 74.1 / 1 |
+| dark | 60.7 / **6** | **61.2** / 7 | 60.5 / 6 |
+| photo 0 | 45.9 / 13 | **47.8 / 12** | 46.7 / 13 |
+| photo 1 | 48.6 / 12 | **51.6 / 7** | 51.7 / 7 |
+| photo 3 | 31.2 / 253 | **35.1 / 53** | 33.7 / 61 |
+| photo 5 | 51.0 / 25 | **53.8 / 18** | 53.9 / 15 |
+| photo 7 | 37.1 / 129 | **42.6 / 48** | 43.2 / 41 |
+| neon (pure colours, new) | 30.1 / 253 | **42.6 / 61** | 42.5 / 112 |
+| mean | 45.6 | **49.8** | 49.5 |
+
+- **The CTS found a mistake in the first version of this fix.** It had no weights at all, and 29 cases more failed in lowmem (540 instead of 511). Its blocks are nearly pure colours, one channel up to 1000 times brighter than the others, and the bright one paid for the dark ones: blue 0.36 instead of 0.47. None of my nine textures had that. So: a tenth texture of coloured light, and the mild weight above, chosen over all ten textures and not over the CTS's eight blocks.
+- **In words:** the second format now adds about as much error as BC6H itself made when the texture was packed. Without any error it is not possible at 2x: ASTC HDR has 128 bits for the block, as BC6H, but not its shapes and ends.
+- The strongest encoder I could write (all 1024 patterns, all layouts, every way to store the ends; seconds per texture on the PC) gets 3 dB more in the mean, text 44.4 / 21, photo 3 37.7 / 27. That is the format's limit.
+- **Looked at in six times the size**, at the worst places of the old and of the new way: the yellow stroke, the violet boxes and the green, red and blue spots are gone. What is left are single texels with a slight tint.
+- **On the phone** through Direct3D 11 (`dxbc11 show`), clipped to 8 bits without a tone map, which is harder on bright places: the row in "Quality of lowmem". Looked at in five times the size at the worst places of neon, photo 3 and text: no difference to exact.
+- Repeat it: `SPV=<dir> tools/bcn-test/bcn_2x.sh quality bc6 <textures>`, with `EACH=1` per texture. It now measures as above and prints BC6H's own error too.
+- **Speed in a scene:** `dxbc11 scene` with BC6H only, three rounds in turns: 239.4 fps, 98 % of the native reference (244.2), 1 % low 211 (212), exact 59.7. As before the change, the texture is as large and read the same way.
+- **The price is the upload**, GPU ms for 2048x2048 with mips, median of three in turns, before and now: 0 A.D.'s blocks 2.29 and 6.08, sky 2.19 and 3.04, photo 3 2.29 and 6.58, text 2.32 and 6.39. Blocks with one line of colours stop early.
+- **While streaming** (1024x1024 textures replaced in every frame, far more than a game does), before and now: BC6H only 192 and 154 fps, mix 1 per frame 233 and 225, mix 4 per frame 160 and 145. No frame over 50 ms.
+- **How the time came down** (the first version took 21 ms, 136 spills): one half after the other instead of both at once; the words of texels turned in place in real loops; places on the line and levels in integers, two texels per multiplication; values of a table turned into constants by unrolling; the two tries for the ends share their code; no second line when rounding alone would cost more than the single line's error. 18 spills were left, all outside of loops; the weights for dark channels made them 25 (about 0.1 ms).
+- **Tried, not kept:** the two best candidates packed and compared (+0.27 dB), a second plane of weights (+0.1 to 0.4), 4 levels (+0.13), all 437 patterns (+0.1), one try for the ends (0.4 ms less, -0.8 dB), one pattern less (1.2 ms less).
+- **Checks:** 4,194,304 random blocks, 0 illegal. The rest under "State".
+
+### The first picture, 2026-12-23
+`dxbc11 show` gave a black first picture in every mode, exact too, also for a plain RGBA8 texture. Halved down: only `Load` (no sampler), only the first draws of a pipeline, never with `dxvk.enableGraphicsPipelineLibrary = False`, never on lavapipe.
+
+- **Cause:** DXVK draws the first pictures of a new pipeline with one that is linked from libraries and swaps in the optimised one later. In linked pipelines PanVK's fragment shaders need a descriptor per varying, and the driver's dummy sampler comes after those. The shader got the sampler's place written in before the driver knew how many there are, so it took a varying's descriptor for a sampler and read 0. Mesa counted before the compile until caf5a2640b1 (March 2026) and after it since. Our clip/cull test (`6a9b9cdcdcd`) adds up to four varyings to each linked pipeline, so here every one was hit.
+- **Fix:** count first (`panvk: place the dummy sampler where linked pipelines read it`).
+- **Proof:** `dxbc11 first`, four target formats, every byte of the first picture wrong before, 0 now. CTS, 9913 cases with linked pipelines, clip distances and barycentrics: 262 failed before, 1 now, no new one. Repaired: `descriptor_limits`, `push_descriptor`, `input_attachments`, `emulate_msrtss`, `sample_id` and others.
+- In this report's quality tables one picture of the 163 was black in all modes and had counted as equal (BC1 `alpha_glow`); measured again, the BC1 row is corrected.
 
 ### Step 5: D3D11 through DXVK, 2026-12-23 (`tools/dxcube/dxbc11.cpp`)
 - `dxbc11 check`: 13 formats, 25,790 blocks each, created with data, CopyResource, UpdateSubresource, regions and from a UINT texture, read back: 0 wrong, exact and lowmem. (The first version copied regions between textures without looking at the result; fixed and run again.)
