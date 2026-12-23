@@ -53,5 +53,9 @@ Direct3D 11 through DXVK native without a window, for the BC formats (docs/BCN-2
   possible. `FMT=mix|bc1..bc7`, `SECONDS`, `COUNT`, `LAYERS`, `STREAM=<textures replaced per frame>`,
   `FT=<file with the frame times>`, `SHOT=<file>`.
 
+`dxbc12` is the check for Direct3D 12 through vkd3d (native library, no arguments): 14 formats with mips, random blocks
+uploaded with CopyTextureRegion, copied from texture to texture, read back and compared, then every texel read by a
+compute shader. It prints the sum of the texels per format: exact and packed must give the same ones.
+
 `PANVK_DEBUG=bcn_measure_native_wrong_colours` (only for measuring) reads the raw blocks as ASTC, ETC2 or EAC: the
 colours are wrong, the speed is that of a format the GPU has.

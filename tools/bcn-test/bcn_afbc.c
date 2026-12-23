@@ -11,6 +11,9 @@
  * many bytes, at least 16) in a second image of the same layout, compares what
  * the GPU reads from both and times 64 draws of each.
  *
+ * MOD=<hex> another layout than the driver's choice, as a DRM modifier: AFBC
+ * with superblocks of 32x8 texels or a split payload.
+ *
  * Checked against the memory, which is zero before: nothing is written beyond
  * the size the headers give (they count in 2 bytes for 8-byte texels, which is
  * how that was found).
@@ -50,6 +53,15 @@ image(VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags usage, VkDeviceMemor
                            .arrayLayers = 1,
                            .samples = VK_SAMPLE_COUNT_1_BIT,
                            .usage = usage};
+   const uint64_t mod = getenv("MOD") && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? strtoull(getenv("MOD"), NULL, 16) : 0;
+   const VkImageDrmFormatModifierListCreateInfoEXT ml = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+      .drmFormatModifierCount = 1,
+      .pDrmFormatModifiers = &mod};
+   if (mod) {
+      ii.pNext = &ml;
+      ii.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+   }
    VkImage img;
    VkMemoryRequirements req;
    SH_CHECK(vkCreateImage(sh.dev, &ii, NULL, &img));

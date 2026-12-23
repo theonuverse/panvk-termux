@@ -7,9 +7,9 @@ Read this file first when you continue in a new chat; it is updated after every 
 - **Goal 2, exact mode:** as little memory and GPU time as possible, not one pixel changed.
 
 ## State
-- **Done:** steps 0 to 4 (driver, one patch per format), step 5 for D3D11, E0.2 to E0.4.
-- **Next step:** exact mode (E2: the decoded copy packed with AFBC), then 0 A.D., streaming, D3D12, clean commit messages, final report. E0.1 is still open.
-- **For the owner to decide at the end:** BC5, BC6H UFLOAT, BC2 with noisy alpha and hard-edged BC4 masks are at 2x with a worse picture than today's lowmem. BC4 alone reaches 68 % of the native speed (92 % in a mixed scene).
+- **Done:** steps 0 to 5 (driver, one patch per format, D3D11 and D3D12), exact mode E0.2 to E0.4, E2 (behind `panvk_bcn_pack`), E4 and E5 (on by default). Mesa commits are clean, 20 of them on `pave/bcn-native`.
+- **Next step:** 0 A.D. (with E0.1, the share of textures used), streaming, then pictures and the final report.
+- **For the owner to decide at the end:** BC5, BC6H UFLOAT, BC2 with noisy alpha and hard-edged BC4 masks are at 2x with a worse picture than the lowmem of before. BC4 alone reaches 68 % of the native speed (92 % in a mixed scene). Whether `panvk_bcn_pack` becomes the exact mode's default.
 
 ## Per format (lowmem, with TRANSFER_SRC, 2048x2048 with mips)
 | Format | Before | Way chosen | Memory now | Quality before (mean / worst) | Quality now | Upload now |
@@ -21,7 +21,7 @@ Read this file first when you continue in a new chat; it is updated after every 
 | BC4 SNORM | 3x | blocks + EAC R11 SNORM | 2.00x | | | |
 | BC5 | 3x | blocks + EAC RG11 | 2.00x | 62.1 / 61.6 dB | 51.1 / 47.0 dB | 2.15 ms |
 | BC6H UFLOAT | 5x | blocks + ASTC HDR | 2.00x | 71.8 / 70.2 dB | 52.5 dB mean on HDR photos | 2.23 ms |
-| BC6H SFLOAT | 9x | stays exact | 9.00x | exact | exact | |
+| BC6H SFLOAT | 9x | stays exact | 7.00x (packed about 4.6x) | exact | exact | |
 | BC7 | 2.5x | blocks + ASTC | 2.00x | 54.8 / 40.2 dB | 53.6 / 40.3 dB | 2.79 ms |
 
 The numbers are from the 0 A.D. textures unless named. Photos, normal maps, text and masks are in the log.
@@ -169,7 +169,8 @@ How it works is written at the top of `panvk_bcn_afbc.h`. In short: the shaders 
 | BC7, 2 per frame | 88 | **138** | 284 |
 
 - **Where the limit is:** with textures of one colour, which are headers only, packed reaches 97 to 99 % of native. Unpacking costs nothing, only the bytes read count. So nothing but a smaller exact form of the texels could make it faster.
-- **Tried, no gain:** superblocks at 32 or 64 bytes (0 to 1.5 % slower, more memory), all memory in one piece instead of in steps (within 1 %, so the size of the pages does not matter), no YTR (8 to 15 % larger), RGB8 for BC1 without alpha (1.2 % smaller).
+- **Added on 2026-12-23:** the colour transform YTR for BC6H too, 9 HDR textures 3.87x to 3.64x of the blocks, every texel the same.
+- **Tried, no gain:** superblocks of 32x8 texels and split ones (0 to 0.5 % larger in every format, `MOD` in `bcn_afbc.c`), superblocks at 32 or 64 bytes (0 to 1.5 % slower, more memory), all memory in one piece instead of in steps (within 1 %, so the size of the pages does not matter), no YTR (8 to 15 % larger), RGB8 for BC1 without alpha (1.2 % smaller).
 
 **Uploads** (2048x2048 with mips, 0 A.D. blocks, no TRANSFER_SRC, ms):
 | Format | Exact | Packed, decoded in the fragment shader | Packed, compute then render, one after the other | Packed, overlapping (chosen) |
@@ -187,3 +188,36 @@ How it works is written at the top of `panvk_bcn_afbc.h`. In short: the shaders 
 - One copy command per mip level, as DXVK does it, costs nothing extra: copies are collected until the next barrier.
 
 **Checks:** `bcn_upload` exact and exact noread with every size of image packed: 0 wrong. CTS 6,389 cases, also with every size packed: 0 failed. `dxbc11 check`: PASS. Every second or third growth of memory failing on purpose: 0 wrong. No memory at all: the submit reports `VK_ERROR_OUT_OF_DEVICE_MEMORY` and nothing runs. `dxbc12`, new, Direct3D 12 through vkd3d, 14 formats: 0 wrong blocks in exact, packed and lowmem, and the texels a shader reads are the same in exact and packed.
+
+### E5: faster decoding, 2026-12-23 (in the exact mode, on by default)
+**What was slow:** the shaders wrote every texel with an image store of its own. In the U-interleaved layout a 4x4 block is one piece of memory, so the driver now gives the shader the address, and a block goes out in one to four 16-byte stores (`BCN_TILED` in `bcn_common.h`). One warp of 16 invocations is one 16x16 tile.
+
+| 2048x2048 with mips, 0 A.D. blocks, ms | BC1 | BC3 | BC4 | BC5 | BC6H | BC7 |
+|---|---|---|---|---|---|---|
+| no TRANSFER_SRC, before | 0.75 | 0.79 | 0.69 | 0.74 | 1.28 | 1.06 |
+| after E4 and E5 | **0.61** | **0.55** | **0.32** | **0.65** | **0.89** | **0.67** |
+| with TRANSFER_SRC, before | 0.81 | 0.83 | 0.84 | 0.85 | 1.38 | 1.08 |
+| after | **0.62** | **0.79** | **0.41** | **0.69** | **0.98** | **0.80** |
+
+- BC4 and BC5 also got a palette with fewer steps (`bcn_rgtc.h`); `bcn_magic.py` proves it for every pair of end values, all four kinds. BC7 makes all weights of a block at once (`bcn_bc7_tiled.comp`).
+- **Where the limit is:** a shader that only writes the same bytes needs 0.33 to 0.36 ms for the 16 MiB of a 2048x2048 level (50 to 58 GB/s). BC1 (0.33), BC3 (0.36) and BC5 (0.36) are there, BC4 (0.19) and BC7 (0.41) within 10 %. BC6H (0.70, floor 0.63) was the last one with arithmetic left; E4 took a quarter of its bytes.
+- **Tried, no gain:** sorting the blocks by mode first (sorted blocks are only 5 to 9 % faster, less than the sorting costs), BC7's new way with image stores, all weights at once in BC6H, the order of lanes in the lowmem transcoders.
+- In the packed mode only BC4 and BC7 use it. The others got 1 to 8 % slower: there the decode overlaps with the render pass and the pack shader, all three wait for memory, and a faster decode only takes it from the other two.
+
+### E4: small gains without a catch, 2026-12-23 (in the exact mode, on by default)
+- **BC6H and BC1 without alpha lose the fourth channel**, which was always 1: R16G16B16_SFLOAT and R8G8B8. The GPU cannot store to these formats with image stores, but E5 writes memory, so it does not have to. ARM's own driver for this GPU lists both as sampled with filtering (`cmd gpu vkjson`).
+
+| 2048x2048 with mips | Before | After |
+|---|---|---|
+| Memory with / without TRANSFER_SRC, times the blocks | 9.00 / 8.00 | **7.00 / 6.00** |
+| Upload BC1 without alpha, no TRANSFER_SRC / with | 0.56 / 0.70 ms | **0.41 / 0.47 ms** |
+| Upload BC6H | 0.90 / 1.15 ms | **0.89 / 0.98 ms** |
+| D3D11 scene BC6H | 44.9 fps | **59.5 fps** |
+| D3D11 scene mix (one BC6H texture in it) | 95.0 fps | **99.4 fps** |
+| Reading BC1 without alpha, dense / scattered | 25.6 / 0.40 Gtexel/s | **30.7** / 0.41 |
+| Reading BC6H, dense / scattered | **8.8** / 0.22 Gtexel/s | 8.2 / **0.28** |
+
+- This is better than hiding the blocks in the unused alpha (8x instead of 9x), so that was not built. DXVK always takes BC1 with alpha, so only native Vulkan programs gain from the BC1 part.
+- The packed mode keeps four channels: AFBC has no R16G16B16_SFLOAT, and R8G8B8 was only 1.2 % smaller there.
+- **Border colours, a bug found on the way:** outside of a BC1_RGB or BC6H image a transparent border gave alpha 0, Vulkan wants 1 (all modes, also the installed driver). Fixed with the view's swizzle, new test `tools/bcn-test/bcn_border.c`: 12 formats, 3 border colours, 4 wrong before, 0 now in every mode.
+- **Checks after E4 and E5:** `bcn_upload` in four ways and packed: 0 wrong. CTS 6,389 cases: exact 0 failed, packed 0 failed, lowmem 511 as before. `dxbc11 check` PASS, `dxbc12` PASS with the same texels as before in every mode.
