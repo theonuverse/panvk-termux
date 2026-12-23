@@ -24,6 +24,8 @@ static VkCommandPool pool;
 static VkPhysicalDeviceMemoryProperties memprops;
 static VkPhysicalDeviceFeatures feats;
 static VkBufferUsageFlags vkt_usage;       /* for all buffers, besides what buf_new() sets */
+static const char *vkt_inst_ext[4];        /* instance extensions, to be set before vkt_init() */
+static unsigned vkt_inst_n;
 
 static uint32_t hash(uint32_t x)
 {
@@ -41,6 +43,7 @@ static double now(void)
 static void vkt_init(void *next, const char **ext, unsigned next_n)
 {
    CHECK(vkCreateInstance(&(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .enabledExtensionCount = vkt_inst_n, .ppEnabledExtensionNames = vkt_inst_ext,
       .pApplicationInfo = &(VkApplicationInfo){.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_4}}, NULL, &inst));
    uint32_t one = 1;
    vkEnumeratePhysicalDevices(inst, &one, &pdev);
@@ -169,10 +172,13 @@ struct pipe {
    int ncolor, blend_add;
    uint32_t w, h, samples;
    const VkSampleMask *sample_mask;
+   int alpha_to_coverage;
    VkPipelineDepthStencilStateCreateInfo ds;
    const VkPipelineVertexInputStateCreateInfo *vi;
    const VkDynamicState *dyn;
    int ndyn;
+   uint32_t views;                     /* mask, 0: no multiview */
+   VkPolygonMode mode;
 };
 static VkPipeline pipe_new(const struct pipe *p)
 {
@@ -190,7 +196,7 @@ static VkPipeline pipe_new(const struct pipe *p)
    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
    VkPipeline r;
    CHECK(vkCreateGraphicsPipelines(dev, NULL, 1, &(VkGraphicsPipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-      .pNext = &(VkPipelineRenderingCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = p->ncolor,
+      .pNext = &(VkPipelineRenderingCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .viewMask = p->views, .colorAttachmentCount = p->ncolor,
          .pColorAttachmentFormats = p->color, .depthAttachmentFormat = p->zs},
       .stageCount = n, .pStages = st, .layout = p->layout,
       .pVertexInputState = p->vi ? p->vi : &(VkPipelineVertexInputStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO},
@@ -200,9 +206,9 @@ static VkPipeline pipe_new(const struct pipe *p)
       .pViewportState = &(VkPipelineViewportStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1,
          .pViewports = &(VkViewport){0, 0, p->w, p->h, 0, 1}, .scissorCount = 1, .pScissors = &(VkRect2D){{0, 0}, {p->w, p->h}}},
       .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-         .rasterizerDiscardEnable = p->discard, .cullMode = p->cull, .lineWidth = 1},
+         .rasterizerDiscardEnable = p->discard, .polygonMode = p->mode, .cullMode = p->cull, .lineWidth = 1},
       .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = p->samples ? p->samples : 1,
-         .pSampleMask = p->sample_mask},
+         .pSampleMask = p->sample_mask, .alphaToCoverageEnable = p->alpha_to_coverage},
       .pDepthStencilState = &ds,
       .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = p->ncolor, .pAttachments = ba},
       .pDynamicState = &(VkPipelineDynamicStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = p->ndyn, .pDynamicStates = p->dyn}}, NULL, &r));

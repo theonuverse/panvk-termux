@@ -396,9 +396,7 @@ static int run_held(struct wl_display *display) {
     CHECK(vkAllocateCommandBuffers(dev, &ai, &cb));
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     CHECK(vkBeginCommandBuffer(cb, &bi));
-    /* HOST alone is what a host-set event asks for, but panvk (2026-12-16) does not wait then: it waits for the
-     * event per GPU subqueue, and HOST names none. A device stage beside it makes it wait. */
-    vkCmdWaitEvents(cb, 1, &event, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+    vkCmdWaitEvents(cb, 1, &event, VK_PIPELINE_STAGE_HOST_BIT,
                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, NULL, 0, NULL, 0, NULL);
     CHECK(vkEndCommandBuffer(cb));
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb,

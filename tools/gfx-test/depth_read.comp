@@ -1,0 +1,14 @@
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform P { uint w, h, samples, has_stencil; };
+layout(binding = 0) uniform sampler2D color;
+layout(binding = 1) uniform sampler2D depth;
+layout(binding = 2) uniform usampler2D stencil;
+layout(binding = 3) writeonly buffer O { uvec4 o[]; };
+void main()
+{
+   const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+   for (uint s = 0; s < samples; s++)
+      o[(p.y * w + p.x) * samples + s] = uvec4(uint(texelFetch(color, p, int(s)).x * 255.0 + 0.5), floatBitsToUint(texelFetch(depth, p, int(s)).x),
+                                               has_stencil != 0 ? texelFetch(stencil, p, int(s)).x : 0, 0);
+}
