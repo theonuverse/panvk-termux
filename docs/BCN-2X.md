@@ -8,13 +8,10 @@ Read this file first when you continue in a new chat; it is updated after every 
 
 ## State
 - **Done:** all steps (0 to 6) and all stages of the exact mode (E0 to E6: built and measured, or measured and given up). 21 Mesa commits on `pave/bcn-native`. Nothing is installed, nothing is pushed.
-- **Still open: the connection to the phone broke on 2026-12-23 at about 11:00**, before the last checks:
-  1. Whether each Mesa commit builds alone: the first 12 of 21 do, the other 9 are not checked. The last state as a whole is built and was measured.
-  2. All gates once more on the last commit. They passed on the one before it; the last one only changes the measuring switch.
-  3. The upload times of BC2, BC4 SNORM and BC6H SFLOAT, and the new `bench_table.sh` and `sample.sh` on the phone (tested on the PC only).
-  4. The guest's `~/src/mesa` is at a commit in the middle and has to be synced to `pave/bcn-2x` before the next build. On the phone "stay awake" is still on (`svc power stayon false`) and the Plasma session runs (`pave stop`).
+- **Last checks, 2026-12-23, all on the last commit (43698f11daa, dev and release driver built from it):** each of the 21 commits builds alone. Uploads four ways: 32 images, 0 wrong. CTS, 6389 cases with a BC format, of which 1714 are not supported: exact 0 failed, packed 0 failed, lowmem 511 failed (the same cases as before the last commits). `dxbc11 check` and `dxbc12` pass in every mode, packed gives the sums of exact. Border colours 0 wrong in every mode.
+- **Not tested:** a commercial DirectX game, hours of play, other GPUs. Not explained: why exact is 5 % faster than every compressed format in 0 A.D. (Step 6).
 - **For the owner to decide:**
-  1. Whether `panvk_bcn_pack` becomes the exact mode's default (same pixels, about 60 % less memory while playing, uploads 2 to 4 times longer).
+  1. Whether `panvk_bcn_pack` becomes the exact mode's default (same pixels, about 60 % less memory while playing, uploads 2 to 4 times longer, noise reads up to 1.6 times slower, see "Reading").
   2. BC6H UFLOAT in lowmem: 2x with errors one can see, or 5x as before.
   3. BC5, BC4 masks, BC2 and BC7 with noisy alpha in lowmem: 2x with a lower score than before, no difference seen at five times the size.
   4. BC4 in lowmem: 68 % of the native speed with the best picture (chosen), about 83 % or 100 % with a worse one.
@@ -28,13 +25,13 @@ Read this file first when you continue in a new chat; it is updated after every 
 |---|---|---|---|---|---|
 | BC1 | reversible ASTC, no blocks kept | 3.00 / 2.00 | **2.00** / 2.00 | 0.39 | 0.44 |
 | BC1 with cut-outs, text | the same | 3.00 / 2.00 | **2.00** / 2.00 | 1.04 | **0.58** |
-| BC2 | blocks + ASTC | 2.50 / 1.50 | **2.00** / 2.02 | not measured | not measured |
+| BC2 | blocks + ASTC | 2.50 / 1.50 | **2.00** / 2.02 | 1.46 | 1.43 |
 | BC3 | blocks + ASTC | 2.50 / 1.50 | **2.00** / 2.02 | 2.23 | **0.97** |
 | BC4 | reversible ASTC, no blocks kept | 3.00 / 2.00 | **2.00** / 2.00 | 0.76 | **0.42** |
-| BC4 SNORM | blocks + EAC R11 SNORM | 3.00 / 2.00 | **2.00** / 2.00 | not measured | not measured |
+| BC4 SNORM | blocks + EAC R11 SNORM | 3.00 / 2.00 | **2.00** / 2.00 | 0.93 | 0.98 |
 | BC5 | blocks + EAC RG11 | 3.00 / 2.00 | **2.00** / 2.00 | **0.85** | 2.05 |
 | BC6H UFLOAT | blocks + ASTC HDR | 5.00 / 4.00 | **2.00** / 1.00 | **1.97** | 2.15 |
-| BC6H SFLOAT | exact, there is no signed HDR format this small | 9.00 / 8.00 | 7.00 / 6.00 | as exact | as exact |
+| BC6H SFLOAT | exact, there is no signed HDR format this small | 9.00 / 8.00 | 7.00 / 6.00 | 1.69 | **0.98** |
 | BC7 | blocks + ASTC | 2.50 / 1.50 | **2.00** / 2.02 | 2.73 | 2.66 |
 
 - Smaller images: 256x256 at most 2.02, 128x128 2.08, 64x64 2.33, 16x16 6.96 (alignment of tiny images).
@@ -55,7 +52,7 @@ Read this file first when you continue in a new chat; it is updated after every 
 | Format | Memory before | Memory now | Packed, 0 A.D. textures | Upload before | Upload now | Upload packed |
 |---|---|---|---|---|---|---|
 | BC1 with alpha | 9.00 / 8.00 | 9.00 / 8.00 | 5.0 / 4.0 | 0.73 | **0.61** | 2.04 |
-| BC1 without | 9.00 / 8.00 | **7.00 / 6.00** | 5.0 / 4.0 | 0.70 | **0.47** | not measured |
+| BC1 without | 9.00 / 8.00 | **7.00 / 6.00** | 5.0 / 4.0 | 1.02 | **0.48** | 2.05 |
 | BC3 | 5.00 / 4.00 | 5.00 / 4.00 | 3.1 / 1.9 | 0.94 | **0.74** | 2.11 |
 | BC4 | 5.00 / 4.00 | 5.00 / 4.00 | 1.9 / 2.2 | 0.72 | **0.41** | 1.00 |
 | BC5 | 5.00 / 4.00 | 5.00 / 4.00 | 4.4 / 3.5 | 0.87 | **0.70** | 2.67 |
@@ -63,7 +60,20 @@ Read this file first when you continue in a new chat; it is updated after every 
 | BC7 | 5.00 / 4.00 | 5.00 / 4.00 | 3.0 / 1.8 | 1.31 | **0.66** | 2.08 |
 
 - The packed numbers depend on the textures and the two of a row come from different sets (with: the scene's own, without: the 120 of E0.2).
-- BC1 without alpha: from E4, another day than the rest of the column.
+- BC2: 5.00 / 4.00, upload 0.93 -> 0.74, packed 2.37. BC4 SNORM: 0.98 -> 0.40, packed 1.12. BC6H SFLOAT: 1.78 -> 0.99, packed 4.24.
+- BC1 without alpha, BC2 and the SNORM and SFLOAT formats were measured in a second run (BC2 and the two signed ones with the blocks of BC3, BC4 and BC6H). BC3 as the control gave the same as in the first: 0.96 -> 0.77 and 2.30 -> 0.96 in lowmem.
+
+**Random blocks, the worst case no texture reaches** (upload with TRANSFER_SRC, ms, before -> now): lowmem BC1 5.74 -> **7.51, slower**, BC2 1.43 -> 1.89 slower, BC3 2.28 -> 1.63, BC7 2.88 -> 3.15 (2.71 to 4.29). Exact BC1 0.96 -> 0.70, BC3 0.98 -> 0.77, BC7 1.62 -> 0.86.
+
+**Reading** (`sample.sh`, hardest mode: eight images, between mips, at an angle, 2x anisotropic; the images hold noise, which AFBC cannot make smaller), ms, less is better:
+| Format | Exact | Packed | Lowmem |
+|---|---|---|---|
+| BC1 without alpha | 46.7 | 74.9 | 16.8 |
+| BC1 with alpha | 62.3 | 80.5 | 18.0 |
+| BC3 | 62.0 | 84.8 | 28.1 (AFRC), 17.2 (ASTC, `panvk_bcn_afrc_bpp=0`) |
+| BC7 | 62.7 | 75.8 | 26.8 (AFRC) |
+
+So packed noise reads 1.2 to 1.6 times slower than unpacked. With real textures the D3D11 scene gains (154 instead of 99 fps) and 0 A.D. stays about even (84 to 85 against 86 to 87).
 
 ## Log
 ### Step 1: spare bits of an ASTC block, 2026-12-22: ignored, plan A is open for BC1 and BC4

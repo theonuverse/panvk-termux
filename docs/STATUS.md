@@ -105,7 +105,7 @@ Notes for this work are under plan 7.9 and 7.10. The install flow the owner want
    - **0 A.D., arcadia, seconds 25 to 45, its own 60 fps limit lifted** (old package once, new release build twice): exact 69.3 to 70.0 and 68.8 fps, peak BC memory 552 to 466 MiB; lowmem 65.1 to 68.9 and 62.1 fps, 231 to **145 MiB (1.7x the blocks)**. 1 % low 25 to 28 fps, p99 27 to 30 ms, 1 or 2 frames over 50 ms in every run: old and new differ by no more than two runs of the same driver. Lowmem is about 5 % behind exact on average, so texture bandwidth does not limit this game.
    - **CTS** (`vk-default/d0016.txt`, 6389 cases): default 4675 pass, 0 fail, 1714 not supported. Lowmem 372 fail (old package 360; the 12 new ones are BC6H UFLOAT, lossy by design). `bcn_upload exact` with and without TRANSFER_SRC: 0 wrong.
    - **Upload, 2048x2048 + mips, ms per image, median of 3 in turns on an idle phone** (old / new / new without TRANSFER_SRC): exact BC1 0.95 / 0.76 / 0.62, BC3 1.13 / 0.90 / 0.66, BC4 0.71 / 0.72 / 0.57, BC5 0.92 / 0.86 / 0.64, BC6H 1.56 / 1.60 / 1.37, BC7 1.51 / 1.57 / 1.20. Lowmem BC1 6.63 / 6.52 / 5.97, BC3 2.23 / 2.25 / 1.89, BC4 0.70 / 0.76 / 0.55, BC5 0.90 / 0.89 / 0.59, BC6H 1.60 / **2.04** / 1.67, BC7 2.79 / 2.78 / 2.57. Only BC6H got slower (the RGB9E5 encoding); the 3 to 5 % in 0081's message for BC3 and BC7 did not show again.
-   - **Lowmem's BC1 transcode was called a stutter risk here (6 ms for one 2048x2048 texture). That was with random blocks, the bench had no others then.** Real textures, measured 2026-12-23: 0.4 ms, with cut-outs and text 1.0 ms, with item 32 0.6 ms.
+   - **Lowmem's BC1 transcode was called a stutter risk here (6 ms for one 2048x2048 texture). That was with random blocks, the bench had no others then.** Real textures, measured 2026-12-23: 0.4 ms, with cut-outs and text 1.0 ms, with item 32 0.6 ms. Random blocks: 5.7 ms, with item 32 7.5 ms.
    - **Not tested:** a game that streams textures, a DirectX game, bandwidth, the full CTS. Native BC cannot be measured on this GPU.
    - **Next:** item 32.
 
@@ -114,7 +114,7 @@ Notes for this work are under plan 7.9 and 7.10. The install flow the owner want
    - **Exact (default):** not one texel changed. BC1 without alpha and BC6H 9x to 7x, uploads 16 to 53 % less GPU time. New option `panvk_bcn_pack` (off): 0 A.D. 400 to 163 MiB of BC memory at 98 % of the speed, D3D11 scene 96 to 157 fps.
    - **0 A.D.:** exact 86, packed 84, lowmem 82 fps; a reference with a native format and the right alpha 81. The older reference (92 fps) drew the trees as solid quads.
    - **Checks:** CTS 6,389 BC cases, exact and packed 0 failed, lowmem 511 (colour values, as before). `bcn_upload`, `dxbc11 check`, `dxbc12`, `bcn_border`: 0 wrong in every mode. A border colour bug (alpha of BC1_RGB and BC6H) is fixed; the installed package still has it.
-   - **Open:** the connection to the phone broke before the last checks; the list is under "State" in [BCN-2X.md](BCN-2X.md) (9 commits not built one by one, the gates on the very last commit, cleaning up on the phone).
+   - **Checked on the last commit, 2026-12-23:** every commit builds alone, CTS exact and packed 0 failed, lowmem the same 511 as before, D3D11, D3D12, uploads and border colours pass. Details under "State" in [BCN-2X.md](BCN-2X.md).
    - **Not tested:** a commercial DirectX game, GPUs other than the Mali-G1, hours of play with `panvk_bcn_pack`.
 
 ## Phase state
