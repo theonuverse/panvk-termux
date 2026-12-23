@@ -12,8 +12,8 @@ winsys that cannot present, and draws black windows (plan 7.9b, 7.9c).
 **This is not part of `pave-mesa-vulkan-panvk`.** That package is built with `-Dgallium-drivers= -Degl=disabled`, so
 it contains no EGL and no 0037. The patch ships only in the rebuilt Fedora `mesa*` packages built here (`.pave1`).
 
-The patch is temporary: it is meant for Mesa upstream. When Fedora's `mesa` has it, drop `mesa/`, the workflow and
-the `excludepkgs` entry. It is written by AI (`Generated-by: LLM`): check Mesa's rules on that before sending it.
+The patch is written by AI (`Generated-by: LLM`) and stays in this repository (the owner's decision for all our Mesa
+patches). If Fedora's `mesa` ever fixes this itself, drop `mesa/`, the workflow and the `excludepkgs` entry.
 
 ## Building
 

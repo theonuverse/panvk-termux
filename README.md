@@ -65,23 +65,24 @@ starts a whole XFCE desktop (`pkg install xfce4` first); `pave run <program>` ru
 ## What a phone needs
 
 - A 64-bit ARM phone with a **Mali** GPU and the `mali_kbase` kernel driver, Android 10 or newer. Tested on one phone only: Xiaomi 17T Pro
-  (Mali-G1-Ultra, Android 16).
+  (Mali-G1-Ultra, Android 17; Android 16 before).
 - **Termux from GitHub** (or F-Droid builds with the same signature). The app shares Termux's user id, so it installs only next to a
   Termux signed with the same key. The Google Play build does not work.
 - A few Termux packages; the guide lists them.
 
 ## Status
 
-Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 16). Last updated 2026-12-20.
+Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 17). Last updated 2026-12-23.
 
 **Works and is tested**
 
 | Area | State |
 |---|---|
 | Termux desktop | XFCE, GTK 4, Chromium, X11 programs, input, clipboard, rotation, background and foreground cycles: a suite of 40 tests on a real phone. |
-| Driver (Fedora series, `driver/`) | PanVK on `mali_kbase` (CSF): Vulkan 1.4. Vulkan CTS 1/16 sample (196 groups): 68,761 pass, 0 fail, 0 crashes. Large render passes work (incremental rendering). |
-| Driver features (Fedora series) | BC1 to BC7 textures (decoded on the GPU, exact; a lower-memory ASTC path is opt-in), geometry shaders, transform feedback, primitives generated queries. CTS: half of all transform-feedback cases (34,362 pass), all geometry (189) and all BC cases (4,675) with 0 failures. |
-| OpenGL | Zink on our driver: OpenGL 3.3 and OpenGL ES 3.1 for programs (was 2.1 / 2.0 before geometry shaders and transform feedback). |
+| Driver (Fedora series, `driver/`) | PanVK on `mali_kbase` (CSF): Vulkan 1.4, not certified. Every 16th case of the Vulkan CTS (200,809 cases): 53,150 pass, 0 fail, the rest not supported; one group that upsets the GPU watchdog is left out. |
+| Driver features (Fedora series) | BC1 to BC7 textures (the GPU has none: decoded exactly; two opt-in modes save memory), geometry shaders, transform feedback, line and point polygon modes, clip and cull distances, 16 viewports. |
+| DirectX | Our own Direct3D 8 to 12 test cubes run through DXVK and vkd3d (`tools/dxcube`). No game yet. |
+| OpenGL | Zink on our driver: OpenGL 3.3 and OpenGL ES 3.1 for programs. |
 | KDE Plasma 6 | Runs nested in Pave on the GPU: wallpaper, panel, windows, Firefox (software-rendered). 30 minutes of glmark2 inside Plasma with no crash. glmark2 and vkmark run inside Plasma. |
 | Packaging | The driver as an RPM (`pave-mesa-vulkan-panvk`) built by CI and on the phone; installs beside Fedora's Mesa without touching it. |
 
@@ -96,11 +97,11 @@ Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 16). Last updat
 
 **Coming next** (from the [plan](docs/PLAN-FEDORA-PANVK.md))
 
-1. Driver features for desktops and games: non-solid fill, cull distance, multiple viewports, tessellation, depth bounds,
-   vertex-stage stores (D-0019 to D-0024); Vulkan for X11 programs without DRI3 (D-0030).
-2. Conformance (Vulkan CTS at 99.5 % or better), then performance (Plasma effects at the display rate).
-3. Games: Steam, Proton, FEX, DXVK and vkd3d-proton (DirectX through Vulkan). So far our own D3D8 to D3D12 test cubes run (`tools/dxcube`); no game yet.
-4. A release of the Fedora/Plasma path, then the Termux path brought in line with it.
+1. The rest of the driver: incremental rendering proven picture by picture (D-0027b), tessellation, depth bounds, vertex-stage
+   stores (D-0022 to D-0024), Vulkan for X11 programs without DRI3 (D-0030).
+2. Conformance: the full Vulkan CTS at 99.5 % or better. Then a release of the Fedora/Plasma path.
+3. Performance (Plasma effects at the display rate), then games: Steam, Proton, FEX, DXVK and vkd3d-proton.
+4. The Termux path brought in line with the new driver.
 
 What is known to be missing from the Termux desktop is in the [user guide](docs/USER-GUIDE.md#known-limits).
 
@@ -112,6 +113,7 @@ What is known to be missing from the Termux desktop is in the [user guide](docs/
 | [Compositor](wayland/README.md) | Supported protocols, window management, how the parts talk |
 | [Status](docs/STATUS.md), [plan](docs/PLAN-FEDORA-PANVK.md) | Where the project stands and what comes next |
 | [Driver patches](driver/README.md), [CTS](docs/CTS.md) | The Fedora driver series, its package, and conformance results |
+| [BC textures](docs/BCN-2X.md) | How DirectX's texture formats work on a GPU without them, what they cost |
 | [Lessons](docs/LESSONS.md) | What went wrong on the way and why |
 
 ## Building

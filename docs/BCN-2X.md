@@ -1,15 +1,14 @@
-# BC textures at 2x: work log
+# BC textures at 2x: how they work and what was measured
 
-Task: [PROMPT-BCN-2X.md](PROMPT-BCN-2X.md). Mesa branch `pave/bcn-2x` (on `pave/bcn-native`, 83 patches). Nothing installed, nothing pushed.
-Read this file first when you continue in a new chat; it is updated after every step.
+Done 2026-12-23: patches 0084 to 0106 of `driver/patches` (Mesa branch `pave/bcn-2x`), in the package since `1.pave5`. In the text below, "nothing installed" and "`1.pave4` has it too" describe the time of the work.
 
 - **Goal 1, lowmem:** every BC format at most 2.05x of its blocks with TRANSFER_SRC, the blocks readable bit for bit.
 - **Goal 2, exact mode:** as little memory and GPU time as possible, not one pixel changed.
 
 ## State
-- **Done:** all steps (0 to 6) and all stages of the exact mode (E0 to E6: built and measured, or measured and given up). 23 Mesa commits on `pave/bcn-native`. Nothing is installed, nothing is pushed.
+- **Done:** all steps (0 to 6) and all stages of the exact mode (E0 to E6: built and measured, or measured and given up). 23 Mesa commits, exported as patches 0084 to 0106.
 - **BC6H at 2x without wrong colours** (owner's wish, last commit): section "BC6H without wrong colours". Ten HDR textures: mean 45.6 to 49.8 dB, largest error 253 to 61 of 255, still 2.00x and 98 % of the native speed. The price is the upload, 1.4 to 2.9 times longer.
-- **The first picture of a new pipeline was wrong** in D3D11 programs that read a texture without a sampler (`Load`; an error in Mesa since March 2026, the installed package has it too). Found on the way and fixed: section "The first picture".
+- **The first picture of a new pipeline was wrong** in D3D11 programs that read a texture without a sampler (`Load`; an error in Mesa since March 2026, up to package `1.pave4`). Found on the way and fixed: section "The first picture".
 - **Checks on the last commit, 2026-12-23, dev and release driver:** uploads four ways, 32 images each, 0 wrong. CTS, the 6389 BC cases: exact 0 failed, packed 0 failed, lowmem 511, the same cases as ever. `dxbc11 check`, `dxbc11 first` and `dxbc12` pass in every mode, packed gives the texels of exact. Border colours 0 wrong. CTS, 9913 cases with linked pipelines: 1 failed (262 before), it fails with older drivers too. CTS, 200,809 cases from all groups (dev driver): 0 failed; left out are the `constant_data` cases, which run into the GPU watchdog. Both new commits build alone.
 - **Checks before these two commits, all on commit 43698f11daa (dev and release driver built from it):** each of the 21 commits builds alone. Uploads four ways: 32 images, 0 wrong. CTS, 6389 cases with a BC format, of which 1714 are not supported: exact 0 failed, packed 0 failed, lowmem 511 failed (the same cases as before the last commits). `dxbc11 check` and `dxbc12` pass in every mode, packed gives the sums of exact. Border colours 0 wrong in every mode.
 - **Not tested:** a commercial DirectX game, hours of play, other GPUs. Not explained: why exact is 5 % faster than every compressed format in 0 A.D. (Step 6).
