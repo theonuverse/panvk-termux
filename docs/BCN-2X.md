@@ -137,3 +137,53 @@ Commits on `pave/bcn-2x`, one per format, then AFRC at 16 bits per texel, the de
 - **Speed:** a throw-away driver change that used AFBC without packing (same pixels) went from 95 to 180 to 190 fps in the scene (native 306 to 311). Uploads through the fragment decoders: BC1 1.39, BC3 2.01, BC7 2.53 ms.
 - That change also caused one GPU fault (exception 0xc3, device lost) in `exact noread`, probably by drawing past the edge of small textures. It is gone; the phone was fine afterwards.
 - **MEM_COMMIT again** (`kbase_commit.c`): shrinking takes 25 to 80 us up to 4 MiB and 183 us for 16 MiB, growing 30 to 350 us, and 767 of 768 MiB came back to the system at once.
+
+### E2: the exact mode packed, 2026-12-23 (option `panvk_bcn_pack`, off by default)
+How it works is written at the top of `panvk_bcn_afbc.h`. In short: the shaders of the exact mode decode a copy into scratch memory, a render pass turns that into AFBC, a compute shader moves the superblocks next to each other, and the memory behind the last one goes back to the system. The image itself only asks the program for the blocks' memory (1x).
+
+**Memory a game sees** (`IDXGIAdapter3::QueryVideoMemoryInfo`, scene of 48 textures 1024x1024, about 131 MiB of it are not textures):
+| Scene | Exact | Packed | Lowmem | Native |
+|---|---|---|---|---|
+| mix | 647 MiB | **295** | 211 | 198 |
+| BC1 | 390 | **262** | 198 | 198 |
+| BC3 | 710 | **400** | 411 | 262 |
+| BC4 | 342 | **164** | 201 | 198 |
+| BC5 | 710 | **479** | 408 | 262 |
+| BC6H | 838 | **522** | 406 | 262 |
+| BC7 | 712 | **392** | 411 | 262 |
+
+- Times the blocks, kept blocks included, 0 A.D. textures: BC1 5.0 (was 9), BC2 3.9, BC3 3.1, BC4 1.9, BC5 4.4, BC7 3.0 (were 5), BC6H 5.0 (was 9).
+- While textures are being written an image has memory for the worst case, so the peak at loading is that of today's exact mode plus the scratch memory (8 to 16 MiB per command buffer that copies, at most 49 MiB in the scene with 4 textures replaced per frame, gone after a second without use).
+- The budget is honest: the driver's own memory counts, also the scratch memory.
+
+**Frames per second** (three alternating rounds; p99 in the mix 11.1 to 6.9 ms, no frame over 50 ms anywhere):
+| Scene | Exact | Packed | Native |
+|---|---|---|---|
+| mix | 96 | **157** | 310 |
+| BC1 | 96 | **183** | 312 |
+| BC4 | 229 | **275** | 353 |
+| BC6H | 45 | **98** | 245 |
+| BC7 | 95 | **178** | 306 |
+| mix, 1 texture replaced per frame | 92 | **142** | 298 |
+| mix, 4 per frame | 84 | **112** | 277 |
+| BC7, 2 per frame | 88 | **138** | 284 |
+
+- **Where the limit is:** with textures of one colour, which are headers only, packed reaches 97 to 99 % of native. Unpacking costs nothing, only the bytes read count. So nothing but a smaller exact form of the texels could make it faster.
+- **Tried, no gain:** superblocks at 32 or 64 bytes (0 to 1.5 % slower, more memory), all memory in one piece instead of in steps (within 1 %, so the size of the pages does not matter), no YTR (8 to 15 % larger), RGB8 for BC1 without alpha (1.2 % smaller).
+
+**Uploads** (2048x2048 with mips, 0 A.D. blocks, no TRANSFER_SRC, ms):
+| Format | Exact | Packed, decoded in the fragment shader | Packed, compute then render, one after the other | Packed, overlapping (chosen) |
+|---|---|---|---|---|
+| BC1 | 0.71 | 1.84 | 2.19 | **1.91** |
+| BC3 | 1.03 | 2.41 | 2.27 | **1.96** |
+| BC4 | 0.65 | 1.69 | 1.43 | **1.14** |
+| BC5 | 0.73 | 2.70 | 2.69 | **2.47** |
+| BC6H | 1.40 | 4.00 | 4.40 | **4.14** |
+| BC7 | 1.12 | 3.24 | 2.70 | **2.47** |
+
+- The first version of all (one 16 MiB scratch, one read at a time in the pack shader) took 1.83 to 5.82 ms.
+- Texels, AFBC and packed AFBC are read and written once each: 41 MiB for BC4 to 166 MiB for BC6H in that time, 35 to 45 GB/s. The memory is the limit, not the shaders.
+- Scratch halves of 1, 2, 4, 8 MiB: BC7 3.10, 2.57, 2.49, 2.45 ms; BC6H 5.68, 4.48, 4.08, 3.90. 4 MiB is the compromise.
+- One copy command per mip level, as DXVK does it, costs nothing extra: copies are collected until the next barrier.
+
+**Checks:** `bcn_upload` exact and exact noread with every size of image packed: 0 wrong. CTS 6,389 cases, also with every size packed: 0 failed. `dxbc11 check`: PASS. Every second or third growth of memory failing on purpose: 0 wrong. No memory at all: the submit reports `VK_ERROR_OUT_OF_DEVICE_MEMORY` and nothing runs. `dxbc12`, new, Direct3D 12 through vkd3d, 14 formats: 0 wrong blocks in exact, packed and lowmem, and the texels a shader reads are the same in exact and packed.

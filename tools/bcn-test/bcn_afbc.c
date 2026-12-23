@@ -7,10 +7,16 @@
  *   bcn_afbc <device> <format> <width>x<height>:<file of blocks> ...
  *   format: bc1 bc2 bc3 bc4 bc5 bc6 bc7
  *
+ * PACK=<bytes> also moves the superblocks together (each at a multiple of that
+ * many bytes, at least 16) in a second image of the same layout, compares what
+ * the GPU reads from both and times 64 draws of each.
+ *
  * Checked against the memory, which is zero before: nothing is written beyond
  * the size the headers give (they count in 2 bytes for 8-byte texels, which is
  * how that was found).
  */
+
+#include <math.h>
 
 #include "bcn_shader.h"
 
@@ -30,6 +36,8 @@ static const struct {
    {"bc6", VK_FORMAT_BC6H_UFLOAT_BLOCK, VK_FORMAT_R16G16B16A16_SFLOAT, 16, 8},
    {"bc7", VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_R8G8B8A8_UNORM, 16, 4},
 };
+
+#define AFBC_USAGE (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
 
 static VkImage
 image(VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags usage, VkDeviceMemory *mem, VkImageView *view)
@@ -62,7 +70,7 @@ image(VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags usage, VkDeviceMemor
 }
 
 static VkPipeline
-pipeline(VkFormat f, VkPipelineLayout layout)
+pipeline(VkFormat f, VkPipelineLayout layout, bool blend)
 {
    VkShaderModule m[2];
    const VkShaderModuleCreateInfo mi[2] = {
@@ -84,7 +92,12 @@ pipeline(VkFormat f, VkPipelineLayout layout)
                                                       .lineWidth = 1.0f};
    const VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                                                     .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
-   const VkPipelineColorBlendAttachmentState at = {.colorWriteMask = 15};
+   const VkPipelineColorBlendAttachmentState at = {.colorWriteMask = 15,
+                                                   .blendEnable = blend,
+                                                   .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+                                                   .dstColorBlendFactor = VK_BLEND_FACTOR_ONE,
+                                                   .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+                                                   .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE};
    const VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                                    .attachmentCount = 1, .pAttachments = &at};
    const VkDynamicState d[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -109,6 +122,88 @@ pipeline(VkFormat f, VkPipelineLayout layout)
    return p;
 }
 
+/* t, n times over the whole of a */
+static void
+draw(VkCommandBuffer cb, VkPipelineLayout layout, VkPipeline p, VkImageView t, VkImageView a, uint32_t w, uint32_t h,
+     unsigned n)
+{
+   const VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                         .imageView = a,
+                                         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                         .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                         .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+   const VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                               .renderArea = {{0, 0}, {w, h}},
+                               .layerCount = 1,
+                               .colorAttachmentCount = 1,
+                               .pColorAttachments = &ca};
+   vkCmdBeginRendering(cb, &ri);
+   const VkViewport vp = {0, 0, w, h, 0, 1};
+   const VkRect2D sc = {{0, 0}, {w, h}};
+   vkCmdSetViewport(cb, 0, 1, &vp);
+   vkCmdSetScissor(cb, 0, 1, &sc);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   const VkDescriptorImageInfo ii = {VK_NULL_HANDLE, t, VK_IMAGE_LAYOUT_GENERAL};
+   const VkWriteDescriptorSet ws = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                    .descriptorCount = 1,
+                                    .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                    .pImageInfo = &ii};
+   sh.push(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &ws);
+   for (unsigned i = 0; i < n; i++)
+      vkCmdDraw(cb, 3, 1, 0, 0);
+   vkCmdEndRendering(cb);
+}
+
+/* the superblocks of a moved together in b: returns the bytes used */
+static uint64_t
+move_together(const uint8_t *a, uint8_t *b, uint32_t headers, uint32_t body_at, unsigned align, unsigned texel_B, unsigned unit)
+{
+   uint64_t next = body_at;
+   uint32_t last = 0xfffffff0u, words = 0, solid = 0;
+   for (uint32_t s = 0; s < headers; s++) {
+      uint32_t hd[4];
+      memcpy(hd, a + 16 * s, 16);
+      const uint64_t lo = hd[1] | (uint64_t)hd[2] << 32;
+      const unsigned __int128 bits = (unsigned __int128)lo | (unsigned __int128)hd[3] << 64;
+      if (bits & 63) {
+         uint64_t one = 0;
+         for (unsigned q = 0; q < 16; q++) {
+            const unsigned z = (unsigned)(bits >> 6 * q) & 63;
+            one += z == 1 ? 16 * texel_B : z * unit;
+         }
+         memcpy(b + next, a + hd[0], one);
+         hd[0] = next;
+         next += (one + align - 1) / align * align;
+         last = hd[0];
+      } else {
+         /* one colour: the driver keeps the address of a superblock's memory
+          * here, which the GPU must not look at
+          */
+         words |= hd[0];
+         hd[0] = last;
+         solid++;
+      }
+      memcpy(b + 16 * s, hd, 16);
+   }
+   printf("   %u superblocks of one colour, their first words or-ed: %08x\n", solid, words);
+   return next;
+}
+
+static double
+time_draws(VkPipelineLayout layout, VkPipeline add, VkImage i, VkImageView v, VkImageView to, uint32_t w, uint32_t h)
+{
+   uint64_t t[2];
+   vkResetQueryPool(sh.dev, sh.query, 0, 2);
+   VkCommandBuffer cb = sh_begin();
+   sh_barrier(cb, i, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+   vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, sh.query, 0);
+   draw(cb, layout, add, v, to, w, h, 64);
+   vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, sh.query, 1);
+   sh_end(cb);
+   SH_CHECK(vkGetQueryPoolResults(sh.dev, sh.query, 0, 2, sizeof(t), t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+   return (t[1] - t[0]) * sh.period / 1e6;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -131,9 +226,11 @@ main(int argc, char **argv)
    const VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &dsl, 0, NULL};
    VkPipelineLayout layout;
    SH_CHECK(vkCreatePipelineLayout(sh.dev, &pli, NULL, &layout));
-   VkPipeline p = pipeline(formats[k].exact, layout);
+   VkPipeline p = pipeline(formats[k].exact, layout, false), add = pipeline(formats[k].exact, layout, true);
+   const unsigned pack = getenv("PACK") ? atoi(getenv("PACK")) : 0;
 
    const unsigned unit = getenv("UNIT") ? atoi(getenv("UNIT")) : formats[k].texel_B > 4 ? 2 : 1;
+   bool failed = false;
    uint64_t all_blocks = 0, all_afbc = 0, all_header = 0, all_pages = 0;
    for (int i = 3; i < argc; i++) {
       uint32_t w, h;
@@ -151,37 +248,14 @@ main(int argc, char **argv)
       VkDeviceMemory tm, am;
       VkImageView tv, av;
       VkImage t = image(formats[k].bc, w, h, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &tm, &tv);
-      VkImage a = image(formats[k].exact, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &am, &av);
+      VkImage a = image(formats[k].exact, w, h, AFBC_USAGE, &am, &av);
       VkCommandBuffer cb = sh_begin();
       sh_barrier(cb, t, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
       sh_barrier(cb, a, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
       const VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
       vkCmdCopyBufferToImage(cb, sh.buf[0], t, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
       sh_barrier(cb, t, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-      const VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                                            .imageView = av,
-                                            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-                                            .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                                            .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-      const VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                                  .renderArea = {{0, 0}, {w, h}},
-                                  .layerCount = 1,
-                                  .colorAttachmentCount = 1,
-                                  .pColorAttachments = &ca};
-      vkCmdBeginRendering(cb, &ri);
-      const VkViewport vp = {0, 0, w, h, 0, 1};
-      const VkRect2D sc = {{0, 0}, {w, h}};
-      vkCmdSetViewport(cb, 0, 1, &vp);
-      vkCmdSetScissor(cb, 0, 1, &sc);
-      vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-      const VkDescriptorImageInfo ii = {VK_NULL_HANDLE, tv, VK_IMAGE_LAYOUT_GENERAL};
-      const VkWriteDescriptorSet ws = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                       .descriptorCount = 1,
-                                       .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                                       .pImageInfo = &ii};
-      sh.push(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &ws);
-      vkCmdDraw(cb, 3, 1, 0, 0);
-      vkCmdEndRendering(cb);
+      draw(cb, layout, p, tv, av, w, h, 1);
       sh_barrier(cb, a, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
       sh_end(cb);
 
@@ -217,6 +291,46 @@ main(int argc, char **argv)
          beyond += end > one;
       }
       const uint64_t header = (uint64_t)supers * 16, packed = (header + 63) / 64 * 64 + body;
+      if (pack && (size_t)w * h * formats[k].texel_B <= SH_MAX * 16) {
+         VkDeviceMemory bm, om;
+         VkImageView bv, ov;
+         VkImage b = image(formats[k].exact, w, h, AFBC_USAGE, &bm, &bv);
+         VkImage o = image(formats[k].exact, w, h, AFBC_USAGE, &om, &ov);
+         uint8_t *bp;
+         SH_CHECK(vkMapMemory(sh.dev, bm, 0, VK_WHOLE_SIZE, 0, (void **)&bp));
+         /* 8x8 superblocks are a tile of headers; the bodies start at 4096 */
+         const uint32_t tiles = w > 64 && h > 64 ? ((w + 127) / 128 * 8) * ((h + 127) / 128 * 8) : supers;
+         const uint64_t used = move_together((const uint8_t *)m, bp, tiles, (tiles * 16 + 4095) / 4096 * 4096, pack,
+                                             formats[k].texel_B, unit);
+         vkUnmapMemory(sh.dev, bm);
+         VkCommandBuffer cb2 = sh_begin();
+         sh_barrier(cb2, b, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+         sh_barrier(cb2, o, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+         vkCmdCopyImageToBuffer(cb2, a, VK_IMAGE_LAYOUT_GENERAL, sh.buf[0], 1, &c);
+         vkCmdCopyImageToBuffer(cb2, b, VK_IMAGE_LAYOUT_GENERAL, sh.buf[1], 1, &c);
+         sh_barrier(cb2, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+         sh_end(cb2);
+         const size_t bytes = (size_t)w * h * formats[k].texel_B;
+         size_t differ = 0, set = 0;
+         for (size_t x = 0; x < bytes; x++) {
+            differ += ((const uint8_t *)sh.map[0])[x] != ((const uint8_t *)sh.map[1])[x];
+            set += ((const uint8_t *)sh.map[0])[x] != 0;
+         }
+         double ta = 1e9, tb = 1e9;
+         for (int r = 0; r < 5; r++) {
+            ta = fmin(ta, time_draws(layout, add, a, av, ov, w, h));
+            tb = fmin(tb, time_draws(layout, add, b, bv, ov, w, h));
+         }
+         printf("   moved together at %u: %.2fx, %zu of %zu bytes differ (%zu not zero); 64 draws %.2f -> %.2f ms\n", pack,
+                (double)used / size, differ, bytes, set, ta, tb);
+         failed |= differ != 0;
+         vkDestroyImageView(sh.dev, bv, NULL);
+         vkDestroyImageView(sh.dev, ov, NULL);
+         vkDestroyImage(sh.dev, b, NULL);
+         vkDestroyImage(sh.dev, o, NULL);
+         vkFreeMemory(sh.dev, bm, NULL);
+         vkFreeMemory(sh.dev, om, NULL);
+      }
       vkUnmapMemory(sh.dev, am);
       const char *base = strrchr(argv[i], '/');
       printf("%s %5ux%-5u exact %.2fx, AFBC packed %.2fx the blocks (headers %.2fx, solid %.0f%%, raw parts %.0f%%; written %.2fx, beyond the size %llu)  %s\n",
@@ -236,5 +350,5 @@ main(int argc, char **argv)
    }
    printf("%s all: %.1f MiB of blocks, AFBC packed %.2fx, in whole pages %.2fx\n", argv[2], all_blocks / 1048576.0,
           (double)all_afbc / all_blocks, (double)all_pages / all_blocks);
-   return 0;
+   return failed;
 }

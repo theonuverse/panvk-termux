@@ -17,6 +17,7 @@
 #include "dxnative.hpp"
 
 #include <d3d11.h>
+#include <dxgi1_4.h>
 
 #include <algorithm>
 #include <chrono>
@@ -536,6 +537,17 @@ static int scene(const char *dir, const char *set)
       worst += s[s.size() - 1 - i];
    printf("%-4s stream %d: %6.1f fps, median %6.2f ms, p99 %6.2f ms, 1%% low %6.1f fps, over 50 ms %d of %zu\n", which.c_str(),
           stream, 1000 * ms.size() / sum, s[s.size() / 2], s[s.size() * 99 / 100], 1000 * slow / worst, over, ms.size());
+
+   /* What a game would see as its use of the GPU's memory. */
+   IDXGIDevice *dxgi = nullptr;
+   IDXGIAdapter *adapter = nullptr;
+   IDXGIAdapter3 *adapter3 = nullptr;
+   DXGI_QUERY_VIDEO_MEMORY_INFO mem = {};
+   if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void **>(&dxgi))) &&
+       SUCCEEDED(dxgi->GetAdapter(&adapter)) &&
+       SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void **>(&adapter3))) &&
+       SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mem)))
+      printf("video memory in use: %.1f MiB\n", mem.CurrentUsage / 1048576.0);
    return 0;
 }
 

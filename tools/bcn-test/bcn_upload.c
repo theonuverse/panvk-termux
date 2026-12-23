@@ -1154,13 +1154,18 @@ time_copies(const VkImage *imgs, VkBuffer src, bool bc, uint32_t bb, VkQueryPool
    }
    /* BENCH_LEVELS=<n>: only the first n levels of the BC images */
    const uint32_t levels = getenv("BENCH_LEVELS") ? atoi(getenv("BENCH_LEVELS")) : BENCH_MIPS;
+   /* BENCH_SPLIT=1: a copy command for each level, as DXVK does it */
+   const bool split = getenv("BENCH_SPLIT") != NULL;
    double best = 1e9;
    for (int rep = 0; rep < 5; rep++) {
       VkCommandBuffer cb = begin();
       vkCmdResetQueryPool(cb, qp, 0, 2);
       vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qp, 0);
-      for (int i = 0; i < BENCH_IMAGES; i++)
-         vkCmdCopyBufferToImage(cb, src, imgs[i], VK_IMAGE_LAYOUT_GENERAL, bc ? levels : BENCH_RAW_MIPS, r);
+      for (int i = 0; i < BENCH_IMAGES; i++) {
+         const uint32_t n = bc ? levels : BENCH_RAW_MIPS;
+         for (uint32_t m = 0; m < n; m += split ? 1 : n)
+            vkCmdCopyBufferToImage(cb, src, imgs[i], VK_IMAGE_LAYOUT_GENERAL, split ? 1 : n, r + m);
+      }
       vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qp, 1);
       submit(cb);
       uint64_t ts[2];

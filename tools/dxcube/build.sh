@@ -23,6 +23,9 @@ win="wlwin.o xdg-shell-protocol.o $(pkg-config --libs wayland-client)"
 cc -O2 -std=gnu11 -Wno-attributes -I. -I"$src" "$src/dxcube12.c" $(pkg-config --cflags libvkd3d libvkd3d-utils) \
    -o dxcube12 $win $(pkg-config --libs libvkd3d libvkd3d-utils vulkan) -lm
 echo "built dxcube12"
+cc -O2 -std=gnu11 -Wno-attributes -I. -I"$src" "$src/dxbc12.c" $(pkg-config --cflags libvkd3d libvkd3d-utils) \
+   -o dxbc12 $(pkg-config --libs libvkd3d libvkd3d-utils)
+echo "built dxbc12"
 
 if [ ! -d "$dxvk" ]; then
    echo "no DXVK native in $dxvk: dxcube8/9/10/11 skipped"
