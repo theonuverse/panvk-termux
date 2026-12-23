@@ -1,0 +1,627 @@
+From ed11481f09cef1f12cbc7ca5d0307f6faf2163d9 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:53:06 +0100
+Subject: [PATCH] xwayland: DRI3 without glamor
+
+A system can have a GPU that renders to dma-bufs, but no DRM device: on
+Android the vendor's kernel driver has no render node. There is nothing
+to make GBM and EGL from, so glamor is off, and with it DRI3: X clients
+could only send their images through the server's socket or MIT-SHM.
+
+But DRI3 itself needs no GPU in the server. Take linear dma-bufs of
+depth 24 and 32 as pixmaps on their memory. Present hands such a pixmap
+to the compositor as it is when it covers the window, through
+linux-dmabuf; everything else reads it with the CPU, like all pixmaps of
+a server without glamor.
+
+DRI3Open fails. That tells a client that the server has no device, does
+not wait for the fences of a dma-buf and reads it with the CPU: it has to
+present an image once it is done, and flushed from the caches of the
+device. Mesa's Vulkan WSI does, with a patch.
+
+The formats come from version 3 of linux-dmabuf, as the ones of version 4
+belong to a device. The compositor may still refuse a buffer. `create`
+tells, where `create_immed` would end the connection, and with it the
+server; the pixmap is copied then.
+
+XWAYLAND_NO_GLAMOR and -shm turn it off.
+
+Generated-by: LLM
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ hw/xwayland/meson.build        |   2 +
+ hw/xwayland/xwayland-dmabuf.c  |  23 ++++
+ hw/xwayland/xwayland-dmabuf.h  |   1 +
+ hw/xwayland/xwayland-dri3.c    | 243 +++++++++++++++++++++++++++++++++
+ hw/xwayland/xwayland-dri3.h    |  18 +++
+ hw/xwayland/xwayland-glamor.c  |  13 +-
+ hw/xwayland/xwayland-glamor.h  |   1 +
+ hw/xwayland/xwayland-present.c |   4 +
+ hw/xwayland/xwayland-screen.c  |  13 ++
+ hw/xwayland/xwayland-screen.h  |   1 +
+ hw/xwayland/xwayland-shm.c     |  73 ++++++++++
+ hw/xwayland/xwayland-shm.h     |   9 ++
+ 12 files changed, 398 insertions(+), 3 deletions(-)
+ create mode 100644 hw/xwayland/xwayland-dri3.c
+ create mode 100644 hw/xwayland/xwayland-dri3.h
+
+diff --git a/hw/xwayland/meson.build b/hw/xwayland/meson.build
+index 9fff644..8dcc0e7 100644
+--- a/hw/xwayland/meson.build
++++ b/hw/xwayland/meson.build
+@@ -113,6 +113,8 @@ if build_xwayland_glamor
+               'xwayland-glamor.c',
+               'xwayland-dmabuf.h',
+               'xwayland-dmabuf.c',
++              'xwayland-dri3.c',
++              'xwayland-dri3.h',
+               'xwayland-glamor-gbm.c',
+               'xwayland-glamor-gbm.h'
+             ]
+diff --git a/hw/xwayland/xwayland-dmabuf.c b/hw/xwayland/xwayland-dmabuf.c
+index e485e5b..b5fac2d 100644
+--- a/hw/xwayland/xwayland-dmabuf.c
++++ b/hw/xwayland/xwayland-dmabuf.c
+@@ -666,6 +666,7 @@ xwl_screen_set_dmabuf_interface(struct xwl_screen *xwl_screen,
+ 
+     xwl_screen->dmabuf =
+         wl_registry_bind(xwl_screen->registry, id, &zwp_linux_dmabuf_v1_interface, supported_version);
++    xwl_screen->dmabuf_id = id;
+     xwl_screen->dmabuf_protocol_version = supported_version;
+     zwp_linux_dmabuf_v1_add_listener(xwl_screen->dmabuf, &xwl_dmabuf_listener, xwl_screen);
+ 
+@@ -684,6 +685,28 @@ xwl_screen_set_dmabuf_interface(struct xwl_screen *xwl_screen,
+     return TRUE;
+ }
+ 
++/*
++ * Go back to version 3, which names formats and modifiers without a device:
++ * for a server that has none, and drops the ones that belong to a device.
++ */
++Bool
++xwl_screen_use_dmabuf_without_device(struct xwl_screen *xwl_screen)
++{
++    if (!xwl_screen->dmabuf)
++        return FALSE;
++
++    if (xwl_screen->dmabuf_protocol_version >= 4) {
++        xwl_dmabuf_feedback_destroy(&xwl_screen->default_feedback);
++        memset(&xwl_screen->default_feedback, 0,
++               sizeof(xwl_screen->default_feedback));
++        zwp_linux_dmabuf_v1_destroy(xwl_screen->dmabuf);
++        xwl_screen_set_dmabuf_interface(xwl_screen, xwl_screen->dmabuf_id, 3);
++        xwl_screen_roundtrip(xwl_screen);
++    }
++
++    return TRUE;
++}
++
+ static void
+ xwl_window_dmabuf_feedback_main_device(void *data,
+                                        struct zwp_linux_dmabuf_feedback_v1 *dmabuf_feedback,
+diff --git a/hw/xwayland/xwayland-dmabuf.h b/hw/xwayland/xwayland-dmabuf.h
+index ca0dcd7..55dc07c 100644
+--- a/hw/xwayland/xwayland-dmabuf.h
++++ b/hw/xwayland/xwayland-dmabuf.h
+@@ -97,6 +97,7 @@ void xwl_device_formats_destroy(struct xwl_device_formats *dev_formats);
+ Bool xwl_dmabuf_setup_feedback_for_window(struct xwl_window *xwl_window);
+ Bool xwl_screen_set_dmabuf_interface(struct xwl_screen *xwl_screen,
+                                      uint32_t id, uint32_t version);
++Bool xwl_screen_use_dmabuf_without_device(struct xwl_screen *xwl_screen);
+ Bool xwl_glamor_is_modifier_supported(struct xwl_screen *xwl_screen,
+                                       uint32_t format, uint64_t modifier);
+ uint32_t wl_drm_format_for_depth(int depth);
+diff --git a/hw/xwayland/xwayland-dri3.c b/hw/xwayland/xwayland-dri3.c
+new file mode 100644
+index 0000000..b409a29
+--- /dev/null
++++ b/hw/xwayland/xwayland-dri3.c
+@@ -0,0 +1,243 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * DRI3 without glamor, for a system whose GPU has no DRM device: there is no
++ * device to open for GBM and EGL, but clients can render to dma-bufs.
++ *
++ * Only linear buffers are taken. A window that shows nothing but such a buffer
++ * hands it to the compositor as it is; anything else reads it with the CPU,
++ * like every pixmap of a server without glamor.
++ *
++ * DRI3Open fails here, which tells a client that this server has no device and
++ * does not wait for its fences.
++ */
++
++#include <xwayland-config.h>
++
++#include <errno.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include <drm_fourcc.h>
++#include <linux/dma-buf.h>
++
++#include "xwayland-dmabuf.h"
++#include "xwayland-dri3.h"
++#include "xwayland-pixmap.h"
++#include "xwayland-screen.h"
++#include "xwayland-shm.h"
++
++#include "dri3.h"
++#include "misyncshm.h"
++
++#include "linux-dmabuf-unstable-v1-client-protocol.h"
++
++static uint32_t
++format_for_depth(int depth)
++{
++    return depth == 32 ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_XRGB8888;
++}
++
++/* Only a dma-buf knows this request. Its size can not change either, so that
++ * reading it can not raise SIGBUS.
++ */
++static Bool
++is_dmabuf(int fd)
++{
++    struct dma_buf_sync sync = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
++    int ret;
++
++    do {
++        ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
++    } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
++
++    if (ret == -1)
++        return FALSE;
++
++    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
++    ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
++    return TRUE;
++}
++
++/* A dma-buf that the compositor looks at. It may refuse it, and then the pixmap
++ * has no wl_buffer and is copied. (create_immed would be simpler, but a refusal
++ * ends the connection, and with it this server.)
++ */
++struct xwl_dmabuf_import {
++    struct zwp_linux_buffer_params_v1 *params;
++    PixmapPtr pixmap;
++};
++
++static void
++import_free(struct xwl_dmabuf_import *import)
++{
++    if (import->pixmap)
++        xwl_shm_pixmap_set_import(import->pixmap, NULL);
++    zwp_linux_buffer_params_v1_destroy(import->params);
++    free(import);
++}
++
++static void
++import_created(void *data, struct zwp_linux_buffer_params_v1 *params,
++               struct wl_buffer *buffer)
++{
++    struct xwl_dmabuf_import *import = data;
++
++    if (import->pixmap)
++        xwl_shm_pixmap_set_wl_buffer(import->pixmap, buffer);
++    else
++        wl_buffer_destroy(buffer);
++    import_free(import);
++}
++
++static void
++import_failed(void *data, struct zwp_linux_buffer_params_v1 *params)
++{
++    import_free(data);
++}
++
++static const struct zwp_linux_buffer_params_v1_listener import_listener = {
++    .created = import_created,
++    .failed = import_failed,
++};
++
++/* The pixmap goes away before the compositor has answered */
++void
++xwl_dri3_import_orphan(struct xwl_dmabuf_import *import)
++{
++    import->pixmap = NULL;
++}
++
++static void
++import_dmabuf(PixmapPtr pixmap, int fd, uint32_t stride, uint32_t offset)
++{
++    struct xwl_screen *xwl_screen = xwl_screen_get(pixmap->drawable.pScreen);
++    uint32_t format = format_for_depth(pixmap->drawable.depth);
++    struct xwl_dmabuf_import *import;
++
++    if (!xwl_glamor_is_modifier_supported(xwl_screen, format,
++                                          DRM_FORMAT_MOD_LINEAR))
++        return;
++
++    import = calloc(1, sizeof(*import));
++    if (!import)
++        return;
++
++    import->pixmap = pixmap;
++    import->params = zwp_linux_dmabuf_v1_create_params(xwl_screen->dmabuf);
++    zwp_linux_buffer_params_v1_add_listener(import->params, &import_listener,
++                                            import);
++    zwp_linux_buffer_params_v1_add(import->params, fd, 0, offset, stride,
++                                   DRM_FORMAT_MOD_LINEAR >> 32,
++                                   DRM_FORMAT_MOD_LINEAR & 0xffffffff);
++    zwp_linux_buffer_params_v1_create(import->params, pixmap->drawable.width,
++                                      pixmap->drawable.height, format, 0);
++    xwl_shm_pixmap_set_import(pixmap, import);
++}
++
++static PixmapPtr
++xwl_dri3_pixmap_from_fds(ScreenPtr screen, CARD8 num_fds, const int *fds,
++                         CARD16 width, CARD16 height,
++                         const CARD32 *strides, const CARD32 *offsets,
++                         CARD8 depth, CARD8 bpp, CARD64 modifier)
++{
++    PixmapPtr pixmap;
++    off_t size;
++
++    if (num_fds != 1 || width == 0 || height == 0 || bpp != 32 ||
++        (depth != 24 && depth != 32) ||
++        (modifier != DRM_FORMAT_MOD_LINEAR && modifier != DRM_FORMAT_MOD_INVALID))
++        return NULL;
++
++    /* fb pixmaps have an int as stride, and start on a pixel */
++    if (strides[0] < width * 4u || strides[0] > INT16_MAX * 4u ||
++        strides[0] % 4 != 0 || offsets[0] % 4 != 0 || !is_dmabuf(fds[0]))
++        return NULL;
++
++    size = lseek(fds[0], 0, SEEK_END);
++    if (size < 0 || offsets[0] + (uint64_t) strides[0] * height > (uint64_t) size)
++        return NULL;
++
++    pixmap = xwl_shm_pixmap_from_dmabuf(screen, fds[0], width, height, depth,
++                                        strides[0], offsets[0]);
++    if (!pixmap)
++        return NULL;
++
++    import_dmabuf(pixmap, fds[0], strides[0], offsets[0]);
++
++    return pixmap;
++}
++
++static int
++xwl_dri3_fds_from_pixmap(ScreenPtr screen, PixmapPtr pixmap, int *fds,
++                         uint32_t *strides, uint32_t *offsets,
++                         uint64_t *modifier)
++{
++    /* The server's own pixmaps are no dma-bufs */
++    return 0;
++}
++
++static int
++xwl_dri3_get_formats(ScreenPtr screen, CARD32 *num_formats, CARD32 **formats)
++{
++    *num_formats = 0;
++    *formats = calloc(2, sizeof(CARD32));
++    if (!*formats)
++        return FALSE;
++
++    (*formats)[(*num_formats)++] = DRM_FORMAT_XRGB8888;
++    (*formats)[(*num_formats)++] = DRM_FORMAT_ARGB8888;
++    return TRUE;
++}
++
++static int
++xwl_dri3_get_modifiers(ScreenPtr screen, uint32_t format,
++                       uint32_t *num_modifiers, uint64_t **modifiers)
++{
++    *num_modifiers = 0;
++    *modifiers = NULL;
++
++    if (format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_ARGB8888)
++        return FALSE;
++
++    *modifiers = calloc(1, sizeof(uint64_t));
++    if (!*modifiers)
++        return FALSE;
++
++    (*modifiers)[(*num_modifiers)++] = DRM_FORMAT_MOD_LINEAR;
++    return TRUE;
++}
++
++static int
++xwl_dri3_get_drawable_modifiers(DrawablePtr drawable, uint32_t format,
++                                uint32_t *num_modifiers, uint64_t **modifiers)
++{
++    *num_modifiers = 0;
++    *modifiers = NULL;
++    return TRUE;
++}
++
++static const dri3_screen_info_rec xwl_dri3_info = {
++    .version = 2,
++    .pixmap_from_fds = xwl_dri3_pixmap_from_fds,
++    .fds_from_pixmap = xwl_dri3_fds_from_pixmap,
++    .get_formats = xwl_dri3_get_formats,
++    .get_modifiers = xwl_dri3_get_modifiers,
++    .get_drawable_modifiers = xwl_dri3_get_drawable_modifiers,
++};
++
++Bool
++xwl_dri3_init(struct xwl_screen *xwl_screen)
++{
++    if (!xwl_screen_use_dmabuf_without_device(xwl_screen))
++        return FALSE;
++
++    /* FenceFromFD: glamor does it otherwise */
++    if (!miSyncShmScreenInit(xwl_screen->screen))
++        return FALSE;
++
++    return dri3_screen_init(xwl_screen->screen, &xwl_dri3_info);
++}
+diff --git a/hw/xwayland/xwayland-dri3.h b/hw/xwayland/xwayland-dri3.h
+new file mode 100644
+index 0000000..44a97ee
+--- /dev/null
++++ b/hw/xwayland/xwayland-dri3.h
+@@ -0,0 +1,18 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef XWAYLAND_DRI3_H
++#define XWAYLAND_DRI3_H
++
++#include <xwayland-config.h>
++
++#include "xwayland-types.h"
++
++struct xwl_dmabuf_import;
++
++Bool xwl_dri3_init(struct xwl_screen *xwl_screen);
++void xwl_dri3_import_orphan(struct xwl_dmabuf_import *import);
++
++#endif /* XWAYLAND_DRI3_H */
+diff --git a/hw/xwayland/xwayland-glamor.c b/hw/xwayland/xwayland-glamor.c
+index 88ced5d..9f9afc9 100644
+--- a/hw/xwayland/xwayland-glamor.c
++++ b/hw/xwayland/xwayland-glamor.c
+@@ -215,14 +215,21 @@ xwl_glamor_wait_fence(struct xwl_screen *xwl_screen, int fence_fd)
+     }
+ }
+ 
++/* XWAYLAND_NO_GLAMOR turns off DRI3 as well */
++Bool
++xwl_glamor_allowed(void)
++{
++    const char *no_glamor_env = getenv("XWAYLAND_NO_GLAMOR");
++
++    return !no_glamor_env || *no_glamor_env == '0';
++}
++
+ Bool
+ xwl_glamor_init(struct xwl_screen *xwl_screen)
+ {
+     ScreenPtr screen = xwl_screen->screen;
+-    const char *no_glamor_env;
+ 
+-    no_glamor_env = getenv("XWAYLAND_NO_GLAMOR");
+-    if (no_glamor_env && *no_glamor_env != '0') {
++    if (!xwl_glamor_allowed()) {
+         ErrorF("Disabling glamor and dri3 support, XWAYLAND_NO_GLAMOR is set\n");
+         return FALSE;
+     }
+diff --git a/hw/xwayland/xwayland-glamor.h b/hw/xwayland/xwayland-glamor.h
+index ef312a8..2872a6d 100644
+--- a/hw/xwayland/xwayland-glamor.h
++++ b/hw/xwayland/xwayland-glamor.h
+@@ -46,6 +46,7 @@ typedef enum _xwl_glamor_mode_flags{
+ 
+ #ifdef XWL_HAS_GLAMOR
+ 
++Bool xwl_glamor_allowed(void);
+ Bool xwl_glamor_init(struct xwl_screen *xwl_screen);
+ 
+ Bool xwl_screen_set_drm_interface(struct xwl_screen *xwl_screen,
+diff --git a/hw/xwayland/xwayland-present.c b/hw/xwayland/xwayland-present.c
+index 2d65c36..e7e891d 100644
+--- a/hw/xwayland/xwayland-present.c
++++ b/hw/xwayland/xwayland-present.c
+@@ -795,6 +795,10 @@ xwl_present_check_flip(RRCrtcPtr crtc,
+     if (!RegionEqual(&xwl_window->toplevel->winSize, &present_window->winSize))
+         return FALSE;
+ 
++    if (!xwl_window->xwl_screen->glamor &&
++        !xwl_shm_check_flip(present_window, pixmap))
++        return FALSE;
++
+ #ifdef XWL_HAS_GLAMOR
+     if (!xwl_glamor_supports_implicit_sync(xwl_window->xwl_screen) &&
+         !xwl_window->xwl_screen->explicit_sync)
+diff --git a/hw/xwayland/xwayland-screen.c b/hw/xwayland/xwayland-screen.c
+index 9c9addd..b6cb46f 100644
+--- a/hw/xwayland/xwayland-screen.c
++++ b/hw/xwayland/xwayland-screen.c
+@@ -45,6 +45,9 @@
+ #include <xserver_poll.h>
+ 
+ #include "xwayland-cursor.h"
++#ifdef XWL_HAS_GLAMOR
++#include "xwayland-dri3.h"
++#endif
+ #include "xwayland-screen.h"
+ #include "xwayland-window.h"
+ #include "xwayland-input.h"
+@@ -868,6 +871,9 @@ xwl_screen_init(ScreenPtr pScreen, int argc, char **argv)
+     unsigned int xwl_width = 640;
+     unsigned int xwl_height = 480;
+     Bool use_fixed_size = FALSE;
++#ifdef XWL_HAS_GLAMOR
++    Bool want_dri3;
++#endif
+ 
+     if (!dixRegisterPrivateKey(&xwl_screen_private_key, PRIVATE_SCREEN, 0))
+         return FALSE;
+@@ -992,6 +998,8 @@ xwl_screen_init(ScreenPtr pScreen, int argc, char **argv)
+     }
+ 
+ #ifdef XWL_HAS_GLAMOR
++    want_dri3 = xwl_screen->glamor != XWL_GLAMOR_NONE && xwl_glamor_allowed();
++
+     if (xwl_screen->glamor && !xwl_glamor_init_gbm(xwl_screen)) {
+         ErrorF("xwayland glamor: failed to setup GBM backend, falling back to sw accel\n");
+         xwl_screen->glamor = 0;
+@@ -1121,6 +1129,11 @@ xwl_screen_init(ScreenPtr pScreen, int argc, char **argv)
+         pScreen->CreateScreenResources = xwl_shm_create_screen_resources;
+         pScreen->CreatePixmap = xwl_shm_create_pixmap;
+         pScreen->DestroyPixmap = xwl_shm_destroy_pixmap;
++
++#if defined(XWL_HAS_GLAMOR) && defined(DRI3)
++        if (want_dri3 && !xwl_dri3_init(xwl_screen))
++            ErrorF("No DRI3 without glamor: the compositor takes no dma-bufs\n");
++#endif
+     }
+ 
+     xwl_screen->RealizeWindow = pScreen->RealizeWindow;
+diff --git a/hw/xwayland/xwayland-screen.h b/hw/xwayland/xwayland-screen.h
+index 9751bd2..d58bb33 100644
+--- a/hw/xwayland/xwayland-screen.h
++++ b/hw/xwayland/xwayland-screen.h
+@@ -111,6 +111,7 @@ struct xwl_screen {
+     struct zwp_keyboard_shortcuts_inhibitor_v1 *shortcuts_inhibit;
+     struct zwp_linux_dmabuf_v1 *dmabuf;
+     int dmabuf_protocol_version;
++    uint32_t dmabuf_id;
+     struct xwl_dmabuf_feedback default_feedback;
+     struct zxdg_output_manager_v1 *xdg_output_manager;
+     struct wp_viewporter *viewporter;
+diff --git a/hw/xwayland/xwayland-shm.c b/hw/xwayland/xwayland-shm.c
+index faca522..fefb79c 100644
+--- a/hw/xwayland/xwayland-shm.c
++++ b/hw/xwayland/xwayland-shm.c
+@@ -41,6 +41,9 @@
+ #include "fb.h"
+ #include "pixmapstr.h"
+ 
++#ifdef XWL_HAS_GLAMOR
++#include "xwayland-dri3.h"
++#endif
+ #include "xwayland-pixmap.h"
+ #include "xwayland-screen.h"
+ #include "xwayland-shm.h"
+@@ -49,6 +52,7 @@ struct xwl_pixmap {
+     struct wl_buffer *buffer;
+     void *data;
+     size_t size;
++    struct xwl_dmabuf_import *import;
+ };
+ 
+ #ifndef HAVE_MKOSTEMP
+@@ -241,6 +245,71 @@ static const struct wl_buffer_listener xwl_shm_buffer_listener = {
+     xwl_pixmap_buffer_release_cb,
+ };
+ 
++/* A pixmap on the memory of a linear dma-buf. The fd stays the caller's. */
++PixmapPtr
++xwl_shm_pixmap_from_dmabuf(ScreenPtr screen, int fd, int width, int height,
++                           int depth, uint32_t stride, uint32_t offset)
++{
++    size_t size = offset + (size_t) stride * height;
++    struct xwl_pixmap *xwl_pixmap;
++    PixmapPtr pixmap;
++
++    pixmap = fbCreatePixmap(screen, 0, 0, depth, 0);
++    if (!pixmap)
++        return NULL;
++
++    xwl_pixmap = calloc(1, sizeof(*xwl_pixmap));
++    if (xwl_pixmap == NULL)
++        goto err_destroy_pixmap;
++
++    xwl_pixmap->size = size;
++    xwl_pixmap->data = mmap(NULL, size, PROT_READ | PROT_WRITE,
++                            MAP_SHARED, fd, 0);
++    if (xwl_pixmap->data == MAP_FAILED)
++        goto err_free_xwl_pixmap;
++
++    if (!(*screen->ModifyPixmapHeader) (pixmap, width, height, depth,
++                                        BitsPerPixel(depth), stride,
++                                        (char *) xwl_pixmap->data + offset))
++        goto err_munmap;
++
++    xwl_pixmap_set_private(pixmap, xwl_pixmap);
++
++    return pixmap;
++
++ err_munmap:
++    munmap(xwl_pixmap->data, size);
++ err_free_xwl_pixmap:
++    free(xwl_pixmap);
++ err_destroy_pixmap:
++    fbDestroyPixmap(pixmap);
++
++    return NULL;
++}
++
++void
++xwl_shm_pixmap_set_import(PixmapPtr pixmap, struct xwl_dmabuf_import *import)
++{
++    xwl_pixmap_get(pixmap)->import = import;
++}
++
++void
++xwl_shm_pixmap_set_wl_buffer(PixmapPtr pixmap, struct wl_buffer *buffer)
++{
++    xwl_pixmap_get(pixmap)->buffer = buffer;
++    wl_buffer_add_listener(buffer, &xwl_shm_buffer_listener, pixmap);
++}
++
++Bool
++xwl_shm_check_flip(WindowPtr present_window, PixmapPtr pixmap)
++{
++    ScreenPtr screen = pixmap->drawable.pScreen;
++    PixmapPtr window_pixmap = screen->GetWindowPixmap(present_window);
++
++    return xwl_shm_pixmap_get_wl_buffer(pixmap) &&
++           pixmap->drawable.depth == window_pixmap->drawable.depth;
++}
++
+ PixmapPtr
+ xwl_shm_create_pixmap(ScreenPtr screen,
+                       int width, int height, int depth, unsigned int hint)
+@@ -327,6 +396,10 @@ xwl_shm_destroy_pixmap(PixmapPtr pixmap)
+ 
+     if (xwl_pixmap && pixmap->refcnt == 1) {
+         xwl_pixmap_del_buffer_release_cb(pixmap);
++#ifdef XWL_HAS_GLAMOR
++        if (xwl_pixmap->import)
++            xwl_dri3_import_orphan(xwl_pixmap->import);
++#endif
+         if (xwl_pixmap->buffer)
+             wl_buffer_destroy(xwl_pixmap->buffer);
+         munmap(xwl_pixmap->data, xwl_pixmap->size);
+diff --git a/hw/xwayland/xwayland-shm.h b/hw/xwayland/xwayland-shm.h
+index 3c94000..38737d8 100644
+--- a/hw/xwayland/xwayland-shm.h
++++ b/hw/xwayland/xwayland-shm.h
+@@ -32,9 +32,18 @@
+ #include "scrnintstr.h"
+ #include "pixmapstr.h"
+ 
++struct xwl_dmabuf_import;
++
+ Bool xwl_shm_create_screen_resources(ScreenPtr screen);
+ PixmapPtr xwl_shm_create_pixmap(ScreenPtr screen, int width, int height,
+                                 int depth, unsigned int hint);
++PixmapPtr xwl_shm_pixmap_from_dmabuf(ScreenPtr screen, int fd,
++                                     int width, int height, int depth,
++                                     uint32_t stride, uint32_t offset);
++void xwl_shm_pixmap_set_import(PixmapPtr pixmap,
++                               struct xwl_dmabuf_import *import);
++void xwl_shm_pixmap_set_wl_buffer(PixmapPtr pixmap, struct wl_buffer *buffer);
++Bool xwl_shm_check_flip(WindowPtr present_window, PixmapPtr pixmap);
+ Bool xwl_shm_destroy_pixmap(PixmapPtr pixmap);
+ struct wl_buffer *xwl_shm_pixmap_get_wl_buffer(PixmapPtr pixmap);
+ 

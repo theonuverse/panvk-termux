@@ -17,7 +17,7 @@ them.
 
 ## Rebuilding Fedora's KWin
 
-`scripts/guest/kwin-rebuild.sh` takes the newest KWin source package of Fedora 45 and its updates, adds the patches,
+`scripts/guest/fedora-rebuild.sh kwin` takes the newest KWin source package of Fedora 45 and its updates, adds the patches,
 marks the release `.pave1` and builds without link-time optimisation and debuginfo. `--install` also installs the
 KWin packages that are installed already and adds `excludepkgs=kwin*` to `/etc/dnf/dnf.conf`, so that an update can't
 replace them. When Fedora updates KWin, run it again. Build packages are not installed by the script; it stops and
@@ -37,7 +37,7 @@ A native arm64 machine (a CI runner, plan §8.2) or a cross compiler would be th
 
 In the Fedora guest, with this directory and `scripts/guest/` copied to `~/kwin/pave`:
 
-    ~/kwin/pave/scripts/guest/kwin-rebuild.sh --install
+    ~/kwin/pave/scripts/guest/fedora-rebuild.sh kwin --install
 
 One proot session is slow to build in: it traces every file access from one thread, and the other cores wait. With
 helpers, one login per core, each has its own tracer (2026-12-16: the first build reached 53% in 27 minutes with one

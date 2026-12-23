@@ -8,7 +8,7 @@
 #   --prep     stop once the patches are applied to the sources
 # The patches (mesa/0*.patch, in order) are the copy of driver/patches/0037: the check
 # below fails when the two drift apart (`scripts/driver/export.sh` rewrites the latter).
-# The release gets `.pave1`, like KWin (scripts/guest/kwin-rebuild.sh); no debuginfo.
+# The release gets `.pave1`, like KWin (scripts/guest/fedora-rebuild.sh); no debuginfo.
 set -eu
 
 root=$(cd "$(dirname "$0")/../.." && pwd)

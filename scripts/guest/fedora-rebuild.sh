@@ -1,45 +1,50 @@
 #!/bin/sh
-# Rebuild Fedora's KWin from its source package with Pave's patch (kwin/), inside the
-# Fedora guest, as the guest user. Run it again when Fedora updates KWin.
+# Rebuild one of Fedora's packages from its source package with Pave's patches, inside
+# the Fedora guest, as the guest user. Run it again when Fedora updates the package.
 #
-# Usage: kwin-rebuild.sh [--prep | --install | --install-built]
+# Usage: fedora-rebuild.sh <kwin | xwayland> [--prep | --install | --install-built]
 #   (nothing)  build the RPMs and say how to install them
 #   --prep     stop once the patch is applied to the sources
-#   --install  build, install over Fedora's KWin and exclude kwin* from updates
+#   --install  build, install over Fedora's package and exclude it from updates
 #   --install-built  the same without building: the RPMs of the last build
 # With compile helpers running (farm.sh, started from Termux or scripts/phone/farm.sh)
 # the build uses them.
-# The patches (0*.patch, in order) are taken from ../../kwin/ or from beside this script.
+# The patches (0*.patch, in order) are taken from ../../<kwin | xwayland>/.
 # Build packages are not installed by the script: it names the command and stops.
-# JOBS=<n> limits the compile jobs; KWIN_TOP=<dir> moves the build tree. KEEP=1 keeps
+# JOBS=<n> limits the compile jobs; TOP=<dir> moves the build tree. KEEP=1 keeps
 # the compiled tree (rpmbuild --noclean), to try a change without compiling everything.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-top=${KWIN_TOP:-$HOME/kwin/rpmbuild}
-# once kwin* is excluded from updates, dnf only sees it with the exclusion lifted
-lift='--setopt=disable_excludes=*'
-mode=${1:-build}
-
 die() {
-    echo "kwin-rebuild: $*" >&2
+    echo "fedora-rebuild: $*" >&2
     exit 1
 }
 
+what=${1:-}
+case $what in
+kwin) pkg=kwin why="with a dma-heap allocator" ;;
+xwayland) pkg=xorg-x11-server-Xwayland why="with DRI3 for a GPU without a DRM device" ;;
+*) die "which package? kwin or xwayland" ;;
+esac
+top=${TOP:-$HOME/$what/rpmbuild}
+# once the package is excluded from updates, dnf only sees it with the exclusion lifted
+lift='--setopt=disable_excludes=*'
+mode=${2:-build}
+
 build_rpms() {
-    patches=$here/../../kwin
-    [ -d "$patches" ] || patches=$here
+    patches=$here/../../$what
     ls "$patches"/0*.patch >/dev/null 2>&1 || die "no patch found"
 
-    # the newest KWin of the release and its updates, not of updates-testing
+    # the newest one of the release and its updates, not of updates-testing
     rm -rf "$top/SRPMS" "$top/SPECS" "$top/SOURCES" "$top/BUILD" "$top/RPMS"
     mkdir -p "$top/SRPMS"
     dnf download --source --enable-repo=fedora-source --enable-repo=updates-source "$lift" \
-        --destdir "$top/SRPMS" kwin
-    srpm=$(ls "$top"/SRPMS/kwin-*.src.rpm)
+        --destdir "$top/SRPMS" "$pkg"
+    srpm=$(ls "$top"/SRPMS/"$pkg"-*.src.rpm)
     rpm -D "_topdir $top" -i "$srpm"
 
-    spec=$top/SPECS/kwin.spec
+    spec=$top/SPECS/$pkg.spec
     lines=
     number=100
     for p in "$patches"/0*.patch; do
@@ -50,7 +55,7 @@ build_rpms() {
     sed -i -e "/^Version:/a $lines" -e 's/^Release:.*/&.pave1/' "$spec"
     [ "$(grep -c '^Patch1[0-9][0-9]:' "$spec")" = $((number - 100)) ] || die "could not add the patches to the spec"
     grep -q '^Release:.*\.pave1$' "$spec" || die "could not mark the release"
-    grep -q '^%autosetup.*-p1' "$spec" || die "the spec no longer applies patches with %autosetup -p1"
+    grep -q '^%autosetup.*\(-p1\|-S git_am\)' "$spec" || die "the spec no longer applies patches with %autosetup"
 
     # no link-time optimisation and no debuginfo: both cost hours and gigabytes on a phone
     build() {
@@ -84,15 +89,15 @@ build | --prep | --install) build_rpms ;;
 *) die "unknown option $mode" ;;
 esac
 
-# only the packages of KWin that are installed already
+# only the packages of it that are installed already
 files=
-for name in $(rpm -qa 'kwin*' --qf '%{name}\n'); do
+for name in $(rpm -qa "$pkg*" --qf '%{name}\n'); do
     f=$(ls "$top"/RPMS/*/"$name"-[0-9]*.pave1.*.rpm) || die "no new package for $name"
     files="$files $f"
 done
 
 if [ "$mode" = build ]; then
-    echo "built. Install with: $0 --install-built"
+    echo "built. Install with: $0 $what --install-built"
     exit 0
 fi
 
@@ -105,14 +110,15 @@ else
     sudo dnf install -y "$lift" $files
 fi
 conf=/etc/dnf/dnf.conf
-if ! grep -q '^excludepkgs=.*kwin' "$conf"; then
+if ! grep -q "^excludepkgs=.*$pkg" "$conf"; then
     if grep -q '^excludepkgs=' "$conf"; then
-        sudo sed -i 's/^excludepkgs=.*/&,kwin*/' "$conf"
+        sudo sed -i "s/^excludepkgs=.*/&,$pkg*/" "$conf"
     else
         printf '%s\n%s\n%s\n' \
-            "# Pave rebuilds KWin with a dma-heap allocator (scripts/guest/kwin-rebuild.sh)." \
+            "# Pave rebuilds $pkg $why (scripts/guest/fedora-rebuild.sh $what)." \
             "# A Fedora update would replace it: run that script instead." \
-            'excludepkgs=kwin*' | sudo tee -a "$conf" >/dev/null
+            "excludepkgs=$pkg*" | sudo tee -a "$conf" >/dev/null
     fi
 fi
-rpm -q kwin kwin-libs
+# shellcheck disable=SC2086  # a list of paths without spaces
+rpm -q $(rpm -qp --qf '%{name}\n' $files)
