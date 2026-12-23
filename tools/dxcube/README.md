@@ -48,6 +48,8 @@ Direct3D 11 through DXVK native without a window, for the BC formats (docs/BCN-2
 
 - `dxbc11 check`: 13 BC formats, random blocks: given at the creation, CopyResource, UpdateSubresource of a region,
   CopySubresourceRegion between textures and from a UINT texture, each read back and compared byte for byte.
+- `dxbc11 first`: a grey texture read without a sampler, onto targets that need a new pipeline each. DXVK draws the
+  first picture with a pipeline linked from libraries, and that one must be right too.
 - `dxbc11 show <out> <dds>...`: draws the first level of each file as RGBA8 into `<out><n>.rgba`.
   `show_compare.py` compares the output of several drivers: PSNR tables and enlarged pictures of the worst places.
 - `dxbc11 scene <blocks dir> <set>`: 48 textures with mips, anisotropic and trilinear, drawn offscreen as fast as

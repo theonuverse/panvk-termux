@@ -709,12 +709,6 @@ quality_astc(const struct texture *t, const char *fmt, struct way *w, unsigned l
    free(blocks), free(px), free(made);
 }
 
-static inline double
-tone(double v)
-{
-   return v / (1 + v);
-}
-
 /* RGB9E5 as Vulkan packs it, back to floats: what lowmem does today */
 static void
 rgb9e5(const float in[3], float out[3])
@@ -729,7 +723,9 @@ rgb9e5(const float in[3], float out[3])
       out[c] = floorf(fminf(fmaxf(in[c], 0), 65408.0f) / exp2f(e - 24) + 0.5f) * exp2f(e - 24);
 }
 
-/* BC6H next to ASTC HDR; errors of v / (1 + v) */
+/* BC6H next to ASTC HDR: errors as a screen shows them, and BC6H's own against the
+ * picture it was made from
+ */
 static void
 quality_bc6(const struct texture *t, struct way *w, unsigned long *hist)
 {
@@ -738,13 +734,20 @@ quality_bc6(const struct texture *t, struct way *w, unsigned long *hist)
    uint8_t(*blocks)[16] = malloc(nb * 16);
 #pragma omp parallel for schedule(dynamic, 8)
    for (size_t i = 0; i < nb; i++) {
-      float src[16][4];
+      float src[16][4], own[16][4];
       for (unsigned k = 0; k < 16; k++)
          for (unsigned c = 0; c < 4; c++) {
             const float v = t->hdr ? t->px[i * step][k][c] : powf(t->px[i * step][k][c] / 255, 2.2f);
             src[k][c] = fminf(_mesa_float_to_half(fminf(fmaxf(v, 0), 65504)), 0x7bff);
          }
       enc_bc6h((const float(*)[4])src, blocks[i]);
+      for (unsigned k = 0; k < 16; k++) {
+         float r[4];
+         fetch_rgb_float_from_block(blocks[i], r, k, false);
+         for (unsigned c = 0; c < 3; c++)
+            own[k][c] = seen(r[c]) - seen(_mesa_half_to_float((uint16_t)src[k][c]));
+      }
+      way_block(&w[4], own, 3);
    }
    a4_u128 *made = made_by("bcn_bc6_astc", 0, blocks, 16, nb, 16);
    double worst = 0;
@@ -757,12 +760,12 @@ quality_bc6(const struct texture *t, struct way *w, unsigned long *hist)
          rgb9e5(ref[k], o);
          for (unsigned c = 0; c < 3; c++) {
             px[k][c] = fit_half_to_lns(_mesa_float_to_half(ref[k][c]));
-            e[k][c] = tone(o[c]) - tone(ref[k][c]);
+            e[k][c] = seen(o[c]) - seen(ref[k][c]);
          }
          px[k][3] = 0;
       }
       way_block(&w[0], e, 3);
-      struct fit f;
+      struct fit f = {0};
       double by[3] = {0};
       for (unsigned p = 0; p < 3; p++) {
          uint16_t d[16][4];
@@ -773,7 +776,7 @@ quality_bc6(const struct texture *t, struct way *w, unsigned long *hist)
          a4_decode(p == 2 ? made[i] : f.blk, A4_RAW16, d, NULL);
          for (unsigned k = 0; k < 16; k++)
             for (unsigned c = 0; c < 3; c++) {
-               e[k][c] = tone(_mesa_half_to_float(a4_lns_to_half(d[k][c]))) - tone(ref[k][c]);
+               e[k][c] = seen(_mesa_half_to_float(a4_lns_to_half(d[k][c]))) - seen(ref[k][c]);
                by[p] += e[k][c] * e[k][c] * 65025;
             }
          way_block(&w[1 + p], e, 3);
@@ -854,11 +857,11 @@ quality(const char *fmt, int n, char **files)
          }
       }
       if (!strcmp(fmt, "bc6")) {
-         static const char *const nm[4] = {"today (RGB9E5)", "ASTC HDR, one partition", "ASTC HDR, up to two", "ASTC HDR, the shader"};
-         for (unsigned k = 0; k < 4; k++)
+         static const char *const nm[5] = {"RGB9E5", "ASTC HDR, one partition", "ASTC HDR, up to two", "ASTC HDR, the shader", "BC6H against its source"};
+         for (unsigned k = 0; k < 5; k++)
             w[k].name = nm[k];
          quality_bc6(&t, w, hist);
-         for (unsigned k = 0; k < 4; k++)
+         for (unsigned k = 0; k < 5; k++)
             way_texture_done(&w[k], t.name);
       }
       free(t.px);
@@ -1002,7 +1005,7 @@ legal(const char *fmt, unsigned long millions)
             for (int k = 0; k < 16; k++) {
                fetch_rgb_float_from_block((const uint8_t *)b[i], px[k], k, false);
                for (unsigned c = 0; c < 3; c++) {
-                  const double e = tone(_mesa_half_to_float(a4_lns_to_half(d[k][c]))) - tone(px[k][c]);
+                  const double e = seen(_mesa_half_to_float(a4_lns_to_half(d[k][c]))) - seen(px[k][c]);
                   sum += e * e / 48;
                }
             }

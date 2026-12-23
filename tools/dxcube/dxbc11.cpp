@@ -2,6 +2,8 @@
 //
 //   dxbc11 check                 every BC format in, copied around, and read back
 //                                with CopyResource: bit for bit?
+//   dxbc11 first                 is the first picture of a new pipeline right? DXVK
+//                                draws it with one that is linked from libraries
 //   dxbc11 show <out> <dds>...   the textures' first levels as the shader reads them,
 //                                each into <out><n>.rgba (width, height, RGBA8)
 //   dxbc11 scene <blocks> <set>  the frame times of a scene of BC textures
@@ -229,13 +231,14 @@ static ID3D11PixelShader *pixel_shader(const char *file)
    return ps;
 }
 
-static ID3D11RenderTargetView *target(unsigned w, unsigned h, ID3D11Texture2D **t)
+static ID3D11RenderTargetView *target(unsigned w, unsigned h, ID3D11Texture2D **t,
+                                      DXGI_FORMAT f = DXGI_FORMAT_R8G8B8A8_UNORM)
 {
    D3D11_TEXTURE2D_DESC d = {};
    d.Width = w;
    d.Height = h;
    d.MipLevels = d.ArraySize = 1;
-   d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+   d.Format = f;
    d.SampleDesc.Count = 1;
    d.BindFlags = D3D11_BIND_RENDER_TARGET;
    dx_check(dev->CreateTexture2D(&d, nullptr, t), "CreateTexture2D(target)");
@@ -283,7 +286,7 @@ static void set_constants(const constants &c)
    ctx->Unmap(cb, 0);
 }
 
-static void write_target(ID3D11Texture2D *t, unsigned w, unsigned h, const std::string &path)
+static ID3D11Texture2D *staging_copy(ID3D11Texture2D *t)
 {
    D3D11_TEXTURE2D_DESC d;
    t->GetDesc(&d);
@@ -293,6 +296,12 @@ static void write_target(ID3D11Texture2D *t, unsigned w, unsigned h, const std::
    ID3D11Texture2D *s;
    dx_check(dev->CreateTexture2D(&d, nullptr, &s), "CreateTexture2D(staging)");
    ctx->CopyResource(s, t);
+   return s;
+}
+
+static void write_target(ID3D11Texture2D *t, unsigned w, unsigned h, const std::string &path)
+{
+   ID3D11Texture2D *s = staging_copy(t);
    D3D11_MAPPED_SUBRESOURCE map;
    dx_check(ctx->Map(s, 0, D3D11_MAP_READ, 0, &map), "Map(target)");
    FILE *f = fopen(path.c_str(), "wb");
@@ -378,6 +387,57 @@ static int show(int argc, char **argv)
       rt->Release();
    }
    return 0;
+}
+
+// ---- first ---------------------------------------------------------------------
+
+// A plain texture of one grey, read without a sampler, onto targets of formats that
+// were not used before: each needs a new pipeline. Every byte must be the grey.
+static int first()
+{
+   static const struct {
+      const char *name;
+      DXGI_FORMAT format;
+      unsigned bytes;
+   } targets[] = {{"R8G8B8A8", DXGI_FORMAT_R8G8B8A8_UNORM, 4}, {"B8G8R8A8", DXGI_FORMAT_B8G8R8A8_UNORM, 4},
+                  {"R8G8", DXGI_FORMAT_R8G8_UNORM, 2}, {"R8", DXGI_FORMAT_R8_UNORM, 1}};
+   const unsigned N = 64, grey = 200, draws = 3;
+   const std::vector<uint8_t> texels(N * N * 4, grey);
+   set_up();
+   ID3D11PixelShader *ps = pixel_shader("bcscene_show.dxbc");
+   ID3D11ShaderResourceView *v = view(texture(DXGI_FORMAT_R8G8B8A8_UNORM, N, N, {{N, N, 0, N * 4, N * N * 4}}, texels.data()));
+   unsigned failures = 0;
+   for (const auto &f : targets) {
+      printf("%-9s wrong bytes in draw", f.name);
+      for (unsigned i = 0; i < draws; i++) {
+         ID3D11Texture2D *rt;
+         ID3D11RenderTargetView *rtv = target(N, N, &rt, f.format);
+         const D3D11_VIEWPORT vp = {0, 0, (float)N, (float)N, 0, 1};
+         const float black[4] = {};
+         ctx->ClearRenderTargetView(rtv, black);
+         ctx->OMSetRenderTargets(1, &rtv, nullptr);
+         ctx->RSSetViewports(1, &vp);
+         ctx->PSSetShader(ps, nullptr, 0);
+         ctx->PSSetShaderResources(0, 1, &v);
+         set_constants({{1, 0, 0, 1}, {1, 1, 0, 0}});
+         ctx->Draw(4, 0);
+         ID3D11Texture2D *s = staging_copy(rt);
+         D3D11_MAPPED_SUBRESOURCE map;
+         dx_check(ctx->Map(s, 0, D3D11_MAP_READ, 0, &map), "Map(target)");
+         unsigned wrong = 0;
+         for (unsigned y = 0; y < N; y++)
+            for (unsigned x = 0; x < N * f.bytes; x++)
+               wrong += ((const uint8_t *)map.pData)[y * map.RowPitch + x] != grey;
+         ctx->Unmap(s, 0);
+         printf(" %u: %u%s", i + 1, wrong, i + 1 < draws ? "," : "\n");
+         failures += wrong;
+         s->Release();
+         rtv->Release();
+         rt->Release();
+      }
+   }
+   printf("%s\n", failures ? "FAIL" : "PASS");
+   return failures != 0;
 }
 
 // ---- scene ---------------------------------------------------------------------
@@ -554,10 +614,10 @@ static int scene(const char *dir, const char *set)
 int main(int argc, char **argv)
 {
    const std::string what = argc > 1 ? argv[1] : "";
-   if (!(what == "check" || (what == "show" && argc > 3) || (what == "scene" && argc == 4))) {
-      fprintf(stderr, "usage: dxbc11 check | show <out> <dds>... | scene <blocks> <set>\n");
+   if (!(what == "check" || what == "first" || (what == "show" && argc > 3) || (what == "scene" && argc == 4))) {
+      fprintf(stderr, "usage: dxbc11 check | first | show <out> <dds>... | scene <blocks> <set>\n");
       return 1;
    }
    open_device();
-   return what == "check" ? check() : what == "show" ? show(argc - 2, argv + 2) : scene(argv[2], argv[3]);
+   return what == "check" ? check() : what == "first" ? first() : what == "show" ? show(argc - 2, argv + 2) : scene(argv[2], argv[3]);
 }

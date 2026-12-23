@@ -124,3 +124,8 @@ hdr("sky", np.dstack([0.2 + 0.5 * yy, 0.35 + 0.5 * yy, 0.9 + 0.2 * yy]) + sun[..
 hdr("dark", (photos[4 % len(photos)] / 255) ** 2.2 * 0.02)
 hdr("lamps", np.exp(noise(6) * 9 - 5)[..., None] * np.dstack([0.4 + noise(9), 0.4 + noise(11), 0.4 + noise(13)]))
 hdr("text", text(24, (255, 255, 255), (0, 0, 0)) / 255 * [12, 6, 1.5] + [0.02, 0.05, 0.3])
+# coloured light: one or two channels bright, the others up to 1000 times darker
+rng = np.random.default_rng(1)  # the same, whatever comes before
+glow = 3 * noise(5) ** 3 + text(40, (255, 255, 255), (0, 0, 0))[:, :, 0] / 255 * 4
+hue = np.dstack([np.clip(np.abs((noise(40) * 1.5 + p / 3) % 1 * 6 - 3) - 1, 0, 1) for p in range(3)])
+hdr("neon", (0.003 + glow)[..., None] * (hue + 0.001 + 0.004 * noise(3)[..., None]) + 0.002 * noise(2)[..., None])

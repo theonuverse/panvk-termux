@@ -336,22 +336,28 @@ fit_half_to_lns(unsigned h)
    return (h >> 10) * 2048.0f + x;
 }
 
-/* how much a step of the logarithm changes v / (1 + v), squared, scaled so that
- * 1.0 has 1: black next to light must not cost the light
+/* What a screen shows of a light value, 0..1: tone mapped, and with its gamma */
+static inline double
+seen(double v)
+{
+   v = v > 0 ? v / (1 + v) : 0;
+   return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1 / 2.4) - 0.055;
+}
+
+/* how much a step of the logarithm changes that, squared, scaled so that 1.0 has 1:
+ * black next to light must not cost the light
  */
 static float
 fit_hdr_weight(float lns)
 {
-   const float v = exp2f(lns / 2048 - 15), d = 4 * v / ((1 + v) * (1 + v));
+   const float v = exp2f(lns / 2048 - 15), d = (float)(seen(v * 1.01f) - seen(v * 0.99f)) / (1.055f * 0.7491535f * 0.005f / 2.4f);
    return d * d + 1e-4f;
 }
 
-/* 255 v / (1 + v) */
 static inline float
 fit_tone(float lns)
 {
-   const float v = exp2f(lns / 2048 - 15);
-   return 255 * v / (1 + v);
+   return 255 * (float)seen(exp2f(lns / 2048 - 15));
 }
 
 static float
