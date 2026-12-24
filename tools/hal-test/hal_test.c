@@ -23,7 +23,7 @@
 #define DFN(n) PFN_##n n = (PFN_##n)gdpa(dev, #n); if (!n) { printf("FAIL no %s\n", #n); return 1; }
 typedef const native_handle_t *(*get_handle_t)(const AHardwareBuffer *);
 
-static int swapchain(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkDevice dev, VkQueue queue, VkCommandBuffer cb)
+static int swapchain(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd, VkDevice dev, VkQueue queue, VkCommandBuffer cb)
 {
    static const struct { VkFormat vk; uint32_t ahb; int bpp; } fmts[] = {
       {VK_FORMAT_R8G8B8A8_UNORM, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM, 4},
@@ -31,6 +31,7 @@ static int swapchain(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkDevice d
       {VK_FORMAT_R16G16B16A16_SFLOAT, AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT, 8},
    };
    const uint32_t w = 1284, h = 720; /* the width is no multiple of 16 */
+   FN(vkGetPhysicalDeviceImageFormatProperties2)
    PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)gipa(inst, "vkGetDeviceProcAddr");
    DFN(vkGetSwapchainGrallocUsage2ANDROID) DFN(vkAcquireImageANDROID) DFN(vkQueueSignalReleaseImageANDROID)
    DFN(vkCreateImage) DFN(vkDestroyImage) DFN(vkCreateSemaphore) DFN(vkDestroySemaphore) DFN(vkQueueSubmit) DFN(vkQueueWaitIdle)
@@ -43,7 +44,18 @@ static int swapchain(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkDevice d
    for (int i = 0; i < 7; i++) {
       int f = i % 3, foreign = i == 6; /* the last buffer has only the GPU usage of another program */
       uint64_t cons = 0, prod = 0;
-      OK(vkGetSwapchainGrallocUsage2ANDROID(dev, fmts[f].vk, iu, 0, &cons, &prod));
+      if (i < 3) { /* Android 16 and later ask this way first */
+         VkPhysicalDeviceExternalImageFormatInfo ex = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+         VkPhysicalDeviceImageFormatInfo2 fi = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &ex, fmts[f].vk,
+                                                VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, iu, 0};
+         VkAndroidHardwareBufferUsageANDROID au = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID};
+         VkImageFormatProperties2 fp = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &au};
+         OK(vkGetPhysicalDeviceImageFormatProperties2(pd, &fi, &fp));
+         prod = au.androidHardwareBufferUsage;
+      } else {
+         OK(vkGetSwapchainGrallocUsage2ANDROID(dev, fmts[f].vk, iu, 0, &cons, &prod));
+      }
       uint64_t usage = foreign ? AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER : cons | prod;
       AHardwareBuffer_Desc d = {.width = w, .height = h, .layers = 1, .format = fmts[f].ahb,
                                 .usage = usage | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY};
@@ -240,7 +252,7 @@ int main(int argc, char **argv)
       clear += map[N * N + i] != 0xFFFF00FF;
    }
    printf("buffer fill: %u wrong, image clear: %u wrong, of %u\n", fill, clear, N * N);
-   int bad = fill || clear || swapchain(gipa, inst, dev, queue, cb);
+   int bad = fill || clear || swapchain(gipa, inst, pd, dev, queue, cb);
    printf(bad ? "FAIL\n" : "PASS\n");
    return bad;
 }

@@ -56,7 +56,9 @@ half loads through Android's HAL entry and the GPU writes correctly.
 
 The first package crashed DroidDeck as soon as Steam was opened: the bionic half could not read the layout of Android's screen
 buffers. Patches 0139 and 0140 fix that, and `haltest` now goes through the swapchain steps too (six buffers in three formats,
-all pixels right; the old package crashes there as the app did). **A game in DroidDeck itself has not been seen yet.**
+all pixels right; the old package crashes there as the app did). The second package did not crash but
+showed nothing: since Android 16 the loader asks for the buffer usage through `vkGetPhysicalDeviceImageFormatProperties2` first.
+The third one also shows 60 right frames through Android's own loader and a real window. **A game in DroidDeck itself has not been seen yet.**
 
 Known: a screenshot in plain gamescope crashes it. It asks for memory that is both coherent and cached, which this GPU does not
 have, and uses the missing type unchecked. DroidDeck's own gamescope checks it, so there only the screenshot should fail.
