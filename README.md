@@ -72,18 +72,18 @@ starts a whole XFCE desktop (`pkg install xfce4` first); `pave run <program>` ru
 
 ## Status
 
-Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 17). Last updated 2026-12-23.
+Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 17). Last updated 2026-12-24.
 
 **Works and is tested**
 
 | Area | State |
 |---|---|
 | Termux desktop | XFCE, GTK 4, Chromium, X11 programs, input, clipboard, rotation, background and foreground cycles: a suite of 40 tests on a real phone. |
-| Driver (Fedora series, `driver/`) | PanVK on `mali_kbase` (CSF): Vulkan 1.4, not certified. Every 16th case of the Vulkan CTS (200,809 cases): 53,150 pass, 0 fail, the rest not supported; one group that upsets the GPU watchdog is left out. |
-| Driver features (Fedora series) | BC1 to BC7 textures (the GPU has none: decoded exactly; two opt-in modes save memory), geometry shaders, transform feedback, line and point polygon modes, clip and cull distances, 16 viewports. |
-| DirectX | Our own Direct3D 8 to 12 test cubes run through DXVK and vkd3d (`tools/dxcube`). No game yet. |
-| OpenGL | Zink on our driver: OpenGL 3.3 and OpenGL ES 3.1 for programs. |
-| KDE Plasma 6 | Runs nested in Pave on the GPU: wallpaper, panel, windows, Firefox (software-rendered). 30 minutes of glmark2 inside Plasma with no crash. glmark2 and vkmark run inside Plasma. |
+| Driver (Fedora series, `driver/`) | PanVK on `mali_kbase` (CSF): Vulkan 1.4, not certified. Every 16th case of the Vulkan CTS (200,809 cases): 61,402 pass, 0 fail, the rest not supported. The full list has not been run. |
+| Driver features (Fedora series) | BC1 to BC7 textures (the GPU has none: decoded exactly; two opt-in modes save memory), tessellation and geometry shaders, stores in vertex shaders, transform feedback, depth bounds, line and point polygon modes, clip and cull distances, 16 viewports. |
+| DirectX | DXVK reports Direct3D 11 feature level 11_1, vkd3d Direct3D 12 level 11_0. Our own Direct3D 8 to 12 test cubes run (`tools/dxcube`). No game yet. |
+| OpenGL | Zink on our driver: OpenGL 4.6 and OpenGL ES 3.2 for programs. |
+| KDE Plasma 6 | Runs nested in Pave on the GPU: wallpaper, panel, windows, X11 programs with Vulkan and OpenGL through GLX (with our [build of Xwayland](xwayland/README.md)), Firefox (software-rendered). 30 minutes of glmark2 inside Plasma with no crash. glmark2 and vkmark run inside Plasma. |
 | Packaging | The driver as an RPM (`pave-mesa-vulkan-panvk`) built by CI and on the phone; installs beside Fedora's Mesa without touching it. |
 
 **Known problems**
@@ -92,13 +92,13 @@ Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 17). Last updat
 |---|---|
 | KWin composites about 44 % slower on OpenGL ES 3.1 | KWin is kept on ES 2.0 by a driver setting; cause unknown |
 | KWin's Overview runs at 12 to 29 fps, not the display rate | Performance work (plan Phase 7) |
+| X11 programs that use EGL show an empty window in Plasma | Fixed (patch 0137), waits for a new build of Fedora's Mesa package |
 | Firefox does not use the GPU | Its GPU probe fails under Android's SELinux |
 | Reboots on a Mali-G615 tablet under long Zink load (Issue #1) | Waiting for the reporter; not reproduced on our phone |
 
 **Coming next** (from the [plan](docs/PLAN-FEDORA-PANVK.md))
 
-1. Conformance: the full Vulkan CTS at 99.5 % or better. Then a release of the Fedora/Plasma path with the features that are
-   written and tested but not packaged yet: tessellation, depth bounds, stores in vertex shaders, X11 programs through DRI3.
+1. Conformance: the full Vulkan CTS at 99.5 % or better. Then a release of the Fedora/Plasma path.
 2. Performance (Plasma effects at the display rate), then games: Steam, Proton, FEX, DXVK and vkd3d-proton.
 3. The Termux path brought in line with the new driver.
 

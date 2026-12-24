@@ -4,7 +4,7 @@ Goal: the Vulkan 1.4 CTS passes on the Mali-G1-Ultra (arch v14, kbase): at least
 
 ## How to run it
 In the Fedora guest, CTS 1.4.7.2 in `~/cts` (built by `tools/cts/build-guest.sh`):
-- **A list of cases on the dev driver:** `~/cts/one.sh <name> <list>` (`tools/cts/one.sh`); results in `~/cts/dev/<name>`. Three at the same time are safe; a fourth can leave Android without memory. `MESA_SHADER_CACHE_DISABLE=true` saves memory and disk.
+- **A list of cases on the dev driver:** `~/cts/one.sh <name> <list>` (`tools/cts/one.sh`); results in `~/cts/dev/<name>`. Two at the same time, with the memory watcher (`tools/cts/memlog.sh <log>`): without it, one bad case can fill the memory, and Android then ends Termux with everything in it. `MESA_SHADER_CACHE_DISABLE=true` saves memory and disk.
 - **The installed driver:** `CTS_ICD=/usr/share/vulkan/icd.d/pave_panvk.aarch64.json`. An empty `CTS_ICD=` means the dev driver and gives a wrong comparison.
 - **Whole groups:** `sh run_all.sh --guest [group ...]`, resumable, one process per group; a case that dies is written to `out/<group>/crashes.txt`. `CTS_FRACTION=0,16` takes every 16th case.
 - **The BC formats:** `tools/bcn-test/cts.sh <name>`.
@@ -13,7 +13,7 @@ In the Fedora guest, CTS 1.4.7.2 in `~/cts` (built by `tools/cts/build-guest.sh`
 In Termux (the old series): `tools/cts/build.sh`, then `tools/cts/run_all.sh`.
 
 ## Results
-**The driver of `pave/finish` (after the 106 patches of `1.pave5`), 2026-12-23 and 24:**
+**The development build of `1.pave6` (Mesa branch `pave/finish`), 2026-12-23 and 24:**
 
 | What | Pass | Fail | Not supported |
 |---|---|---|---|
@@ -24,8 +24,13 @@ In Termux (the old series): `tools/cts/build.sh`, then `tools/cts/run_all.sh`.
 | Stores in vertex shaders, robustness, subgroups, multiview, draws without a position: 31,250 cases | 22,098 | **0** | 9,152 |
 | Depth bounds, early tests, clip and cull distances: 33,701 cases | 12,396 | **0** | 21,305 |
 | `wsi.xcb` under Plasma's Xwayland with our patch: 4,029 cases | 280 | **0** | 3,749 |
+| `wsi.xcb` on Termux:X11: 4,029 cases | 296 | **0** | 3,733 |
+| Every 64th case, on the last commit but one: 50,203 cases | 15,383 | 1 (an error in the test, below) | 34,819 |
+| Another 64th, and more of robustness, `ssbo`, compute and tessellation, with patch 0136: 59,523 cases | 18,824 | **0** | 40,699 |
 
 No crash and no lost device in any of them. The new driver runs 8,252 cases of the sample that `1.pave5` could not.
+
+**The installed package `1.pave6`, 2026-12-24:** every 64th case and all 6,389 BC cases, 56,525 cases together: 20,010 pass, **0** fail, 36,515 not supported, no crash.
 
 **Before:**
 
@@ -50,7 +55,9 @@ No crash and no lost device in any of them. The new driver runs 8,252 cases of t
 - The CTS draws little. Errors with many primitives are found by `tools/gs-test/run.sh check` (3,040 draws of up to 60,000 indices against a CPU reference) and `raster` (2,376 images); errors in the first picture of a pipeline by `~/dxcube/dxbc11 first`.
 
 ## Open failures
-None known on the driver of `pave/finish`. The full list has not been run yet.
+None in the driver that we know of (`1.pave6`). The full list has not been run: the owner put it off on 2026-12-24.
+
+Eight cases fail because of errors in the test itself: `renderpasses.dynamic_rendering.*.local_read.max_remapped_attachments_with_gap_write_*`. They read cached memory without invalidating it. With `PANVK_DEBUG=no_wb_mmap` all of them pass, 40 times out of 40 (LESSONS, "Test runs").
 
 ## Not supported on purpose
 Sparse resources, separate transfer and compute queue families, `VK_EXT_filter_cubic`, 3D ASTC, ray tracing, mesh shaders, `shaderFloat64` (D-0025, optional).

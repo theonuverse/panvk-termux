@@ -249,7 +249,7 @@ Every other hard requirement is already exposed upstream, at least on v10+:
 - Vulkan 1.1–1.3 features: `bufferDeviceAddress`, descriptor indexing, `scalarBlockLayout`, `timelineSemaphore`, `vulkanMemoryModel`, `inlineUniformBlock`, `dynamicRendering`, `synchronization2` and `maintenance4`.
 - Extensions: `robustness2` with `nullDescriptor`, `maintenance5` and `maintenance6`.
 
-DXVK accepts the device since patch 0067 (feature level 10_1; 11_0 needs tessellation).
+DXVK accepts the device since patch 0067, and reports feature level 11_1 since tessellation and stores in vertex shaders are there (package `1.pave6`; before 10_1). Fedora's vkd3d reports Direct3D 12 feature level 11_0.
 
 **vkd3d-proton, hard requirements:**
 - `samplerMirrorClampToEdge`.
@@ -350,7 +350,7 @@ Android
 - The PanVK kbase backend (like Turnip's KGSL backend).
 - One KWin allocator (like its own `UDmabufAllocator`).
 - Pave changes.
-- One Mesa EGL patch for Wayland without a render node (0037, `mesa/`).
+- Two Mesa EGL patches: Wayland without a render node (0037) and X11 without a device (0137), in `mesa/`.
 - One Mesa WSI patch for X servers with DRI3 but without a device, and one Xwayland patch that makes KWin's such a server (D-0030, `xwayland/`).
 
 There are no shims.
@@ -360,7 +360,7 @@ There are no shims.
 ```
 driver/            the Mesa patch series (patches/, mesa.lock), its RPM spec, how to build and rebase
 kwin/              two KWin patches for Fedora's kwin; upstream/ has them for KDE's master
-mesa/              patch 0037 (EGL) for Fedora's own mesa packages
+mesa/              patches 0037 and 0137 (EGL) for Fedora's own mesa packages
 scripts/driver/    fetch.sh apply.sh export.sh phone-sync.sh rpm.sh
 scripts/phone/     guest.sh (one command in the guest, from the PC), farm.sh
 scripts/guest/     mesa-dev.sh, mesa-install.sh, fedora-rebuild.sh (KWin, Xwayland), farm.sh, pave (the Termux launcher)
@@ -528,7 +528,7 @@ The Mali-G1 decodes no BC format (`TEXTURE_FEATURES_0`), so the driver does.
 
 #### D-0018: geometry shaders and transform feedback on by default (done 2026-12-20, patches 0055 to 0066; fixes 0070, 0072 to 0077)
 - Upstream had geometry shaders behind an option and no `VK_EXT_transform_feedback`. Ours runs both, and primitives generated queries, on the geometry path of `src/poly`: `launch_gs()` in `csf/panvk_vX_cmd_draw.c` dispatches count, prefix sum and the geometry shader as compute, then draws indirect. A vertex shader with transform feedback gets a passthrough geometry shader.
-- Zink gives programs OpenGL 3.3 and OpenGL ES 3.1 with it. KWin is kept on ES 2.0 by a drirc entry (patch 0066): on ES 3.1 it composites about 44 % slower, cause unknown (Phase 7).
+- Zink gave programs OpenGL 3.3 and OpenGL ES 3.1 with it; with tessellation and stores (D-0022, D-0024) it is OpenGL 4.6. KWin is kept on ES 2.0 by a drirc entry (patch 0066): on ES 3.1 it composites about 44 % slower, cause unknown (Phase 7).
 - `tools/gs-test/run.sh check|raster|bench`: 3,040 draws and 2,376 images against a CPU reference; the CTS draws are too small to find this path's errors.
 - **Limits:** a draw that needs more than 128 MiB between its kernels is not drawn if it is indirect or has restart indices.
 
@@ -587,7 +587,7 @@ A render pass whose geometry does not fit in the tiler heap must be drawn in sev
 - Left: Wine's X11 driver with DXVK (Phase 8).
 
 ### 6.9 Vulkan 1.4 conformance strategy (Phase 6 runs it)
-- **Where it stands, 2026-12-24** (`docs/CTS.md`): on the driver of `pave/finish`, every 16th case of all groups (200,809 cases): 61,402 pass, 0 fail, 139,407 not supported, 12 minutes in three parts. Also all 1,602 `spirv_assembly.*constant_data*` cases, which used to be left out: 0 fail. The full list has not been run yet.
+- **Where it stands, 2026-12-24** (`docs/CTS.md`): on the driver of `1.pave6`, every 16th case of all groups (200,809 cases): 61,402 pass, 0 fail, 139,407 not supported, 12 minutes in three parts. Also all 1,602 `spirv_assembly.*constant_data*` cases, which used to be left out: 0 fail. The full list has not been run: the owner put it off on 2026-12-24.
 - **Runs:**
   1. **The full list:** 3,212,943 cases of `vk-default`. At the sample's speed about 1 h 50 min in four parts on the phone. Resumable, one part per group, temperature and SystemUI's memory watched. It needs the owner's yes and a phone nobody uses.
   2. **Targeted runs** per Group B patch, as listed under each patch.
@@ -704,14 +704,13 @@ QT_QPA_PLATFORM=wayland                     # Plasma sets this itself; listed fo
 ### 9.4 Xwayland
 - **Done 2026-12-19.** KWin needs `/tmp/.X11-unix` (sticky, owned by root or the user) before it makes sockets; the guest has no systemd-tmpfiles at boot, so `pave` creates it at session start (LESSONS, "Xwayland socket directory"). Seen on the phone: sockets `X0`, `X1`; `xdpyinfo` answers; an `xmessage` window shows in Plasma.
 - KWin starts Xwayland itself (`--xwayland`). Without GBM it runs **without glamor**, so X11 windows are SHM-backed. That is correct and stable, and X11 apps that do 2D look normal.
-- **X11 GL apps:** Mesa's GLX with Zink and kopper presents through Vulkan's X11 WSI (D-0030). `glxinfo -B` says zink and OpenGL 4.6.
+- **X11 GL apps:** Mesa's GLX with Zink and kopper presents through Vulkan's X11 WSI (D-0030). `glxinfo -B` says zink and OpenGL 4.6. EGL on X11 needs patch 0137 in Fedora's `mesa` package (`mesa/`), else the windows stay empty.
 - **X11 Vulkan apps** (Wine without the Wayland driver, older games): through DRI3 (D-0030).
 
 
 ### 9.5 Done when (Gate G4)
 - E2, E5, E6 and E7 pass; KWin's effects run at the display rate; Plasma starts in under 30 s; issue #1 is settled (§6.11).
 - **State 2026-12-19: open.** E6 passes, and E2 and E7 apart from Firefox on the GPU. Left:
-  - The Xwayland package with DRI3 (D-0030, `xwayland/`) is tested but not installed: the owner decides.
   - KWin's Overview runs at 12 to 29 fps: Phase 7, P-6.
   - Firefox draws in software: its GPU probe exits inside libpci, because Android's SELinux hides `/proc/bus/pci/devices`. Needs a fix or a report upstream; the owner decides (LESSONS, "KWin's frozen frame-callback clock, and Firefox inside KWin").
 
@@ -832,16 +831,16 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 
 ## 14. Roadmap and gates
 
-| Phase | Content | Sections | Gate (all on the phone) | State 2026-12-23 |
+| Phase | Content | Sections | Gate (all on the phone) | State 2026-12-24 |
 |---|---|---|---|---|
 | 0 | Prepare the phone and Fedora | §5 | the loop and the CTS work | done |
 | 1 | Driver core (Group A) | §6.1–6.6 | **G1:** PanVK 1.4 on kbase in `vulkaninfo`; `api.smoke`, sync groups, `vkcube` on Pave | done |
 | 2 | Driver packaging and CI | §6.4, §10 | **G2 (E3):** RPM installs and removes cleanly, CI builds it | done |
 | 3 | Pave: compositor, app, CLI | §7 | **G3 (E12)** | done |
 | 4 | KWin patch and the Plasma session | §8, §9 | **G4 (E2, E5, E6, E7)** | open: Overview fps, Firefox, issue #1 (§9.5) |
-| 5 | Driver features (Groups B, C) | §6.7, §6.8 | **G5 (E4, E8):** BC exact; GS, tessellation, non-solid fill, multi-viewport and cull distance exposed and tested; X11 Vulkan works | **done 2026-12-24** (D-0015 to D-0024, D-0030); not in a package yet |
+| 5 | Driver features (Groups B, C) | §6.7, §6.8 | **G5 (E4, E8):** BC exact; GS, tessellation, non-solid fill, multi-viewport and cull distance exposed and tested; X11 Vulkan works | **done 2026-12-24** (D-0015 to D-0024, D-0030), in the package `1.pave6` |
 | – | Incremental rendering | D-0027b | right pictures, proven | done 2026-12-23 |
-| 6 | Conformance | §6.9 | **G6 (E9):** ≥ 99.5 % of the full CTS, no crash or device loss | the 1/16 sample has 0 failures; the full run is open |
+| 6 | Conformance | §6.9 | **G6 (E9):** ≥ 99.5 % of the full CTS, no crash or device loss | the 1/16 sample has 0 failures; the owner put off the full run |
 | 7 | Performance | §11 | **G7:** the display rate is held in the reference scenario | not started |
 | 8 | Games | §12 | **G8 (E10):** one DX11 and one DX12 title; a Steam client runs | our own D3D8 to D3D12 cubes run |
 | 9 | Termux native in line; cleanup | §13 | **G9 (E11):** no shim anywhere; the old series is retired | not started |
@@ -872,7 +871,7 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 
 ## 16. The task list for the implementing model
 
-The next session starts from [PROMPT-FINISH-DRIVER.md](PROMPT-FINISH-DRIVER.md). For any other step, the first message needs: this plan's §0 and the step's section, `docs/STATUS.md`, `docs/LESSONS.md`, `docs/CTS.md`, and the rules R1 to R7. Reference trees are in `~/research/` (`mesa-main`, `kbase-r52`, `zenithblue-panvk`, `kwin`, `plasma-workspace`, `dxvk`, `vkd3d-proton`), kvmdroid's source in `KVMDROID` in `scripts/phone/phone.local`.
+[PROMPT-FINISH-DRIVER.md](PROMPT-FINISH-DRIVER.md) is done but for the full CTS list ([FINISH-DRIVER.md](FINISH-DRIVER.md)). For the next step, the first message needs: this plan's §0 and the step's section, `docs/STATUS.md`, `docs/LESSONS.md`, `docs/CTS.md`, and the rules R1 to R7. Reference trees are in `~/research/` (`mesa-main`, `kbase-r52`, `zenithblue-panvk`, `kwin`, `plasma-workspace`, `dxvk`, `vkd3d-proton`), kvmdroid's source in `KVMDROID` in `scripts/phone/phone.local`.
 
 ### 16.1 Sessions, verification, and when to stop
 
