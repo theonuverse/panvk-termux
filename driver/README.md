@@ -173,4 +173,5 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0133](patches/0133-panvk-csf-shaders-that-write-memory-run-without-a-po.patch) | panvk/csf: shaders that write memory run without a position, and per view |
 | [0134](patches/0134-nir-three-passes-that-take-minutes-for-thousands-of-.patch) | nir: three passes that take minutes for thousands of stores |
 | [0135](patches/0135-kraid-schedule-keep-the-dependencies-in-lists-not-in.patch) | kraid/schedule: keep the dependencies in lists, not in bitsets |
+| [0136](patches/0136-nir-opt_gcm-do-not-move-a-load-above-the-condition-t.patch) | nir/opt_gcm: do not move a load above the condition that guards it |
 <!-- /patches -->

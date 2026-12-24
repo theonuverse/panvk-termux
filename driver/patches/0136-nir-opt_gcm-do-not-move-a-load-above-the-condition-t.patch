@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:01:28 +0100
+Subject: [PATCH 136/136] nir/opt_gcm: do not move a load above the condition
+ that guards it
+
+What: A load from an address stays behind the "if" and the "break" it is
+ behind, unless it is marked ACCESS_CAN_SPECULATE. It can still leave a loop
+ when it runs in every pass, and two of them are not merged into one.
+Why: "if (pointer != 0) x = *pointer" may be reordered with other loads, but it
+ must not run when the condition is false: the GPU reads an address that is
+ not there and the device is lost. The pass only asked whether a load can be
+ reordered. That is how a vertex shader with a loop read the index buffer of a
+ draw that has none.
+How: The earliest block of such a load is its own block, or the one before the
+ loop if it is in the first block of the loop. The software index buffer keeps
+ its valid address, only the comment there changes.
+Reference: nir_instr_can_speculate(); src/poly/geometry.h, poly_load_index().
+Tested: nir_tests: six new cases, four of them fail without this; all 6,183
+ pass. Mali-G1-Ultra: 59,523 CTS cases (every 64th, and more of robustness,
+ ssbo, compute and tessellation): 18,824 pass, 0 fail. vkmark 1305 (before
+ 1298) and glmark2 768 (746): no loss of speed.
+No functional change on: loads from UBOs, SSBOs and images, which the hardware
+ checks.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/compiler/nir/meson.build                |   1 +
+ src/compiler/nir/nir_opt_gcm.c              |  56 +++++++-
+ src/compiler/nir/tests/opt_gcm_tests.cpp    | 143 ++++++++++++++++++++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c |   5 +-
+ 4 files changed, 199 insertions(+), 6 deletions(-)
+ create mode 100644 src/compiler/nir/tests/opt_gcm_tests.cpp
+
+diff --git a/src/compiler/nir/meson.build b/src/compiler/nir/meson.build
+index dc6add5d484..a8130fc4fc3 100644
+--- a/src/compiler/nir/meson.build
++++ b/src/compiler/nir/meson.build
+@@ -452,6 +452,7 @@ if with_tests and not with_nir_headers_only
+           'tests/nir_algebraic_pattern_test.cpp',
+           'tests/opt_if_tests.cpp',
+           'tests/opt_large_constants_tests.cpp',
++          'tests/opt_gcm_tests.cpp',
+           'tests/opt_licm_tests.cpp',
+           'tests/opt_loop_tests.cpp',
+           'tests/opt_peephole_select.cpp',
+diff --git a/src/compiler/nir/nir_opt_gcm.c b/src/compiler/nir/nir_opt_gcm.c
+index dd85886f22d..84a99c360f8 100644
+--- a/src/compiler/nir/nir_opt_gcm.c
++++ b/src/compiler/nir/nir_opt_gcm.c
+@@ -103,6 +103,7 @@ enum {
+    GCM_INSTR_SCHEDULED_LATE = (1 << 3),
+    GCM_INSTR_PLACED = (1 << 4),
+    GCM_INSTR_CHARGED = (1 << 5),
++   GCM_INSTR_GUARDED = (1 << 6),
+ };
+ 
+ struct gcm_state {
+@@ -296,6 +297,35 @@ is_binding_uniform(nir_src src)
+    return true;
+ }
+ 
++/** Is this a load from an address that may only be valid behind a condition?
++ *
++ * "if (pointer != 0) x = *pointer" can be reordered with other loads, but it
++ * must not run when the condition is false: the GPU would fault.
++ */
++static bool
++is_guarded_load(nir_intrinsic_instr *intrin)
++{
++   switch (intrin->intrinsic) {
++   case nir_intrinsic_load_global:
++   case nir_intrinsic_load_global_2x32:
++   case nir_intrinsic_load_global_constant:
++   case nir_intrinsic_load_global_constant_offset:
++   case nir_intrinsic_load_global_constant_bounded:
++   case nir_intrinsic_load_global_pan:
++   case nir_intrinsic_load_global_cvt_pan:
++      break;
++   case nir_intrinsic_load_deref:
++      if (!nir_deref_mode_may_be(nir_src_as_deref(intrin->src[0]),
++                                 nir_var_mem_global | nir_var_mem_constant))
++         return false;
++      break;
++   default:
++      return false;
++   }
++
++   return !(nir_intrinsic_access(intrin) & ACCESS_CAN_SPECULATE);
++}
++
+ static void
+ pin_intrinsic(nir_intrinsic_instr *intrin)
+ {
+@@ -306,7 +336,7 @@ pin_intrinsic(nir_intrinsic_instr *intrin)
+       return;
+    }
+ 
+-   instr->pass_flags = 0;
++   instr->pass_flags = is_guarded_load(intrin) ? GCM_INSTR_GUARDED : 0;
+ 
+    /* If the intrinsic requires a uniform source, we can't safely move it across non-uniform
+     * control flow if it's not uniform at the point it's defined.
+@@ -1347,6 +1377,22 @@ gcm_schedule_early_src(nir_src *src, void *void_state)
+    return true;
+ }
+ 
++/** The first block that a guarded load may move to: no condition lies between
++ * it and the load. The first block of a loop always runs if the loop does.
++ */
++static nir_block *
++gcm_guarded_early_block(nir_block *block)
++{
++   while (true) {
++      nir_cf_node *parent = block->cf_node.parent;
++      if (parent->type != nir_cf_node_loop ||
++          block != nir_loop_first_block(nir_cf_node_as_loop(parent)))
++         return block;
++
++      block = nir_cf_node_as_block(nir_cf_node_prev(parent));
++   }
++}
++
+ /** Schedules an instruction early
+  *
+  * This function performs a recursive depth-first search starting at the
+@@ -1376,7 +1422,10 @@ gcm_schedule_early_instr(nir_instr *instr, struct gcm_state *state)
+    /* Start with the instruction at the top.  As we iterate over the
+     * sources, it will get moved down as needed.
+     */
+-   state->instr_infos[instr->index].early_block = nir_start_block(state->impl);
++   state->instr_infos[instr->index].early_block =
++      instr->pass_flags & GCM_INSTR_GUARDED
++         ? gcm_guarded_early_block(instr->block)
++         : nir_start_block(state->impl);
+    state->instr = instr;
+ 
+    nir_foreach_src(instr, gcm_schedule_early_src, state);
+@@ -1777,7 +1826,8 @@ opt_gcm_impl(nir_shader *shader, nir_function_impl *impl, bool value_number)
+    nir_instr_set_init(&gvn_set, NULL);
+ 
+    foreach_list_typed_safe(nir_instr, instr, node, &state.instrs) {
+-      if (instr->pass_flags & GCM_INSTR_PINNED)
++      /* The one that stays would have to move above the conditions of both */
++      if (instr->pass_flags & (GCM_INSTR_PINNED | GCM_INSTR_GUARDED))
+          continue;
+ 
+       if (nir_instr_set_add_or_rewrite(&gvn_set, instr, NULL, NULL,
+diff --git a/src/compiler/nir/tests/opt_gcm_tests.cpp b/src/compiler/nir/tests/opt_gcm_tests.cpp
+new file mode 100644
+index 00000000000..2237fabf51c
+--- /dev/null
++++ b/src/compiler/nir/tests/opt_gcm_tests.cpp
+@@ -0,0 +1,143 @@
++/* Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "nir_test.h"
++
++class nir_opt_gcm_test : public nir_test {
++protected:
++   nir_opt_gcm_test()
++      : nir_test::nir_test("nir_opt_gcm_test", MESA_SHADER_COMPUTE)
++   {
++   }
++
++   nir_def *load(nir_def *address, unsigned access)
++   {
++      nir_def *def = nir_load_global(b, 1, 32, address);
++      nir_intrinsic_set_access(
++         nir_def_as_intrinsic(def),
++         (gl_access_qualifier)(ACCESS_CAN_REORDER | access));
++      return def;
++   }
++
++   nir_def *address()
++   {
++      return nir_load_global(b, 1, 64, nir_undef(b, 1, 64));
++   }
++
++   void use(nir_def *def)
++   {
++      nir_store_global(b, def, nir_undef(b, 1, 64));
++   }
++
++   /* Is it still behind the condition of nif? */
++   bool in_if(nir_def *def, nir_if *nif)
++   {
++      nir_cf_node *n = &nir_def_block(def)->cf_node;
++      while (n && n != &nif->cf_node)
++         n = n->parent;
++      return n != NULL;
++   }
++
++   bool gcm(bool value_number)
++   {
++      bool progress = false;
++      nir_validate_shader(b->shader, "before");
++      NIR_PASS(progress, b->shader, nir_opt_gcm, value_number);
++      nir_validate_shader(b->shader, "after");
++      return progress;
++   }
++};
++
++/* for (;;) { if (address != 0) use(*address); if (done) break; } */
++#define LOAD_IN_IF_IN_LOOP(access)                                             \
++   nir_def *a = address();                                                     \
++   nir_loop *loop = nir_push_loop(b);                                          \
++   nir_if *nif = nir_push_if(b, nir_ine_imm(b, a, 0));                         \
++   nir_def *x = load(a, access);                                               \
++   use(x);                                                                     \
++   nir_pop_if(b, nif);                                                         \
++   nir_break_if(b, nir_undef(b, 1, 1));                                        \
++   nir_pop_loop(b, loop)
++
++TEST_F(nir_opt_gcm_test, guarded_load_stays_in_if)
++{
++   for (int value_number = 0; value_number < 2; value_number++) {
++      LOAD_IN_IF_IN_LOOP(0);
++      gcm(value_number);
++      ASSERT_TRUE(in_if(x, nif));
++   }
++}
++
++TEST_F(nir_opt_gcm_test, speculatable_load_leaves_loop)
++{
++   LOAD_IN_IF_IN_LOOP(ACCESS_CAN_SPECULATE);
++   ASSERT_TRUE(gcm(false));
++   ASSERT_EQ(nir_def_block(x), nir_loop_predecessor_block(loop));
++}
++
++/* Drivers have their own loads from an address */
++TEST_F(nir_opt_gcm_test, guarded_driver_load_stays_in_if)
++{
++   nir_def *a = address();
++   nir_loop *loop = nir_push_loop(b);
++   nir_if *nif = nir_push_if(b, nir_ine_imm(b, a, 0));
++   nir_def *x = nir_load_global_pan(b, 1, 32, a);
++   nir_intrinsic_set_access(nir_def_as_intrinsic(x), ACCESS_CAN_REORDER);
++   use(x);
++   nir_pop_if(b, nif);
++   nir_break_if(b, nir_undef(b, 1, 1));
++   nir_pop_loop(b, loop);
++
++   gcm(false);
++   ASSERT_TRUE(in_if(x, nif));
++}
++
++/* for (;;) { if (done) break; use(*address); } */
++TEST_F(nir_opt_gcm_test, load_after_break_stays)
++{
++   nir_def *a = address();
++   nir_loop *loop = nir_push_loop(b);
++   nir_break_if(b, nir_undef(b, 1, 1));
++   nir_def *x = load(a, 0);
++   use(x);
++   nir_pop_loop(b, loop);
++
++   gcm(false);
++   ASSERT_EQ(nir_def_block(x), nir_loop_last_block(loop));
++}
++
++/* for (;;) { use(*address); if (done) break; }: it runs anyway */
++TEST_F(nir_opt_gcm_test, unconditional_load_leaves_loops)
++{
++   nir_def *a = address();
++   nir_loop *outer = nir_push_loop(b);
++   nir_loop *inner = nir_push_loop(b);
++   nir_def *x = load(a, 0);
++   use(x);
++   nir_break_if(b, nir_undef(b, 1, 1));
++   nir_pop_loop(b, inner);
++   nir_break_if(b, nir_undef(b, 1, 1));
++   nir_pop_loop(b, outer);
++
++   ASSERT_TRUE(gcm(false));
++   ASSERT_EQ(nir_def_block(x), nir_loop_predecessor_block(outer));
++}
++
++/* if (c) use(*address); if (d) use(*address); is not *address before both */
++TEST_F(nir_opt_gcm_test, guarded_loads_are_not_merged)
++{
++   nir_def *a = address();
++   nir_def *x[2];
++   nir_if *nif[2];
++   for (unsigned i = 0; i < 2; i++) {
++      nif[i] = nir_push_if(b, nir_ieq_imm(b, a, 64 + i));
++      x[i] = load(a, 0);
++      use(x[i]);
++      nir_pop_if(b, nif[i]);
++   }
++
++   gcm(true);
++   for (unsigned i = 0; i < 2; i++)
++      ASSERT_TRUE(in_if(x[i], nif[i]));
++}
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 9347ce72a09..726e95c6775 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -809,9 +809,8 @@ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+    struct poly_vertex_params *vp = &cmdbuf->state.gfx.poly.vp;
+    poly_vertex_params_init(vp, vs->info.outputs_written, wg_size);
+ 
+-   /* nir_opt_gcm() moves the load of an index out of a loop, and out of the
+-    * "if" that asks whether there are indices. So there has to be something to
+-    * load.
++   /* The shader asks whether there are indices before it loads one. Give it
++    * something valid to load anyway.
+     */
+    vp->index_buffer = PAN_SHADER_OOB_ADDRESS;
+ 

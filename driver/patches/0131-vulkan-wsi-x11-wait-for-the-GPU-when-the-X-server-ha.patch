@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 00:24:24 +0100
-Subject: [PATCH 131/135] vulkan/wsi/x11: wait for the GPU when the X server
+Subject: [PATCH 131/136] vulkan/wsi/x11: wait for the GPU when the X server
  has no device
 
 What: On an X server with DRI3 but without a device, an image is presented

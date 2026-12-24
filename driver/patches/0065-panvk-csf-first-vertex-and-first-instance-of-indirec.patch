@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:27:50 +0100
-Subject: [PATCH 065/135] panvk/csf: first vertex and first instance of
+Subject: [PATCH 065/136] panvk/csf: first vertex and first instance of
  indirect draws on the GS path
 
 What: panlib_gs_setup_indirect writes the indirect command's first vertex

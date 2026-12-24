@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 01:25:18 +0100
-Subject: [PATCH 043/135] panvk: emulate the BC formats with a hidden decoded
+Subject: [PATCH 043/136] panvk: emulate the BC formats with a hidden decoded
  plane
 
 What: textureCompressionBC on Mali GPUs that have no BCn (v10 and up), by
