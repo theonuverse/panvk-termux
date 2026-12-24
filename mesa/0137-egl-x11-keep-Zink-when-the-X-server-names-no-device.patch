@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:36:26 +0100
+Subject: [PATCH 137/137] egl/x11: keep Zink when the X server names no device
+
+What: EGL on X11 uses Zink when the X server has DRI3, but opens no device.
+Why: Android has no /dev/dri. DRI3Open fails there, on Termux:X11 and on our
+ Xwayland, and eglInitialize fell back to the software loader. With
+ GALLIUM_DRIVER=zink, as Pave sets it, that runs Zink without a way to present:
+ windows of programs that use EGL on X11 stayed empty. Without it they drew with
+ llvmpipe. GLX and Vulkan were right.
+How: dri2_initialize_x11() already means to go on without a device for Zink with
+ kopper, but asks dri2_dpy->kopper before anything has set it. Now it is set
+ first. The display gets the software EGLDevice, as on Wayland (patch 0037).
+Reference: platform_x11.c; dri2_detect_swrast_kopper(). Kopper presents through
+ the Vulkan driver, which hands dma-bufs over with DRI3.
+Tested: Mali-G1-Ultra, Plasma, Xwayland with our DRI3 patch: eglinfo -p x11,
+ es2gears_x11 and glmark2-es2 say zink and show the right picture, with and
+ without GALLIUM_DRIVER=zink; eglinfo -p wayland as before.
+No functional change on: X servers that open a device, servers without DRI3 1.2,
+ programs without EGL on X11.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/egl/drivers/dri2/platform_x11.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/egl/drivers/dri2/platform_x11.c b/src/egl/drivers/dri2/platform_x11.c
+index e7218365922..3aed48639b8 100644
+--- a/src/egl/drivers/dri2/platform_x11.c
++++ b/src/egl/drivers/dri2/platform_x11.c
+@@ -1092,7 +1092,9 @@ platform_x11_finalize(struct _egl_display *disp, bool force_zink)
+    if (!dri2_create_screen(disp))
+       return false;
+ 
+-   if (!dri2_setup_device(disp, disp->Options.ForceSoftware || force_zink)) {
++   /* Zink on an X server that names no device gets the software EGLDevice */
++   if (!dri2_setup_device(disp, disp->Options.ForceSoftware || force_zink ||
++                                   dri2_dpy->fd_render_gpu < 0)) {
+       _eglError(EGL_NOT_INITIALIZED, "DRI2: failed to setup EGLDevice");
+       return false;
+    }
+@@ -1237,6 +1239,10 @@ dri2_initialize_x11(struct _egl_display *disp)
+     * We're going to enable Zink anyway.
+     */
+    if (!force_zink) {
++      /* Find out about kopper first, the check below needs it */
++      if (disp->Options.Zink)
++         dri2_detect_swrast_kopper(disp);
++
+       bool status = dri3_x11_connect(dri2_dpy, disp->Options.ForceSoftware);
+       /* the status here is ignored for zink-with-kopper and swrast,
+        * otherwise return whatever error/fallback status as failure

@@ -1,12 +1,12 @@
-# Fedora's own `mesa`, rebuilt with Pave's EGL patch (mesa/, plan 7.9c and §10): the same
-# source package Fedora 45 ships, one patch, release `.pave1`. Not the PanVK driver
+# Fedora's own `mesa`, rebuilt with Pave's EGL patches (mesa/, plan 7.9c and §10): the same
+# source package Fedora 45 ships, two patches, release `.pave1`. Not the PanVK driver
 # package: that is driver-rpm.yml.
 name: mesa-rpm
 on:
   push:
-    paths: ["mesa/**", "driver/patches/0037-*", "scripts/ci/mesa-rebuild.sh", ".github/workflows/mesa-rpm.yml"]
+    paths: ["mesa/**", "driver/patches/0037-*", "driver/patches/0137-*", "scripts/ci/mesa-rebuild.sh", ".github/workflows/mesa-rpm.yml"]
   pull_request:
-    paths: ["mesa/**", "driver/patches/0037-*", "scripts/ci/mesa-rebuild.sh", ".github/workflows/mesa-rpm.yml"]
+    paths: ["mesa/**", "driver/patches/0037-*", "driver/patches/0137-*", "scripts/ci/mesa-rebuild.sh", ".github/workflows/mesa-rpm.yml"]
   workflow_dispatch:
   workflow_call:
 permissions:

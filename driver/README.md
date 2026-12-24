@@ -16,9 +16,9 @@ scripts/driver/export.sh    # write the commits back to patches/ and the table b
 PW_SSH=... scripts/driver/phone-sync.sh   # copy the tree's state to the phone
 ```
 
-> **Patch 0037 (`egl/wayland`) is not in the Vulkan driver package.** `pave-mesa-vulkan-panvk` is built with
-> `-Dgallium-drivers= -Degl=disabled`, so it has no EGL code. 0037 fixes Fedora's own `libEGL` and ships in the
-> rebuilt Fedora `mesa*` packages instead: see [`mesa/`](../mesa/README.md). The series stays here because it is
+> **Patches 0037 (`egl/wayland`) and 0137 (`egl/x11`) are not in the Vulkan driver package.** `pave-mesa-vulkan-panvk` is built with
+> `-Dgallium-drivers= -Degl=disabled`, so it has no EGL code. They fix Fedora's own `libEGL` and ship in the
+> rebuilt Fedora `mesa*` packages instead: see [`mesa/`](../mesa/README.md). They stay in this series because they are
 > written against, and applied to, the same Mesa tree.
 
 ## Package
@@ -174,4 +174,5 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0134](patches/0134-nir-three-passes-that-take-minutes-for-thousands-of-.patch) | nir: three passes that take minutes for thousands of stores |
 | [0135](patches/0135-kraid-schedule-keep-the-dependencies-in-lists-not-in.patch) | kraid/schedule: keep the dependencies in lists, not in bitsets |
 | [0136](patches/0136-nir-opt_gcm-do-not-move-a-load-above-the-condition-t.patch) | nir/opt_gcm: do not move a load above the condition that guards it |
+| [0137](patches/0137-egl-x11-keep-Zink-when-the-X-server-names-no-device.patch) | egl/x11: keep Zink when the X server names no device |
 <!-- /patches -->

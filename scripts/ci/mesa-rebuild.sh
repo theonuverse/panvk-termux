@@ -1,12 +1,12 @@
 #!/bin/sh
-# Rebuild Fedora's `mesa` from its source package with Pave's EGL patch (mesa/), in a
+# Rebuild Fedora's `mesa` from its source package with Pave's EGL patches (mesa/), in a
 # Fedora 45 container on an arm64 machine (CI: .github/workflows/mesa-rpm.yml), as root.
 # Needs: dnf-command(builddep), rpm-build, network (Mesa's Meson fetches its Rust crates).
 #
 # Usage: mesa-rebuild.sh [--prep]
 #   (nothing)  build the RPMs into $OUT (default build/mesa-rpm/out), with SHA256SUMS
 #   --prep     stop once the patches are applied to the sources
-# The patches (mesa/0*.patch, in order) are the copy of driver/patches/0037: the check
+# The patches (mesa/0*.patch, in order) are copies of those in driver/patches: the check
 # below fails when the two drift apart (`scripts/driver/export.sh` rewrites the latter).
 # The release gets `.pave1`, like KWin (scripts/guest/fedora-rebuild.sh); no debuginfo.
 set -eu

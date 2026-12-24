@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 05:41:03 +0100
-Subject: [PATCH 097/136] vulkan/runtime: draw decoded BC texels into an
+Subject: [PATCH 097/137] vulkan/runtime: draw decoded BC texels into an
  attachment
 
 What: vk_texcompress_bcn_draw_image() fills a rectangle of a colour attachment
