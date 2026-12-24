@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:24:24 +0100
+Subject: [PATCH 132/135] util/u_queue: double a full list instead of adding 8
+ slots
+
+What: The list of a queue with UTIL_QUEUE_INIT_RESIZE_IF_FULL doubles when it
+ is full.
+Why: The disk cache writes from threads of the lowest priority. When shaders
+ come faster than they get written, the list grew by 8 slots at a time, each
+ time into new memory, and the allocator could not use the holes: 3.7 GB after
+ 5,400 CTS cases in one process. A game that compiles many shaders at once
+ does the same, more so where files are slow (proot).
+How: Twice the size. The jobs themselves are still limited to 256 MB.
+Reference: disk_cache_init_queue().
+Tested: Mali-G1-Ultra: 500 CTS cases with new shaders: 72 MB, before 183 MB
+ and growing faster and faster.
+No functional change on: queues that never fill up.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/util/u_queue.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+index ba95d37d134..0892e2e972c 100644
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -579,9 +579,10 @@ util_queue_add_job_locked(struct util_queue *queue,
+       if (queue->flags & UTIL_QUEUE_INIT_RESIZE_IF_FULL &&
+           queue->total_jobs_size + job_size < S_256MB) {
+          /* If the queue is full, make it larger to avoid waiting for a free
+-          * slot.
++          * slot. Doubling it keeps the memory of the old lists, which the
++          * allocator often can't reuse for a larger one, below that of the new.
+           */
+-         unsigned new_max_jobs = queue->max_jobs + 8;
++         unsigned new_max_jobs = queue->max_jobs * 2;
+          struct util_queue_job *jobs =
+             (struct util_queue_job*)calloc(new_max_jobs,
+                                            sizeof(struct util_queue_job));

@@ -1,0 +1,641 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:46:02 +0100
+Subject: [PATCH 117/135] poly, panvk/csf: run geometry shaders that write
+ memory once
+
+What: poly_nir_lower_gs_once(): a geometry shader with stores or atomics runs
+ once per input primitive, as a compute shader that also keeps the vertices it
+ emits. The vertex shader that draws them only loads them.
+Why: The shader ran again for each vertex it emitted, to compute that vertex,
+ and once more to count, and each time it wrote memory. Vulkan asks for one run
+ per primitive.
+How: The main shader stores all outputs in captured_outputs, which has room for
+ max_vertices per input primitive, and the counts, if something uses them.
+Reference: docs/FINISH-DRIVER.md, step 3.
+Tested: Mali-G1-Ultra: tools/gfx-test gs, 1008 cases, 0 wrong: a counter per
+ primitive and the emitted vertices, with points, lines, triangles, instances,
+ indirect draws, transform feedback and queries. gs-test check 3040 cases and
+ raster 2376 cases, 0 wrong.
+No functional change on: geometry shaders that write no memory; Asahi, which
+ calls poly_nir_lower_gs().
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/libpan/geometry.cl             |  15 +-
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c |  28 +-
+ src/panfrost/vulkan/panvk_vX_shader.c       |   2 +-
+ src/poly/geometry.h                         |   9 +-
+ src/poly/nir/poly_nir.h                     |  17 ++
+ src/poly/nir/poly_nir_lower_gs.c            | 287 ++++++++++++++++++--
+ 6 files changed, 326 insertions(+), 32 deletions(-)
+
+diff --git a/src/panfrost/libpan/geometry.cl b/src/panfrost/libpan/geometry.cl
+index 8458d58785a..86be354f976 100644
+--- a/src/panfrost/libpan/geometry.cl
++++ b/src/panfrost/libpan/geometry.cl
+@@ -171,7 +171,9 @@ panlib_gs_setup_indirect(global struct poly_vertex_params *vp,
+                          uint32_t index_size_B /* 0 if not indexed */,
+                          uint32_t vertex_size_B /* of the VS outputs */,
+                          uint32_t count_size_B /* per primitive, or 0 */,
+-                         uint32_t max_indices, uint16_t shape,
++                         uint32_t max_indices,
++                         uint32_t captured_size_B /* per primitive, or 0 */,
++                         uint16_t shape,
+                          uint8_t prim_overlap, uint8_t prim_shift,
+                          uint32_t prim_by_3, uint32_t instance_attrib_mask,
+                          constant uint2 *instance_attribs /* offset, stride */,
+@@ -191,7 +193,8 @@ panlib_gs_setup_indirect(global struct poly_vertex_params *vp,
+     * the end would lose the device, or hit what another queue has in the heap.
+     * The first test is there to have no overflow in the exact one.
+     */
+-   const uint prim_size_B = count_size_B + (dynamic ? max_indices * 4 : 0);
++   const uint prim_size_B =
++      count_size_B + captured_size_B + (dynamic ? max_indices * 4 : 0);
+    const float estimate = (float)instances * ((float)vertices * vertex_size_B +
+                                               (float)prims * prim_size_B);
+    if (estimate > (float)(1u << 30))
+@@ -200,14 +203,16 @@ panlib_gs_setup_indirect(global struct poly_vertex_params *vp,
+    uint all_prims = prims * instances;
+    const uint counts_B = align(all_prims * count_size_B, 16);
+    const uint vertices_B = vertices * instances * vertex_size_B;
++   const uint captured_B = all_prims * captured_size_B;
+    const uint indices_B = dynamic ? all_prims * max_indices * 4 : 0;
+ 
+    uint counts_offs =
+-      panlib_heap_alloc(heap, counts_B + vertices_B + indices_B);
++      panlib_heap_alloc(heap, counts_B + vertices_B + captured_B + indices_B);
+    if (counts_offs == PANLIB_HEAP_FULL)
+       counts_offs = vertices = instances = prims = all_prims = 0;
+    const uint vertices_offs = counts_offs + counts_B;
+-   const uint indices_offs = vertices_offs + vertices_B;
++   const uint captured_offs = vertices_offs + vertices_B;
++   const uint indices_offs = captured_offs + captured_B;
+ 
+    vp->verts_per_instance = vertices;
+    vp->grid[0] = vertices;
+@@ -218,6 +223,8 @@ panlib_gs_setup_indirect(global struct poly_vertex_params *vp,
+    gp->grid[1] = instances;
+    gp->input_primitives = all_prims;
+    gp->primitives_log2 = util_logbase2_ceil(prims);
++   if (captured_size_B)
++      gp->captured_outputs = base + captured_offs;
+ 
+    if (count_size_B) {
+       /* The pre-GS reads the last count even when there is none */
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index a0b94baa7e4..ef81ff3f381 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -915,6 +915,15 @@ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+          gp->count_buffer = counts.gpu;
+       }
+ 
++      if (gsi->captured_size_B && gp->input_primitives) {
++         struct pan_ptr captured = panvk_cmd_alloc_dev_mem(
++            cmdbuf, desc,
++            (uint64_t)gp->input_primitives * gsi->captured_size_B, 16);
++         if (!captured.gpu)
++            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         gp->captured_outputs = captured.gpu;
++      }
++
+       if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+          struct pan_ptr gs_index_buffer = panvk_cmd_alloc_dev_mem(
+             cmdbuf, desc, gp->draw.index_count * poly_gs_index_size(gsi->shape),
+@@ -3674,6 +3683,7 @@ gs_draw_heap_size(const struct panvk_cmd_buffer *cmdbuf,
+       size += prims * gsi->count_words * 4;
+    if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED)
+       size += prims * gsi->max_indices * 4;
++   size += prims * gsi->captured_size_B;
+ 
+    return size;
+ }
+@@ -4128,7 +4138,8 @@ launch_tess(struct panvk_cmd_buffer *cmdbuf,
+       const uint32_t tes_outputs =
+          util_bitcount64(sw_tes->info.outputs_written);
+ 
+-      gs_prim_size = 1 + verts_per_prim * tes_outputs * 16;
++      gs_prim_size =
++         1 + verts_per_prim * tes_outputs * 16 + gsi->captured_size_B;
+       if (gsi->prefix_sum)
+          gs_prim_size += gsi->count_words * 4;
+       if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED)
+@@ -4327,6 +4338,7 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+                         cmdbuf->state.xfb.tf_report[i] != 0;
+    }
+    const bool run_count = xfb_or_queries && count->bin_size;
++   const bool main_counts = gsi->captured_size_B != 0;
+    const bool run_prefix_sum = xfb_or_queries && gsi->prefix_sum;
+    const bool run_pre = xfb_or_queries && pre->bin_size;
+ 
+@@ -4352,6 +4364,7 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+          .vertex_size_B = util_bitcount64(vs->info.outputs_written) * 16,
+          .count_size_B = gsi->prefix_sum ? gsi->count_words * 4 : 0,
+          .max_indices = gsi->max_indices,
++         .captured_size_B = gsi->captured_size_B,
+          .shape = gsi->shape,
+          .instance_attrib_mask = fetch.instance_attrib_mask,
+          .instance_attribs = fetch.instance_attribs,
+@@ -4413,7 +4426,7 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+ 
+    /* Without a prefix sum the counts are totals, which start at 0 every time
+     * this runs. */
+-   if (run_count && gsi->count_words && !gsi->prefix_sum) {
++   if ((main_counts || run_count) && gsi->count_words && !gsi->prefix_sum) {
+       struct cs_builder *b =
+          panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+       struct cs_index addr = cs_scratch_reg64(b, 0);
+@@ -4427,8 +4440,13 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    }
+ 
+    /* Count the vertices each GS invocation emits, then (transform feedback)
+-    * let one invocation turn the counts into XFB offsets and the draw. */
+-   if (run_count)
++    * let one invocation turn the counts into XFB offsets and the draw. A main
++    * shader that captures its outputs counts too. */
++   if (main_counts)
++      launch_gs_grid(cmdbuf, main, is_indirect,
++                     --dispatches_left > 0 ? PANVK_CSF_BARRIER_WAIT
++                                           : last_shader);
++   else if (run_count)
+       launch_gs_grid(cmdbuf, count, is_indirect,
+                      --dispatches_left > 0 ? PANVK_CSF_BARRIER_WAIT
+                                            : last_shader);
+@@ -4455,7 +4473,7 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       launch_gfx_cs(cmdbuf, pre, &cmdbuf->state.gfx.gs.desc, 0, &pre_disp);
+    }
+ 
+-   if (main->bin_size)
++   if (main->bin_size && !main_counts)
+       launch_gs_grid(cmdbuf, main, is_indirect,
+                      --dispatches_left > 0 ? PANVK_CSF_BARRIER_WAIT
+                                            : last_shader);
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 9d982e37617..882ab1ba2c4 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2380,7 +2380,7 @@ panvk_compile_shader(struct panvk_device *dev,
+       remove_io_variables(main, nir_var_shader_in | nir_var_shader_out);
+ 
+       nir_shader *count = NULL, *rast = NULL, *pre = NULL;
+-      NIR_PASS(_, main, poly_nir_lower_gs, &count, &rast, &pre,
++      NIR_PASS(_, main, poly_nir_lower_gs_once, &count, &rast, &pre,
+                &shader->gs_info);
+ 
+       assert(!pre || pre->info.stage == MESA_SHADER_COMPUTE);
+diff --git a/src/poly/geometry.h b/src/poly/geometry.h
+index d0124a03db2..1b85fcccf45 100644
+--- a/src/poly/geometry.h
++++ b/src/poly/geometry.h
+@@ -279,6 +279,11 @@ struct poly_geometry_params {
+    /* Output index buffer, allocated by pre-GS. */
+    DEVICE(uint) output_index_buffer;
+ 
++   /* What the invocations of a geometry shader with side effects emitted, see
++    * poly_gs_info::captured_size_B.
++    */
++   DEVICE(uchar) captured_outputs;
++
+    /* Address of transform feedback buffer in general, supplied by the CPU. */
+    DEVICE(uchar) xfb_base_original[POLY_MAX_SO_BUFFERS];
+ 
+@@ -330,8 +335,8 @@ struct poly_geometry_params {
+     */
+    uint32_t input_topology;
+ } PACKED;
+-static_assert(sizeof(struct poly_geometry_params) == 87 * 4,
+-              "struct poly_geometry_params must be 87 words");
++static_assert(sizeof(struct poly_geometry_params) == 89 * 4,
++              "struct poly_geometry_params must be 89 words");
+ 
+ static inline void
+ poly_geometry_params_init(struct poly_geometry_params *p,
+diff --git a/src/poly/nir/poly_nir.h b/src/poly/nir/poly_nir.h
+index 70715618182..17619c84907 100644
+--- a/src/poly/nir/poly_nir.h
++++ b/src/poly/nir/poly_nir.h
+@@ -46,12 +46,29 @@ struct poly_gs_info {
+ 
+    /* Static topology used if shape = POLY_GS_SHAPE_STATIC_INDEXED */
+    uint8_t topology[64];
++
++   /* Per-input primitive size of poly_geometry_params::captured_outputs, or 0.
++    * See poly_nir_lower_gs_once().
++    */
++   unsigned captured_size_B;
+ };
+ 
+ bool poly_nir_lower_gs(struct nir_shader *gs, struct nir_shader **gs_count,
+                        struct nir_shader **gs_copy, struct nir_shader **pre_gs,
+                        struct poly_gs_info *info);
+ 
++/*
++ * poly_nir_lower_gs() for drivers that run a geometry shader exactly once per
++ * input primitive if it writes memory. Then info->captured_size_B is not zero,
++ * there is no count shader, and the driver has to dispatch the main shader
++ * where it would dispatch the count shader, whether something uses the counts
++ * or not.
++ */
++bool poly_nir_lower_gs_once(struct nir_shader *gs, struct nir_shader **gs_count,
++                            struct nir_shader **gs_copy,
++                            struct nir_shader **pre_gs,
++                            struct poly_gs_info *info);
++
+ bool poly_nir_lower_tcs(struct nir_shader *tcs,
+                         bool can_ignore_shader_out_barriers);
+ 
+diff --git a/src/poly/nir/poly_nir_lower_gs.c b/src/poly/nir/poly_nir_lower_gs.c
+index 5529089de26..c676b6c4aab 100644
+--- a/src/poly/nir/poly_nir_lower_gs.c
++++ b/src/poly/nir/poly_nir_lower_gs.c
+@@ -17,6 +17,7 @@
+ #include "util/u_math.h"
+ #include "nir.h"
+ #include "nir_builder_opcodes.h"
++#include "nir_control_flow.h"
+ #include "nir_intrinsics.h"
+ #include "nir_intrinsics_indices.h"
+ #include "nir_xfb_info.h"
+@@ -550,6 +551,190 @@ create_geometry_count_shader(nir_shader *gs, struct lower_gs_state *state)
+    return shader;
+ }
+ 
++/*
++ * The stream # is encoded into the lower bits of an index. The stream
++ * multiplier is the factor to multiply vertex IDs before adding the stream #.
++ */
++static unsigned
++stream_multiplier(const nir_shader *gs)
++{
++   unsigned nr_streams = util_last_bit(gs->info.gs.active_stream_mask);
++   return util_next_power_of_two(nr_streams);
++}
++
++/*
++ * The rasterization shader runs the whole geometry shader again for every
++ * vertex it emits. That is not possible if the geometry shader writes memory
++ * and has to do so once, or if what it emits depends on the result of an
++ * atomic. In this case, the main shader keeps the side effects and records
++ * what each invocation emits, and the rasterization shader only fetches it.
++ *
++ * A record has one vec4 for each output. With transform feedback, another vec4
++ * says where the vertex is: strip length, strip base, ID in the strip, and
++ * whether it is part of a primitive.
++ */
++static unsigned
++captured_vertices(const nir_shader *gs)
++{
++   return MAX2(gs->info.gs.vertices_out, 1) * stream_multiplier(gs);
++}
++
++static unsigned
++captured_vertex_size_B(const nir_shader *gs)
++{
++   return (util_bitcount64(gs->info.outputs_written) +
++           (gs->xfb_info != NULL)) * 16;
++}
++
++static unsigned
++captured_output_offset_B(const nir_shader *gs, gl_varying_slot slot)
++{
++   return util_bitcount64(gs->info.outputs_written & BITFIELD64_MASK(slot)) *
++          16;
++}
++
++static nir_def *
++captured_vertex_address(nir_builder *b, const nir_shader *gs, nir_def *unrolled,
++                        nir_def *vertex_id, nir_def *stream)
++{
++   nir_def *vertex =
++      nir_iadd(b, nir_imul_imm(b, vertex_id, stream_multiplier(gs)), stream);
++
++   /* Mali shades groups of consecutive vertices, also behind the last one */
++   vertex = nir_umin_imm(b, vertex, captured_vertices(gs) - 1);
++   vertex =
++      nir_iadd(b, nir_imul_imm(b, unrolled, captured_vertices(gs)), vertex);
++
++   return nir_iadd(
++      b, load_geometry_param(b, captured_outputs),
++      nir_u2u64(b, nir_imul_imm(b, vertex, captured_vertex_size_B(gs))));
++}
++
++struct capture_state {
++   struct lower_gs_state *gs;
++   struct lower_output_to_var_slot outputs[NUM_TOTAL_VARYING_SLOTS];
++};
++
++static bool
++capture_gs_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   struct capture_state *state = data;
++   const nir_shader *gs = b->shader;
++
++   b->cursor = nir_before_instr(&intr->instr);
++
++   switch (intr->intrinsic) {
++   case nir_intrinsic_store_output:
++      lower_store_to_var(b, intr, state->outputs);
++      return true;
++
++   case nir_intrinsic_select_vertex_poly: {
++      nir_def *addr = captured_vertex_address(
++         b, gs, calc_unrolled_id(b), intr->src[0].ssa,
++         nir_imm_int(b, nir_intrinsic_stream_id(intr)));
++
++      u_foreach_bit64(slot, gs->info.outputs_written) {
++         nir_def *value = nir_load_var(b, state->outputs[slot].output_var);
++         nir_store_global(
++            b, nir_u2u32(b, value),
++            nir_iadd_imm(b, addr, captured_output_offset_B(gs, slot)));
++      }
++
++      nir_instr_remove(&intr->instr);
++      return true;
++   }
++
++   case nir_intrinsic_emit_primitive_poly: {
++      if (!gs->xfb_info)
++         return false;
++
++      nir_def *first_id = intr->src[1].ssa;
++      nir_def *length = intr->src[2].ssa;
++      nir_def *base = intr->src[3].ssa;
++      nir_def *captured =
++         nir_iand(b, nir_uge_imm(b, length,
++                              nir_verts_in_output_prim(b->shader)),
++                  nir_ine_imm(b, base, DUMMY_XFB_BASE));
++
++      nir_variable *i =
++         nir_local_variable_create(b->impl, glsl_uint_type(), NULL);
++      nir_store_var(b, i, nir_imm_int(b, 0), 0x1);
++      nir_push_loop(b);
++      {
++         nir_def *id = nir_load_var(b, i);
++         nir_break_if(b, nir_uge(b, id, length));
++
++         nir_def *addr = captured_vertex_address(
++            b, gs, calc_unrolled_id(b), nir_iadd(b, first_id, id),
++            nir_imm_int(b, nir_intrinsic_stream_id(intr)));
++         nir_store_global(
++            b, nir_vec4(b, length, base, id, nir_b2i32(b, captured)),
++            nir_iadd_imm(b, addr, captured_vertex_size_B(gs) - 16));
++         nir_store_var(b, i, nir_iadd_imm(b, id, 1), 0x1);
++      }
++      nir_pop_loop(b, NULL);
++
++      /* The index buffer needs it too */
++      return true;
++   }
++
++   case nir_intrinsic_set_vertex_and_primitive_count:
++      /* There is no count shader */
++      write_xfb_counts(b, intr, state->gs);
++      return true;
++
++   default:
++      return false;
++   }
++}
++
++static void
++capture_gs_outputs(nir_shader *gs, struct lower_gs_state *gs_state)
++{
++   struct capture_state state = {.gs = gs_state};
++   nir_function_impl *impl = nir_shader_get_entrypoint(gs);
++
++   nir_shader_intrinsics_pass(gs, collect_output_types, nir_metadata_all,
++                              state.outputs);
++
++   u_foreach_bit64(slot, gs->info.outputs_written) {
++      struct lower_output_to_var_slot *output = &state.outputs[slot];
++
++      output->output_var = nir_local_variable_create(
++         impl,
++         glsl_vector_type(nir_get_glsl_base_type_for_nir_type(output->type),
++                          output->nr_components),
++         gl_varying_slot_name_for_stage(slot, MESA_SHADER_GEOMETRY));
++   }
++
++   NIR_PASS(_, gs, nir_shader_intrinsics_pass, capture_gs_instr,
++            nir_metadata_none, &state);
++
++   /* No vertex is part of a primitive until the shader says so */
++   if (gs->xfb_info) {
++      nir_builder b = nir_builder_at(nir_before_impl(impl));
++      nir_def *zero = nir_imm_int(&b, 0);
++      nir_def *addr = captured_vertex_address(&b, gs, calc_unrolled_id(&b),
++                                              zero, zero);
++      nir_variable *i = nir_local_variable_create(impl, glsl_uint_type(), NULL);
++
++      nir_store_var(&b, i, zero, 0x1);
++      nir_push_loop(&b);
++      {
++         nir_def *id = nir_load_var(&b, i);
++         nir_break_if(&b, nir_uge_imm(&b, id, captured_vertices(gs)));
++
++         const unsigned size_B = captured_vertex_size_B(gs);
++         nir_def *offset = nir_iadd_imm(&b, nir_imul_imm(&b, id, size_B),
++                                        size_B - 4);
++         nir_store_global(&b, zero, nir_iadd(&b, addr, nir_u2u64(&b, offset)));
++         nir_store_var(&b, i, nir_iadd_imm(&b, id, 1), 0x1);
++      }
++      nir_pop_loop(&b, NULL);
++      nir_progress(true, impl, nir_metadata_none);
++   }
++}
++
+ struct lower_gs_rast_state {
+    nir_def *raw_instance_id;
+    nir_def *instance_id, *primitive_id, *output_id, *stream;
+@@ -698,15 +883,36 @@ strip_side_effect_from_main(nir_builder *b, nir_intrinsic_instr *intr,
+    }
+ }
+ 
+-/*
+- * The stream # is encoded into the lower bits of an index. The stream
+- * multiplier is the factor to multiply vertex IDs before adding the stream #.
+- */
+-static unsigned
+-stream_multiplier(const nir_shader *gs)
++static void
++load_captured_vertex(nir_builder *b, const nir_shader *gs,
++                     struct lower_gs_rast_state *rs)
+ {
+-   unsigned nr_streams = util_last_bit(gs->info.gs.active_stream_mask);
+-   return util_next_power_of_two(nr_streams);
++   nir_def *unrolled = nir_iadd(
++      b, nir_imul(b, rs->instance_id, load_geometry_param(b, grid[0])),
++      rs->primitive_id);
++   nir_def *addr =
++      captured_vertex_address(b, gs, unrolled, rs->output_id, rs->stream);
++
++   u_foreach_bit64(slot, b->shader->info.outputs_written) {
++      struct lower_output_to_var_slot *output = &rs->outputs[slot];
++      nir_def *value = nir_load_global_constant(
++         b, output->nr_components, 32,
++         nir_iadd_imm(b, addr, captured_output_offset_B(gs, slot)));
++
++      value = nir_u2uN(b, value, nir_alu_type_get_type_size(output->type));
++      nir_store_var(b, output->selected_var, value,
++                    nir_component_mask(output->nr_components));
++   }
++
++   if (gs->xfb_info) {
++      nir_def *pos = nir_load_global_constant(
++         b, 4, 32, nir_iadd_imm(b, addr, captured_vertex_size_B(gs) - 16));
++
++      nir_store_var(b, rs->output_strip_length, nir_channel(b, pos, 0), 0x1);
++      nir_store_var(b, rs->output_strip_base, nir_channel(b, pos, 1), 0x1);
++      nir_store_var(b, rs->id_in_strip, nir_channel(b, pos, 2), 0x1);
++      nir_store_var(b, rs->emitted, nir_i2b(b, nir_channel(b, pos, 3)), 0x1);
++   }
+ }
+ 
+ /*
+@@ -714,10 +920,21 @@ stream_multiplier(const nir_shader *gs)
+  * shades each rasterized output vertex in parallel.
+  */
+ static nir_shader *
+-create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
++create_gs_rast_shader(nir_shader *gs, const struct lower_gs_state *state)
+ {
+    /* Don't muck up the original shader */
+    nir_shader *shader = nir_shader_clone(NULL, gs);
++   const bool captured = state->info->captured_size_B != 0;
++
++   if (captured) {
++      nir_function_impl *impl = nir_shader_get_entrypoint(shader);
++      nir_cf_list body;
++
++      nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
++      nir_cf_delete(&body);
++      nir_progress(true, impl, nir_metadata_none);
++      shader->info.writes_memory = false;
++   }
+ 
+    /* Turn into a vertex shader run only for rasterization. Transform feedback
+     * was handled in the prepass.
+@@ -795,7 +1012,7 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
+       UNREACHABLE("invalid shape");
+    }
+ 
+-   nir_shader_intrinsics_pass(shader, collect_output_types, nir_metadata_all,
++   nir_shader_intrinsics_pass(gs, collect_output_types, nir_metadata_all,
+                               rs.outputs);
+ 
+    u_foreach_bit64(slot, shader->info.outputs_written) {
+@@ -815,8 +1032,11 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
+          ralloc_asprintf(shader, "%s-selected", slot_name));
+    }
+ 
+-   NIR_PASS(_, shader, nir_shader_intrinsics_pass, lower_to_gs_rast,
+-            nir_metadata_control_flow, &rs);
++   if (captured)
++      load_captured_vertex(b, gs, &rs);
++   else
++      NIR_PASS(_, shader, nir_shader_intrinsics_pass, lower_to_gs_rast,
++               nir_metadata_control_flow, &rs);
+ 
+    b->cursor = nir_after_impl(b->impl);
+    if (gs->xfb_info) {
+@@ -1283,10 +1503,13 @@ optimize_static_topology(struct poly_gs_info *info, nir_shader *gs)
+    info->shape = POLY_GS_SHAPE_STATIC_INDEXED;
+ }
+ 
+-bool
+-poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
+-                  nir_shader **pre_gs, struct poly_gs_info *info)
++static bool
++lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
++         nir_shader **pre_gs, struct poly_gs_info *info, bool once)
+ {
++   const bool capture = once && gs->info.writes_memory &&
++                        has_side_effects(nir_shader_get_entrypoint(gs));
++
+    /* Lower I/O as assumed by the rest of GS lowering */
+    if (gs->xfb_info != NULL) {
+       /* Fold constant offset srcs for IO. */
+@@ -1397,6 +1620,10 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
+    /* Ensure that outputs_written is still accurate after DCE. */
+    nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
+ 
++   if (capture)
++      info->captured_size_B =
++         captured_vertices(gs) * captured_vertex_size_B(gs);
++
+    *gs_copy = create_gs_rast_shader(gs, &gs_state);
+ 
+    NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_id,
+@@ -1408,14 +1635,18 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
+    /* All those variables we created should've gone away by now */
+    NIR_PASS(_, gs, nir_remove_dead_variables, nir_var_function_temp, NULL);
+ 
++   if (capture)
++      capture_gs_outputs(gs, &gs_state);
++
+    /* If there is any unknown count, we need a geometry count shader */
+-   if (info->count_words > 0)
++   if (info->count_words > 0 && !capture)
+       *gs_count = create_geometry_count_shader(gs, &gs_state);
+    else
+       *gs_count = NULL;
+ 
+    /* Strip stores and atomics */
+-   do {
++   progress = !capture;
++   while (progress) {
+       progress = false;
+       NIR_PASS(progress, gs, nir_shader_intrinsics_pass,
+                strip_side_effect_from_main, nir_metadata_control_flow,
+@@ -1423,7 +1654,7 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
+ 
+       NIR_PASS(progress, gs, nir_opt_dce);
+       NIR_PASS(progress, gs, nir_opt_dead_cf);
+-   } while (progress);
++   }
+ 
+    NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_gs_instr,
+             nir_metadata_none, &gs_state);
+@@ -1447,7 +1678,8 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
+    } while (progress);
+ 
+    /* Strip remaining atomics, but not stores - since those are from us */
+-   do {
++   progress = !capture;
++   while (progress) {
+       progress = false;
+       NIR_PASS(progress, gs, nir_shader_intrinsics_pass,
+                strip_side_effect_from_main, nir_metadata_control_flow,
+@@ -1455,7 +1687,7 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
+ 
+       NIR_PASS(progress, gs, nir_opt_dce);
+       NIR_PASS(progress, gs, nir_opt_dead_cf);
+-   } while (progress);
++   }
+ 
+    /* All those variables we created should've gone away by now */
+    NIR_PASS(_, gs, nir_remove_dead_variables, nir_var_function_temp, NULL);
+@@ -1510,6 +1742,21 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
+    return true;
+ }
+ 
++bool
++poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
++                  nir_shader **pre_gs, struct poly_gs_info *info)
++{
++   return lower_gs(gs, gs_count, gs_copy, pre_gs, info, false);
++}
++
++bool
++poly_nir_lower_gs_once(nir_shader *gs, nir_shader **gs_count,
++                       nir_shader **gs_copy, nir_shader **pre_gs,
++                       struct poly_gs_info *info)
++{
++   return lower_gs(gs, gs_count, gs_copy, pre_gs, info, true);
++}
++
+ /*
+  * Vertex shaders (tessellation evaluation shaders) before a geometry shader run
+  * as a dedicated compute prepass. They are invoked as (count, instances, 1).

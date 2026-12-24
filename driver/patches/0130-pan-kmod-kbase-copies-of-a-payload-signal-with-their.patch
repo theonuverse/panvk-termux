@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:24:24 +0100
+Subject: [PATCH 130/135] pan/kmod/kbase: copies of a payload signal with their
+ original
+
+What: A fence or semaphore that got its payload by a transfer has signalled as
+ soon as the original has.
+Why: The copy is written by a KCPU queue, a moment later. Copies on two queues
+ could signal in the wrong order. Vulkan promises the order of the present
+ fences of a swapchain, and Mesa makes them by copying semaphores.
+How: The copy remembers the values it waits for, and the CPU looks at them. A
+ fence can be reset before the KCPU queue has written it now, so a GPU signal
+ lets that write land first, or it would move the value back.
+Reference: DRM_IOCTL_SYNCOBJ_TRANSFER, where both share a fence.
+Tested: Mali-G1-Ultra: tools/gfx-test fence: 12 right, before 8 right and 4
+ wrong. dEQP-VK.wsi.xcb.*ordering*, 5 times on two X servers: 0 fail, before
+ 1 of 3. 37,539 CTS cases of synchronisation, external and command buffers:
+ 17,681 pass, 0 fail.
+No functional change on: GPU waits; the Panthor back-end.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_sync.c | 206 +++++++++++++++++++++++++----
+ 1 file changed, 177 insertions(+), 29 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_sync.c b/src/panfrost/lib/kmod/kbase_sync.c
+index 3f4be270767..e0788ba5fbc 100644
+--- a/src/panfrost/lib/kmod/kbase_sync.c
++++ b/src/panfrost/lib/kmod/kbase_sync.c
+@@ -34,6 +34,13 @@
+  *    also gives the timeline rule of drm_syncobj, where a point is signalled
+  *    only once the points before it are.
+  *
++ * A copied payload (transfer) is a deferred write as well, so its value comes a
++ * moment after the original's, and two copies on two queues can come in either
++ * order. With a drm_syncobj both share a fence, and an application may see the
++ * difference: Vulkan promises the order of present fences, which are copies of
++ * semaphores. So a copy also remembers what it is a copy of, and the CPU looks
++ * at that first; see obj_current().
++ *
+  * KCPU commands and GPU jobs use objects by address, so a destroyed object
+  * keeps its memory until the last of them retires: a new object there would
+  * be reset, and a wait still queued for the old one would wait for the new
+@@ -98,18 +105,39 @@
+  */
+ #define KBASE_SYNC_DEAD_CHECK_NS (100 * 1000 * 1000)
+ 
++/* An object, and the value it has to reach. */
++struct kbase_sync_wait_obj {
++   uint32_t handle;
++   uint64_t want;
++};
++
+ struct kbase_sync_obj {
+    uint64_t target;
+    uint64_t pending;
+ 
++   /* The payload up to link_value was copied from other objects: it is there
++    * once all of them have reached their values. 0 without such a copy, or when
++    * something else is still going to write a value up to it.
++    */
++   uint64_t link_value;
++   /* struct kbase_sync_wait_obj; each one holds its object. */
++   struct util_dynarray links;
++
+    /* The queue holding this object's latest deferred write, or -1. */
+    int write_queue;
+ 
++   /* That write is of a copy which the CPU has seen already: it comes any
++    * moment, and must not come after a new one.
++    */
++   bool landing;
++
+    /* Commands on queues that use the object and have not retired. */
+    uint32_t kcpu_refs;
+ 
+-   /* Holds of GPU jobs that use the object, or retire through it. */
+-   uint32_t gpu_holds;
++   /* Holds of GPU jobs that use the object, or retire through it, and of
++    * objects that link to it.
++    */
++   uint32_t holds;
+ 
+    bool live;
+ };
+@@ -155,12 +183,6 @@ struct kbase_sync {
+    int dead_fd;
+ };
+ 
+-/* An object, and the value it has to reach. */
+-struct kbase_sync_wait_obj {
+-   uint32_t handle;
+-   uint64_t want;
+-};
+-
+ /* A GPU job uses `handle` until `retire` reaches `point`. */
+ struct kbase_sync_hold {
+    uint32_t handle;
+@@ -210,6 +232,27 @@ obj_read(struct kbase_sync *s, uint32_t handle)
+    return p_atomic_read(obj_value(s, handle));
+ }
+ 
++/* The value the object has for the CPU: a copy has it as soon as the objects it
++ * was copied from have theirs.
++ */
++static uint64_t
++obj_current(struct kbase_sync *s, uint32_t handle)
++{
++   struct kbase_sync_obj *obj =
++      util_dynarray_element(&s->objs, struct kbase_sync_obj, handle);
++   uint64_t value = obj_read(s, handle);
++
++   if (value >= obj->link_value)
++      return value;
++
++   util_dynarray_foreach(&obj->links, struct kbase_sync_wait_obj, link) {
++      if (obj_read(s, link->handle) < link->want)
++         return value;
++   }
++
++   return obj->link_value;
++}
++
+ /* The point the object's current payload will reach, or 0 if no signal
+  * operation was ever submitted for it ("no fence").
+  */
+@@ -237,16 +280,6 @@ obj_promise(struct kbase_sync *s, struct kbase_sync_obj *obj, uint64_t value)
+    }
+ }
+ 
+-/* A new binary payload: past every value written or promised. */
+-static uint64_t
+-obj_retarget(struct kbase_sync *s, uint32_t handle)
+-{
+-   struct kbase_sync_obj *obj = obj_get(s, handle);
+-
+-   obj->target = MAX2(obj->pending, obj_read(s, handle)) + 1;
+-   return obj->target;
+-}
+-
+ /* Frees the handle, and the memory, of a destroyed object nothing uses. */
+ static void
+ obj_release(struct kbase_sync *s, uint32_t handle)
+@@ -254,7 +287,7 @@ obj_release(struct kbase_sync *s, uint32_t handle)
+    struct kbase_sync_obj *obj =
+       util_dynarray_element(&s->objs, struct kbase_sync_obj, handle);
+ 
+-   if (!obj->live && !obj->kcpu_refs && !obj->gpu_holds)
++   if (!obj->live && !obj->kcpu_refs && !obj->holds)
+       util_idalloc_free(&s->handles, handle);
+ }
+ 
+@@ -275,11 +308,80 @@ obj_hold_drop(struct kbase_sync *s, uint32_t handle)
+    struct kbase_sync_obj *obj =
+       util_dynarray_element(&s->objs, struct kbase_sync_obj, handle);
+ 
+-   assert(obj->gpu_holds);
+-   obj->gpu_holds--;
++   assert(obj->holds);
++   obj->holds--;
+    obj_release(s, handle);
+ }
+ 
++static void
++links_drop(struct kbase_sync *s, uint32_t handle)
++{
++   struct kbase_sync_obj *obj = obj_get(s, handle);
++
++   if (!obj->link_value)
++      return;
++
++   obj->landing = obj->write_queue >= 0 &&
++                  obj_current(s, handle) > obj_read(s, handle);
++
++   util_dynarray_foreach(&obj->links, struct kbase_sync_wait_obj, link)
++      obj_hold_drop(s, link->handle);
++   util_dynarray_clear(&obj->links);
++   obj->link_value = 0;
++}
++
++static void
++link_add(struct kbase_sync *s, struct kbase_sync_obj *obj,
++         struct kbase_sync_wait_obj link)
++{
++   util_dynarray_append(&obj->links, link);
++   util_dynarray_element(&s->objs, struct kbase_sync_obj, link.handle)->holds++;
++}
++
++/* `value` of the object is a copy of what `src` waits for. The value itself is
++ * still written, for the GPU and for waits that block.
++ */
++static void
++obj_link(struct kbase_sync *s, uint32_t handle, uint64_t value,
++         struct kbase_sync_wait_obj src)
++{
++   struct kbase_sync_obj *obj = obj_get(s, handle);
++   struct kbase_sync_obj *src_obj = obj_get(s, src.handle);
++
++   /* What has come needs no links any more */
++   if (obj_read(s, handle) >= obj->link_value)
++      links_drop(s, handle);
++
++   /* Something else may still have to write an earlier point of a timeline */
++   if (value != obj->target && obj->link_value != obj->pending &&
++       obj_read(s, handle) < obj->pending) {
++      links_drop(s, handle);
++      return;
++   }
++
++   /* The copy of a copy: a link has to be to a value that the GPU writes, or
++    * it would be as late as the copy.
++    */
++   if (src_obj != obj && src.want <= src_obj->link_value) {
++      util_dynarray_foreach(&src_obj->links, struct kbase_sync_wait_obj, link)
++         link_add(s, obj, *link);
++   } else {
++      link_add(s, obj, src);
++   }
++   obj->link_value = value;
++}
++
++/* A new binary payload: past every value written or promised. */
++static uint64_t
++obj_retarget(struct kbase_sync *s, uint32_t handle)
++{
++   struct kbase_sync_obj *obj = obj_get(s, handle);
++
++   links_drop(s, handle);
++   obj->target = MAX2(obj->pending, obj_read(s, handle)) + 1;
++   return obj->target;
++}
++
+ /* Ends the holds of the jobs that retired. A destroyed retire object belonged
+  * to a queue that is gone, and its jobs with it.
+  */
+@@ -482,8 +584,10 @@ queue_retire(struct kbase_sync *s, unsigned qi)
+       struct kbase_sync_obj *obj =
+          util_dynarray_element(&s->objs, struct kbase_sync_obj, *handle);
+ 
+-      if (obj->write_queue == (int)qi)
++      if (obj->write_queue == (int)qi) {
+          obj->write_queue = -1;
++         obj->landing = false;
++      }
+       obj_unref(s, *handle);
+    }
+    util_dynarray_clear(&q->refs);
+@@ -762,6 +866,8 @@ kbase_sync_create(struct util_sync_provider *p, uint32_t flags,
+          .write_queue = -1,
+          .live = true,
+       };
++   util_dynarray_init(
++      &util_dynarray_element(&s->objs, struct kbase_sync_obj, h)->links, NULL);
+ 
+    *handle = h;
+    ret = 0;
+@@ -781,6 +887,9 @@ kbase_sync_destroy(struct util_sync_provider *p, uint32_t handle)
+ 
+    struct kbase_sync_obj *obj = obj_get(s, handle);
+    if (obj) {
++      links_drop(s, handle);
++      util_dynarray_fini(&obj->links);
++
+       /* Queued commands may still use the object: the slot is free once
+        * they retire.
+        */
+@@ -903,7 +1012,7 @@ kbase_sync_query(struct util_sync_provider *p, uint32_t *handles,
+ 
+    if (handles_live(s, handles, handle_count)) {
+       for (unsigned i = 0; i < handle_count; i++) {
+-         uint64_t value = obj_read(s, handles[i]);
++         uint64_t value = obj_current(s, handles[i]);
+          uint64_t pending = obj_get(s, handles[i])->pending;
+ 
+          outstanding |= pending > value;
+@@ -982,14 +1091,17 @@ kbase_sync_transfer(struct util_sync_provider *p, uint32_t dst_handle,
+    queues_reap(s);
+ 
+    uint64_t value = dst_point ? dst_point : obj_retarget(s, dst_handle);
+-   if (obj_read(s, src_handle) >= want) {
++   const bool reached = obj_current(s, src_handle) >= want;
++   if (reached && obj_get(s, dst_handle)->write_queue < 0) {
+       ret = write_now(s, &dst_handle, &value, 1);
+    } else {
+       struct kbase_sync_dep dep = {
+          .sync_file = -1,
+          .obj = {.handle = src_handle, .want = want},
+       };
+-      ret = write_deferred(s, &dep, dst_handle, value);
++      ret = write_deferred(s, reached ? NULL : &dep, dst_handle, value);
++      if (!ret)
++         obj_link(s, dst_handle, value, dep.obj);
+       obj_promise(s, obj_get(s, dst_handle), value);
+    }
+ 
+@@ -1058,7 +1170,7 @@ kbase_sync_export_sync_file(struct util_sync_provider *p, uint32_t handle,
+       goto out;
+ 
+    int fd = -1;
+-   if (obj_read(s, handle) < want) {
++   if (obj_current(s, handle) < want) {
+       struct kbase_sync_wait_obj wait = {.handle = handle, .want = want};
+ 
+       if (kcpu_cqs_wait(s, qi, &wait, 1))
+@@ -1268,7 +1380,7 @@ wait_objs(struct kbase_sync *s, struct kbase_sync_wait_obj *objs,
+ 
+          bool done = available
+                         ? obj_submitted(s, objs[i].handle, objs[i].want)
+-                        : obj_read(s, objs[i].handle) >= objs[i].want;
++                        : obj_current(s, objs[i].handle) >= objs[i].want;
+          if (done) {
+             signaled++;
+             if (first < 0)
+@@ -1424,6 +1536,36 @@ kbase_sync_gpu_wait_ref(struct util_sync_provider *p, uint32_t handle,
+    return ret;
+ }
+ 
++/* Before the GPU gets to write an object: lets a deferred write finish that the
++ * CPU saw before it came. The GPU does not follow the queue of that write, and
++ * the late one would move the value back. This is rare, and short: the write
++ * waits for nothing any more. Drops the lock while it waits.
++ */
++static void
++write_landed(struct kbase_sync *s, uint32_t handle)
++{
++   struct kbase_sync_obj *obj;
++
++   if (obj_get(s, handle))
++      links_drop(s, handle);
++
++   while ((obj = obj_get(s, handle)) && obj->landing) {
++      queues_reap(s);
++      if (!obj->landing)
++         break;
++
++      int fd = os_dupfd_cloexec(s->queues[obj->write_queue].fence_fd);
++      if (fd < 0)
++         break;
++
++      mtx_unlock(&s->lock);
++      struct pollfd pfd = {.fd = fd, .events = POLLIN};
++      poll(&pfd, 1, -1);
++      close(fd);
++      mtx_lock(&s->lock);
++   }
++}
++
+ int
+ kbase_sync_gpu_signal_ref(struct util_sync_provider *p, uint32_t handle,
+                           uint64_t point, struct kbase_sync_ref *ref)
+@@ -1433,6 +1575,8 @@ kbase_sync_gpu_signal_ref(struct util_sync_provider *p, uint32_t handle,
+ 
+    mtx_lock(&s->lock);
+ 
++   write_landed(s, handle);
++
+    struct kbase_sync_obj *obj = obj_get(s, handle);
+    if (obj) {
+       /* A binary signal replaces the payload, as drm_syncobj does: once the
+@@ -1484,8 +1628,8 @@ kbase_sync_gpu_hold(struct util_sync_provider *p, const uint32_t *handles,
+          .retire = retire_handle,
+          .point = retire_point,
+       };
+-      obj_get(s, handles[i])->gpu_holds++;
+-      obj_get(s, retire_handle)->gpu_holds++;
++      obj_get(s, handles[i])->holds++;
++      obj_get(s, retire_handle)->holds++;
+    }
+    ret = 0;
+ 
+@@ -1570,6 +1714,10 @@ kbase_sync_finalize(struct util_sync_provider *p)
+       os_munmap(*chunk, KBASE_SYNC_CHUNK_SIZE);
+ 
+    util_dynarray_fini(&s->chunks);
++   util_dynarray_foreach(&s->objs, struct kbase_sync_obj, obj) {
++      if (obj->live)
++         util_dynarray_fini(&obj->links);
++   }
+    util_dynarray_fini(&s->holds);
+    util_dynarray_fini(&s->objs);
+    util_idalloc_fini(&s->handles);

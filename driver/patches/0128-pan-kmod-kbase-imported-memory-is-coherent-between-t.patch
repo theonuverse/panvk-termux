@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:24:24 +0100
+Subject: [PATCH 128/135] pan/kmod/kbase: imported memory is coherent between
+ the shader cores
+
+What: dma-buf imports and repeated mappings get BASE_MEM_COHERENT_LOCAL, as
+ the memory that the driver allocates does.
+Why: Without it a shader core reads what was in memory before another core wrote
+ to it. dEQP-VK.memory.dma_heap_memory.shader_access* failed now and then.
+How: The flag moves to kbase_base_mem_flags(), which all of them call.
+Reference: BASE_MEM_COHERENT_LOCAL in mali_base_mem_priv.h.
+Tested: Mali-G1-Ultra: the dma_heap_memory cases, 27 of 27 pass, before 5 fail.
+No functional change on: memory that is COHERENT_SYSTEM; the Panthor back-end.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 8c026eafa07..94aaa2cdea7 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -696,8 +696,10 @@ kbase_bo_init(struct kbase_kmod_bo *bo, struct pan_kmod_dev *dev,
+  * quietly give a non-coherent mapping. It never gives a coherent one to
+  * GPU_UNCACHED memory.
+  *
+- * COHERENT_SYSTEM already makes the GPU's own caches coherent; kbase refuses
+- * it together with COHERENT_LOCAL.
++ * COHERENT_LOCAL makes the caches of the shader cores coherent with each other.
++ * Vulkan has no barrier for that: without it, a core reads what was in memory
++ * before another core wrote to it. COHERENT_SYSTEM does it already, and kbase
++ * refuses both together.
+  */
+ static uint64_t
+ kbase_base_mem_flags(const struct pan_kmod_dev *dev, uint32_t flags)
+@@ -711,6 +713,9 @@ kbase_base_mem_flags(const struct pan_kmod_dev *dev, uint32_t flags)
+       mem_flags |=
+          BASE_MEM_COHERENT_SYSTEM | BASE_MEM_COHERENT_SYSTEM_REQUIRED;
+ 
++   if (!(mem_flags & BASE_MEM_COHERENT_SYSTEM))
++      mem_flags |= BASE_MEM_COHERENT_LOCAL;
++
+    return mem_flags;
+ }
+ 
+@@ -758,9 +763,6 @@ kbase_bo_alloc_native(struct pan_kmod_dev *dev,
+    uint64_t pages = DIV_ROUND_UP(size, 4096);
+    uint64_t mem_flags = kbase_base_mem_flags(dev, flags);
+ 
+-   if (!(mem_flags & BASE_MEM_COHERENT_SYSTEM))
+-      mem_flags |= BASE_MEM_COHERENT_LOCAL;
+-
+    if (flags & PAN_KMOD_BO_FLAG_CS_SYNC) {
+       /* CSF event memory. The kernel keeps a mapping of it, which its
+        * scheduler reads to decide whether a group suspended on a SYNC_WAIT
+@@ -1362,8 +1364,6 @@ kbase_vm_map_repeat(struct kbase_kmod_vm *vm, struct pan_kmod_vm_op *op)
+     */
+    uint64_t mem_flags = kbase_base_mem_flags(bo->base.dev, bo->base.flags);
+    mem_flags &= ~BASE_MEM_PROT_CPU_WR;
+-   if (!(mem_flags & BASE_MEM_COHERENT_SYSTEM))
+-      mem_flags |= BASE_MEM_COHERENT_LOCAL;
+ 
+    void *held[KBASE_REPEAT_ATTEMPTS];
+    unsigned held_count = 0;

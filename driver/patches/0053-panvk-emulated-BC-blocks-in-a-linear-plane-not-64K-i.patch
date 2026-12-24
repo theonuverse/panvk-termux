@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 16:24:17 +0100
-Subject: [PATCH 053/106] panvk: emulated BC blocks in a linear plane, not 64K
+Subject: [PATCH 053/135] panvk: emulated BC blocks in a linear plane, not 64K
  interleaved
 
 What: plane 0 of an emulated BC image (the blocks the application

@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:23:03 +0100
+Subject: [PATCH 135/135] kraid/schedule: keep the dependencies in lists, not
+ in bitsets
+
+What: The scheduler has a list of dependents for each instruction.
+Why: A bitset that holds instruction n has n bits. With the usual dependency
+ on the instruction just before that is n^2 / 16 bytes for a block: more than
+ 4 GB for a compute shader that writes an array of 262,128 bytes, and Android
+ ends the program.
+How: An instruction can be in a list twice, then it also counts twice. When it
+ becomes ready stays the same, so the schedule does too.
+Reference: DepTracker.
+Tested: Mali-G1-Ultra: dEQP-VK.spirv_assembly.constant_data, the case with
+ 131,072 stores: 566 MB for the whole program, before stopped at 4 GB. All
+ 1,602 cases pass.
+No functional change on: any shader, only memory.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/compiler/kraid/schedule.rs | 20 ++++++++++----------
+ 1 file changed, 10 insertions(+), 10 deletions(-)
+
+diff --git a/src/panfrost/compiler/kraid/schedule.rs b/src/panfrost/compiler/kraid/schedule.rs
+index cea00702851..c9e87ee1f78 100644
+--- a/src/panfrost/compiler/kraid/schedule.rs
++++ b/src/panfrost/compiler/kraid/schedule.rs
+@@ -50,9 +50,11 @@ fn uses_var_hidden(op: &Op) -> bool {
+ }
+ 
+ struct DepTracker {
+-    /// For each instruction, the bitset of instructions which depend on it
+-    deps: Vec<BitSet<usize>>,
+-    /// For each instruction, the number of instructions it depends on
++    /// For each instruction, the instructions which depend on it.  One can be
++    /// there more than once.  (Not a bitset: that has a bit for every
++    /// instruction before, which is gigabytes for 100,000 instructions.)
++    deps: Vec<Vec<usize>>,
++    /// For each instruction, how often it is in deps
+     count: Vec<u32>,
+     /// Bitset of instructions for which count == 0
+     ready: BitSet<usize>,
+@@ -65,10 +67,9 @@ impl DepTracker {
+     }
+ 
+     fn add_dep(&mut self, ip: usize, dep_ip: usize) {
+-        if self.deps[ip].insert(dep_ip) {
+-            self.count[dep_ip] += 1;
+-            self.ready.remove(dep_ip);
+-        }
++        self.deps[ip].push(dep_ip);
++        self.count[dep_ip] += 1;
++        self.ready.remove(dep_ip);
+     }
+ 
+     fn ready(&self) -> impl Iterator<Item = usize> + use<'_> {
+@@ -80,19 +81,18 @@ impl DepTracker {
+         debug_assert!(self.ready.contains(ip));
+ 
+         self.ready.remove(ip);
+-        for dep_ip in self.deps[ip].iter() {
++        for dep_ip in std::mem::take(&mut self.deps[ip]) {
+             self.count[dep_ip] -= 1;
+             if self.count[dep_ip] == 0 {
+                 self.ready.insert(dep_ip);
+             }
+         }
+-        self.deps[ip].clear();
+     }
+ 
+     fn for_block(block: &BasicBlock, body_range: Range<usize>) -> DepTracker {
+         let instr_count = block.instrs.len();
+         let mut deps = DepTracker {
+-            deps: (0..instr_count).map(|_| BitSet::new()).collect(),
++            deps: vec![Vec::new(); instr_count],
+             count: (0..instr_count).map(|_| 0_u32).collect(),
+             ready: BitSet::new(),
+         };

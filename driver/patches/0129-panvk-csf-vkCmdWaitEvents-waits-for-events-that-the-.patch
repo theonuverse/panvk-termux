@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:24:24 +0100
+Subject: [PATCH 129/135] panvk/csf: vkCmdWaitEvents waits for events that the
+ host sets
+
+What: A wait with the HOST stage as source waits.
+Why: The host is no subqueue, so no subqueue waited for it: commands after the
+ wait could run before vkSetEvent().
+How: vkSetEvent() sets the event for every subqueue. Each destination subqueue
+ waits for its own. With HOST as destination too, all of them wait: the old
+ vkCmdWaitEvents() is such a wait and a barrier after it in the runtime.
+Reference: Vulkan 1.4, vkCmdWaitEvents2.
+Tested: Mali-G1-Ultra: tools/gfx-test event, 220 cases: 0 wrong.
+No functional change on: waits without the HOST stage.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_event.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
+index 4b94b3dcd9e..c932ba266ea 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
+@@ -201,6 +201,23 @@ cmd_wait_event(struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event,
+    uint32_t exec_mask = dst_mask;
+    enum panvk_subqueue_id exec = panvk_crc_exec_subqueue(exec_mask);
+ 
++   /* The host is no subqueue, so deps has no wait for it. vkSetEvent() sets the
++    * event for all subqueues: each one that has to wait takes its own. With the
++    * host as destination too, a barrier after it can make any of them depend on
++    * the event. vkCmdWaitEvents() of the runtime is such a pair.
++    */
++   if (vk_collect_dependency_info_src_stages(info) &
++       VK_PIPELINE_STAGE_2_HOST_BIT) {
++      uint32_t host_mask = dst_mask | BITFIELD_BIT(exec);
++
++      if (vk_collect_dependency_info_dst_stages(info) &
++          VK_PIPELINE_STAGE_2_HOST_BIT)
++         host_mask = BITFIELD_MASK(PANVK_SUBQUEUE_COUNT);
++
++      u_foreach_bit(i, host_mask)
++         deps.dst[i].wait_subqueue_mask |= BITFIELD_BIT(i);
++   }
++
+    if (has_wait_ops) {
+       uint32_t event_src_mask = 0;
+ 

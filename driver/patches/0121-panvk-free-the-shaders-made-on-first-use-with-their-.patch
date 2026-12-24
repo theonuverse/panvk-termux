@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:24:24 +0100
+Subject: [PATCH 121/135] panvk: free the shaders made on first use with their
+ own allocator
+
+What: The polygon mode and transform feedback geometry shaders of a vertex
+ shader are freed with the device's allocator.
+Why: They are allocated with it, in a draw, where there is no pAllocator. But
+ they were freed with the one that the application gives to
+ vkDestroyPipeline(), which may be another.
+How: NULL instead of pAllocator.
+Reference: get_polygon_mode_gs(), get_xfb_gs().
+Tested: Mali-G1-Ultra: tools/gs-test check, 3,040 cases, 0 wrong.
+No functional change on: applications without allocation callbacks.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 0a5298f97ad..290d56f1bf1 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1824,13 +1824,12 @@ panvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
+    for (unsigned m = 0; m < ARRAY_SIZE(shader->polygon_gs); m++) {
+       for (unsigned i = 0; i < ARRAY_SIZE(shader->polygon_gs[m]); i++) {
+          if (shader->polygon_gs[m][i])
+-            panvk_shader_destroy(vk_dev, &shader->polygon_gs[m][i]->vk,
+-                                 pAllocator);
++            panvk_shader_destroy(vk_dev, &shader->polygon_gs[m][i]->vk, NULL);
+       }
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(shader->xfb_gs); i++) {
+       if (shader->xfb_gs[i])
+-         panvk_shader_destroy(vk_dev, &shader->xfb_gs[i]->vk, pAllocator);
++         panvk_shader_destroy(vk_dev, &shader->xfb_gs[i]->vk, NULL);
+    }
+ 
+    vk_shader_free(vk_dev, pAllocator, &shader->vk);

@@ -1,0 +1,346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:46:02 +0100
+Subject: [PATCH 118/135] panvk/csf: run vertex and evaluation shaders that
+ write memory once
+
+What: From v12 on, a vertex or tessellation evaluation shader with stores or
+ atomics runs as a compute shader, and a passthrough geometry shader draws what
+ it wrote. Where it has to stay in the vertex stage (a multiview pass whose
+ shader asks for the view), the compiler lets only one of its runs write.
+Why: The hardware runs the shader of a visible vertex twice, for the position
+ and for the varyings, so a counter ended at twice the number of vertices. It
+ can also start such a run over while other programs use the GPU: then even
+ stores that only the position run may do happened twice.
+How: panvk_shader::single_run, and the passthrough geometry shader that
+ transform feedback uses already. A barrier after such stores waits for the
+ vertex/tiler stream itself.
+Reference: docs/LESSONS.md; docs/FINISH-DRIVER.md, step 3.
+Tested: Mali-G1-Ultra: tools/gfx-test vs, 1995 cases, 0 wrong: every vertex
+ counted once, the values it wrote and the image, in all topologies, with
+ indices, instances, restart and indirect draws, up to 300,000 vertices. 18,000
+ runs of 6 processes at once: 0 wrong (in the vertex stage some were).
+No functional change on: v10, v11; shaders that write no memory.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/compiler/bifrost/bifrost_nir.c   | 16 +++--
+ src/panfrost/compiler/meson.build             |  1 +
+ src/panfrost/compiler/pan_compiler.h          |  5 ++
+ src/panfrost/compiler/pan_nir.h               |  1 +
+ .../compiler/pan_nir_vs_side_effects.c        | 60 +++++++++++++++++++
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h    |  7 ++-
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c | 11 +++-
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   | 12 ++--
+ src/panfrost/vulkan/panvk_shader.h            | 13 ++--
+ src/panfrost/vulkan/panvk_vX_shader.c         | 19 +++++-
+ 10 files changed, 125 insertions(+), 20 deletions(-)
+ create mode 100644 src/panfrost/compiler/pan_nir_vs_side_effects.c
+
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
+index db47d63a4eb..3b61eb849d6 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -808,8 +808,14 @@ bifrost_postprocess_nir(nir_shader *nir,
+ 
+       info->vs.idvs = bi_should_idvs(nir, inputs);
+ 
+-      if (info->vs.idvs && nir->info.writes_memory)
+-         NIR_PASS(_, nir, bifrost_nir_lower_vs_atomics);
++      info->vs.side_effects = info->vs.idvs && nir->info.writes_memory;
++
++      if (info->vs.side_effects) {
++         if (gpu_arch >= 12)
++            NIR_PASS(_, nir, pan_nir_lower_vs_side_effects);
++         else
++            NIR_PASS(_, nir, bifrost_nir_lower_vs_atomics);
++      }
+ 
+       /* Needs to run after lower_vs_atomics as it inserts operations between
+        * ssbo_atomic and store_output */
+@@ -1451,9 +1457,11 @@ bifrost_compile_shader_nir(nir_shader *nir,
+    unsigned arch = inputs->arch;
+ 
+    /* Apply special transformation to IDVS_ALL shaders before late
+-    * optimization loop. */
++    * optimization loop. It makes a copy of the shader for each kind of output.
++    * With stores and atomics, a thread that writes two kinds of outputs must
++    * not run two copies. */
+    if (nir->info.stage == MESA_SHADER_VERTEX && info->vs.idvs &&
+-       (arch >= 12)) {
++       !info->vs.side_effects && (arch >= 12)) {
+       bifrost_handle_unified_idvs_shader(nir);
+    }
+ 
+diff --git a/src/panfrost/compiler/meson.build b/src/panfrost/compiler/meson.build
+index bc310647a90..c2df91f5745 100644
+--- a/src/panfrost/compiler/meson.build
++++ b/src/panfrost/compiler/meson.build
+@@ -26,6 +26,7 @@ libpanfrost_compiler_files = files(
+   'pan_nir_lower_vertex_id.c',
+   'pan_nir_lower_vs_inputs.c',
+   'pan_nir_lower_vs_outputs.c',
++  'pan_nir_vs_side_effects.c',
+   'pan_nir_opt_push_ubo.c',
+   'pan_nir_resize_varying_io.c',
+   'pan_nir_xfb.c',
+diff --git a/src/panfrost/compiler/pan_compiler.h b/src/panfrost/compiler/pan_compiler.h
+index 9073808b67c..d2632957061 100644
+--- a/src/panfrost/compiler/pan_compiler.h
++++ b/src/panfrost/compiler/pan_compiler.h
+@@ -499,6 +499,11 @@ struct pan_shader_info {
+          /* Set if Index-Driven Vertex Shading is in use */
+          bool idvs;
+ 
++         /* If IDVS is used, whether the shader writes memory (other than its
++          * outputs), see pan_nir_lower_vs_side_effects()
++          */
++         bool side_effects;
++
+          /* If IDVS is used, whether a varying shader is used */
+          bool secondary_enable;
+ 
+diff --git a/src/panfrost/compiler/pan_nir.h b/src/panfrost/compiler/pan_nir.h
+index 3b059d51378..3e47bb5d3cf 100644
+--- a/src/panfrost/compiler/pan_nir.h
++++ b/src/panfrost/compiler/pan_nir.h
+@@ -213,6 +213,7 @@ bool pan_nir_lower_noperspective_vs(nir_shader *shader);
+ 
+ bool pan_nir_lower_vs_inputs(nir_shader *shader);
+ 
++bool pan_nir_lower_vs_side_effects(nir_shader *shader);
+ bool pan_nir_lower_vs_outputs(nir_shader *shader, unsigned arch,
+                               const struct pan_varying_layout *varying_layout,
+                               bool has_idvs, bool *needs_extended_fifo);
+diff --git a/src/panfrost/compiler/pan_nir_vs_side_effects.c b/src/panfrost/compiler/pan_nir_vs_side_effects.c
+new file mode 100644
+index 00000000000..136daf005e1
+--- /dev/null
++++ b/src/panfrost/compiler/pan_nir_vs_side_effects.c
+@@ -0,0 +1,60 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "bifrost/valhall/valhall.h"
++#include "nir_builder.h"
++#include "pan_nir.h"
++
++/* Stores and atomics of vertex shaders on 5th Gen (v12+).
++ *
++ * The hardware runs a vertex shader twice: once for the position and the
++ * attributes of every vertex, and once more for the varyings of the vertices
++ * that belong to something visible. In the first run there is no memory for
++ * the varyings yet, so one run cannot do it all. What the shader writes to
++ * memory belongs to the first run.
++ *
++ * That is not enough for exactly one write per vertex: when the hardware stops
++ * a draw to let another context run, it can start vertices again afterwards.
++ * A driver that wants exactly one has to run the shader as a compute shader.
++ */
++static bool
++lower_side_effect(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
++{
++   if (!nir_intrinsic_writes_external_memory(intr))
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++
++   nir_def *first_run = nir_i2b(
++      b, nir_iand_imm(b, nir_load_shader_output_pan(b),
++                      VA_SHADER_OUTPUT_POSITION_BIT));
++
++   nir_if *nif = nir_push_if(b, first_run);
++   nir_intrinsic_instr *clone =
++      nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
++   nir_builder_instr_insert(b, &clone->instr);
++
++   if (nir_intrinsic_infos[intr->intrinsic].has_dest) {
++      nir_push_else(b, nif);
++      nir_def *zero =
++         nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
++      nir_pop_if(b, nif);
++      nir_def_replace(&intr->def, nir_if_phi(b, &clone->def, zero));
++   } else {
++      nir_pop_if(b, nif);
++      nir_instr_remove(&intr->instr);
++   }
++
++   return true;
++}
++
++bool
++pan_nir_lower_vs_side_effects(nir_shader *nir)
++{
++   assert(nir->info.stage == MESA_SHADER_VERTEX);
++
++   return nir_shader_intrinsics_pass(nir, lower_side_effect, nir_metadata_none,
++                                     NULL);
++}
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index 58248289d8a..567ab519ec4 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -1071,13 +1071,14 @@ panvk_get_subqueue_stages(struct panvk_device *dev,
+     * before advertising GS/XFB unconditionally, to avoid performance
+     * regressions.
+     *
+-    * Transform feedback, polygon modes and tessellation use the compute VS
+-    * without a geometry shader.
++    * Transform feedback, polygon modes, tessellation and a VS that writes
++    * memory use the compute VS without a geometry shader.
+     */
+    const struct vk_features *features = &dev->vk.enabled_features;
+    bool may_compute_vs =
+       features->geometryShader || features->tessellationShader ||
+-      features->transformFeedback || features->fillModeNonSolid;
++      features->transformFeedback || features->fillModeNonSolid ||
++      features->vertexPipelineStoresAndAtomics;
+ 
+    switch (subqueue) {
+    case PANVK_SUBQUEUE_VERTEX_TILER:
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 4630e30f434..0c4df4c1b35 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -440,9 +440,16 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
+           BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER)) {
+          /* the self-wait is still needed to synchronize across subqueues
+           * though, so we can't drop it if any other subqueues wait on the
+-          * tiler subqueue
++          * tiler subqueue, nor if a shader of the tiler subqueue writes
++          * memory
+           */
+-         bool self_wait_needed = false;
++         const VkPipelineStageFlags2 vt_shaders =
++            VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
++            VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT;
++         bool self_wait_needed =
++            dev->vk.enabled_features.vertexPipelineStoresAndAtomics &&
++            (vk_filter_src_access_flags2(src.stages & vt_shaders, src.access) &
++             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+          for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+             if (i != PANVK_SUBQUEUE_VERTEX_TILER)
+                self_wait_needed |=
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index ef81ff3f381..5ca05ede959 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4904,8 +4904,8 @@ static void panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
+                                  struct panvk_draw_info draw);
+ 
+ /* A VS or TES with transform feedback and no GS draws through a passthrough GS
+- * while a transform feedback pass is active. It takes the GS slot for this
+- * draw. */
++ * while a transform feedback pass is active, and one that writes memory
++ * (single_run) always. It takes the GS slot for this draw. */
+ static void
+ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+ {
+@@ -4915,9 +4915,8 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       (struct panvk_shader *)(tes ? tes : cmdbuf->state.gfx.vs.shader);
+    const enum mesa_prim prim =
+       tes ? tess_output_prim(&tes->tess_info) : u_decomposed_prim(draw.prim);
++   const bool xfb = cmdbuf->state.xfb.active && vs && vs->xfb.output_count > 0;
+    const bool no_gs = cmdbuf->state.gfx.gs.shader == NULL && vs;
+-   const bool use_passthrough =
+-      no_gs && cmdbuf->state.xfb.active && vs->xfb.output_count > 0;
+ 
+    /* VK_POLYGON_MODE_LINE/POINT: a triangle draw without GS goes through the
+     * polygon-mode GS. Transform feedback keeps its passthrough GS (filled
+@@ -4925,10 +4924,13 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    const struct vk_rasterization_state *rs =
+       &cmdbuf->vk.dynamic_graphics_state.rs;
+    const bool use_polygon_gs =
+-      no_gs && !use_passthrough && rs->polygon_mode != VK_POLYGON_MODE_FILL &&
++      no_gs && !xfb && rs->polygon_mode != VK_POLYGON_MODE_FILL &&
+       prim == MESA_PRIM_TRIANGLES &&
+       panvk_sw_vs_variant(vs)->bin_size != 0;
+ 
++   const bool use_passthrough =
++      no_gs && !use_polygon_gs && (xfb || vs->single_run);
++
+    if (!use_passthrough && !use_polygon_gs) {
+       panvk_cmd_draw_inner(cmdbuf, draw);
+       return;
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index 02a870235ce..6fae9b6fc63 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -548,13 +548,18 @@ struct panvk_shader {
+    struct poly_gs_info gs_info;
+    struct panvk_tess_info tess_info;
+ 
++   /* Vertex and tessellation evaluation shaders that write memory: run as a
++    * compute shader even without a geometry shader. In the vertex stage the
++    * hardware runs them more than once, see pan_nir_lower_vs_side_effects() */
++   bool single_run;
++
+    /* output_count == 0 when the shader has no transform feedback */
+    struct panvk_xfb_info xfb;
+ 
+-   /* Vertex and tessellation evaluation shaders with XFB and no GS in the
+-    * pipeline: the passthrough GS for points, lines, triangles and the last
+-    * two with adjacency (see get_xfb_passthrough_gs()). Built on first use,
+-    * not serialized, freed with the VS. */
++   /* Vertex and tessellation evaluation shaders with XFB (or single_run) and no
++    * GS in the pipeline: the passthrough GS for points, lines, triangles and
++    * the last two with adjacency (see get_xfb_passthrough_gs()). Built on first
++    * use, not serialized, freed with the VS. */
+    struct panvk_shader *xfb_gs[5];
+ 
+    /* The same for VK_POLYGON_MODE_LINE/POINT and no GS: the
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 882ab1ba2c4..0a5298f97ad 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2196,6 +2196,18 @@ panvk_compile_shader(struct panvk_device *dev,
+                       info->set_layouts, info->robustness,
+                       state, &shader->desc_info);
+ 
++#if PAN_ARCH >= 12
++      /* The compute version knows no views. The hardware sends what it draws to
++       * all of them, so that is only a problem for a VS that asks for its view:
++       * such a VS stays in the vertex stage. */
++      shader->single_run =
++         info->nir->info.writes_memory && !info->nir->info.internal &&
++         !(inputs.view_mask && BITSET_TEST(info->nir->info.system_values_read,
++                                           SYSTEM_VALUE_VIEW_INDEX));
++      if (shader->single_run)
++         next_stage_mask |= VK_SHADER_STAGE_GEOMETRY_BIT;
++#endif
++
+       /* If this VS or TES might get paired with a geometry shader, or the VS
+        * with a tessellation shader, then we'll use the compute version in that
+        * case.
+@@ -2993,6 +3005,7 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+    }
+ 
+    if (panvk_stage_has_xfb(shader->vk.stage)) {
++      shader->single_run = blob_read_uint8(blob);
+       blob_copy_bytes(blob, &shader->xfb, sizeof(shader->xfb));
+       if (blob->overrun || shader->xfb.output_count > PANVK_MAX_XFB_OUTPUTS)
+          return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+@@ -3114,8 +3127,10 @@ panvk_shader_serialize(struct vk_device *vk_dev,
+    if (panvk_stage_is_tess(shader->vk.stage))
+       blob_write_bytes(blob, &shader->tess_info, sizeof(shader->tess_info));
+ 
+-   if (panvk_stage_has_xfb(shader->vk.stage))
++   if (panvk_stage_has_xfb(shader->vk.stage)) {
++      blob_write_uint8(blob, shader->single_run);
+       blob_write_bytes(blob, &shader->xfb, sizeof(shader->xfb));
++   }
+ 
+    panvk_shader_foreach_variant(shader, variant) {
+       panvk_shader_serialize_variant(vk_dev, variant, blob);
+@@ -3721,7 +3736,7 @@ VkResult panvk_per_arch(get_xfb_passthrough_gs)(
+ 
+    assert(vs->vk.stage == MESA_SHADER_VERTEX ||
+           vs->vk.stage == MESA_SHADER_TESS_EVAL);
+-   assert(xfb->output_count > 0);
++   assert(xfb->output_count > 0 || vs->single_run);
+ 
+    unsigned slot;
+    switch (decomposed_prim) {

@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:46:02 +0100
+Subject: [PATCH 120/135] panvk/csf: vertexPipelineStoresAndAtomics without an
+ option
+
+What: Advertise vertexPipelineStoresAndAtomics from v13 on, and drop the option
+ pan_enable_vertex_pipeline_stores_atomics and its entry for ANGLE.
+Why: The option was off because the stores of a vertex shader happened more
+ than once. Now every store happens once, also in geometry and tessellation
+ shaders. Direct3D 11.1 needs the feature.
+How: Behind panvk_enable_gs_xfb, as such shaders use the same path.
+Reference: docs/PLAN-FEDORA-PANVK.md, D-0024.
+Tested: Mali-G1-Ultra: see the commits before; the CTS cases that write memory
+ in the vertex, tessellation and geometry stages (docs/CTS.md).
+No functional change on: v12 and older; with panvk_enable_gs_xfb=false.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/00-panvk-defaults.conf     | 9 ---------
+ src/panfrost/vulkan/panvk_drirc_gen.py         | 9 +++------
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 5 +++--
+ 3 files changed, 6 insertions(+), 17 deletions(-)
+
+diff --git a/src/panfrost/vulkan/00-panvk-defaults.conf b/src/panfrost/vulkan/00-panvk-defaults.conf
+index 0a0eded9814..dc9db6f9672 100644
+--- a/src/panfrost/vulkan/00-panvk-defaults.conf
++++ b/src/panfrost/vulkan/00-panvk-defaults.conf
+@@ -1,15 +1,6 @@
+ <?xml version="1.0"?>
+ <driconf>
+     <device driver="panvk">
+-        <engine engine_name_match="ANGLE">
+-            <!--
+-               ANGLE requires VK_EXT_transform_feedback or vertexPipelineStoresAndAtomics
+-               to enable OpenGL 3.1 support. As we currently don't support this extension,
+-               we enable support for vertexPipelineStoresAndAtomics to allow XFB emulation
+-               on hardware without speculative behaviors around vertices.
+-               -->
+-            <option name="pan_enable_vertex_pipeline_stores_atomics" value="true" />
+-        </engine>
+         <!--
+            KWin through Zink: with geometry shaders and transform feedback
+            Zink offers OpenGL ES 3.1 and KWin composites about 44% slower
+diff --git a/src/panfrost/vulkan/panvk_drirc_gen.py b/src/panfrost/vulkan/panvk_drirc_gen.py
+index a19e3b7fbf5..a91ce404586 100644
+--- a/src/panfrost/vulkan/panvk_drirc_gen.py
++++ b/src/panfrost/vulkan/panvk_drirc_gen.py
+@@ -29,17 +29,14 @@ def declare_options():
+             "Bitmask of shader cores that may be used for fragment jobs. "
+             "If unset, defaults to scheduling across all available cores.",
+             c_name="fragment_core_mask"),
+-        B("pan_enable_vertex_pipeline_stores_atomics", False,
+-          "Enable vertexPipelineStoresAndAtomics on v13+ (This cannot work on older "
+-          "generation because of speculative behaviors around vertices)",
+-          c_name="enable_vertex_pipeline_stores_atomics"),
+         B("pan_force_enable_shader_atomics", False,
+           "Enable fragmentStoresAndAtomics and vertexPipelineStoresAndAtomics on any "
+           "architecture. (This may not work reliably and is for debug purposes only!)",
+           c_name="force_enable_shader_atomics"),
+         B("panvk_enable_gs_xfb", True,
+-          "Advertise geometryShader, tessellationShader, transformFeedback "
+-          "and primitives generated queries (v10+ only; set to false to turn "
++          "Advertise geometryShader, tessellationShader, transformFeedback, "
++          "primitives generated queries and, on v13+, "
++          "vertexPipelineStoresAndAtomics (v10+ only; set to false to turn "
+           "them off)",
+           c_name="enable_gs_xfb"),
+         B("panvk_bcn_emulation", True,
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 919cd38dae0..5146a30eb12 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -342,9 +342,10 @@ panvk_per_arch(get_physical_device_features)(
+       .occlusionQueryPrecise = true,
+       .pipelineStatisticsQuery = false,
+       /* On v13+, the hardware isn't speculatively referencing to invalid
+-         indices anymore. */
++         indices anymore. Shaders that write memory run as compute shaders, see
++         panvk_shader::single_run. */
+       .vertexPipelineStoresAndAtomics =
+-         (PAN_ARCH >= 13 && instance->drirc.misc.enable_vertex_pipeline_stores_atomics) ||
++         (PAN_ARCH >= 13 && instance->drirc.misc.enable_gs_xfb) ||
+          instance->drirc.misc.force_enable_shader_atomics,
+       .fragmentStoresAndAtomics = true,
+       .shaderTessellationAndGeometryPointSize =

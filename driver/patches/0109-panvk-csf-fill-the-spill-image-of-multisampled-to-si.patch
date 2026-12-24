@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:39:32 +0100
+Subject: [PATCH 109/135] panvk/csf: fill the spill image of multisampled to
+ single-sampled passes
+
+What: In the first part of an incremental render, every tile is written to the
+ spill image if the attachment is loaded from another image.
+Why: With VK_EXT_multisampled_render_to_single_sampled and LOAD_OP_LOAD, tiles
+ without geometry in the first part had wrong contents afterwards. The hardware
+ neither loads nor stores such a tile, so the hidden multisampled image was not
+ written there, and the next part loaded what happened to be in it. For other
+ attachments the spill image is the attachment itself and has the contents.
+How: The descriptors of the first part get a store that is always done for the
+ attachments with a preload view. pan_fix_frame_shader_mode() then makes the
+ load of these tiles unconditional as well.
+Reference: Vulkan 1.4, "Multisampled Render to Single Sampled"; docs/FINISH-DRIVER.md,
+ step 1.
+Tested: Mali-G1-Ultra, tools/ir-test ms2ss, 2x to 16x, colour, depth and stencil,
+ also only one of the two bound: 16 cases were wrong with a heap of two or three
+ chunks, all are right now and equal to the normal heap's image.
+No functional change on: attachments that are loaded from themselves, render
+ passes that fit into the heap.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 20 +++++++++++++++++---
+ 1 file changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 8f4ea5b8e66..23d332bb8c6 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -2331,6 +2331,19 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
+    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_FRAGMENT);
+    invalidate_unselected_crc_rts(b, &fbd_info);
+ 
++   /* A tile without geometry is neither loaded nor stored, which leaves the
++    * spill image as it is. That is right when it holds the attachment's
++    * contents already, but a multisampled render to single-sampled loads from
++    * another image: the first part has to fill all of the spill image.
++    */
++   struct pan_fb_store first_store = render->fb.spill.store;
++   for (uint32_t rt = 0; rt < render->fb.layout.rt_count; rt++) {
++      if (render->color_attachments.preload_iviews[rt])
++         first_store.rts[rt].always = true;
++   }
++   if (render->z_attachment.preload_iview || render->s_attachment.preload_iview)
++      first_store.zs.always = first_store.s.always = true;
++
+    uint64_t ir_fbds[PANVK_IR_PASS_COUNT];
+    for (uint32_t ir_pass = 0; ir_pass < PANVK_IR_PASS_COUNT; ir_pass++) {
+       struct pan_ptr pass_fbds =
+@@ -2340,9 +2353,10 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+       uint32_t ir_view_mask_temp = cmdbuf->state.gfx.render.view_mask;
+-      const struct pan_fb_store *ir_store = ir_pass == PANVK_IR_LAST_PASS
+-                                               ? &render->fb.store
+-                                               : &render->fb.spill.store;
++      const struct pan_fb_store *ir_store =
++         ir_pass == PANVK_IR_FIRST_PASS  ? &first_store
++         : ir_pass == PANVK_IR_LAST_PASS ? &render->fb.store
++                                         : &render->fb.spill.store;
+ #if PAN_ARCH == 10
+       /* IR processes only part of the original render and cannot maintain
+        * the full-frame CRC table, so disable CRC and ETE in copied FBDs.

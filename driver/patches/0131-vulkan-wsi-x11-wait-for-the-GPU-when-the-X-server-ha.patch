@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:24:24 +0100
+Subject: [PATCH 131/135] vulkan/wsi/x11: wait for the GPU when the X server
+ has no device
+
+What: On an X server with DRI3 but without a device, an image is presented
+ only when the GPU has finished it and the CPU can read it, in every present
+ mode.
+Why: Android has no render node (/dev/dri). Its X servers take dma-bufs through
+ DRI3 all the same (Termux:X11, and Xwayland with Pave's patch), but DRI3Open
+ fails there, and they read the buffers with the CPU. They know nothing of the
+ fences in a dma-buf: FIFO and IMMEDIATE showed images that were not finished.
+ MAILBOX was right, because Mesa waits for that one already.
+How: A failing DRI3Open marks the swapchain. Its present thread waits for the
+ fence of the image, then does the cache maintenance (DMA_BUF_IOCTL_SYNC), and
+ presents the pixmap as before. There is no copy on our side.
+Reference: docs/PLAN-FEDORA-PANVK.md, D-0030; loriePixmapFromFds() of
+ Termux:X11.
+Tested: Mali-G1-Ultra: tools/gfx-test x11, every pixel of images in 6 sizes, 3
+ present modes and with resizing: 21 cases right on Termux:X11 (before 11 of
+ them wrong) and on Plasma's Xwayland. dEQP-VK.wsi.xcb: all 4,029 cases on
+ both, 0 fail. vkcube and glxgears run on both.
+No functional change on: X servers that have a device; software drivers.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/vulkan/wsi/wsi_common_drm.c     | 22 +++++++++++++++++++
+ src/vulkan/wsi/wsi_common_private.h |  3 +++
+ src/vulkan/wsi/wsi_common_x11.c     | 34 ++++++++++++++++++++++++-----
+ 3 files changed, 53 insertions(+), 6 deletions(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_drm.c b/src/vulkan/wsi/wsi_common_drm.c
+index dbf65b2d423..234e27b8bd1 100644
+--- a/src/vulkan/wsi/wsi_common_drm.c
++++ b/src/vulkan/wsi/wsi_common_drm.c
+@@ -86,6 +86,28 @@ wsi_dma_buf_import_sync_file(int dma_buf_fd, int sync_file_fd)
+    return VK_SUCCESS;
+ }
+ 
++/**
++ * Let another process read with the CPU what the GPU wrote to a dma-buf.
++ */
++VkResult
++wsi_dma_buf_sync_for_cpu_read(int dma_buf_fd)
++{
++   static const uint64_t flags[] = {
++      DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
++      DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ,
++   };
++
++   for (uint32_t i = 0; i < ARRAY_SIZE(flags); i++) {
++      struct dma_buf_sync sync = { .flags = flags[i] };
++      if (drmIoctl(dma_buf_fd, DMA_BUF_IOCTL_SYNC, &sync)) {
++         mesa_loge("MESA: failed to sync a dma-buf '%s'", strerror(errno));
++         return VK_ERROR_DEVICE_LOST;
++      }
++   }
++
++   return VK_SUCCESS;
++}
++
+ /**
+  * Returns whether we can do import/export of fences from dma-bufs.
+  *
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 58b592a481c..deba06a20c3 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -508,6 +508,9 @@ wsi_drm_wait_for_explicit_sync_release(struct wsi_swapchain *chain,
+ VkResult
+ wsi_drm_init_swapchain_implicit_sync(struct wsi_swapchain *chain);
+ 
++VkResult
++wsi_dma_buf_sync_for_cpu_read(int dma_buf_fd);
++
+ #endif
+ 
+ struct wsi_interface {
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+index e33f6263a33..0f2b4380f87 100644
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -179,10 +179,12 @@ wsi_dri3_open(xcb_connection_t *conn,
+  *
+  * This returns true when no device could be retrieved from the X server or when
+  * the information for the X server device indicate that it is the same device.
++ *
++ * has_device tells whether the X server has a device at all.
+  */
+ static bool
+ wsi_x11_check_dri3_compatible(const struct wsi_device *wsi_dev,
+-                              xcb_connection_t *conn)
++                              xcb_connection_t *conn, bool *has_device)
+ {
+    xcb_screen_iterator_t screen_iter =
+       xcb_setup_roots_iterator(xcb_get_setup(conn));
+@@ -192,6 +194,7 @@ wsi_x11_check_dri3_compatible(const struct wsi_device *wsi_dev,
+     * assume our local device is compatible.
+     */
+    int dri3_fd = wsi_dri3_open(conn, screen->root, None);
++   *has_device = dri3_fd != -1;
+    if (dri3_fd == -1)
+       return true;
+ 
+@@ -1297,6 +1300,9 @@ struct x11_swapchain {
+    struct wsi_swapchain                        base;
+ 
+    bool                                         has_dri3_modifiers;
++   /* An X server without a DRI3 device reads the images with the CPU. It does
++    * not know the fences of a dma-buf, and does no cache maintenance for it. */
++   bool                                         server_reads_with_cpu;
+    bool                                         has_mit_shm;
+    bool                                         has_async_may_tear;
+    bool                                         msc_estimate_is_stable;
+@@ -2518,11 +2524,13 @@ x11_manage_present_queue(void *state)
+ 
+       /* Not necessary to block when we have explicit sync. Otherwise, block
+        * for MAILBOX present mode on Xorg (the latest image in the queue might
+-       * not be fully rendered at present time).
++       * not be fully rendered at present time), and in every mode when the X
++       * server would not wait for the image itself.
+        */
+       bool need_fence_wait = !chain->base.image_info.explicit_sync &&
+-                             !wsi_conn->is_xwayland &&
+-                             present_mode == VK_PRESENT_MODE_MAILBOX_KHR;
++                             ((!wsi_conn->is_xwayland &&
++                               present_mode == VK_PRESENT_MODE_MAILBOX_KHR) ||
++                              chain->server_reads_with_cpu);
+ 
+       bool need_timing_fence_wait = x11_swapchain_present_timing_is_out_of_order_completion(
+             chain, wsi_conn, &chain->images[image_index].timing_request);
+@@ -2538,6 +2546,15 @@ x11_manage_present_queue(void *state)
+          }
+       }
+ 
++#ifdef HAVE_X11_DRM
++      if (chain->server_reads_with_cpu) {
++         result = wsi_dma_buf_sync_for_cpu_read(
++            chain->images[image_index].base.dma_buf_fd);
++         if (result != VK_SUCCESS)
++            break;
++      }
++#endif
++
+       mtx_lock(&chain->thread_state_lock);
+ 
+       /* In IMMEDIATE and MAILBOX modes, there is a risk that we have exhausted the presentation queue,
+@@ -2929,9 +2946,11 @@ wsi_x11_swapchain_query_dri3_modifiers_changed(struct x11_swapchain *chain)
+    uint32_t bit_depth = geometry->depth;
+    free(geometry);
+ 
++   bool has_device;
+    drm_image_params = (struct wsi_drm_image_params){
+       .base.image_type = WSI_IMAGE_TYPE_DRM,
+-      .same_gpu = wsi_x11_check_dri3_compatible(wsi_device, chain->conn),
++      .same_gpu = wsi_x11_check_dri3_compatible(wsi_device, chain->conn,
++                                                &has_device),
+       .explicit_sync = chain->base.image_info.explicit_sync,
+    };
+ 
+@@ -3345,6 +3364,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    struct wsi_base_image_params *image_params = NULL;
+    struct wsi_cpu_image_params cpu_image_params;
+    uint64_t *modifiers[2] = {NULL, NULL};
++   bool server_has_device = true;
+    if (wsi_device->sw) {
+       cpu_image_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+@@ -3355,7 +3375,8 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+ #ifdef HAVE_X11_DRM
+       drm_image_params = (struct wsi_drm_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_DRM,
+-         .same_gpu = wsi_x11_check_dri3_compatible(wsi_device, conn),
++         .same_gpu = wsi_x11_check_dri3_compatible(wsi_device, conn,
++                                                   &server_has_device),
+          .explicit_sync =
+ #ifdef HAVE_DRI3_EXPLICIT_SYNC
+             wsi_conn->has_dri3_explicit_sync &&
+@@ -3419,6 +3440,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->last_present_msc = 0;
+    chain->status = VK_SUCCESS;
+    chain->has_dri3_modifiers = wsi_conn->has_dri3_modifiers;
++   chain->server_reads_with_cpu = !server_has_device;
+    chain->has_mit_shm = wsi_conn->has_mit_shm;
+    chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;
+    chain->has_reliable_msc = !wsi_conn->is_xwayland;

@@ -144,4 +144,33 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 | [0104](patches/0104-panvk-a-fair-native-reference-for-scenes-with-cut-ou.patch) | panvk: a fair native reference for scenes with cut-outs |
 | [0105](patches/0105-panvk-place-the-dummy-sampler-where-linked-pipelines.patch) | panvk: place the dummy sampler where linked pipelines read it |
 | [0106](patches/0106-vulkan-runtime-bcn-BC6H-to-ASTC-HDR-without-wrong-co.patch) | vulkan/runtime/bcn: BC6H to ASTC HDR without wrong colours |
+| [0107](patches/0107-panvk-csf-count-the-runs-of-the-tiler-out-of-memory-.patch) | panvk/csf: count the runs of the tiler out-of-memory handler |
+| [0108](patches/0108-panvk-csf-draw-suspended-render-passes-in-parts-too.patch) | panvk/csf: draw suspended render passes in parts too |
+| [0109](patches/0109-panvk-csf-fill-the-spill-image-of-multisampled-to-si.patch) | panvk/csf: fill the spill image of multisampled to single-sampled passes |
+| [0110](patches/0110-panvk-csf-draw-in-parts-from-512-MiB-of-geometry-on-.patch) | panvk/csf: draw in parts from 512 MiB of geometry on, not from 128 MiB |
+| [0111](patches/0111-panvk-csf-a-vertex-shader-with-a-loop-must-not-read-.patch) | panvk/csf: a vertex shader with a loop must not read a missing index buffer |
+| [0112](patches/0112-panvk-csf-one-thread-local-storage-for-the-device.patch) | panvk/csf: one thread local storage for the device |
+| [0113](patches/0113-panfrost-clc-64-bit-pointers-in-the-kernels-until-th.patch) | panfrost/clc: 64-bit pointers in the kernels until they are lowered |
+| [0114](patches/0114-poly-let-a-driver-tessellate-a-draw-in-parts.patch) | poly: let a driver tessellate a draw in parts |
+| [0115](patches/0115-libpan-share-the-heap-and-vertex-fetch-code-of-the-g.patch) | libpan: share the heap and vertex fetch code of the geometry kernels |
+| [0116](patches/0116-panvk-csf-tessellation-shaders.patch) | panvk/csf: tessellation shaders |
+| [0117](patches/0117-poly-panvk-csf-run-geometry-shaders-that-write-memor.patch) | poly, panvk/csf: run geometry shaders that write memory once |
+| [0118](patches/0118-panvk-csf-run-vertex-and-evaluation-shaders-that-wri.patch) | panvk/csf: run vertex and evaluation shaders that write memory once |
+| [0119](patches/0119-panvk-csf-advertise-tessellationShader.patch) | panvk/csf: advertise tessellationShader |
+| [0120](patches/0120-panvk-csf-vertexPipelineStoresAndAtomics-without-an-.patch) | panvk/csf: vertexPipelineStoresAndAtomics without an option |
+| [0121](patches/0121-panvk-free-the-shaders-made-on-first-use-with-their-.patch) | panvk: free the shaders made on first use with their own allocator |
+| [0122](patches/0122-panvk-csf-early-fragment-tests-keep-a-fragment-from-.patch) | panvk/csf: early fragment tests keep a fragment from writing memory |
+| [0123](patches/0123-panvk-put-the-last-part-of-a-fragment-shader-s-compi.patch) | panvk: put the last part of a fragment shader's compile in a function |
+| [0124](patches/0124-panvk-csf-depth-bounds-test-in-the-fragment-shader.patch) | panvk/csf: depth bounds test in the fragment shader |
+| [0125](patches/0125-panvk-csf-advertise-depthBounds.patch) | panvk/csf: advertise depthBounds |
+| [0126](patches/0126-panvk-csf-test-clip-and-cull-distances-without-a-fra.patch) | panvk/csf: test clip and cull distances without a fragment shader |
+| [0127](patches/0127-panvk-csf-early-fragment-tests-after-clip-and-cull-d.patch) | panvk/csf: early fragment tests after clip and cull distances |
+| [0128](patches/0128-pan-kmod-kbase-imported-memory-is-coherent-between-t.patch) | pan/kmod/kbase: imported memory is coherent between the shader cores |
+| [0129](patches/0129-panvk-csf-vkCmdWaitEvents-waits-for-events-that-the-.patch) | panvk/csf: vkCmdWaitEvents waits for events that the host sets |
+| [0130](patches/0130-pan-kmod-kbase-copies-of-a-payload-signal-with-their.patch) | pan/kmod/kbase: copies of a payload signal with their original |
+| [0131](patches/0131-vulkan-wsi-x11-wait-for-the-GPU-when-the-X-server-ha.patch) | vulkan/wsi/x11: wait for the GPU when the X server has no device |
+| [0132](patches/0132-util-u_queue-double-a-full-list-instead-of-adding-8-.patch) | util/u_queue: double a full list instead of adding 8 slots |
+| [0133](patches/0133-panvk-csf-shaders-that-write-memory-run-without-a-po.patch) | panvk/csf: shaders that write memory run without a position, and per view |
+| [0134](patches/0134-nir-three-passes-that-take-minutes-for-thousands-of-.patch) | nir: three passes that take minutes for thousands of stores |
+| [0135](patches/0135-kraid-schedule-keep-the-dependencies-in-lists-not-in.patch) | kraid/schedule: keep the dependencies in lists, not in bitsets |
 <!-- /patches -->

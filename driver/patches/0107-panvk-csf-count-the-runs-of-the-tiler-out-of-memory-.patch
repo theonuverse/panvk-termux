@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:39:32 +0100
+Subject: [PATCH 107/135] panvk/csf: count the runs of the tiler out-of-memory
+ handler
+
+What: PANVK_HEAP_STATS=1 (or PANVK_TILER_MAX_CHUNKS) also logs how often a
+ queue's tiler out-of-memory handler ran.
+Why: The peak of the tiler heap at its limit does not tell whether a render pass
+ was really drawn in parts. A test of incremental rendering has to know, or it
+ tests the normal way without noticing.
+How: The handler adds one to a counter in its context, next to the one of the
+ render pass. The queue reads it when it is destroyed.
+Reference: docs/FINISH-DRIVER.md, step 1.
+Tested: Mali-G1-Ultra, tools/ir-test: 0 runs with the normal heap, 8 to 40 with
+ two or three chunks. gs-test check: 3040 cases, 0 wrong.
+No functional change on: every device; the handler does one more load and store.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h    |  3 +++
+ .../vulkan/csf/panvk_vX_exception_handler.c   |  7 +++++
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c  | 27 +++++++++++++++++--
+ 3 files changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index 5fdca9febd7..293081455b0 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -248,7 +248,10 @@ struct panvk_cs_subqueue_context {
+ #endif
+    } render;
+    struct {
++      /* Runs of the handler in this render pass */
+       uint32_t counter;
++      /* Runs since the queue was created, for PANVK_HEAP_STATS */
++      uint32_t total_runs;
+       /* Base pointer to regular FBD for layer 0 */
+       uint64_t layer_fbd_ptr;
+       /* Pointer to scratch FBD used for FIRST|MIDDLE IR. */
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c b/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
+index 7b86cbd1143..bc20e435ce5 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
+@@ -353,6 +353,13 @@ generate_tiler_oom_handler(struct panvk_device *dev,
+       cs_add_imm32(&b, ir_count, ir_count, 1);
+       cs_store32(&b, ir_count, subqueue_ctx,
+                  TILER_OOM_CTX_FIELD_OFFSET(counter));
++
++      struct cs_index total_runs = layer_count;
++      cs_load32_to(&b, total_runs, subqueue_ctx,
++                   TILER_OOM_CTX_FIELD_OFFSET(total_runs));
++      cs_add_imm32(&b, total_runs, total_runs, 1);
++      cs_store32(&b, total_runs, subqueue_ctx,
++                 TILER_OOM_CTX_FIELD_OFFSET(total_runs));
+       cs_wait_slot(&b, SB_ID(LS));
+ 
+       /* We need to flush the texture caches so future preloads see the new
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index 3e350e9074d..b4dd34b103b 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -896,6 +896,29 @@ err_free_desc:
+    return result;
+ }
+ 
++static bool
++log_heap_stats(void)
++{
++   return debug_get_bool_option("PANVK_HEAP_STATS", false) ||
++          debug_get_num_option("PANVK_TILER_MAX_CHUNKS", 0) > 0;
++}
++
++/* A peak at the limit does not tell whether a render pass was drawn in
++ * parts, this does.
++ */
++static void
++log_tiler_oom_runs(struct panvk_gpu_queue *queue)
++{
++   if (!log_heap_stats())
++      return;
++
++   panvk_priv_mem_readback(queue->subqueues[PANVK_SUBQUEUE_FRAGMENT].context,
++                           0, struct panvk_cs_subqueue_context, ctx) {
++      mesa_logi("panvk: tiler heap: the out-of-memory handler ran %u times",
++                ctx->tiler_oom_ctx.total_runs);
++   }
++}
++
+ static void
+ cleanup_tiler(struct panvk_gpu_queue *queue)
+ {
+@@ -905,8 +928,7 @@ cleanup_tiler(struct panvk_gpu_queue *queue)
+    /* Peak heap use of the queue's life, to see whether a small
+     * PANVK_TILER_MAX_CHUNKS really overflowed (uAPI 1.34 and later).
+     */
+-   if (debug_get_bool_option("PANVK_HEAP_STATS", false) ||
+-       debug_get_num_option("PANVK_TILER_MAX_CHUNKS", 0) > 0) {
++   if (log_heap_stats()) {
+       uint64_t size, peak;
+       if (!pan_kmod_csf_tiler_heap_query(dev->kmod.dev,
+                                          tiler_heap->context.handle, &size,
+@@ -1031,6 +1053,7 @@ panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
+    struct panvk_gpu_queue *queue = container_of(vk_queue, struct panvk_gpu_queue, vk);
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+ 
++   log_tiler_oom_runs(queue);
+    cleanup_queue(queue);
+    destroy_group(queue);
+    if (pan_kmod_csf_submit_model(dev->kmod.dev) ==

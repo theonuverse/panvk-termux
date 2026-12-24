@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:24:24 +0100
+Subject: [PATCH 125/135] panvk/csf: advertise depthBounds
+
+What: depthBounds from v10 on.
+Why: See the commit that adds it.
+How: One line.
+Reference: docs/PLAN-FEDORA-PANVK.md, D-0023.
+Tested: Mali-G1-Ultra: 33,701 CTS cases (depth, depth bounds, early tests,
+ alpha to coverage, sample masks, tile images): 12,396 pass, 0 fail.
+No functional change on: v9 and older.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 5146a30eb12..9da5e78eab6 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -329,7 +329,7 @@ panvk_per_arch(get_physical_device_features)(
+       .depthClamp = true,
+       .depthBiasClamp = true,
+       .fillModeNonSolid = PAN_ARCH >= 10 && instance->drirc.misc.enable_gs_xfb,
+-      .depthBounds = false,
++      .depthBounds = PAN_ARCH >= 10,
+       .wideLines = true,
+       .largePoints = true,
+       .alphaToOne = false,

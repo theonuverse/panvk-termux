@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:24:24 +0100
+Subject: [PATCH 123/135] panvk: put the last part of a fragment shader's
+ compile in a function
+
+What: panvk_compile_fs_late() takes a lowered fragment shader to its binary.
+ What it needs besides the NIR is in struct panvk_fs_late_info.
+Why: The depth bounds test compiles a shader a second time from there on.
+How: The code moves, it does the same.
+Reference: The next commit.
+Tested: Mali-G1-Ultra: with the next commits, every 16th case of the CTS.
+No functional change on: all.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 178 ++++++++++++++++++--------
+ 1 file changed, 127 insertions(+), 51 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index f04722f4160..f5d34d8a14a 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2095,6 +2095,113 @@ panvk_shader_copy_xfb_info(struct panvk_device *dev,
+    return VK_SUCCESS;
+ }
+ 
++/* What the last part of compiling a fragment shader needs besides its NIR */
++struct panvk_fs_late_info {
++   bool has_state, has_ial, has_varying_layout;
++   VkShaderCreateFlagsMESA internal_flags;
++   uint32_t view_mask;
++   nir_variable_mode robust_modes;
++   bool robust_descriptors;
++   uint32_t input_attachment_read;
++   uint32_t tile_image_color_read;
++   bool tile_image_z_read;
++   bool tile_image_s_read;
++   uint8_t clip_slots;
++   struct vk_input_attachment_location_state ial;
++   struct pan_varying_layout varying_layout;
++};
++
++/* The last part of compiling a fragment shader: from the lowered shader to
++ * the binary of its only variant.
++ */
++static VkResult
++panvk_compile_fs_late(struct panvk_device *dev, nir_shader *nir,
++                      const struct panvk_fs_late_info *late,
++                      struct panvk_shader *shader)
++{
++   const struct panvk_physical_device *phys_dev =
++      to_panvk_physical_device(dev->vk.physical);
++   struct panvk_shader_variant *variant =
++      (struct panvk_shader_variant *)panvk_shader_only_variant(shader);
++   const struct pan_compile_inputs inputs = {
++      .arch = PAN_ARCH,
++      .model = phys_dev->model,
++      .view_mask = late->view_mask,
++      .robust_modes = late->robust_modes,
++      .robust_descriptors = late->robust_descriptors,
++      .varying_layout = late->has_varying_layout ? &late->varying_layout : NULL,
++   };
++   const struct vk_multiview_state mv = {.view_mask = late->view_mask};
++   const struct vk_graphics_pipeline_state state = {
++      .mv = &mv,
++      .ial = late->has_ial ? &late->ial : NULL,
++   };
++   bool tests_done = false;
++
++   variant->fs.input_attachment_read = late->input_attachment_read;
++   variant->fs.tile_image_color_read = late->tile_image_color_read;
++   variant->fs.tile_image_z_read = late->tile_image_z_read;
++   variant->fs.tile_image_s_read = late->tile_image_s_read;
++
++#if PAN_ARCH >= 10
++   tests_done = panvk_per_arch(nir_lower_fs_tests)(nir);
++   variant->fs.tests_in_shader = tests_done;
++
++   /* The clip/cull test has to come first */
++   bool orig_discard = false, writes_memory = false;
++   if (late->clip_slots) {
++      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++      orig_discard = nir->info.fs.uses_discard;
++      writes_memory = nir->info.writes_memory;
++      panvk_nir_lower_clip_cull_fs(nir, late->clip_slots);
++   }
++#endif
++
++   /* Lower FS outputs now so that we can lower load_blend_descriptor_pan
++    * to a driver-provided FAU instead of using the blend descriptors
++    * uploaded by the hardware.  See panvk_vX_blend.c for details.
++    */
++   NIR_PASS(_, nir, pan_nir_lower_fs_outputs, tests_done, PAN_ARCH,
++            inputs.model, 0 /* fragcolor_nr_cbufs */);
++
++   variant->own_bin = true;
++
++   VkResult result = panvk_compile_nir(
++      dev, nir, late->internal_flags, &inputs, late->has_state ? &state : NULL,
++      NULL, &shader->desc_info, variant);
++   if (result != VK_SUCCESS)
++      return result;
++
++#if PAN_ARCH >= 9
++   assert(!variant->info.bifrost.uses_ld_var ||
++          nir->num_inputs <= shader->desc_info.fs_varying_attr_desc_count);
++#endif
++
++#if PAN_ARCH >= 10
++   struct pan_shader_info *fi = &variant->info;
++   if (late->clip_slots) {
++      /* Describe the shader without the clip/cull test; the draw uses
++       * earlyzs_lut_clip when the test can discard.
++       */
++      fi->fs.clip_cull_test = true;
++      fi->fs.can_discard = orig_discard;
++      fi->fs.sidefx = writes_memory || orig_discard;
++      fi->fs.can_early_z = !fi->fs.sidefx && !fi->fs.writes_depth &&
++                           !fi->fs.writes_stencil && !fi->fs.writes_coverage;
++      fi->fs.can_fpk = !fi->fs.writes_depth && !fi->fs.writes_stencil &&
++                       !fi->fs.writes_coverage && !fi->fs.can_discard &&
++                       !fi->fs.outputs_read;
++      variant->fs.earlyzs_lut = pan_earlyzs_analyze(fi, PAN_ARCH);
++      struct pan_shader_info full = panvk_fs_info_with_clip_discard(fi);
++      variant->fs.earlyzs_lut_clip = pan_earlyzs_analyze(&full, PAN_ARCH);
++   } else {
++      variant->fs.earlyzs_lut_clip = variant->fs.earlyzs_lut;
++   }
++#endif
++
++   return VK_SUCCESS;
++}
++
+ #if PAN_ARCH >= 9
+ /* Whether a fragment shader may read varyings with LD_VAR[_IMM], which needs an
+  * Attribute Descriptor for each: if the vertex stage is not known (pipeline
+@@ -2542,65 +2649,34 @@ panvk_compile_shader(struct panvk_device *dev,
+       panvk_lower_nir_io(nir);
+       pan_nir_lower_mediump_io(nir);
+ 
+-      bool tests_done = false;
++      struct panvk_fs_late_info late = {
++         .has_state = state != NULL,
++         .internal_flags = info->internal_flags,
++         .view_mask = inputs.view_mask,
++         .robust_modes = inputs.robust_modes,
++         .robust_descriptors = inputs.robust_descriptors,
++         .has_varying_layout = vs_varying_layout != NULL,
++         .input_attachment_read = variant->fs.input_attachment_read,
++         .tile_image_color_read = variant->fs.tile_image_color_read,
++         .tile_image_z_read = variant->fs.tile_image_z_read,
++         .tile_image_s_read = variant->fs.tile_image_s_read,
+ #if PAN_ARCH >= 10
+-      tests_done = panvk_per_arch(nir_lower_fs_tests)(nir);
+-      variant->fs.tests_in_shader = tests_done;
+-
+-      /* The clip/cull test has to come first */
+-      bool fs_orig_discard = false, fs_writes_memory = false;
+-      if (clip_slots) {
+-         nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+-         fs_orig_discard = nir->info.fs.uses_discard;
+-         fs_writes_memory = nir->info.writes_memory;
+-         panvk_nir_lower_clip_cull_fs(nir, clip_slots);
+-      }
++         .clip_slots = clip_slots,
+ #endif
++      };
++      if (vs_varying_layout)
++         late.varying_layout = *vs_varying_layout;
++      if (state && state->ial) {
++         late.has_ial = true;
++         late.ial = *state->ial;
++      }
+ 
+-      /* Lower FS outputs now so that we can lower load_blend_descriptor_pan
+-       * to a driver-provided FAU instead of using the blend descriptors
+-       * uploaded by the hardware.  See panvk_vX_blend.c for details.
+-       */
+-      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, tests_done, PAN_ARCH,
+-               inputs.model, 0 /* fragcolor_nr_cbufs */);
+-
+-      variant->own_bin = true;
+-
+-      result = panvk_compile_nir(dev, nir, info->internal_flags,
+-                                 &inputs, state, noperspective_varyings,
+-                                 &shader->desc_info, variant);
++      result = panvk_compile_fs_late(dev, nir, &late, shader);
+       if (result != VK_SUCCESS) {
+          panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+          return result;
+       }
+ 
+-      #if PAN_ARCH >= 9
+-      assert(!variant->info.bifrost.uses_ld_var ||
+-             nir->num_inputs <= shader->desc_info.fs_varying_attr_desc_count);
+-      #endif
+-
+-#if PAN_ARCH >= 10
+-      if (clip_slots) {
+-         /* Describe the shader without the clip/cull test; the draw uses
+-          * earlyzs_lut_clip when the test can discard.
+-          */
+-         struct pan_shader_info *fi = &variant->info;
+-         fi->fs.clip_cull_test = true;
+-         fi->fs.can_discard = fs_orig_discard;
+-         fi->fs.sidefx = fs_writes_memory || fs_orig_discard;
+-         fi->fs.can_early_z = !fi->fs.sidefx && !fi->fs.writes_depth &&
+-                              !fi->fs.writes_stencil && !fi->fs.writes_coverage;
+-         fi->fs.can_fpk = !fi->fs.writes_depth && !fi->fs.writes_stencil &&
+-                          !fi->fs.writes_coverage && !fi->fs.can_discard &&
+-                          !fi->fs.outputs_read;
+-         variant->fs.earlyzs_lut = pan_earlyzs_analyze(fi, PAN_ARCH);
+-         struct pan_shader_info full = panvk_fs_info_with_clip_discard(fi);
+-         variant->fs.earlyzs_lut_clip = pan_earlyzs_analyze(&full, PAN_ARCH);
+-      } else {
+-         variant->fs.earlyzs_lut_clip = variant->fs.earlyzs_lut;
+-      }
+-#endif
+-
+       break;
+    }
+ 

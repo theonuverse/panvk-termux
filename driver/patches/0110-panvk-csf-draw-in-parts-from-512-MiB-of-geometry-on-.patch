@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:41:53 +0100
+Subject: [PATCH 110/135] panvk/csf: draw in parts from 512 MiB of geometry on,
+ not from 128 MiB
+
+What: The tiler heap of a queue may grow to 256 chunks of 2 MiB instead of 64.
+Why: A render pass whose geometry does not fit is drawn in parts. That works,
+ but while other programs create and destroy GPU contexts, the tiler can lose a
+ chunk when the out-of-memory handler gives the chunks back, and the device is
+ lost: 4 of about 2100 such render passes with three neighbours of high priority,
+ none without them. The cause is behind the firmware's interface and not
+ found (docs/LESSONS.md). A pass that fits does not need the handler.
+How: The kernel allocates a chunk only when the tiler runs out, and takes free
+ ones back when memory is short, so a pass that fits into 128 MiB costs nothing
+ more.
+Reference: docs/FINISH-DRIVER.md, step 1.
+Tested: Mali-G1-Ultra, tools/ir-test with the normal heap: 170,000 quads (more
+ than 128 MiB) 11.0 ms instead of 12.6, 480,000 quads 25.5 ms instead of 27.2,
+ drawn at once; 900,000 quads in two parts, every pixel right.
+No functional change on: render passes with less than 128 MiB of geometry; kernels
+ before uAPI 1.35, which have 512 chunks since patch 0022.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_physical_device.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 80aeaa77f61..e2be4c2103c 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -551,7 +551,10 @@ init_common(struct panvk_physical_device *device,
+       /* XXX: Make dri options for thoses */
+       device->csf.tiler.chunk_size = 2 * 1024 * 1024;
+       device->csf.tiler.initial_chunks = 5;
+-      device->csf.tiler.max_chunks = 64;
++      /* Up to 512 MiB of geometry in one render pass, then it is drawn in
++       * parts. The kernel allocates chunks only when the tiler runs out.
++       */
++      device->csf.tiler.max_chunks = 256;
+    }
+ 
+    if (arch != 10)

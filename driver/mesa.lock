@@ -2,6 +2,6 @@
 # url:    https://gitlab.freedesktop.org/mesa/mesa.git
 # date:   2026-12-12 (27.0.0-devel)
 # reason: first pin; upstream main when docs/PLAN-FEDORA-PANVK.md was written.
-# release: 5
+# release: 6
 #         (the RPM release, 1.pave<N>: raise it when the patches change for the same commit)
 e925789d72dfd3ea553630a49d0a7be9cb3c8211

@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:23:03 +0100
+Subject: [PATCH 133/135] panvk/csf: shaders that write memory run without a
+ position, and per view
+
+What: A draw in which no shader writes a position still runs its shaders if
+ they write memory. Draws that go through a geometry shader of the driver work
+ with multiview: the compute shaders and the draw run once for each view.
+Why: Without a position nothing is drawn, so the whole draw was left out, and
+ the writes with it. With multiview the compute version of a vertex shader did
+ not know its view: a VK_POLYGON_MODE_LINE or POINT draw that asks for it drew
+ the picture of view 0 everywhere.
+How: Shaders remember whether they write memory. The view is a sysval, and
+ TILER_FLAGS2 gets the mask of that one view. A vertex shader that writes
+ memory and asks for its view now runs once as well.
+Reference: dEQP-VK.pipeline.*.no_position.*.ssbo_writes.
+Tested: Mali-G1-Ultra: tools/gfx-test view, 720 draws to 1 to 6 views compared
+ with a draw to each view alone, and every run of the vertex shader counted: 0
+ wrong, before 96 wrong. 31,250 CTS cases (no_position, multiview, stores,
+ polygon modes): 22,098 pass, 0 fail.
+No functional change on: draws without multiview that write a position.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 51 +++++++++++++++------
+ src/panfrost/vulkan/panvk_cmd_draw.h        |  4 ++
+ src/panfrost/vulkan/panvk_shader.h          |  7 +++
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c     |  4 ++
+ src/panfrost/vulkan/panvk_vX_shader.c       | 28 +++++++----
+ 5 files changed, 70 insertions(+), 24 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index ed33880cc90..9347ce72a09 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -3337,6 +3337,9 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
+    const struct vk_dynamic_graphics_state *dyns =
+       &cmdbuf->vk.dynamic_graphics_state;
+    const struct vk_rasterization_state *rs = &dyns->rs;
++   const uint32_t view_mask = cmdbuf->state.gfx.view_pass
++                                 ? cmdbuf->state.gfx.view_pass
++                                 : cmdbuf->state.gfx.render.view_mask;
+    struct mali_primitive_flags_packed tiler_idvs_flags;
+ 
+    /* When drawing non-point primitives, we use the no_psiz variant which has
+@@ -3378,7 +3381,7 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
+          cfg.secondary_shader = vs->info.vs.secondary_enable && fs != NULL;
+          cfg.primitive_restart = cmdbuf->state.gfx.idvs.restart;
+ #if PAN_ARCH < 14
+-         cfg.view_mask = cmdbuf->state.gfx.render.view_mask;
++         cfg.view_mask = view_mask;
+ #endif
+       }
+ 
+@@ -3387,7 +3390,7 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
+       struct mali_primitive_flags_2_packed tiler_flags_2;
+       pan_pack(&tiler_flags_2, PRIMITIVE_FLAGS_2, cfg) {
+ #if PAN_ARCH >= 14
+-         cfg.view_mask = cmdbuf->state.gfx.render.view_mask;
++         cfg.view_mask = view_mask;
+ #endif
+       }
+       cs_move32_to(b, cs_sr_reg32(b, IDVS, TILER_FLAGS2),
+@@ -4353,7 +4356,7 @@ launch_gs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+                        (draw.indirect.draw_count != 1 ||
+                         draw.indirect.count_buffer_dev_addr != 0);
+ 
+-   assert(!is_multiview); /* TODO: multiview */
++   assert(!is_multiview || cmdbuf->state.gfx.view_pass);
+    assert(!is_multidraw); /* TODO: multidraw */
+ 
+    /* libpoly CS dispatches are sequential, so we use PANVK_CSF_BARRIER_WAIT for
+@@ -4999,7 +5002,17 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    gfx_state_set_dirty(cmdbuf, GS);
+    gfx_state_set_dirty(cmdbuf, GS_PUSH_UNIFORMS);
+ 
+-   panvk_cmd_draw_inner(cmdbuf, draw);
++   if (cmdbuf->state.gfx.render.view_mask) {
++      u_foreach_bit(view, cmdbuf->state.gfx.render.view_mask) {
++         cmdbuf->state.gfx.view_pass = BITFIELD_BIT(view);
++         gfx_state_set_dirty(cmdbuf, IDVS);
++         panvk_cmd_draw_inner(cmdbuf, draw);
++      }
++      cmdbuf->state.gfx.view_pass = 0;
++      gfx_state_set_dirty(cmdbuf, IDVS);
++   } else {
++      panvk_cmd_draw_inner(cmdbuf, draw);
++   }
+ 
+    cmdbuf->state.gfx.gs.shader = NULL;
+    gfx_state_set_dirty(cmdbuf, GS);
+@@ -5095,18 +5108,28 @@ panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
+     */
+    bool skip_raster = false;
+    if (!panvk_priv_mem_check_alloc(get_hw_vs(cmdbuf)->spd)) {
+-      /* A geometry shader that writes no position draws nothing, but its
+-       * primitives still count for the queries: run it and skip the
+-       * rasterization. */
+-      bool counting = false;
++      if (!sw_geometry)
++         return;
++
++      /* The compute shaders of the draw still have to run if they write
++       * memory. With a geometry shader the primitives count for the queries
++       * too, and an active transform feedback pass must advance its offsets.
++       */
++      const struct panvk_shader *stages[] = {
++         cmdbuf->state.gfx.vs.shader,
++         cmdbuf->state.gfx.tcs.shader,
++         cmdbuf->state.gfx.tes.shader,
++         cmdbuf->state.gfx.gs.shader,
++      };
++      bool needed = cmdbuf->state.xfb.active;
+       for (unsigned i = 0; i < 4; i++) {
+-         counting |= cmdbuf->state.xfb.pg_report[i] != 0 ||
+-                     cmdbuf->state.xfb.tf_report[i] != 0;
++         needed |= cmdbuf->state.xfb.pg_report[i] != 0 ||
++                   cmdbuf->state.xfb.tf_report[i] != 0;
+       }
+-      /* An active transform feedback pass counts too: its offsets must
+-       * advance like the draw wrote. */
+-      counting |= cmdbuf->state.xfb.active;
+-      if (!cmdbuf->state.gfx.gs.shader || !counting)
++      needed &= cmdbuf->state.gfx.gs.shader != NULL;
++      for (unsigned i = 0; i < ARRAY_SIZE(stages); i++)
++         needed |= stages[i] && stages[i]->writes_memory;
++      if (!needed)
+          return;
+       skip_raster = true;
+    }
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index 2bea42d2c60..eb4bc22ed8c 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -169,6 +169,10 @@ struct panvk_cmd_graphics_state {
+     * a GS draw that writes gl_ViewportIndex runs once per viewport. */
+    uint32_t viewport_pass;
+ 
++   /* The one view that the draw being emitted goes to, as a mask, or 0 for all:
++    * geometry shaders, also those of the driver, run once per view. */
++   uint32_t view_pass;
++
+ #if PAN_ARCH < 9
+    struct panvk_shader_link link;
+ #endif
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index b25e685386f..35171646579 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -191,6 +191,9 @@ struct panvk_graphics_sysvals {
+ 
+       /* Viewport drawn by this pass of a multi-viewport GS draw */
+       uint32_t viewport_pass;
++
++      /* View drawn by this pass, for a VS that runs as a compute shader */
++      uint32_t view_index;
+    } vs;
+ 
+    struct {
+@@ -564,6 +567,10 @@ struct panvk_shader {
+     * hardware runs them more than once, see pan_nir_lower_vs_side_effects() */
+    bool single_run;
+ 
++   /* A shader before the rasterization that writes memory: it has to run even
++    * if nothing gets a position. */
++   bool writes_memory;
++
+    /* output_count == 0 when the shader has no transform feedback */
+    struct panvk_xfb_info xfb;
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 394309d871b..8567ebe786f 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -872,6 +872,10 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+ #if PAN_ARCH >= 10
+    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.viewport_pass,
+                   cmdbuf->state.gfx.viewport_pass);
++   set_gfx_sysval(cmdbuf, dirty_sysvals, vs.view_index,
++                  cmdbuf->state.gfx.view_pass
++                     ? ffs(cmdbuf->state.gfx.view_pass) - 1
++                     : 0);
+ 
+    uint32_t clip_cull = 0;
+    if (panvk_fs_clip_cull_active(&cmdbuf->state.gfx, fs)) {
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 061bafadd26..1228b038af2 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1918,6 +1918,12 @@ lower_compute_vs_id_intrin(struct nir_builder *b,
+       nir_def_replace(&intr->def, nir_channel(b, global_id, 1));
+       return true;
+ 
++   case nir_intrinsic_load_view_index:
++      /* The compute version runs once per view, see panvk_cmd_draw() */
++      b->cursor = nir_before_instr(&intr->instr);
++      nir_def_replace(&intr->def, load_sysval(b, graphics, 32, vs.view_index));
++      return true;
++
+    default:
+       return false;
+    }
+@@ -2475,14 +2481,10 @@ panvk_compile_shader(struct panvk_device *dev,
+                       info->set_layouts, info->robustness,
+                       state, &shader->desc_info);
+ 
++      shader->writes_memory =
++         info->nir->info.writes_memory && !info->nir->info.internal;
+ #if PAN_ARCH >= 12
+-      /* The compute version knows no views. The hardware sends what it draws to
+-       * all of them, so that is only a problem for a VS that asks for its view:
+-       * such a VS stays in the vertex stage. */
+-      shader->single_run =
+-         info->nir->info.writes_memory && !info->nir->info.internal &&
+-         !(inputs.view_mask && BITSET_TEST(info->nir->info.system_values_read,
+-                                           SYSTEM_VALUE_VIEW_INDEX));
++      shader->single_run = shader->writes_memory;
+       if (shader->single_run)
+          next_stage_mask |= VK_SHADER_STAGE_GEOMETRY_BIT;
+ #endif
+@@ -2629,6 +2631,7 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+       panvk_lower_nir(dev, nir, info->set_layout_count, info->set_layouts,
+                       info->robustness, state, &shader->desc_info);
++      shader->writes_memory = nir->info.writes_memory;
+ 
+       nir_assign_io_var_locations(nir, nir_var_shader_in);
+       nir_assign_io_var_locations(nir, nir_var_shader_out);
+@@ -2652,19 +2655,20 @@ panvk_compile_shader(struct panvk_device *dev,
+       assert(inputs.view_mask == 0);
+ 
+       nir_shader *main = info->nir;
+-      const unsigned clip_dists = main->info.clip_distance_array_size;
+-      const unsigned cull_dists = main->info.cull_distance_array_size;
++      UNUSED const unsigned clip_dists = main->info.clip_distance_array_size;
++      UNUSED const unsigned cull_dists = main->info.cull_distance_array_size;
+ 
+       panvk_lower_nir(dev, main, info->set_layout_count,
+                       info->set_layouts, info->robustness,
+                       state, &shader->desc_info);
++      shader->writes_memory = main->info.writes_memory;
+ 
+       nir_assign_io_var_locations(main, nir_var_shader_in);
+       nir_assign_io_var_locations(main, nir_var_shader_out);
+       panvk_lower_nir_io(main);
+ 
+       /* Only known now: lowering the IO collects it */
+-      const bool writes_viewport =
++      UNUSED const bool writes_viewport =
+          main->info.outputs_written & VARYING_BIT_VIEWPORT;
+ 
+       /* IO is intrinsics from here on */
+@@ -3276,6 +3280,8 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+          return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+    }
+ 
++   shader->writes_memory = blob_read_uint8(blob);
++
+    if (panvk_stage_is_tess(shader->vk.stage)) {
+       blob_copy_bytes(blob, &shader->tess_info, sizeof(shader->tess_info));
+       if (blob->overrun)
+@@ -3422,6 +3428,8 @@ panvk_shader_serialize(struct vk_device *vk_dev,
+    if (shader->vk.stage == MESA_SHADER_GEOMETRY)
+       blob_write_bytes(blob, &shader->gs_info, sizeof(shader->gs_info));
+ 
++   blob_write_uint8(blob, shader->writes_memory);
++
+    if (panvk_stage_is_tess(shader->vk.stage))
+       blob_write_bytes(blob, &shader->tess_info, sizeof(shader->tess_info));
+ 

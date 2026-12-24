@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:39:32 +0100
+Subject: [PATCH 108/135] panvk/csf: draw suspended render passes in parts too
+
+What: The three descriptor arrays for incremental rendering are handed to the
+ out-of-memory handler where they are made, not at the end of the render pass.
+Why: A render pass that is suspended in one command buffer and resumed in another
+ lost the device when its geometry did not fit into the tiler heap: the end is
+ in the resuming command buffer, which has made no descriptors, so the handler
+ got the address 0.
+How: get_fb_descs() stores the addresses into the context of the handler. That is
+ safe: the fragment stream does so after it has switched off the handler of the
+ render pass before.
+Reference: Vulkan 1.4, VK_RENDERING_SUSPENDING_BIT; docs/FINISH-DRIVER.md, step 1.
+Tested: Mali-G1-Ultra, tools/ir-test commands/suspend: 8 cases, with clears,
+ loads, resolves, depth/stencil and secondaries. All 8 lost the device with a
+ heap of two chunks, all are right now, bit for bit as with the normal heap.
+No functional change on: render passes that begin and end in one command buffer.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 33 +++++++++++----------
+ src/panfrost/vulkan/panvk_cmd_draw.h        |  4 ---
+ 2 files changed, 18 insertions(+), 19 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 7253187050f..8f4ea5b8e66 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -2331,11 +2331,12 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
+    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_FRAGMENT);
+    invalidate_unselected_crc_rts(b, &fbd_info);
+ 
++   uint64_t ir_fbds[PANVK_IR_PASS_COUNT];
+    for (uint32_t ir_pass = 0; ir_pass < PANVK_IR_PASS_COUNT; ir_pass++) {
+-      struct pan_ptr ir_fbds =
++      struct pan_ptr pass_fbds =
+          panvk_cmd_alloc_dev_mem(cmdbuf, desc, fbds_sz, fbds_alignment);
+ 
+-      if (!ir_fbds.gpu)
++      if (!pass_fbds.gpu)
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+       uint32_t ir_view_mask_temp = cmdbuf->state.gfx.render.view_mask;
+@@ -2370,7 +2371,7 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
+          if (result != VK_SUCCESS)
+             return result;
+ 
+-         const struct pan_ptr fbd = pan_ptr_offset(ir_fbds, fbd_sz * i);
++         const struct pan_ptr fbd = pan_ptr_offset(pass_fbds, fbd_sz * i);
+          const struct pan_fb_descs fb_descs = {
+ #if PAN_ARCH <= 13
+             .fbd = fbd.cpu,
+@@ -2389,9 +2390,20 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
+          assert(new_fbd_flags == fbd_flags);
+       }
+ 
+-      static_assert(ARRAY_SIZE(cmdbuf->state.gfx.render.ir.fbds) == PANVK_IR_PASS_COUNT,
+-                    "ir.fbds array size must match PANVK_IR_PASS_COUNT");
+-      cmdbuf->state.gfx.render.ir.fbds[ir_pass] = ir_fbds.gpu;
++      ir_fbds[ir_pass] = pass_fbds.gpu;
++   }
++
++   /* Tell the tiler out-of-memory handler. The rest of its context is set up
++    * at the end of the render pass, but that can be in another command buffer
++    * if the pass is suspended, and only this one knows the descriptors.
++    */
++   for (uint32_t ir_pass = 0; ir_pass < PANVK_IR_PASS_COUNT; ir_pass++) {
++      struct cs_index ir_fbds_reg = cs_scratch_reg64(b, 0);
++
++      cs_move64_to(b, ir_fbds_reg, ir_fbds[ir_pass]);
++      cs_store64(b, ir_fbds_reg, cs_subqueue_ctx_reg(b),
++                 TILER_OOM_CTX_FIELD_OFFSET(ir_descs) +
++                    ir_pass * sizeof(uint64_t));
+    }
+ 
+    /* Incremental-rendering loop might set fbd_info.load/store to spill nodes.
+@@ -5537,15 +5549,6 @@ setup_tiler_oom_ctx(struct panvk_cmd_buffer *cmdbuf, uint32_t fbd_tag)
+    cs_store64(b, fbd_ptr_reg, cs_subqueue_ctx_reg(b),
+               TILER_OOM_CTX_FIELD_OFFSET(layer_fbd_ptr));
+ 
+-   for (uint32_t ir_pass = 0; ir_pass < PANVK_IR_PASS_COUNT; ir_pass++) {
+-      const uint32_t ir_descs_offset =
+-         TILER_OOM_CTX_FIELD_OFFSET(ir_descs) + (sizeof(uint64_t) * ir_pass);
+-      struct cs_index ir_fbds_reg = cs_scratch_reg64(b, 2);
+-
+-      cs_move64_to(b, ir_fbds_reg, render->ir.fbds[ir_pass]);
+-      cs_store64(b, ir_fbds_reg, cs_subqueue_ctx_reg(b), ir_descs_offset);
+-   }
+-
+    struct cs_index td_count_reg = cs_scratch_reg32(b, 4);
+    cs_move32_to(b, td_count_reg, td_count);
+    cs_store32(b, td_count_reg, cs_subqueue_ctx_reg(b),
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index 2f1ede5f9c4..60d90460cb6 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -128,10 +128,6 @@ struct panvk_rendering_state {
+        * to a draw. */
+       uint64_t last;
+    } oq;
+-
+-   struct {
+-      uint64_t fbds[3];
+-   } ir;
+ #endif
+ };
+ 

@@ -1,0 +1,318 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:24:24 +0100
+Subject: [PATCH 126/135] panvk/csf: test clip and cull distances without a
+ fragment shader
+
+What: A draw without a fragment shader that writes clip or cull distances gets
+ one from the driver.
+Why: Mali does not clip with them; the fragment shader discards what is outside.
+ Without a fragment shader nobody did: depth, stencil and occlusion queries
+ counted all of it.
+How: An empty fragment shader with the same clip/cull test, one per device, made
+ on first use. select_fs() takes it, like the one for the depth bounds test.
+Reference: Vulkan 1.4, "Primitive Clipping"; panvk_nir_lower_clip_cull_fs().
+Tested: Mali-G1-Ultra: tools/gfx-test depth, 840 cases per format with clip and
+ cull distances: 0 wrong, before all the ones without a fragment shader.
+No functional change on: v9 and older; draws without these distances.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 42 ++++++++++++---------
+ src/panfrost/vulkan/panvk_cmd_draw.h        | 29 ++++++++------
+ src/panfrost/vulkan/panvk_device.h          |  6 +--
+ src/panfrost/vulkan/panvk_shader.h          | 10 ++---
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c     |  2 +-
+ src/panfrost/vulkan/panvk_vX_device.c       |  6 ++-
+ src/panfrost/vulkan/panvk_vX_shader.c       | 37 +++++++++++-------
+ 7 files changed, 79 insertions(+), 53 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 0ab00926173..ed33880cc90 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -3453,33 +3453,39 @@ prepare_render_ctx(struct panvk_cmd_buffer *cmdbuf)
+    return inherits_render_ctx(cmdbuf) ? VK_SUCCESS : get_render_ctx(cmdbuf);
+ }
+ 
+-/* The depth bounds test is part of the fragment shader: take the one that has
+- * it for a draw that needs the test.
++/* What Mali has no hardware for is part of the fragment shader: the depth
++ * bounds test, and the test of clip and cull distances. Take the driver's shader
++ * for a draw that needs the first, or that needs the second and has no fragment
++ * shader.
+  */
+ static VkResult
+ select_fs(struct panvk_cmd_buffer *cmdbuf)
+ {
++   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+    const struct vk_dynamic_graphics_state *dyns =
+       &cmdbuf->vk.dynamic_graphics_state;
+-   struct panvk_shader *fs =
+-      (struct panvk_shader *)cmdbuf->state.gfx.fs.shader;
+-   struct panvk_shader *depth_bounds = NULL;
+-
+-   if (dyns->ds.depth.bounds_test.enable && !cmdbuf->state.gfx.vk_meta &&
+-       !dyns->rs.rasterizer_discard_enable &&
+-       (cmdbuf->state.gfx.render.bound_attachments &
+-        MESA_VK_RP_ATTACHMENT_DEPTH_BIT) &&
+-       (!fs || fs->late_nir)) {
+-      VkResult result = panvk_per_arch(get_depth_bounds_fs)(
+-         to_panvk_device(cmdbuf->vk.base.device), fs, &depth_bounds);
+-      if (result != VK_SUCCESS) {
+-         vk_command_buffer_set_error(&cmdbuf->vk, result);
+-         return result;
++   struct panvk_shader *fs = (struct panvk_shader *)gfx->fs.shader;
++   struct panvk_shader *internal = NULL;
++
++   if (!gfx->vk_meta && !dyns->rs.rasterizer_discard_enable) {
++      const bool depth_bounds =
++         dyns->ds.depth.bounds_test.enable &&
++         (gfx->render.bound_attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT) &&
++         (!fs || fs->late_nir);
++
++      if (depth_bounds || (!fs && panvk_has_clip_cull(gfx))) {
++         VkResult result = panvk_per_arch(get_internal_fs)(
++            to_panvk_device(cmdbuf->vk.base.device), fs, depth_bounds,
++            &internal);
++         if (result != VK_SUCCESS) {
++            vk_command_buffer_set_error(&cmdbuf->vk, result);
++            return result;
++         }
+       }
+    }
+ 
+-   if (cmdbuf->state.gfx.fs.depth_bounds != depth_bounds) {
+-      cmdbuf->state.gfx.fs.depth_bounds = depth_bounds;
++   if (gfx->fs.internal != internal) {
++      gfx->fs.internal = internal;
+       gfx_state_set_dirty(cmdbuf, FS);
+       gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+    }
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index 5793d7d75bc..2bea42d2c60 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -179,9 +179,9 @@ struct panvk_cmd_graphics_state {
+       uint64_t blend_descs[MAX_RTS];
+       uint64_t push_uniforms;
+       bool required;
+-      /* What draws in place of shader when the depth bounds test is on, else
+-       * NULL */
+-      const struct panvk_shader *depth_bounds;
++      /* The driver's fragment shader that draws in place of shader, or NULL:
++       * see select_fs() */
++      const struct panvk_shader *internal;
+ #if PAN_ARCH < 9
+       uint64_t rsd;
+ #endif
+@@ -389,15 +389,13 @@ panvk_gfx_state_get_hw_vs(const struct panvk_cmd_graphics_state *gfx)
+ #define get_hw_vs(__cmdbuf)                                               \
+    panvk_gfx_state_get_hw_vs(&(__cmdbuf)->state.gfx)
+ 
+-/* True when the fragment shader's clip/cull test (info.fs.clip_cull_test)
+- * can discard in this draw: the hardware vertex stage writes clip or cull
+- * distances. */
++/* True when the hardware vertex stage writes clip or cull distances: the
++ * fragment shader has to test them. */
+ static inline bool
+-panvk_fs_clip_cull_active(const struct panvk_cmd_graphics_state *gfx,
+-                          const struct panvk_shader_variant *fs)
++panvk_has_clip_cull(const struct panvk_cmd_graphics_state *gfx)
+ {
+ #if PAN_ARCH >= 10
+-   if (!fs || !fs->info.fs.clip_cull_test || !gfx->vs.shader)
++   if (!gfx->vs.shader)
+       return false;
+ 
+    const struct panvk_shader_variant *hw_vs = panvk_gfx_state_get_hw_vs(gfx);
+@@ -407,10 +405,19 @@ panvk_fs_clip_cull_active(const struct panvk_cmd_graphics_state *gfx,
+ #endif
+ }
+ 
++/* True when the fragment shader's clip/cull test (info.fs.clip_cull_test)
++ * can discard in this draw. */
++static inline bool
++panvk_fs_clip_cull_active(const struct panvk_cmd_graphics_state *gfx,
++                          const struct panvk_shader_variant *fs)
++{
++   return fs && fs->info.fs.clip_cull_test && panvk_has_clip_cull(gfx);
++}
++
+ static inline const struct panvk_shader *
+ panvk_gfx_state_get_fs(const struct panvk_cmd_graphics_state *state)
+ {
+-   return state->fs.depth_bounds ? state->fs.depth_bounds : state->fs.shader;
++   return state->fs.internal ? state->fs.internal : state->fs.shader;
+ }
+ 
+ static inline bool
+@@ -499,7 +506,7 @@ cached_fs_required(ASSERTED const struct panvk_cmd_graphics_state *state,
+ #define clear_dirty_after_draw(__cmdbuf)                                       \
+    do {                                                                        \
+       bool __set_fs_dirty =                                                    \
+-         (__cmdbuf)->state.gfx.fs.shader != get_fs(__cmdbuf);                  \
++         panvk_gfx_state_get_fs(&(__cmdbuf)->state.gfx) != get_fs(__cmdbuf);   \
+       bool __set_fs_push_dirty =                                               \
+          __set_fs_dirty && gfx_state_dirty(__cmdbuf, FS_PUSH_UNIFORMS);        \
+       vk_dynamic_graphics_state_clear_dirty(                                   \
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index 2066de3a7cc..5398a171397 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -164,9 +164,9 @@ struct panvk_device {
+       struct panvk_priv_bo *bos[PANVK_TLS_SIZE_COUNT];
+    } tls;
+ 
+-   /* CSF only: for draws with the depth bounds test and no fragment shader, see
+-    * get_depth_bounds_fs(). */
+-   struct panvk_shader *depth_bounds_fs;
++   /* CSF only: for draws without a fragment shader that need one, without and
++    * with the depth bounds test. See get_internal_fs(). */
++   struct panvk_shader *no_fs[2];
+ 
+    struct {
+       struct pandecode_context *decode_ctx;
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index 336a91c8535..a7bb191a66c 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -579,7 +579,7 @@ struct panvk_shader {
+    struct panvk_shader *polygon_gs[2][16];
+ 
+    /* Fragment shaders that a draw with the depth bounds test may use: the
+-    * shader with the test, see get_depth_bounds_fs(). Built on first use, not
++    * shader with the test, see get_internal_fs(). Built on first use, not
+     * serialized, freed with the FS. */
+    struct panvk_shader *depth_bounds_fs;
+ 
+@@ -802,10 +802,10 @@ panvk_polygon_gs_key(VkCullModeFlags cull, VkFrontFace front, bool y_flip)
+           (y_flip ? 8 : 0);
+ }
+ 
+-/* fs is NULL for a draw without fragment shader */
+-VkResult panvk_per_arch(get_depth_bounds_fs)(struct panvk_device *dev,
+-                                             struct panvk_shader *fs,
+-                                             struct panvk_shader **fs_out);
++VkResult panvk_per_arch(get_internal_fs)(struct panvk_device *dev,
++                                         struct panvk_shader *fs,
++                                         bool depth_bounds,
++                                         struct panvk_shader **fs_out);
+ 
+ bool panvk_per_arch(nir_lower_fs_tests)(nir_shader *nir, bool depth_bounds);
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 33f0c7926ce..394309d871b 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -881,7 +881,7 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+    }
+    set_gfx_sysval(cmdbuf, dirty_sysvals, fs.clip_cull, clip_cull);
+ 
+-   if (cmdbuf->state.gfx.fs.depth_bounds) {
++   if (cmdbuf->state.gfx.fs.internal) {
+       const struct vk_depth_stencil_state *ds =
+          &cmdbuf->vk.dynamic_graphics_state.ds;
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index 8f4a620b674..ed4040b888f 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -863,8 +863,10 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
+    vk_foreach_queue_safe(queue, &device->vk)
+       panvk_queue_destroy(queue);
+ 
+-   if (device->depth_bounds_fs)
+-      vk_shader_destroy(&device->vk, &device->depth_bounds_fs->vk, NULL);
++   for (unsigned i = 0; i < ARRAY_SIZE(device->no_fs); i++) {
++      if (device->no_fs[i])
++         vk_shader_destroy(&device->vk, &device->no_fs[i]->vk, NULL);
++   }
+    panvk_precomp_cleanup(device);
+ #if PAN_ARCH >= 10 && PAN_ARCH < 14
+    panvk_per_arch(device_draw_context_cleanup)(device);
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 7a7d1d0eee1..4ee15895ddf 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2270,16 +2270,22 @@ panvk_shader_keep_late_nir(struct panvk_shader *shader, const nir_shader *nir,
+    return true;
+ }
+ 
+-/* The fragment shader for a draw with the depth bounds test. It costs a second
+- * compile, so it is made for the first draw that needs it. Only a pipeline
+- * that says it always does pays for it when it is created.
++/* The fragment shader for a draw that needs another one than it has:
++ *
++ * - With the depth bounds test: fs with the test. It costs a second compile, so
++ *   it is made for the first draw that needs it. Only a pipeline that says it
++ *   always does pays for it when it is created.
++ * - Without a fragment shader (fs is NULL): one that has nothing but the
++ *   clip/cull test, and the depth bounds test on demand.
+  */
+ static VkResult
+-get_depth_bounds_fs(struct panvk_device *dev, struct panvk_shader *fs,
+-                    struct panvk_shader **fs_out)
++get_internal_fs(struct panvk_device *dev, struct panvk_shader *fs,
++                bool depth_bounds, struct panvk_shader **fs_out)
+ {
++   assert(!fs || depth_bounds);
++
+    struct panvk_shader **slot =
+-      fs ? &fs->depth_bounds_fs : &dev->depth_bounds_fs;
++      fs ? &fs->depth_bounds_fs : &dev->no_fs[depth_bounds];
+ 
+    struct panvk_shader *cached = p_atomic_read(slot);
+    if (cached) {
+@@ -2300,8 +2306,9 @@ get_depth_bounds_fs(struct panvk_device *dev, struct panvk_shader *fs,
+       nir = nir_deserialize(NULL, options, &blob);
+    } else {
+       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+-                                                     options, "depth bounds");
++                                                     options, "no_fs");
+       nir = b.shader;
++      late.clip_slots = 0xf;
+    }
+ 
+    struct panvk_shader *shader =
+@@ -2314,8 +2321,12 @@ get_depth_bounds_fs(struct panvk_device *dev, struct panvk_shader *fs,
+    }
+    if (fs)
+       shader->desc_info = fs->desc_info;
++   else
++      shader->desc_info.fs_varying_attr_desc_count =
++         util_bitcount(late.clip_slots);
+ 
+-   VkResult result = panvk_compile_fs_late(dev, nir, &late, true, shader);
++   VkResult result =
++      panvk_compile_fs_late(dev, nir, &late, depth_bounds, shader);
+    ralloc_free(nir);
+ 
+    if (result == VK_SUCCESS)
+@@ -2337,12 +2348,12 @@ get_depth_bounds_fs(struct panvk_device *dev, struct panvk_shader *fs,
+ }
+ 
+ VkResult
+-panvk_per_arch(get_depth_bounds_fs)(struct panvk_device *dev,
+-                                    struct panvk_shader *fs,
+-                                    struct panvk_shader **fs_out)
++panvk_per_arch(get_internal_fs)(struct panvk_device *dev,
++                                struct panvk_shader *fs, bool depth_bounds,
++                                struct panvk_shader **fs_out)
+ {
+    panvk_per_arch(compiler_lock)();
+-   VkResult result = get_depth_bounds_fs(dev, fs, fs_out);
++   VkResult result = get_internal_fs(dev, fs, depth_bounds, fs_out);
+    panvk_per_arch(compiler_unlock)();
+    return result;
+ }
+@@ -2838,7 +2849,7 @@ panvk_compile_shader(struct panvk_device *dev,
+ #if PAN_ARCH >= 10
+       if (depth_bounds == PANVK_DEPTH_BOUNDS_ALWAYS) {
+          struct panvk_shader *unused;
+-         result = get_depth_bounds_fs(dev, shader, &unused);
++         result = get_internal_fs(dev, shader, true, &unused);
+          if (result != VK_SUCCESS) {
+             panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+             return result;

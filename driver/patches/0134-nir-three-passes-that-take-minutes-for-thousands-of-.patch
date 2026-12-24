@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:23:03 +0100
+Subject: [PATCH 134/135] nir: three passes that take minutes for thousands of
+ stores
+
+What: nir_opt_copy_prop_vars and nir_opt_dead_write_vars remember at most 512
+ stores, and nir_opt_load_store_vectorize stops looking for a neighbour at the
+ first store that is too far away.
+Why: They compared every store with all others. An array of 262,128 bytes that
+ is written to a buffer at once becomes one store per byte: the compiler did
+ not get done in minutes, and the CTS took that for a hang.
+How: Forgetting an entry of the first two is always right, it only means that
+ something is not optimized. The entries of the third are sorted by offset, so
+ the rest is even further away and the result stays the same.
+Reference: sort_entries().
+Tested: nir_tests: 6,177 pass. Mali-G1-Ultra: the largest cases of
+ dEQP-VK.spirv_assembly.constant_data take 17 s instead of more than 5
+ minutes. All 1,602 cases pass.
+No functional change on: shaders with less than 512 stores to a variable.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/compiler/nir/nir_opt_copy_prop_vars.c       | 11 +++++++++++
+ src/compiler/nir/nir_opt_dead_write_vars.c      | 11 +++++++++++
+ src/compiler/nir/nir_opt_load_store_vectorize.c |  3 ++-
+ 3 files changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/src/compiler/nir/nir_opt_copy_prop_vars.c b/src/compiler/nir/nir_opt_copy_prop_vars.c
+index 85ee3bf7cb0..0ac998dde70 100644
+--- a/src/compiler/nir/nir_opt_copy_prop_vars.c
++++ b/src/compiler/nir/nir_opt_copy_prop_vars.c
+@@ -30,6 +30,9 @@
+ 
+ static const bool debug = false;
+ 
++/* Entries to remember for one variable, or for all memory without one */
++#define MAX_ENTRIES 512
++
+ /**
+  * Variable-based copy propagation
+  *
+@@ -415,6 +418,14 @@ copy_entry_create(struct copy_prop_var_state *state,
+    struct util_dynarray *copies_array =
+       copies_array_for_deref(state, copies, deref);
+ 
++   /* Every store is compared with all entries, so that thousands of them make
++    * the pass take minutes: an array of 262128 bytes written to a buffer makes
++    * one store per byte. Forgetting what a variable holds is always right.
++    */
++   if (util_dynarray_num_elements(copies_array, struct copy_entry) >=
++       MAX_ENTRIES)
++      util_dynarray_clear(copies_array);
++
+    struct copy_entry new_entry = {
+       .dst = *deref,
+    };
+diff --git a/src/compiler/nir/nir_opt_dead_write_vars.c b/src/compiler/nir/nir_opt_dead_write_vars.c
+index 1c54818f5db..ae78222259f 100644
+--- a/src/compiler/nir/nir_opt_dead_write_vars.c
++++ b/src/compiler/nir/nir_opt_dead_write_vars.c
+@@ -44,6 +44,9 @@
+  * its value.
+  */
+ 
++/* Writes to remember in a block */
++#define MAX_ENTRIES 512
++
+ /* Entry for unused_writes arrays. */
+ struct write_entry {
+    /* If NULL indicates the entry is free to be reused. */
+@@ -106,6 +109,14 @@ update_unused_writes(struct util_dynarray *unused_writes,
+       .release_scope = SCOPE_NONE,
+    };
+ 
++   /* Every write is compared with all entries: with tens of thousands of them,
++    * from an array in one store, the pass takes minutes. Forgetting a write
++    * only means that it stays.
++    */
++   if (util_dynarray_num_elements(unused_writes, struct write_entry) >=
++       MAX_ENTRIES)
++      util_dynarray_clear(unused_writes);
++
+    util_dynarray_append(unused_writes, new_entry);
+ 
+    return progress;
+diff --git a/src/compiler/nir/nir_opt_load_store_vectorize.c b/src/compiler/nir/nir_opt_load_store_vectorize.c
+index 61ceec42213..c99c4ab4ce2 100644
+--- a/src/compiler/nir/nir_opt_load_store_vectorize.c
++++ b/src/compiler/nir/nir_opt_load_store_vectorize.c
+@@ -1711,8 +1711,9 @@ vectorize_sorted_entries(struct vectorize_ctx *ctx, nir_function_impl *impl,
+          unsigned max_hole = first->is_store ? 0 : 28;
+          unsigned low_size = get_bit_size(low) / 8u * low->num_components;
+          bool separate = diff > max_hole + low_size;
++         /* The entries are sorted by offset: the others are further away */
+          if (separate)
+-            continue;
++            break;
+ 
+          if (try_vectorize(impl, ctx, low, high, first, second)) {
+             low = low->is_store ? second : first;

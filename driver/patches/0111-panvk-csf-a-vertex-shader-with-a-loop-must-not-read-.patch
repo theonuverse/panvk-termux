@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:46:02 +0100
+Subject: [PATCH 111/135] panvk/csf: a vertex shader with a loop must not read
+ a missing index buffer
+
+What: The address of the index buffer that the software vertex shader gets for
+ a draw without indices is PAN_SHADER_OOB_ADDRESS and not 0.
+Why: The shader asks whether there are indices before it loads one. If it needs
+ the vertex ID in a loop, nir_opt_gcm() moves the load out of the loop and out
+ of the "if", so it runs for every draw: a read of address 0, and the device is
+ lost.
+How: poly_load_index() reads element 0 when the ID is out of range, so there
+ only has to be something at the address. The hardware answers reads of
+ PAN_SHADER_OOB_ADDRESS with zeros.
+Reference: src/poly/geometry.h, poly_load_index(); docs/LESSONS.md.
+Tested: Mali-G1-Ultra: dEQP-VK.robustness.robustness2.bind.notemplate.r32ui.
+ dontunroll.nonvolatile.vertex_attribute_fetch.no_fmt_qual.len_16.samples_1.1d.
+ vert and five more of that kind pass; with stores in vertex shaders, which
+ make them run as compute shaders, they lost the device.
+No functional change on: draws with indices, draws without a software vertex
+ shader.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 23d332bb8c6..91f419f6646 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -808,6 +808,12 @@ prepare_poly(struct panvk_cmd_buffer *cmdbuf,
+    struct poly_vertex_params *vp = &cmdbuf->state.gfx.poly.vp;
+    poly_vertex_params_init(vp, vs->info.outputs_written, wg_size);
+ 
++   /* nir_opt_gcm() moves the load of an index out of a loop, and out of the
++    * "if" that asks whether there are indices. So there has to be something to
++    * load.
++    */
++   vp->index_buffer = PAN_SHADER_OOB_ADDRESS;
++
+    if (draw->index.index_size) {
+       uint32_t range_el = draw->index.buffer_size / draw->index.index_size;
+       vp->index_size_B = draw->index.index_size;

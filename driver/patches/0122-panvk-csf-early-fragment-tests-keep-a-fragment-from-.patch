@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:24:24 +0100
+Subject: [PATCH 122/135] panvk/csf: early fragment tests keep a fragment from
+ writing memory
+
+What: In a fragment shader with early_fragment_tests that writes memory, ATEST
+ comes first. The fragments that failed the tests end there.
+Why: The hardware runs the shader for a quad when one of its four fragments
+ passes. It treats the others like live ones until ATEST: neither the sample
+ mask nor gl_HelperInvocation tells that they failed. So their stores and
+ atomics happened, up to three per quad.
+How: nir_lower_fs_tests() does ATEST at the start and takes the samples it
+ leaves for the colors. The depth and stencil tests themselves stay in the
+ hardware. An ATEST that early does not know the alpha, so alpha to coverage
+ is computed in the shader.
+Reference: Vulkan 1.4, "Early Fragment Test Mode".
+Tested: Mali-G1-Ultra: tools/gfx-test depth -o, 3,360 cases with 1 to 16
+ samples and 4 formats: 0 wrong, before all cases with an early shader that
+ counts its runs. 33,701 CTS cases, see the commit that advertises
+ depthBounds: 0 fail.
+No functional change on: v9 and older; other fragment shaders.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ .../compiler/pan_nir_lower_fs_outputs.c       |   3 +-
+ .../vulkan/csf/panvk_vX_nir_lower_fs_tests.c  | 138 ++++++++++++++++++
+ src/panfrost/vulkan/meson.build               |   1 +
+ src/panfrost/vulkan/panvk_shader.h            |  11 ++
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c       |  10 ++
+ src/panfrost/vulkan/panvk_vX_shader.c         |  13 +-
+ 6 files changed, 173 insertions(+), 3 deletions(-)
+ create mode 100644 src/panfrost/vulkan/csf/panvk_vX_nir_lower_fs_tests.c
+
+diff --git a/src/panfrost/compiler/pan_nir_lower_fs_outputs.c b/src/panfrost/compiler/pan_nir_lower_fs_outputs.c
+index d4645d93640..1a12be5b339 100644
+--- a/src/panfrost/compiler/pan_nir_lower_fs_outputs.c
++++ b/src/panfrost/compiler/pan_nir_lower_fs_outputs.c
+@@ -99,7 +99,8 @@ pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest, unsigned arch,
+    bool has_store = nir_function_intrinsics_pass(impl, gather_output_intrin,
+                                                  nir_metadata_control_flow,
+                                                  &out);
+-   assert(!has_store || !out.has_pan_ops);
++   /* The caller can have done the ATEST itself */
++   assert(!has_store || !out.has_pan_ops || skip_atest);
+    if (!has_store && (out.has_pan_ops || skip_atest))
+       return false;
+ 
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_nir_lower_fs_tests.c b/src/panfrost/vulkan/csf/panvk_vX_nir_lower_fs_tests.c
+new file mode 100644
+index 00000000000..439b13e2c05
+--- /dev/null
++++ b/src/panfrost/vulkan/csf/panvk_vX_nir_lower_fs_tests.c
+@@ -0,0 +1,138 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "panvk_macros.h"
++#include "panvk_shader.h"
++
++#include "nir_builder.h"
++#include "pan_nir.h"
++
++/* The per-fragment tests a fragment shader has to do itself.
++ *
++ * Early fragment tests: a fragment that fails them may not write memory. But
++ * the hardware runs the shader for a whole quad when one of its fragments
++ * passes, and it treats the others like live ones until ATEST. So ATEST comes
++ * first when such a shader writes memory.
++ */
++
++/* The samples that alpha to coverage leaves. ATEST does it from the alpha it
++ * gets, but an early ATEST does not know the alpha yet.
++ */
++static nir_def *
++alpha_coverage(nir_builder *b, nir_def *alpha)
++{
++   nir_def *samples = load_sysval(b, graphics, 32, fs.tests.samples);
++   nir_def *enable = load_sysval(b, graphics, 32, fs.tests.alpha_to_coverage);
++
++   nir_def *count = nir_f2u32(
++      b, nir_fround_even(b, nir_fmul(b, nir_fsat(b, nir_f2f32(b, alpha)),
++                                     nir_u2f32(b, samples))));
++   nir_def *covered =
++      nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), count), -1);
++
++   return nir_bcsel(b,
++                    nir_ior(b, nir_ieq_imm(b, enable, 0),
++                            nir_uge(b, count, samples)),
++                    nir_imm_int(b, ~0), covered);
++}
++
++struct lower_outputs_state {
++   nir_variable *mask, *alpha;
++};
++
++static bool
++lower_outputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const struct lower_outputs_state *state = data;
++
++   if (intr->intrinsic != nir_intrinsic_store_output)
++      return false;
++
++   const nir_io_semantics io = nir_intrinsic_io_semantics(intr);
++   nir_def *value = intr->src[0].ssa;
++   b->cursor = nir_before_instr(&intr->instr);
++
++   switch (io.location) {
++   case FRAG_RESULT_SAMPLE_MASK:
++      nir_store_var(b, state->mask, nir_u2u32(b, value), 0x1);
++      nir_instr_remove(&intr->instr);
++      return true;
++
++   case FRAG_RESULT_DEPTH:
++   case FRAG_RESULT_STENCIL:
++      /* After early tests, what the shader writes there has no effect */
++      nir_instr_remove(&intr->instr);
++      return true;
++
++   case FRAG_RESULT_DATA0: {
++      const unsigned alpha = 3 - nir_intrinsic_component(intr);
++      if (io.dual_source_blend_index ||
++          alpha >= value->num_components ||
++          !(nir_intrinsic_write_mask(intr) & BITFIELD_BIT(alpha)) ||
++          nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) !=
++             nir_type_float)
++         return false;
++      nir_store_var(b, state->alpha,
++                    alpha_coverage(b, nir_channel(b, value, alpha)), 0x1);
++      return true;
++   }
++
++   default:
++      return false;
++   }
++}
++
++/* Returns whether the shader has its ATEST already, so that nothing may add
++ * another one.
++ */
++bool
++panvk_per_arch(nir_lower_fs_tests)(nir_shader *nir)
++{
++   assert(nir->info.stage == MESA_SHADER_FRAGMENT);
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++
++   nir_shader_gather_info(nir, impl);
++   if (!nir->info.fs.early_fragment_tests || !nir->info.writes_memory)
++      return false;
++
++   nir_builder builder = nir_builder_at(nir_before_impl(impl));
++   nir_builder *b = &builder;
++
++   struct lower_outputs_state state = {
++      .mask = nir_local_variable_create(impl, glsl_uint_type(), "mask"),
++      .alpha = nir_local_variable_create(impl, glsl_uint_type(), "alpha"),
++   };
++
++   /* The shader may write no mask or alpha, or not always */
++   nir_store_var(b, state.mask, nir_imm_int(b, ~0), 0x1);
++   nir_store_var(b, state.alpha, nir_imm_int(b, ~0), 0x1);
++
++   /* What the shader discards or masks later does not change depth and stencil
++    * any more. ATEST tells which samples passed.
++    */
++   nir_def *mask = nir_atest_pan(b, nir_load_cumulative_coverage_pan(b),
++                                 nir_imm_float(b, 1.0f));
++   nir_demote_if(b, nir_ieq_imm(b, nir_u2u16(b, mask), 0));
++   nir->info.fs.uses_discard = true;
++
++   nir_shader_intrinsics_pass(nir, lower_outputs, nir_metadata_control_flow,
++                              &state);
++
++   b->cursor = nir_after_impl(impl);
++   mask = nir_iand(b, mask, nir_iand(b, nir_load_var(b, state.mask),
++                                     nir_load_var(b, state.alpha)));
++   nir_store_output(b, mask, nir_imm_int(b, 0), .base = 0, .component = 0,
++                    .write_mask = 0x1, .src_type = nir_type_uint32,
++                    .io_semantics.location = FRAG_RESULT_SAMPLE_MASK,
++                    .io_semantics.num_slots = 1);
++   nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
++   nir->info.outputs_written &= ~(BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
++                                  BITFIELD64_BIT(FRAG_RESULT_STENCIL));
++
++   nir_progress(true, impl, nir_metadata_none);
++
++   return true;
++}
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index 6e2810b3a7e..9cc9e9f0f7c 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -119,6 +119,7 @@ csf_files = [
+   'csf/panvk_vX_exception_handler.c',
+   'csf/panvk_vX_gpu_queue.c',
+   'csf/panvk_vX_instr.c',
++  'csf/panvk_vX_nir_lower_fs_tests.c',
+   'csf/panvk_vX_queue_submit.c',
+   'csf/panvk_vX_queue_submit_kernel.c',
+   'csf/panvk_vX_queue_submit_ring.c',
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index 6fae9b6fc63..c949f4b728d 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -200,6 +200,12 @@ struct panvk_graphics_sysvals {
+        * the hardware vertex stage, for the fragment shader's clip/cull test.
+        */
+       uint32_t clip_cull;
++
++      /* See nir_lower_fs_tests() */
++      struct {
++         uint32_t samples;
++         uint32_t alpha_to_coverage;
++      } tests;
+    } fs;
+ 
+    struct panvk_input_attachment_info iam[INPUT_ATTACHMENT_MAP_SIZE];
+@@ -439,6 +445,9 @@ struct panvk_shader_variant {
+          uint32_t tile_image_color_read;
+          bool tile_image_z_read;
+          bool tile_image_s_read;
++
++         /* Does tests itself, see nir_lower_fs_tests() */
++         bool tests_in_shader;
+       } fs;
+    };
+ 
+@@ -781,6 +790,8 @@ panvk_polygon_gs_key(VkCullModeFlags cull, VkFrontFace front, bool y_flip)
+           (y_flip ? 8 : 0);
+ }
+ 
++bool panvk_per_arch(nir_lower_fs_tests)(nir_shader *nir);
++
+ VkResult panvk_per_arch(get_polygon_mode_gs)(
+    struct panvk_device *dev, struct panvk_shader *vs, VkPolygonMode mode,
+    unsigned key, struct panvk_shader **gs_out);
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 293ffbcedc6..681ba33c97c 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -880,6 +880,16 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+                   (hw_vs->info.vs.cull_distances << 4);
+    }
+    set_gfx_sysval(cmdbuf, dirty_sysvals, fs.clip_cull, clip_cull);
++
++   if (fs && fs->fs.tests_in_shader) {
++      const struct vk_dynamic_graphics_state *dyns =
++         &cmdbuf->vk.dynamic_graphics_state;
++
++      set_gfx_sysval(cmdbuf, dirty_sysvals, fs.tests.samples,
++                     MAX2(dyns->ms.rasterization_samples, 1));
++      set_gfx_sysval(cmdbuf, dirty_sysvals, fs.tests.alpha_to_coverage,
++                     dyns->ms.alpha_to_coverage_enable);
++   }
+ #endif
+    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.base_instance, info->instance.base);
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 290d56f1bf1..f04722f4160 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2542,7 +2542,12 @@ panvk_compile_shader(struct panvk_device *dev,
+       panvk_lower_nir_io(nir);
+       pan_nir_lower_mediump_io(nir);
+ 
++      bool tests_done = false;
+ #if PAN_ARCH >= 10
++      tests_done = panvk_per_arch(nir_lower_fs_tests)(nir);
++      variant->fs.tests_in_shader = tests_done;
++
++      /* The clip/cull test has to come first */
+       bool fs_orig_discard = false, fs_writes_memory = false;
+       if (clip_slots) {
+          nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+@@ -2556,8 +2561,8 @@ panvk_compile_shader(struct panvk_device *dev,
+        * to a driver-provided FAU instead of using the blend descriptors
+        * uploaded by the hardware.  See panvk_vX_blend.c for details.
+        */
+-      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false, PAN_ARCH, inputs.model,
+-               0 /* fragcolor_nr_cbufs */);
++      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, tests_done, PAN_ARCH,
++               inputs.model, 0 /* fragcolor_nr_cbufs */);
+ 
+       variant->own_bin = true;
+ 
+@@ -2904,6 +2909,8 @@ panvk_deserialize_shader_variant(struct vk_device *vk_dev,
+                       sizeof(shader->fs.tile_image_z_read));
+       blob_copy_bytes(blob, &shader->fs.tile_image_s_read,
+                       sizeof(shader->fs.tile_image_s_read));
++      blob_copy_bytes(blob, &shader->fs.tests_in_shader,
++                      sizeof(shader->fs.tests_in_shader));
+       break;
+ 
+    default:
+@@ -3084,6 +3091,8 @@ panvk_shader_serialize_variant(struct vk_device *vk_dev,
+                        sizeof(shader->fs.tile_image_z_read));
+       blob_write_bytes(blob, &shader->fs.tile_image_s_read,
+                        sizeof(shader->fs.tile_image_s_read));
++      blob_write_bytes(blob, &shader->fs.tests_in_shader,
++                       sizeof(shader->fs.tests_in_shader));
+       break;
+ 
+    default:

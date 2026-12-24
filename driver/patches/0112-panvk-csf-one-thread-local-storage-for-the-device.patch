@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:46:02 +0100
+Subject: [PATCH 112/135] panvk/csf: one thread local storage for the device
+
+What: Command buffers no longer allocate thread local storage (spilled
+ registers, indexed arrays) of their own. The device has one for each size.
+Why: It is as large as the GPU has threads: 44 MiB for a shader with 2 KiB per
+ thread, 5.5 MiB for one with 256 bytes, for each command buffer. The kernels
+ of the tessellator need 1.5 KiB, and a CTS case with 13 such command buffers
+ took 774 MiB.
+How: A thread finds its part by the number of its core and its slot there,
+ which no other thread has at the same time. The streams of a command buffer
+ rely on that already. The size is part of the address, so every power of two
+ has its own memory. If there is none, vkEndCommandBuffer fails instead of
+ using address 0.
+Reference: src/panfrost/lib/pan_scratch.c, pan_get_total_stack_size().
+Tested: Mali-G1-Ultra: dEQP-VK.synchronization.signal_order.binary_semaphore.
+ write_image_tess_control_read_image_tess_eval.image_128x128_r8_unorm passes
+ with 241 MiB instead of 774; tools/gfx-test as in the commits after this one.
+No functional change on: JM; shaders without thread local storage; workgroup
+ memory, which command buffers still allocate.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c | 17 +++---
+ src/panfrost/vulkan/panvk_device.h            | 13 +++++
+ src/panfrost/vulkan/panvk_vX_device.c         | 52 +++++++++++++++++++
+ 3 files changed, 71 insertions(+), 11 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 5d71d6f007f..a28813cc74e 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -45,18 +45,13 @@ static void
+ emit_tls(struct panvk_cmd_buffer *cmdbuf)
+ {
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+-   struct panvk_physical_device *phys_dev =
+-      to_panvk_physical_device(dev->vk.physical);
+-   unsigned core_id_range = pan_query_core_id_range(&phys_dev->kmod.dev->props);
+ 
+    if (cmdbuf->state.tls.info.tls.size) {
+-      unsigned thread_tls_alloc =
+-         pan_query_thread_tls_alloc(&phys_dev->kmod.dev->props);
+-      unsigned size = pan_get_total_stack_size(cmdbuf->state.tls.info.tls.size,
+-                                               thread_tls_alloc, core_id_range);
+-
+-      cmdbuf->state.tls.info.tls.ptr =
+-         panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
++      cmdbuf->state.tls.info.tls.ptr = panvk_per_arch(device_get_tls)(
++         dev, cmdbuf->state.tls.info.tls.size);
++      if (!cmdbuf->state.tls.info.tls.ptr)
++         vk_command_buffer_set_error(&cmdbuf->vk,
++                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    }
+ 
+    assert(!cmdbuf->state.tls.info.wls.size);
+@@ -1021,7 +1016,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
+                                       PAN_KMOD_BO_FLAG_NO_MMAP |
+                                          PAN_KMOD_BO_FLAG_UNINITIALIZED),
+       .slab_size = 64 * 1024,
+-      .label = "TLS pool",
++      .label = "WLS pool",
+       .prealloc = false,
+       .owns_bos = true,
+       .needs_locking = false,
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index ae18deeb959..b8a03cfa25d 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -33,6 +33,9 @@
+ /* 128 MiB per queue */
+ #define PANVK_POLY_HEAP_SIZE (1 << 27)
+ 
++/* From 16 bytes to 1 MiB per thread, in powers of two */
++#define PANVK_TLS_SIZE_COUNT 17
++
+ struct panvk_precomp_cache;
+ struct panvk_device_draw_context;
+ 
+@@ -153,6 +156,13 @@ struct panvk_device {
+       struct panvk_priv_mem state;
+    } poly_heap;
+ 
++   /* CSF only: the thread local storage of the shaders, by its size, see
++    * device_get_tls(). */
++   struct {
++      simple_mtx_t lock;
++      struct panvk_priv_bo *bos[PANVK_TLS_SIZE_COUNT];
++   } tls;
++
+    struct {
+       struct pandecode_context *decode_ctx;
+    } debug;
+@@ -347,6 +357,9 @@ VkResult panvk_per_arch(device_check_status)(struct vk_device *vk_dev);
+ 
+ #if PAN_ARCH >= 10
+ VkResult panvk_per_arch(init_tiler_oom)(struct panvk_device *device);
++
++uint64_t panvk_per_arch(device_get_tls)(struct panvk_device *dev,
++                                        uint32_t size_B);
+ #endif
+ 
+ VkResult panvk_per_arch(device_init_poly_heap)(struct panvk_device *dev);
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index 18431c8bf0b..224604a91f3 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -40,6 +40,7 @@
+ #include "kmod/pan_kmod.h"
+ #include "util/os_file.h"
+ #include "util/u_printf.h"
++#include "pan_encoder.h"
+ #include "pan_props.h"
+ #include "pan_samples.h"
+ #include "poly/geometry.h"
+@@ -137,6 +138,50 @@ panvk_device_cleanup_mempools(struct panvk_device *dev)
+       panvk_pool_cleanup(&dev->mempools.cs_sync);
+ }
+ 
++#if PAN_ARCH >= 10
++/* Thread local storage for shaders that need up to size_B per thread, or 0 if
++ * there is no memory.
++ *
++ * A thread finds its part by the number of its core and its slot there, which
++ * no other thread has at the same time, whatever queue it works for. So what
++ * runs at the same time can use the same memory, as the streams of a command
++ * buffer always did. It is as large as the GPU has threads, 44 MiB for 2 KiB
++ * per thread, which is much too large for one per command buffer. Only shaders
++ * with the same size can share it: the size is part of the address.
++ */
++uint64_t
++panvk_per_arch(device_get_tls)(struct panvk_device *dev, uint32_t size_B)
++{
++   const struct pan_kmod_dev_props *props =
++      &to_panvk_physical_device(dev->vk.physical)->kmod.dev->props;
++   const unsigned i = pan_get_stack_shift(size_B);
++
++   if (i >= ARRAY_SIZE(dev->tls.bos))
++      return 0;
++
++   struct panvk_priv_bo *bo = p_atomic_read(&dev->tls.bos[i]);
++   if (!bo) {
++      simple_mtx_lock(&dev->tls.lock);
++      bo = dev->tls.bos[i];
++      if (!bo) {
++         const uint64_t core_size_B = pan_get_total_stack_size(
++            size_B, pan_query_thread_tls_alloc(props), 1);
++         const uint32_t flags = panvk_device_adjust_bo_flags(
++            dev, PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_UNINITIALIZED);
++
++         if (panvk_priv_bo_create(
++                dev, align64(core_size_B * pan_query_core_id_range(props), 4096),
++                flags, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, "TLS",
++                &bo) == VK_SUCCESS)
++            p_atomic_set(&dev->tls.bos[i], bo);
++      }
++      simple_mtx_unlock(&dev->tls.lock);
++   }
++
++   return bo ? bo->addr.dev : 0;
++}
++#endif
++
+ /* On JM, this is called during device initialization. On CSF, panthor doesn't
+  * support alloc-on-fault, so we initialize the heap the first time it is used
+  * in a command buffer to avoid wasting memory on the heap buffer on
+@@ -679,6 +724,7 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+                        pan_sample_positions_buffer_size());
+ 
+ #if PAN_ARCH >= 10
++   simple_mtx_init(&device->tls.lock, mtx_plain);
+    simple_mtx_init(&device->poly_heap.init_lock, mtx_plain);
+ #else
+    result = panvk_per_arch(device_init_poly_heap)(device);
+@@ -780,6 +826,9 @@ err_free_priv_bos:
+    panvk_priv_bo_unref(device->poly_heap.buffer);
+ #if PAN_ARCH >= 10
+    simple_mtx_destroy(&device->poly_heap.init_lock);
++   for (unsigned i = 0; i < ARRAY_SIZE(device->tls.bos); i++)
++      panvk_priv_bo_unref(device->tls.bos[i]);
++   simple_mtx_destroy(&device->tls.lock);
+ #endif
+    panvk_priv_bo_unref(device->tiler_heap);
+    panvk_device_cleanup_mempools(device);
+@@ -828,6 +877,9 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
+    panvk_priv_bo_unref(device->poly_heap.buffer);
+ #if PAN_ARCH >= 10
+    simple_mtx_destroy(&device->poly_heap.init_lock);
++   for (unsigned i = 0; i < ARRAY_SIZE(device->tls.bos); i++)
++      panvk_priv_bo_unref(device->tls.bos[i]);
++   simple_mtx_destroy(&device->tls.lock);
+ #endif
+    panvk_priv_bo_unref(device->tiler_heap);
+    panvk_priv_bo_unref(device->sample_positions);

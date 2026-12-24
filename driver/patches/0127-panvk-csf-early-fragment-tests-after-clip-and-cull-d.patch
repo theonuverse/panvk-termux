@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:24:24 +0100
+Subject: [PATCH 127/135] panvk/csf: early fragment tests after clip and cull
+ distances
+
+What: In a draw with clip or cull distances, a shader with early_fragment_tests
+ does its tests in the shader.
+Why: The hardware updated depth and stencil before the shader ran, so also for
+ the pixels that the shader clipped then.
+How: nir_lower_fs_tests() puts ATEST behind the clip/cull test. The state of a
+ draw without distances still says early, and leaves the tests to the hardware.
+Reference: Vulkan 1.4, "Primitive Clipping" (it comes before every test).
+Tested: Mali-G1-Ultra: tools/gfx-test depth, 840 cases per format: 0 wrong,
+ before 180 (all with an early shader and distances).
+No functional change on: v9 and older; shaders without early_fragment_tests.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ .../vulkan/csf/panvk_vX_nir_lower_fs_tests.c  |  9 +++++--
+ src/panfrost/vulkan/panvk_shader.h            |  3 ++-
+ src/panfrost/vulkan/panvk_vX_shader.c         | 26 +++++++++++++++----
+ 3 files changed, 30 insertions(+), 8 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_nir_lower_fs_tests.c b/src/panfrost/vulkan/csf/panvk_vX_nir_lower_fs_tests.c
+index c2050fb492f..783b48a88d1 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_nir_lower_fs_tests.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_nir_lower_fs_tests.c
+@@ -16,6 +16,10 @@
+  * passes, and it treats the others like live ones until ATEST. So ATEST comes
+  * first when such a shader writes memory.
+  *
++ * It also comes first when the shader may have to test clip and cull distances.
++ * A draw that has some does the tests late, or the hardware would update depth
++ * and stencil of what is clipped. For the shader they are still early.
++ *
+  * Depth bounds: Mali has no test for them. The shader reads the depth its
+  * samples have in the tile buffer, and takes the ones outside the bounds out of
+  * its coverage. Vulkan puts this test in front of the stencil test, so the
+@@ -138,7 +142,8 @@ lower_outputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+  * another one.
+  */
+ bool
+-panvk_per_arch(nir_lower_fs_tests)(nir_shader *nir, bool depth_bounds)
++panvk_per_arch(nir_lower_fs_tests)(nir_shader *nir, bool depth_bounds,
++                                   bool clip_cull)
+ {
+    assert(nir->info.stage == MESA_SHADER_FRAGMENT);
+ 
+@@ -146,7 +151,7 @@ panvk_per_arch(nir_lower_fs_tests)(nir_shader *nir, bool depth_bounds)
+    const bool early = nir->info.fs.early_fragment_tests;
+ 
+    nir_shader_gather_info(nir, impl);
+-   if (!depth_bounds && !(early && nir->info.writes_memory))
++   if (!depth_bounds && !(early && (nir->info.writes_memory || clip_cull)))
+       return false;
+ 
+    nir_builder builder = nir_builder_at(nir_before_impl(impl));
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index a7bb191a66c..b25e685386f 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -807,7 +807,8 @@ VkResult panvk_per_arch(get_internal_fs)(struct panvk_device *dev,
+                                          bool depth_bounds,
+                                          struct panvk_shader **fs_out);
+ 
+-bool panvk_per_arch(nir_lower_fs_tests)(nir_shader *nir, bool depth_bounds);
++bool panvk_per_arch(nir_lower_fs_tests)(nir_shader *nir, bool depth_bounds,
++                                        bool clip_cull);
+ 
+ VkResult panvk_per_arch(get_polygon_mode_gs)(
+    struct panvk_device *dev, struct panvk_shader *vs, VkPolygonMode mode,
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 4ee15895ddf..061bafadd26 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1394,6 +1394,8 @@ panvk_fs_info_with_clip_discard(const struct pan_shader_info *info)
+    full.fs.sidefx = true;
+    full.fs.can_early_z = false;
+    full.fs.can_fpk = false;
++   /* The shader does the early tests, see nir_lower_fs_tests() */
++   full.fs.early_fragment_tests = false;
+    return full;
+ }
+ 
+@@ -2191,15 +2193,25 @@ panvk_compile_fs_late(struct panvk_device *dev, nir_shader *nir,
+    variant->fs.tile_image_s_read = late->tile_image_s_read;
+ 
+ #if PAN_ARCH >= 10
+-   tests_done = panvk_per_arch(nir_lower_fs_tests)(nir, depth_bounds);
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_shader_gather_info(nir, impl);
++   const bool writes_memory = nir->info.writes_memory;
++   bool orig_discard = nir->info.fs.uses_discard;
++   bool orig_mask =
++      nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
++
++   tests_done = panvk_per_arch(nir_lower_fs_tests)(nir, depth_bounds,
++                                                   late->clip_slots != 0);
+    variant->fs.tests_in_shader = depth_bounds || tests_done;
+ 
++   /* A draw without clip and cull distances leaves the tests to the hardware */
++   const bool tests_for_clip = tests_done && !depth_bounds && !writes_memory;
++
+    /* The clip/cull test has to come first */
+-   bool orig_discard = false, writes_memory = false;
+    if (late->clip_slots) {
+-      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+-      orig_discard = nir->info.fs.uses_discard;
+-      writes_memory = nir->info.writes_memory;
++      nir_shader_gather_info(nir, impl);
++      if (!tests_for_clip)
++         orig_discard = nir->info.fs.uses_discard;
+       panvk_nir_lower_clip_cull_fs(nir, late->clip_slots);
+    }
+ #endif
+@@ -2231,6 +2243,10 @@ panvk_compile_fs_late(struct panvk_device *dev, nir_shader *nir,
+        * earlyzs_lut_clip when the test can discard.
+        */
+       fi->fs.clip_cull_test = true;
++      if (tests_for_clip && !orig_mask) {
++         fi->fs.writes_coverage = false;
++         fi->outputs_written &= ~BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
++      }
+       fi->fs.can_discard = orig_discard;
+       fi->fs.sidefx = writes_memory || orig_discard;
+       fi->fs.can_early_z = !fi->fs.sidefx && !fi->fs.writes_depth &&

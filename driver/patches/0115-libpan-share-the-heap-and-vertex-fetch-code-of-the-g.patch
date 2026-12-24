@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:46:02 +0100
+Subject: [PATCH 115/135] libpan: share the heap and vertex fetch code of the
+ geometry kernels
+
+What: Move the allocation from the heap, the scan over a workgroup and the setup
+ of the vertex fetch from geometry.cl to libpan_geometry.h.
+Why: The kernels for tessellation need the same.
+How: Moved, with the prefix panlib_.
+Reference: src/panfrost/libpan/geometry.cl.
+Tested: Mali-G1-Ultra: tools/gs-test check 3040 cases and raster 2376 cases,
+ 0 wrong.
+No functional change on: every device.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/libpan/geometry.cl       |  85 +++----------------
+ src/panfrost/libpan/libpan_geometry.h | 112 ++++++++++++++++++++++++++
+ 2 files changed, 125 insertions(+), 72 deletions(-)
+ create mode 100644 src/panfrost/libpan/libpan_geometry.h
+
+diff --git a/src/panfrost/libpan/geometry.cl b/src/panfrost/libpan/geometry.cl
+index 5225c9508c3..8458d58785a 100644
+--- a/src/panfrost/libpan/geometry.cl
++++ b/src/panfrost/libpan/geometry.cl
+@@ -6,39 +6,10 @@
+ #include "genxml/gen_macros.h"
+ #include "poly/cl/restart.h"
+ #include "poly/geometry.h"
++#include "libpan_geometry.h"
+ 
+ #if PAN_ARCH >= 10
+-/* The kernels below work on blocks of 256 elements, one per thread. A warp has
+- * 16 threads, so a value per warp can be read back by the threads of one warp,
+- * which is what makes a scan over the workgroup two scans over a warp.
+- */
+-#define WARP      16
+-#define BLOCK     (WARP * WARP)
+-#define LAST_LANE (WARP - 1)
+-
+-/* The sum of x over the threads up to this one, and over all threads. The
+- * caller must not use sums again before the workgroup has passed another
+- * barrier.
+- */
+-static inline uint2
+-block_scan_add(uint x, local uint *sums)
+-{
+-   const uint warp = get_sub_group_id();
+-   const uint lane = get_sub_group_local_id();
+-
+-   const uint in_warp = sub_group_scan_inclusive_add(x);
+-   if (lane == LAST_LANE)
+-      sums[warp] = in_warp;
+-   barrier(CLK_LOCAL_MEM_FENCE);
+-
+-   const uint warp_sum = sums[lane];
+-   const uint before = sub_group_scan_exclusive_add(warp_sum);
+-
+-   return (uint2)(sub_group_broadcast(before, warp) + in_warp,
+-                  sub_group_broadcast(before + warp_sum, LAST_LANE));
+-}
+-
+-/* The same with the maximum. */
++/* panlib_block_scan_add() with the maximum. */
+ static inline uint2
+ block_scan_max(uint x, local uint *maxima)
+ {
+@@ -151,7 +122,7 @@ panlib_unroll_restart(global uint32_t *out_draw,
+ 
+       uint prim = 0;
+       const bool emit = valid && !cut && completes_prim(mode, i - strip, &prim);
+-      const uint2 prims = block_scan_add(emit ? 1 : 0, counts);
++      const uint2 prims = panlib_block_scan_add(emit ? 1 : 0, counts);
+ 
+       if (emit) {
+          uint strip_prims = prim + 2;
+@@ -211,7 +182,6 @@ panlib_gs_setup_indirect(global struct poly_vertex_params *vp,
+    const bool dynamic = shape == POLY_GS_SHAPE_DYNAMIC_INDEXED;
+    uint vertices = draw[0], instances = draw[1];
+    global uchar *base = heap->base;
+-   const uint heap_size = heap->size;
+ 
+    uint prims = sub_sat(vertices, (uint)prim_overlap) >> prim_shift;
+    if (prim_by_3)
+@@ -232,15 +202,10 @@ panlib_gs_setup_indirect(global struct poly_vertex_params *vp,
+    const uint vertices_B = vertices * instances * vertex_size_B;
+    const uint indices_B = dynamic ? all_prims * max_indices * 4 : 0;
+ 
+-   /* The bottom of the heap need not be aligned */
+-   const uint size_B = align(counts_B + vertices_B + indices_B, 16) + 16;
+-   const uint counts_offs =
+-      align(atomic_fetch_add((volatile atomic_uint *)&heap->bottom, size_B),
+-            16);
+-   if (counts_offs + size_B > heap_size) {
+-      atomic_fetch_add((volatile atomic_uint *)&heap->bottom, -size_B);
+-      vertices = instances = prims = all_prims = 0;
+-   }
++   uint counts_offs =
++      panlib_heap_alloc(heap, counts_B + vertices_B + indices_B);
++   if (counts_offs == PANLIB_HEAP_FULL)
++      counts_offs = vertices = instances = prims = all_prims = 0;
+    const uint vertices_offs = counts_offs + counts_B;
+    const uint indices_offs = vertices_offs + vertices_B;
+ 
+@@ -249,16 +214,6 @@ panlib_gs_setup_indirect(global struct poly_vertex_params *vp,
+    vp->grid[1] = instances;
+    vp->output_buffer = (uintptr_t)(base + vertices_offs);
+ 
+-   /* Software input assembly starts at the first index itself */
+-   const uint first = draw[2];
+-   if (index_size_B) {
+-      const bool valid = first < index_buffer_range_el;
+-
+-      vp->index_buffer = valid ? index_buffer + first * index_size_B
+-                               : nir_load_ro_sink_address_poly();
+-      vp->index_buffer_range_el = valid ? index_buffer_range_el - first : 0;
+-   }
+-
+    gp->grid[0] = prims;
+    gp->grid[1] = instances;
+    gp->input_primitives = all_prims;
+@@ -284,25 +239,10 @@ panlib_gs_setup_indirect(global struct poly_vertex_params *vp,
+       gp->draw.instance_count = all_prims;
+    }
+ 
+-   /* The software VS reads its first vertex and first instance from push
+-    * uniforms: give it this draw's. Where the destination is 0 the shader
+-    * does not use the value.
+-    */
+-   const uint first_instance = draw[index_size_B ? 4 : 3];
+-   if (first_vertex_dst)
+-      *first_vertex_dst = index_size_B ? draw[3] : first;
+-   if (base_instance_dst)
+-      *base_instance_dst = first_instance;
+-
+-   /* Per-instance attributes start at the first instance. The driver wrote
+-    * their descriptors for instance 0; the offset is the third word.
+-    */
+-   if (first_instance) {
+-      u_foreach_bit(i, instance_attrib_mask) {
+-         const uint2 attrib = instance_attribs[i];
+-         attribs[i].opaque[2] = attrib.x + first_instance * attrib.y;
+-      }
+-   }
++   panlib_setup_vertex_fetch(vp, draw, index_buffer, index_buffer_range_el,
++                             index_size_B, instance_attrib_mask,
++                             instance_attribs, attribs, first_vertex_dst,
++                             base_instance_dst);
+ }
+ 
+ /* Transform feedback counter buffers: vkCmdBegin/EndTransformFeedback copy
+@@ -362,7 +302,8 @@ panlib_prefix_sum_geom(constant struct poly_geometry_params *p)
+ 
+    for (uint block = 0; block < len; block += BLOCK) {
+       const uint i = block + cl_local_id.x;
+-      const uint2 sum = block_scan_add(i < len ? counts[i * stride] : 0, sums);
++      const uint2 sum =
++         panlib_block_scan_add(i < len ? counts[i * stride] : 0, sums);
+ 
+       if (i < len)
+          counts[i * stride] = total + sum.x;
+diff --git a/src/panfrost/libpan/libpan_geometry.h b/src/panfrost/libpan/libpan_geometry.h
+new file mode 100644
+index 00000000000..7dd25bbb3ce
+--- /dev/null
++++ b/src/panfrost/libpan/libpan_geometry.h
+@@ -0,0 +1,112 @@
++/*
++ * Copyright 2026 theonuverse
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Shared by the kernels in geometry.cl and tessellation.cl */
++
++#ifndef LIBPAN_GEOMETRY_H
++#define LIBPAN_GEOMETRY_H
++
++#include "genxml/gen_macros.h"
++#include "poly/geometry.h"
++
++#if PAN_ARCH >= 10
++/* The kernels that go over a list work on blocks of 256 elements, one per
++ * thread. A warp has 16 threads, so a value per warp can be read back by the
++ * threads of one warp, which is what makes a scan over the workgroup two scans
++ * over a warp.
++ */
++#define WARP      16
++#define BLOCK     (WARP * WARP)
++#define LAST_LANE (WARP - 1)
++
++/* The sum of x over the threads up to this one, and over all threads. The
++ * caller must not use sums again before the workgroup has passed another
++ * barrier.
++ */
++static inline uint2
++panlib_block_scan_add(uint x, local uint *sums)
++{
++   const uint warp = get_sub_group_id();
++   const uint lane = get_sub_group_local_id();
++
++   const uint in_warp = sub_group_scan_inclusive_add(x);
++   if (lane == LAST_LANE)
++      sums[warp] = in_warp;
++   barrier(CLK_LOCAL_MEM_FENCE);
++
++   const uint warp_sum = sums[lane];
++   const uint before = sub_group_scan_exclusive_add(warp_sum);
++
++   return (uint2)(sub_group_broadcast(before, warp) + in_warp,
++                  sub_group_broadcast(before + warp_sum, LAST_LANE));
++}
++
++#define PANLIB_HEAP_FULL 0xffffffffu
++
++/* Memory at a multiple of 16 bytes, or PANLIB_HEAP_FULL. A draw that needs more
++ * memory than there is must draw nothing: writing past the end would lose the
++ * device, or hit what another queue has in the heap.
++ */
++static inline uint
++panlib_heap_alloc(global struct poly_heap *heap, uint size_B)
++{
++   /* The bottom of the heap need not be aligned */
++   size_B = align(size_B, 16) + 16;
++
++   const uint offs = align(
++      atomic_fetch_add((volatile atomic_uint *)&heap->bottom, size_B), 16);
++   if (offs + size_B <= heap->size)
++      return offs;
++
++   atomic_fetch_add((volatile atomic_uint *)&heap->bottom, -size_B);
++   return PANLIB_HEAP_FULL;
++}
++
++/* What the software vertex shader reads of a draw whose parameters are in
++ * memory.
++ */
++static inline void
++panlib_setup_vertex_fetch(global struct poly_vertex_params *vp,
++                          constant uint *draw, uint64_t index_buffer,
++                          uint32_t index_buffer_range_el, uint32_t index_size_B,
++                          uint32_t instance_attrib_mask,
++                          constant uint2 *instance_attribs,
++                          global struct mali_attribute_packed *attribs,
++                          global uint *first_vertex_dst,
++                          global uint *base_instance_dst)
++{
++   /* Software input assembly starts at the first index itself */
++   const uint first = draw[2];
++   if (index_size_B) {
++      const bool valid = first < index_buffer_range_el;
++
++      vp->index_buffer = valid ? index_buffer + first * index_size_B
++                               : nir_load_ro_sink_address_poly();
++      vp->index_buffer_range_el = valid ? index_buffer_range_el - first : 0;
++   }
++
++   /* The software VS reads its first vertex and first instance from push
++    * uniforms: give it this draw's. Where the destination is 0 the shader
++    * does not use the value.
++    */
++   const uint first_instance = draw[index_size_B ? 4 : 3];
++   if (first_vertex_dst)
++      *first_vertex_dst = index_size_B ? draw[3] : first;
++   if (base_instance_dst)
++      *base_instance_dst = first_instance;
++
++   /* Per-instance attributes start at the first instance. The driver wrote
++    * their descriptors for instance 0; the offset is the third word.
++    */
++   if (first_instance) {
++      u_foreach_bit(i, instance_attrib_mask) {
++         const uint2 attrib = instance_attribs[i];
++         attribs[i].opaque[2] = attrib.x + first_instance * attrib.y;
++      }
++   }
++}
++#endif
++
++#endif

@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:46:02 +0100
+Subject: [PATCH 114/135] poly: let a driver tessellate a draw in parts
+
+What: poly_tess_params gets first_patch and first_index, poly_vertex_params
+ first_vertex and first_instance. gl_PrimitiveID in the control and evaluation
+ shader counts from first_patch, and the tessellator writes its indices from
+ first_index on.
+Why: A draw can need more memory than a driver has for it. Then it has to
+ tessellate and draw some of the patches, and start over with the next ones.
+How: The patches count from 0 in each part. The shader still has to see the IDs
+ of the whole draw.
+Reference: src/poly/tessellator.h.
+Tested: tools/gfx-test tess with up to 524,176 patches in one draw, on
+ Mali-G1-Ultra with the commits after this one.
+No functional change on: a driver that leaves the new members 0.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/poly/cl/tessellation.cl        |  9 ++++++++-
+ src/poly/cl/tessellator.h          |  2 +-
+ src/poly/geometry.h                | 10 ++++++++--
+ src/poly/nir/poly_nir_lower_tess.c |  3 ++-
+ src/poly/tessellator.h             | 11 +++++++++--
+ 5 files changed, 28 insertions(+), 7 deletions(-)
+
+diff --git a/src/poly/cl/tessellation.cl b/src/poly/cl/tessellation.cl
+index d0004cbf96f..4664d421204 100644
+--- a/src/poly/cl/tessellation.cl
++++ b/src/poly/cl/tessellation.cl
+@@ -24,6 +24,12 @@ poly_tcs_unrolled_id(constant struct poly_tess_params *p, uint3 wg_id)
+    return (wg_id.y * p->patches_per_instance) + wg_id.x;
+ }
+ 
++uint
++poly_tcs_patch_id(constant struct poly_tess_params *p, uint3 wg_id)
++{
++   return wg_id.x + p->first_patch;
++}
++
+ /*
+  * Helper to lower indexing for a tess eval shader ran as a compute shader. This
+  * handles the tess+geom case. This is simpler than the general input assembly
+@@ -78,7 +84,8 @@ tes_unrolled_patch_id(uint raw_id)
+ uint
+ poly_tes_patch_id(constant struct poly_tess_params *p, uint raw_id)
+ {
+-   return tes_unrolled_patch_id(raw_id) % p->patches_per_instance;
++   return tes_unrolled_patch_id(raw_id) % p->patches_per_instance +
++          p->first_patch;
+ }
+ 
+ static uint
+diff --git a/src/poly/cl/tessellator.h b/src/poly/cl/tessellator.h
+index 06d03774e4e..db24682523f 100644
+--- a/src/poly/cl/tessellator.h
++++ b/src/poly/cl/tessellator.h
+@@ -144,7 +144,7 @@ poly_draw(constant struct poly_tess_params *p, enum poly_tess_mode mode,
+       if (patch == 0)
+          offset_el = 0;
+ 
+-      return &p->index_buffer[offset_el];
++      return &p->index_buffer[offset_el - p->first_index];
+    }
+ 
+    return NULL;
+diff --git a/src/poly/geometry.h b/src/poly/geometry.h
+index 59f0f7fd3e9..d0124a03db2 100644
+--- a/src/poly/geometry.h
++++ b/src/poly/geometry.h
+@@ -186,9 +186,15 @@ struct poly_vertex_params {
+ 
+    /* Mask of outputs present in the output buffer */
+    uint64_t outputs;
++
++   /* For drivers that split a draw: what comes before the first vertex and the
++    * first instance of this part. The output buffer is only for this part.
++    */
++   uint32_t first_vertex;
++   uint32_t first_instance;
+ } PACKED;
+-static_assert(sizeof(struct poly_vertex_params) == 16 * 4,
+-              "struct poly_vertex_params must be 16 words");
++static_assert(sizeof(struct poly_vertex_params) == 18 * 4,
++              "struct poly_vertex_params must be 18 words");
+ 
+ static inline void
+ poly_vertex_params_init(struct poly_vertex_params *p,
+diff --git a/src/poly/nir/poly_nir_lower_tess.c b/src/poly/nir/poly_nir_lower_tess.c
+index fa49e7d790d..2b57d0ae0d0 100644
+--- a/src/poly/nir/poly_nir_lower_tess.c
++++ b/src/poly/nir/poly_nir_lower_tess.c
+@@ -132,7 +132,8 @@ lower_tcs_impl(nir_builder *b, nir_intrinsic_instr *intr,
+    }
+ 
+    case nir_intrinsic_load_primitive_id:
+-      return nir_channel(b, nir_load_workgroup_id(b), 0);
++      return poly_tcs_patch_id(b, nir_load_tess_param_buffer_poly(b),
++                               nir_load_workgroup_id(b));
+ 
+    case nir_intrinsic_load_instance_id:
+       return nir_channel(b, nir_load_workgroup_id(b), 1);
+diff --git a/src/poly/tessellator.h b/src/poly/tessellator.h
+index 6087d97d429..19b24ab06ab 100644
+--- a/src/poly/tessellator.h
++++ b/src/poly/tessellator.h
+@@ -100,6 +100,13 @@ struct poly_tess_params {
+     * dynamically in the TES.
+     */
+    uint32_t ccw;
++
++   /* For drivers that split a draw. The patches count from 0 in each part: the
++    * primitive ID of the first one, and the number of indices of the patches
++    * in front of those that index_buffer is for.
++    */
++   uint32_t first_patch;
++   uint32_t first_index;
+ } PACKED;
+-static_assert(sizeof(struct poly_tess_params) == 34 * 4,
+-              "struct poly_tess_params must be 34 words");
++static_assert(sizeof(struct poly_tess_params) == 36 * 4,
++              "struct poly_tess_params must be 36 words");

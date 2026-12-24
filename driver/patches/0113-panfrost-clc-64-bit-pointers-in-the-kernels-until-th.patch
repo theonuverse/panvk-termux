@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:46:02 +0100
+Subject: [PATCH 113/135] panfrost/clc: 64-bit pointers in the kernels until
+ they are lowered
+
+What: The kernels of libpan stay MESA_SHADER_KERNEL with 64-bit pointers until
+ the last nir_lower_explicit_io(), then they become compute shaders.
+Why: nir_get_ptr_bitsize() says 32 for a compute shader. A pass that makes a new
+ deref, for example of a member of a struct, gives it 32 bits then, and the
+ upper half of a global address is lost or validation fails.
+How: Set stage and cs.ptr_size around the passes that make derefs.
+Reference: src/compiler/nir/nir.h, nir_get_ptr_bitsize().
+Tested: the kernels of the tessellator, which hold such structs, compile and
+ run (tools/gfx-test); all architectures build.
+No functional change on: the kernels there were before.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/clc/pan_compile.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/panfrost/clc/pan_compile.c b/src/panfrost/clc/pan_compile.c
+index 0af54caa776..d21b9fa4868 100644
+--- a/src/panfrost/clc/pan_compile.c
++++ b/src/panfrost/clc/pan_compile.c
+@@ -374,6 +374,13 @@ main(int argc, const char **argv)
+             .fau.reserved = fau_reserved,
+          };
+ 
++         /* Passes that split a variable make new derefs, whose size depends on
++          * the stage. All pointers of the library have 64 bits, so it stays a
++          * kernel until they are lowered.
++          */
++         s->info.stage = MESA_SHADER_KERNEL;
++         s->info.cs.ptr_size = 64;
++
+          nir_link_shader_functions(s, nir);
+          NIR_PASS(_, s, nir_inline_functions);
+          nir_remove_non_entrypoints(s);
+@@ -424,6 +431,9 @@ main(int argc, const char **argv)
+                      nir_var_mem_shared | nir_var_mem_global,
+                   nir_address_format_62bit_generic);
+ 
++         s->info.stage = MESA_SHADER_COMPUTE;
++         s->info.cs.ptr_size = 0;
++
+          optimize(s);
+ 
+          NIR_PASS(_, s, nir_lower_vars_to_explicit_types,
