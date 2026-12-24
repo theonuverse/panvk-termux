@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 06:16:51 +0100
-Subject: [PATCH 100/140] vulkan/runtime, panvk: the BC decode writes whole
+Subject: [PATCH 100/142] vulkan/runtime, panvk: the BC decode writes whole
  blocks to memory
 
 What: The exact decode of BC images (and BC4 and BC5 to R8 and RG8) writes a

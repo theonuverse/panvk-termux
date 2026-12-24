@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:49:03 +0100
+Subject: [PATCH 142/142] panfrost/kmod: kbase: read PANVK_KBASE_SPLIT once per
+ device
+
+What: The device keeps whether the queues of a group are one kernel group,
+ instead of working it out again on every question.
+Why: panvk asks on every submit. On Android the option is a property, and an app
+ that may not read it gets a line in the system log for each lookup: about 1,100
+ lines per second in DroidDeck at 140 fps.
+How: kbase_csf_init() sets groups_shared; kbase_groups_shared() goes away.
+Reference: 9dfd26e8342 (the option); debug_get_bool_option(), bionic's
+ __system_property_find().
+Tested: compiled for kbase and panthor with assertions on. Mali-G1-Ultra, Android 17:
+ tools/hal-test passes. That the log stays quiet in an app is not seen yet: adb's
+ shell may read the property and gets no line either way.
+No functional change on: any device; an option set after the device is created has
+ no effect any more.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 32 ++++++++++++++++--------------
+ 1 file changed, 17 insertions(+), 15 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 94aaa2cdea7..a2f1963d5cc 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -95,6 +95,13 @@ struct kbase_kmod_dev {
+ 
+    struct pan_kmod_csif_info csif;
+ 
++   /* Whether the queues of a group are one kernel group: the kernel gives a
++    * kernel group one pair of CS_USER IO pages from uAPI 1.35 on, and
++    * PANVK_KBASE_SPLIT=1 keeps one kernel group per queue anyway (for comparing
++    * the two).
++    */
++   bool groups_shared;
++
+    /* Protects the groups, the tiler heaps and the reading of CSF
+     * notifications.
+     */
+@@ -1948,23 +1955,10 @@ kbase_group_release(struct kbase_kmod_dev *kbase_dev, struct kbase_group *group)
+    free(group);
+ }
+ 
+-/* Whether groups of queues are one kernel group: the kernel gives a kernel
+- * group one pair of CS_USER IO pages from uAPI 1.35 on, and PANVK_KBASE_SPLIT=1
+- * keeps one kernel group per queue anyway (for comparing the two).
+- */
+-static bool
+-kbase_groups_shared(const struct kbase_kmod_dev *kbase_dev)
+-{
+-   return pan_kmod_driver_version_at_least(&kbase_dev->base.driver, 1,
+-                                           KBASE_GROUP_IO_MINOR) &&
+-          !debug_get_bool_option("PANVK_KBASE_SPLIT", false);
+-}
+-
+ static bool
+ kbase_kmod_queues_share_group(const struct pan_kmod_dev *dev)
+ {
+-   return kbase_groups_shared(
+-      container_of(dev, const struct kbase_kmod_dev, base));
++   return container_of(dev, const struct kbase_kmod_dev, base)->groups_shared;
+ }
+ 
+ /* Creates a kernel group with cs_min streams: one queue alone, or, when
+@@ -2130,7 +2124,7 @@ kbase_kmod_group_create(struct pan_kmod_dev *dev, struct pan_kmod_vm *vm,
+       return -1;
+    }
+    group->queue_count = info->queue_count;
+-   group->shared = kbase_groups_shared(kbase_dev);
++   group->shared = kbase_dev->groups_shared;
+    for (uint32_t i = 0; i < info->queue_count; i++)
+       group->queues[i].kgroup = KBASE_NO_GROUP;
+ 
+@@ -2510,6 +2504,14 @@ kbase_csf_init(struct kbase_kmod_dev *kbase_dev)
+    simple_mtx_init(&kbase_dev->csf_lock, mtx_plain);
+    util_dynarray_init(&kbase_dev->heaps, NULL);
+ 
++   /* Read once: this is asked for every submit, and on Android the option is a
++    * property, whose lookup writes to the log when an app may not read it.
++    */
++   kbase_dev->groups_shared =
++      pan_kmod_driver_version_at_least(&kbase_dev->base.driver, 1,
++                                       KBASE_GROUP_IO_MINOR) &&
++      !debug_get_bool_option("PANVK_KBASE_SPLIT", false);
++
+    kbase_dev->base.props.allowed_group_priorities_mask =
+       kbase_allowed_group_priorities(kbase_dev->base.fd);
+ 

@@ -1,0 +1,738 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:16:42 +0100
+Subject: [PATCH 141/142] panvk: allocate the images of multisampled to
+ single-sampled passes when used
+
+What: The hidden 2x to 16x images behind an image with
+ VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT are not part of
+ its memory requirements any more. The driver allocates the one a render pass
+ needs when the pass is recorded, without pages where the kernel can add them on
+ a fault.
+Why: Every image with the flag took the memory of all four hidden images: 27 to
+ 30 times its own size, 31 MB for 512x512 RGBA8. Browsers use the extension for
+ their textures. Steam's web UI took 3.4 GB in 2.5 s with GPU compositing, and
+ the phone ran out of memory. The samples are only stored when a pass is drawn in
+ parts or when a resolve needs a shader, so most of it was never touched.
+How: init_ms2ss_views() runs at the start of a render pass, for the sample count of
+ the pass. panvk_image_alloc_ms_memory() makes a private BO of the driver, with
+ ALLOC_ON_FAULT where it is supported (kbase, panfrost); panthor gets all pages of
+ the one image. The view is created after that, as its descriptors hold the
+ address; a lock in the image covers both, for command buffers recorded by
+ several threads. An allocation that fails is the error of the command buffer. The
+ hidden images have no checksums, whose first state the CPU would have to
+ write, and are not sparse. On v6 and v7 a job lists both BOs.
+Reference: cb3f6481750 (the images), a45e34bdc27; panvk_device_init_poly_heap() for
+ ALLOC_ON_FAULT; Vulkan 1.4, "Multisampled Render to Single Sampled".
+Tested: Mali-G1-Ultra, 20 images of 512x512, each cleared and resolved with 4x:
+ 621 MB before, 21 MB after, all freed at the end. With assertions on: CTS
+ *multisampled_render_to_single_sampled* 7562 pass, 0 fail; memory.requirements,
+ api.invariance and every 909th case of all groups 1161 pass, 0 fail.
+ tools/hal-test and Android's own loader pass. v6 and v7 are only compiled.
+No functional change on: images without the flag.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/jm/panvk_cmd_buffer.h |   6 +-
+ src/panfrost/vulkan/panvk_cmd_draw.h      |   3 +-
+ src/panfrost/vulkan/panvk_image.c         | 221 ++++++----------------
+ src/panfrost/vulkan/panvk_image.h         |  20 +-
+ src/panfrost/vulkan/panvk_image_view.h    |  20 +-
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c   |  82 ++++++--
+ src/panfrost/vulkan/panvk_vX_image_view.c |  80 +++++---
+ 7 files changed, 220 insertions(+), 212 deletions(-)
+
+diff --git a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+index 3842f5d9d9a..6c3cd466038 100644
+--- a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+@@ -42,8 +42,10 @@ struct panvk_batch {
+       uint32_t desc_stride;
+       uint32_t bo_count;
+ 
+-      /* One slot per color, two more slots for the depth/stencil buffers. */
+-      struct pan_kmod_bo *bos[MAX_RTS + 2];
++      /* One slot per color, two more slots for the depth/stencil buffers, and
++       * all of them once more for the multisampled images behind them.
++       */
++      struct pan_kmod_bo *bos[(MAX_RTS + 2) * 2];
+       uint32_t layer_count;
+    } fb;
+    struct {
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index eb4bc22ed8c..0f0aaf059df 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -97,7 +97,8 @@ struct panvk_rendering_state {
+ 
+ #if PAN_ARCH < 9
+       uint32_t bo_count;
+-      struct pan_kmod_bo *bos[(MAX_RTS * PANVK_MAX_PLANES) + 2];
++      /* The depth and stencil buffers can have a multisampled image each. */
++      struct pan_kmod_bo *bos[(MAX_RTS * PANVK_MAX_PLANES) + 4];
+       bool needs_load;
+       bool needs_store;
+ #endif
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index d2eb070caaa..1cf9be75a44 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -25,6 +25,7 @@
+ #include "panvk_image.h"
+ #include "panvk_instance.h"
+ #include "panvk_physical_device.h"
++#include "panvk_priv_bo.h"
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/u_atomic.h"
+@@ -1071,19 +1072,26 @@ panvk_image_plane_bind_addr(struct panvk_device *dev,
+    plane->plane.base = addr;
+ }
+ 
++/* The multisampled images have the driver's memory, also those of an image
++ * that is bound sparsely.
++ */
+ static void
+-drop_ms2ss_flag(VkImageCreateInfo *info,
+-                VkImageCreateFlags2CreateInfoKHR *flags2)
++drop_ms2ss_flags(VkImageCreateInfo *info,
++                 VkImageCreateFlags2CreateInfoKHR *flags2)
+ {
++   const VkImageCreateFlags2KHR drop =
++      VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT |
++      VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR |
++      VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR |
++      VK_IMAGE_CREATE_2_SPARSE_ALIASED_BIT_KHR;
++
+    *flags2 = (VkImageCreateFlags2CreateInfoKHR){
+       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+       .pNext = (void *)info->pNext,
+-      .flags = vk_image_create_flags(info) &
+-               ~VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT,
++      .flags = vk_image_create_flags(info) & ~drop,
+    };
+    info->pNext = flags2;
+-   info->flags &=
+-      ~VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
++   info->flags &= ~(VkImageCreateFlags)drop;
+ }
+ 
+ static void
+@@ -1119,7 +1127,7 @@ create_ms_images(struct panvk_device *dev, struct panvk_image *img,
+ 
+    assert(img->vk.create_flags &
+           VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT);
+-   drop_ms2ss_flag(&ms_img_info, &ms_flags2_info);
++   drop_ms2ss_flags(&ms_img_info, &ms_flags2_info);
+ 
+    for (uint32_t msaa_idx = 0; msaa_idx < ARRAY_SIZE(img->ms_imgs);
+         ++msaa_idx) {
+@@ -1138,7 +1146,48 @@ create_ms_images(struct panvk_device *dev, struct panvk_image *img,
+       struct panvk_image *res = panvk_image_from_handle(img->ms_imgs[msaa_idx]);
+       assert(res->vk.format == img->vk.format);
+       assert(res->plane_count == img->plane_count);
++
++      /* The checksums start as zeros that the CPU writes, and this memory is
++       * not for the CPU.
++       */
++      for (uint8_t plane = 0; plane < res->plane_count; plane++)
++         res->planes[plane].image.props.crc = false;
++   }
++
++   simple_mtx_init(&img->ms_lock, mtx_plain);
++}
++
++/* What a multisampled render to a single-sampled image writes here is over
++ * with the render pass, and most of the time nothing is: tiles are resolved on
++ * their way out. Only a render pass that has to be drawn in parts, or a resolve
++ * that needs a shader, stores the samples. So the memory is allocated for the
++ * sample count that is used, when it is used, and where the kernel can do that,
++ * the pages only come with the GPU's first write.
++ */
++VkResult
++panvk_image_alloc_ms_memory(struct panvk_device *dev,
++                            struct panvk_image *ms_img)
++{
++   if (ms_img->ms_bo)
++      return VK_SUCCESS;
++
++   const uint32_t flags =
++      PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_UNINITIALIZED |
++      (dev->kmod.dev->props.supported_bo_flags &
++       PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT);
++
++   VkResult result = panvk_priv_bo_create(
++      dev, panvk_image_get_total_size(ms_img), flags,
++      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT, "Multisampled image", &ms_img->ms_bo);
++   if (result != VK_SUCCESS)
++      return result;
++
++   for (uint8_t plane = 0; plane < ms_img->plane_count; plane++) {
++      panvk_image_plane_bind_addr(dev, &ms_img->planes[plane],
++                                  ms_img->ms_bo->addr.dev);
+    }
++
++   return VK_SUCCESS;
+ }
+ 
+ /* See Vulkan spec, 35.4.3. Standard Sparse Image Block Shapes for details */
+@@ -1404,8 +1453,12 @@ panvk_DestroyImage(VkDevice _device, VkImage _image,
+       for (uint32_t i = 0; i < ARRAY_SIZE(image->ms_imgs); ++i) {
+          panvk_DestroyImage(_device, image->ms_imgs[i], pAllocator);
+       }
++      simple_mtx_destroy(&image->ms_lock);
+    }
+ 
++   if (image->ms_bo)
++      panvk_priv_bo_unref(image->ms_bo);
++
+    if (image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR) {
+       uint64_t va_range = panvk_image_get_sparse_size(image);
+ 
+@@ -1539,24 +1592,6 @@ panvk_image_get_sparse_binding_granularity(struct panvk_image *image)
+    return panvk_get_gpu_page_size(dev);
+ }
+ 
+-static void
+-append_ms_to_ss_memory_reqs(VkMemoryRequirements2 *pMemoryRequirements,
+-                            const VkMemoryRequirements2 *append)
+-{
+-   pMemoryRequirements->memoryRequirements.alignment =
+-      MAX2(pMemoryRequirements->memoryRequirements.alignment,
+-           append->memoryRequirements.alignment);
+-   /* After the previous images, align this images start properly. */
+-   pMemoryRequirements->memoryRequirements.size =
+-      align(pMemoryRequirements->memoryRequirements.size,
+-            append->memoryRequirements.alignment);
+-   pMemoryRequirements->memoryRequirements.size +=
+-      append->memoryRequirements.size;
+-   pMemoryRequirements->memoryRequirements.memoryTypeBits &=
+-      append->memoryRequirements.memoryTypeBits;
+-   assert(pMemoryRequirements->memoryRequirements.memoryTypeBits != 0);
+-}
+-
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_GetImageMemoryRequirements2(VkDevice device,
+                                   const VkImageMemoryRequirementsInfo2 *pInfo,
+@@ -1608,24 +1643,6 @@ panvk_GetImageMemoryRequirements2(VkDevice device,
+          break;
+       }
+    }
+-
+-   if (image->vk.create_flags &
+-       VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) {
+-      for (uint32_t i = 0; i < ARRAY_SIZE(image->ms_imgs); ++i) {
+-         if (image->ms_imgs[i] == VK_NULL_HANDLE)
+-            continue;
+-
+-         VkImageMemoryRequirementsInfo2 info = *pInfo;
+-         info.image = image->ms_imgs[i];
+-
+-         VkMemoryRequirements2 sub_reqs_2 = {
+-            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+-            .memoryRequirements = {},
+-         };
+-         panvk_GetImageMemoryRequirements2(device, &info, &sub_reqs_2);
+-         append_ms_to_ss_memory_reqs(pMemoryRequirements, &sub_reqs_2);
+-      }
+-   }
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -1635,16 +1652,9 @@ panvk_GetDeviceImageMemoryRequirements(VkDevice device,
+ {
+    VK_FROM_HANDLE(panvk_device, dev, device);
+ 
+-   /* Make a copy so we can turn off the ms2ss flag. */
+-   VkDeviceImageMemoryRequirements info = *pInfo;
+-   VkImageCreateInfo create_info = *(pInfo->pCreateInfo);
+-   VkImageCreateFlags2CreateInfoKHR flags2_info;
+-   drop_ms2ss_flag(&create_info, &flags2_info);
+-   info.pCreateInfo = &create_info;
+-
+    struct panvk_image image = {0};
+-   vk_image_init(&dev->vk, &image.vk, &create_info);
+-   panvk_image_init(&image, &create_info);
++   vk_image_init(&dev->vk, &image.vk, pInfo->pCreateInfo);
++   panvk_image_init(&image, pInfo->pCreateInfo);
+ 
+    VkImageMemoryRequirementsInfo2 info2 = {
+       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+@@ -1652,22 +1662,6 @@ panvk_GetDeviceImageMemoryRequirements(VkDevice device,
+    };
+    panvk_GetImageMemoryRequirements2(device, &info2, pMemoryRequirements);
+    vk_image_finish(&image.vk);
+-
+-   if (vk_image_create_flags(pInfo->pCreateInfo) &
+-       VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) {
+-      for (uint32_t msaa_idx = 0; msaa_idx < ARRAY_SIZE(image.ms_imgs);
+-           ++msaa_idx) {
+-         /* idx 0 has sample count 2, 1 has sample count 4, ... */
+-         create_info.samples = 1 << (msaa_idx + 1);
+-
+-         VkMemoryRequirements2 msaa_reqs = {
+-            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+-            .memoryRequirements = {},
+-         };
+-         panvk_GetDeviceImageMemoryRequirements(device, &info, &msaa_reqs);
+-         append_ms_to_ss_memory_reqs(pMemoryRequirements, &msaa_reqs);
+-      }
+-   }
+ }
+ 
+ /* Sparse block extents, in texel blocks, single sample.
+@@ -1800,93 +1794,6 @@ panvk_GetDeviceImageSparseMemoryRequirements(VkDevice device,
+    vk_image_finish(&image.vk);
+ }
+ 
+-static VkResult panvk_image_bind(struct panvk_device *dev,
+-                                 const VkBindImageMemoryInfo *bind_info);
+-
+-static void
+-bind_ms_images(struct panvk_device *dev, const VkBindImageMemoryInfo *bind_info)
+-{
+-   VK_FROM_HANDLE(panvk_image, image, bind_info->image);
+-
+-   uint64_t total_size = 0;
+-   {
+-      VkImageMemoryRequirementsInfo2 reqs_info = {
+-         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+-         .image = bind_info->image,
+-      };
+-      VkMemoryRequirements2 reqs2 = {
+-         .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+-         .memoryRequirements = {},
+-      };
+-      panvk_GetImageMemoryRequirements2(panvk_device_to_handle(dev), &reqs_info,
+-                                        &reqs2);
+-
+-      total_size = reqs2.memoryRequirements.size;
+-   }
+-
+-   uint64_t sub_sz[ARRAY_SIZE(image->ms_imgs)];
+-   uint64_t sub_al[ARRAY_SIZE(image->ms_imgs)];
+-
+-   for (uint32_t i = 0; i < ARRAY_SIZE(image->ms_imgs); ++i) {
+-      if (image->ms_imgs[i] == VK_NULL_HANDLE) {
+-         sub_sz[i] = 0;
+-         sub_al[i] = 1;
+-         continue;
+-      }
+-
+-      VkImageMemoryRequirementsInfo2 reqs_info = {
+-         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+-         .image = image->ms_imgs[i],
+-      };
+-      VkMemoryRequirements2 reqs2 = {
+-         .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+-         .memoryRequirements = {},
+-      };
+-      panvk_GetImageMemoryRequirements2(panvk_device_to_handle(dev), &reqs_info,
+-                                        &reqs2);
+-
+-      sub_sz[i] = reqs2.memoryRequirements.size;
+-      sub_al[i] = reqs2.memoryRequirements.alignment;
+-   }
+-
+-   /*
+-    *           sub_imgs_aligned_size
+-    *        ----------------------------
+-    * [ base, sub_0, sub_1, sub_2, sub_3 ]
+-    *  -->-> -->->       ...      ------>
+-    *  sz a  sz a                size only
+-    */
+-   uint64_t sub_imgs_aligned_size = 0;
+-   for (uint32_t i = 0; i < ARRAY_SIZE(image->ms_imgs); ++i) {
+-      sub_imgs_aligned_size += sub_sz[i];
+-      if (i < ARRAY_SIZE(image->ms_imgs) - 1) {
+-         sub_imgs_aligned_size = align(sub_imgs_aligned_size, sub_al[i + 1]);
+-      }
+-   }
+-
+-   uint64_t sub_image_offset =
+-      bind_info->memoryOffset + total_size - sub_imgs_aligned_size;
+-
+-   for (uint32_t i = 0; i < ARRAY_SIZE(image->ms_imgs); ++i) {
+-      if (image->ms_imgs[i] == VK_NULL_HANDLE)
+-         continue;
+-
+-      sub_image_offset = align(sub_image_offset, sub_al[i]);
+-
+-      VkBindImageMemoryInfo sub_bind_info = {
+-         .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+-         .image = image->ms_imgs[i],
+-         .memory = bind_info->memory,
+-         .memoryOffset = sub_image_offset,
+-      };
+-
+-      ASSERTED const VkResult res = panvk_image_bind(dev, &sub_bind_info);
+-      assert(res == VK_SUCCESS);
+-
+-      sub_image_offset += sub_sz[i];
+-   }
+-}
+-
+ static VkResult
+ panvk_image_bind(struct panvk_device *dev,
+                  const VkBindImageMemoryInfo *bind_info)
+@@ -1943,10 +1850,6 @@ panvk_image_bind(struct panvk_device *dev,
+                                  VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
+    }
+ 
+-   if (!!(image->vk.create_flags &
+-          VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT))
+-      bind_ms_images(dev, bind_info);
+-
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/panfrost/vulkan/panvk_image.h b/src/panfrost/vulkan/panvk_image.h
+index 44a0d7f94e8..ee90f58eb16 100644
+--- a/src/panfrost/vulkan/panvk_image.h
++++ b/src/panfrost/vulkan/panvk_image.h
+@@ -8,6 +8,7 @@
+ #define PANVK_IMAGE_H
+ 
+ #include "util/format/u_format.h"
++#include "util/simple_mtx.h"
+ 
+ #include "vk_format.h"
+ #include "vk_image.h"
+@@ -21,6 +22,7 @@
+ 
+ struct panvk_device_memory;
+ struct panvk_physical_device;
++struct panvk_priv_bo;
+ 
+ /* Right now, planar YUV images are treated as N different images, hence the 1:1
+  * association between pan_image and pan_image_plane, but this can be optimized
+@@ -72,9 +74,18 @@ struct panvk_image {
+       uint32_t front;
+    } bcn_afbc;
+ 
+-   /* One image each for 2x 4x 8x 16x. We don't support more than 16x. */
++   /* One image each for 2x 4x 8x 16x. We don't support more than 16x. They
++    * have no memory before a render pass uses their sample count
++    * (panvk_image_alloc_ms_memory()).
++    */
+    VkImage ms_imgs[4];
+ 
++   /* Protects the memory of ms_imgs and the views' ms_views. */
++   simple_mtx_t ms_lock;
++
++   /* The memory of an image that is in another image's ms_imgs. */
++   struct panvk_priv_bo *ms_bo;
++
+    /* If an image can track validity of CRC even when external access is
+     * possible. */
+    bool crc_safe_external;
+@@ -84,6 +95,13 @@ struct panvk_image {
+ };
+ 
+ struct panvk_device;
++
++/* Give an image of ms_imgs its memory. The caller holds the ms_lock of the
++ * image it belongs to.
++ */
++VkResult panvk_image_alloc_ms_memory(struct panvk_device *dev,
++                                     struct panvk_image *ms_img);
++
+ void panvk_bcn_stats_log(struct panvk_device *dev, const char *why);
+ /* PANVK_BCN_AFBC's memory, of an image or for the decode, by so much more */
+ void panvk_bcn_stats_resize(struct panvk_device *dev, bool image, int64_t by);
+diff --git a/src/panfrost/vulkan/panvk_image_view.h b/src/panfrost/vulkan/panvk_image_view.h
+index 02aec34eb74..e26ef12660a 100644
+--- a/src/panfrost/vulkan/panvk_image_view.h
++++ b/src/panfrost/vulkan/panvk_image_view.h
+@@ -19,6 +19,7 @@
+ #include "genxml/gen_macros.h"
+ #include "panvk_image.h"
+ 
++struct panvk_device;
+ struct panvk_priv_bo;
+ 
+ struct panvk_image_view {
+@@ -44,13 +45,30 @@ struct panvk_image_view {
+ #endif
+    } descs;
+ 
+-   /* One image each for 2x 4x 8x 16x. We don't support more than 16x. */
++   /* One view each for 2x 4x 8x 16x. We don't support more than 16x. Created
++    * by image_view_init_ms_view(), under the ms_lock of the image.
++    */
+    VkImageView ms_views[4];
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_image_view, vk.base, VkImageView,
+                                VK_OBJECT_TYPE_IMAGE_VIEW);
+ 
++/* The index into ms_views and panvk_image::ms_imgs */
++static inline uint32_t
++panvk_ms2ss_index(uint32_t nr_samples)
++{
++   assert(nr_samples >= 2 && nr_samples <= 16);
++   assert(util_is_power_of_two_nonzero(nr_samples));
++
++   return util_logbase2(nr_samples) - 1;
++}
++
++/* Make sure that a single-sampled view can be drawn to with nr_samples. */
++VkResult panvk_per_arch(image_view_init_ms_view)(struct panvk_device *dev,
++                                                 struct panvk_image_view *view,
++                                                 uint32_t nr_samples);
++
+ static inline uint32_t
+ panvk_image_view_plane_index(struct panvk_image_view *view)
+ {
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 8567ebe786f..477f930f3ae 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -9,6 +9,7 @@
+ #include "panvk_cmd_buffer.h"
+ #include "panvk_device_memory.h"
+ #include "panvk_entrypoints.h"
++#include "panvk_priv_bo.h"
+ 
+ #include "pan_desc.h"
+ #include "pan_util.h"
+@@ -65,29 +66,11 @@ vk_to_pan_fb_resolve_mode(VkResolveModeFlagBits resolveMode)
+ static struct panvk_image_view *
+ get_ms2ss_image_view(struct panvk_image_view *iview, uint32_t nr_samples)
+ {
+-   assert(nr_samples >= 2 && nr_samples <= 16);
+    assert(iview->pview.nr_samples == 1);
+    assert(iview->vk.image->create_flags &
+           VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT);
+ 
+-   /* sample count 2 is at index 0, 4 at 1, .. */
+-   uint32_t vidx = 0;
+-   switch (nr_samples) {
+-   case VK_SAMPLE_COUNT_2_BIT:
+-      vidx = 0;
+-      break;
+-   case VK_SAMPLE_COUNT_4_BIT:
+-      vidx = 1;
+-      break;
+-   case VK_SAMPLE_COUNT_8_BIT:
+-      vidx = 2;
+-      break;
+-   case VK_SAMPLE_COUNT_16_BIT:
+-      vidx = 3;
+-      break;
+-   default:
+-      UNREACHABLE("unhandled sample count");
+-   }
++   const uint32_t vidx = panvk_ms2ss_index(nr_samples);
+    assert(iview->ms_views[vidx] != VK_NULL_HANDLE);
+ 
+    struct panvk_image_view *res =
+@@ -98,6 +81,42 @@ get_ms2ss_image_view(struct panvk_image_view *iview, uint32_t nr_samples)
+    return res;
+ }
+ 
++#if PAN_ARCH < 9
++static struct pan_kmod_bo *
++get_ms_bo(const struct panvk_image_view *ms_iview)
++{
++   return container_of(ms_iview->vk.image, struct panvk_image, vk)->ms_bo->bo;
++}
++#endif
++
++/* The multisampled images behind the attachments get their memory here, for the
++ * sample count of the render pass.
++ */
++static VkResult
++init_ms2ss_views(struct panvk_device *dev, const VkRenderingInfo *info,
++                 uint32_t nr_samples)
++{
++   for (uint32_t i = 0; i < info->colorAttachmentCount + 2; i++) {
++      const VkRenderingAttachmentInfo *att =
++         i < info->colorAttachmentCount    ? &info->pColorAttachments[i]
++         : i == info->colorAttachmentCount ? info->pDepthAttachment
++                                           : info->pStencilAttachment;
++      if (!att || att->imageView == VK_NULL_HANDLE)
++         continue;
++
++      VK_FROM_HANDLE(panvk_image_view, iview, att->imageView);
++      if (iview->pview.nr_samples > 1)
++         continue;
++
++      VkResult result =
++         panvk_per_arch(image_view_init_ms_view)(dev, iview, nr_samples);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   return VK_SUCCESS;
++}
++
+ static bool
+ avoid_direct_resolve_to(const struct pan_image *img)
+ {
+@@ -170,6 +189,11 @@ render_state_set_color_attachment(struct panvk_cmd_buffer *cmdbuf,
+    render->color_attachments.samples[index] = img->vk.samples;
+ 
+ #if PAN_ARCH < 9
++   if (ms2ss) {
++      render->fb.bos[render->fb.bo_count++] = get_ms_bo(iview);
++      img = container_of(iview_ss->vk.image, struct panvk_image, vk);
++   }
++
+    for (uint8_t p = 0; p < ARRAY_SIZE(iview->pview.planes); p++) {
+       struct pan_image_plane_ref pref =
+          pan_image_view_get_plane(&iview->pview, p);
+@@ -364,6 +388,8 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
+ #if PAN_ARCH < 9
+       /* Depth plane always comes first. */
+       render->fb.bos[render->fb.bo_count++] = z_img->planes[0].mem->bo;
++      if (z_ms2ss)
++         render->fb.bos[render->fb.bo_count++] = get_ms_bo(z_iview);
+ #endif
+    }
+ 
+@@ -389,6 +415,8 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
+       /* The stencil plane is always last. */
+       render->fb.bos[render->fb.bo_count++] =
+          s_img->planes[s_img->plane_count - 1].mem->bo;
++      if (s_ms2ss)
++         render->fb.bos[render->fb.bo_count++] = get_ms_bo(s_iview);
+ #endif
+    }
+ 
+@@ -653,6 +681,22 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
+     * if we don't set it here already. */
+    render->fb.nr_samples = ms2ss ? ms2ss_info->rasterizationSamples : 1;
+ 
++   VkRenderingInfo no_attachments;
++   if (render->fb.nr_samples > 1) {
++      VkResult result =
++         init_ms2ss_views(to_panvk_device(cmdbuf->vk.base.device),
++                          pRenderingInfo, render->fb.nr_samples);
++      if (result != VK_SUCCESS) {
++         /* The command buffer will not run, recording it only has to be safe. */
++         vk_command_buffer_set_error(&cmdbuf->vk, result);
++         no_attachments = *pRenderingInfo;
++         no_attachments.colorAttachmentCount = 0;
++         no_attachments.pDepthAttachment = NULL;
++         no_attachments.pStencilAttachment = NULL;
++         pRenderingInfo = &no_attachments;
++      }
++   }
++
+    assert(pRenderingInfo->colorAttachmentCount <= PAN_MAX_RTS);
+    for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+       const VkRenderingAttachmentInfo *att =
+diff --git a/src/panfrost/vulkan/panvk_vX_image_view.c b/src/panfrost/vulkan/panvk_vX_image_view.c
+index aaced486ba5..e7336367b88 100644
+--- a/src/panfrost/vulkan/panvk_vX_image_view.c
++++ b/src/panfrost/vulkan/panvk_vX_image_view.c
+@@ -274,36 +274,63 @@ get_yuv_cr_siting(const struct vk_ycbcr_conversion_state *conv)
+    return MALI_YUV_CR_SITING_CO_SITED;
+ }
+ 
+-static void
+-create_ms_views(struct panvk_device *dev, struct panvk_image_view *view,
+-                const VkImageViewCreateInfo *pCreateInfo,
+-                const VkAllocationCallbacks *pAllocator)
++/* Not when the view is created: most views are never drawn to with several
++ * samples, and the descriptors need the address of the image's memory.
++ */
++VkResult
++panvk_per_arch(image_view_init_ms_view)(struct panvk_device *dev,
++                                        struct panvk_image_view *view,
++                                        uint32_t nr_samples)
+ {
+-   /* Don't create extra views for internal views. */
+-   if (pCreateInfo->flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA)
+-      return;
++   struct panvk_image *image =
++      container_of(view->vk.image, struct panvk_image, vk);
++   const uint32_t idx = panvk_ms2ss_index(nr_samples);
++   VkResult result = VK_SUCCESS;
+ 
+-   struct panvk_image *source_img =
+-      panvk_image_from_handle(vk_image_to_handle(view->vk.image));
+-   const VkImage *target_images = source_img->ms_imgs;
++   assert(view->pview.nr_samples == 1);
++   assert(image->vk.create_flags &
++          VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT);
++   assert(image->ms_imgs[idx] != VK_NULL_HANDLE);
+ 
+-   VkImageViewCreateInfo create_info = *pCreateInfo;
++   /* Command buffers of several threads may use the image. */
++   simple_mtx_lock(&image->ms_lock);
+ 
+-   for (uint32_t idx = 0; idx < ARRAY_SIZE(source_img->ms_imgs); ++idx) {
+-      if (target_images[idx] == VK_NULL_HANDLE)
+-         continue;
++   if (view->ms_views[idx] != VK_NULL_HANDLE)
++      goto out;
+ 
+-      create_info.image = target_images[idx];
++   result = panvk_image_alloc_ms_memory(
++      dev, panvk_image_from_handle(image->ms_imgs[idx]));
++   if (result != VK_SUCCESS)
++      goto out;
+ 
+-      assert(vk_image_from_handle(create_info.image)->format ==
+-             source_img->vk.format);
+-      assert(view->vk.format == create_info.format);
+-      assert(!(vk_image_from_handle(create_info.image)->create_flags &
+-               VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT));
++   const VkImageViewUsage2CreateInfoKHR usage_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_2_CREATE_INFO_KHR,
++      .usage = view->vk.usage,
++   };
++   const VkImageViewCreateInfo create_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++      .pNext = &usage_info,
++      .flags = view->vk.create_flags,
++      .image = image->ms_imgs[idx],
++      .viewType = view->vk.view_type,
++      .format = view->vk.format,
++      .components = view->vk.swizzle,
++      .subresourceRange = {
++         .aspectMask = view->vk.aspects,
++         .baseMipLevel = view->vk.base_mip_level,
++         .levelCount = view->vk.level_count,
++         .baseArrayLayer = view->vk.base_array_layer,
++         .layerCount = view->vk.layer_count,
++      },
++   };
+ 
+-      panvk_per_arch(CreateImageView)(panvk_device_to_handle(dev), &create_info,
+-                                      pAllocator, &view->ms_views[idx]);
+-   }
++   /* The application's allocator is only for the calls it is passed to. */
++   result = panvk_per_arch(CreateImageView)(
++      panvk_device_to_handle(dev), &create_info, NULL, &view->ms_views[idx]);
++
++out:
++   simple_mtx_unlock(&image->ms_lock);
++   return result;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -512,10 +539,6 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
+       prepare_attr_buf_descs(view);
+ #endif
+ 
+-   if (view->vk.image->create_flags &
+-       VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)
+-      create_ms_views(device, view, pCreateInfo, pAllocator);
+-
+    *pView = panvk_image_view_to_handle(view);
+    return VK_SUCCESS;
+ 
+@@ -535,8 +558,7 @@ panvk_per_arch(DestroyImageView)(VkDevice _device, VkImageView _view,
+       return;
+ 
+    for (uint32_t i = 0; i < ARRAY_SIZE(view->ms_views); ++i) {
+-      panvk_per_arch(DestroyImageView)(_device, view->ms_views[i],
+-                                       pAllocator);
++      panvk_per_arch(DestroyImageView)(_device, view->ms_views[i], NULL);
+    }
+ 
+    panvk_pool_free_mem(&view->mem);

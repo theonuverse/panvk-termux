@@ -58,7 +58,22 @@ The first package crashed DroidDeck as soon as Steam was opened: the bionic half
 buffers. Patches 0139 and 0140 fix that, and `haltest` now goes through the swapchain steps too (six buffers in three formats,
 all pixels right; the old package crashes there as the app did). The second package did not crash but
 showed nothing: since Android 16 the loader asks for the buffer usage through `vkGetPhysicalDeviceImageFormatProperties2` first.
-The third one also shows 60 right frames through Android's own loader and a real window. **A game in DroidDeck itself has not been seen yet.**
+The third one also shows 60 right frames through Android's own loader and a real window. Games in DroidDeck itself: see Half-Life below.
+
+DroidDeck draws Steam's menu on the CPU when the driver is an open one on a Mali. With drawing on the GPU switched on, the phone
+ran out of memory within seconds: the driver gave every texture that a browser may draw to with several samples 27 to 30 times
+its memory. Patch 0141 fixes that (20 test textures: 621 MB before, 21 MB after). In
+Steam the browser process stayed under 0.8 GB in a run of 40 s (3.7 GB after 4 s before).
+
+On a Mali, DroidDeck starts Steam with `--disable-gpu-compositing`, also with this driver. The line `DD_STEAM_SOFT_COMPOSITING=0` in the file
+`Android/data/<app>/files/droiddeck-env` turns the GPU on again: Steam's menu went from 8 to 19 fps to 120 to 132 while scrolling
+(Mali-G1-Ultra, 144 Hz, 2026-12-24).
+
+**Half-Life** (Windows build, DroidDeck-Proton, OpenGL through Zink; same day): 270 s of a new single-player game ran at 124 fps on average, 110 to
+142 per 10 s, and 99.6 % of the frames came one or two refreshes after the one before. The game stayed at 720 to 751 MB, and
+the battery went from 36.0 to 39.4 C. "Create server" ended the game once with glibc's `realloc(): invalid old size`. With the same
+driver, and Steam networking chosen, a server runs. So it is probably not the driver: single-player maps load too, and this driver with
+Zink shows no memory error under ASan in a similar test program (on a PC, without the kbase back end).
 
 Known: a screenshot in plain gamescope crashes it. It asks for memory that is both coherent and cached, which this GPU does not
 have, and uses the missing type unchecked. DroidDeck's own gamescope checks it, so there only the screenshot should fail.
@@ -207,4 +222,6 @@ have, and uses the missing type unchecked. DroidDeck's own gamescope checks it, 
 | [0138](patches/0138-panvk-name-the-DRM-node-that-DroidDeck-stands-in-for.patch) | panvk: name the DRM node that DroidDeck stands in for kbase |
 | [0139](patches/0139-vulkan-android-find-the-dma-buf-in-a-gralloc-handle.patch) | vulkan/android: find the dma-buf in a gralloc handle |
 | [0140](patches/0140-panvk-android-linear-swapchain-buffers-when-gralloc-.patch) | panvk/android: linear swapchain buffers when gralloc tells no layout |
+| [0141](patches/0141-panvk-allocate-the-images-of-multisampled-to-single-.patch) | panvk: allocate the images of multisampled to single-sampled passes when used |
+| [0142](patches/0142-panfrost-kmod-kbase-read-PANVK_KBASE_SPLIT-once-per-.patch) | panfrost/kmod: kbase: read PANVK_KBASE_SPLIT once per device |
 <!-- /patches -->

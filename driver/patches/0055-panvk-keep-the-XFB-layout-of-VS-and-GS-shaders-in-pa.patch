@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 18:28:16 +0100
-Subject: [PATCH 055/140] panvk: keep the XFB layout of VS and GS shaders in
+Subject: [PATCH 055/142] panvk: keep the XFB layout of VS and GS shaders in
  panvk_shader
 
 What: panvk_shader gets a plain copy of nir_xfb_info (stream and buffer

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 05:41:02 +0100
-Subject: [PATCH 090/140] panvk: panvk_bcn_lowmem BC7 in ASTC next to the
+Subject: [PATCH 090/142] panvk: panvk_bcn_lowmem BC7 in ASTC next to the
  blocks
 
 What: With panvk_bcn_lowmem, BC7 images that may be copied out of are ASTC 4x4
