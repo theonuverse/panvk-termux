@@ -234,7 +234,7 @@ Measured on the phone (Plasma, 23 processes), before and after:
 - `~/build/mesa-rel` needs `~/build/reltools` first in PATH (`mesa_clc not found` otherwise). With the compile helpers (`farm.sh start`, `~/kwin/farm/bin` in PATH) a full build takes under 4 minutes; copying one changed file into `~/src/mesa` instead of `phone-sync.sh` takes 15 seconds.
 
 ## BCn at 2x, and an exact mode that is packed (2026-12-23)
-Results and tables: [BCN-2X.md](BCN-2X.md). What to remember for the next time:
+Results: [tools/bcn-test](../tools/bcn-test/README.md). What to remember for the next time:
 
 **Measuring**
 - **A native reference with wrong colours can be another scene.** Raw BC3 blocks read as ASTC are opaque magenta: trees became solid quads, 0 A.D. 10 % faster. Look at the reference's picture, above all at its alpha, before comparing with it.

@@ -1,5 +1,5 @@
 /*
- * docs/BCN-2X.md, E4: what a BC image gives outside of itself with a border
+ * What a BC image gives outside of itself with a border
  * colour. The rule of Vulkan ("Texel Replacement", "Conversion to RGBA"): the
  * border colour in the channels the format has, 0, 0, 0, 1 in the others, so an
  * image of BC1_RGB, BC4, BC5 or BC6H is opaque there too.

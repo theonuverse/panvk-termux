@@ -1,5 +1,5 @@
 /*
- * docs/BCN-2X.md: finds an ASTC 4x4 block for 16 texels by trying one layout
+ * Finds an ASTC 4x4 block for 16 texels by trying one layout
  * after the other, each fitted by least squares. Our own test code, slow and
  * thorough: it says how good "blocks + ASTC" can get, the shaders aim at it.
  */

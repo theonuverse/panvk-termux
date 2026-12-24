@@ -2,7 +2,7 @@
 //! messages (`Input::Xwm`); a window is shown once both halves are there: the X window (MapRequest) with its serial, and the wl_surface that
 //! Xwayland gave the same serial (`xwayland_shell`) with its first buffer. Then the surface is a toplevel like any other (title bar, layout,
 //! focus, taskbar), only that "configure" is an X `ConfigureWindow` and "close" is `WM_DELETE_WINDOW` (`FromComp`). Override-redirect windows
-//! (menus, tooltips) are drawn where X says and are not managed. See docs/XWM.md.
+//! (menus, tooltips) are drawn where X says and are not managed. See wayland/README.md.
 
 use crate::compositor::{Surf, SurfaceData};
 use crate::state::State;

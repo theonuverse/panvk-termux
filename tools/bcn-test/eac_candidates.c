@@ -1,5 +1,5 @@
 /*
- * docs/BCN-2X.md, step 3: writes bcn_eac_tables.h, what bcn_eac.comp tries for
+ * Writes bcn_eac_tables.h, what bcn_eac.comp tries for
  * a BC4 channel. Our own code, needs nothing but a C compiler:
  *   gcc -O3 -march=native -fopenmp -o eac_candidates eac_candidates.c -lm
  *   ./eac_candidates > build/mesa/src/vulkan/runtime/bcn/bcn_eac_tables.h

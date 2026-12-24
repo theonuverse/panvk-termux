@@ -1,5 +1,5 @@
 /*
- * docs/BCN-2X.md, step 3: the driver's transcoder shaders by themselves
+ * The driver's transcoder shaders by themselves
  * (bcn_shader.h), on the PC and on the phone.
  *
  *   bcn_shader <device> code <enc.spv> <spec> <in bytes> <out bytes> <in> <out>

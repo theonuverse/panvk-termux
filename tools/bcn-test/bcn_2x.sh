@@ -1,5 +1,5 @@
 #!/bin/sh
-# docs/BCN-2X.md, step 2: builds bcn_2x.c on the PC (against build/mesa's
+# Builds bcn_2x.c on the PC (against build/mesa's
 # headers) and runs it. Usage: tools/bcn-test/bcn_2x.sh <arguments of bcn_2x>
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)

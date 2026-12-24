@@ -111,8 +111,8 @@ What is known to be missing from the Termux desktop is in the [user guide](docs/
 | [User guide](docs/USER-GUIDE.md) | Windows, keys, touch, troubleshooting |
 | [Compositor](wayland/README.md) | Supported protocols, window management, how the parts talk |
 | [Status](docs/STATUS.md), [plan](docs/PLAN-FEDORA-PANVK.md) | Where the project stands and what comes next |
-| [Driver patches](driver/README.md), [CTS](docs/CTS.md) | The Fedora driver series, its package, and conformance results |
-| [BC textures](docs/BCN-2X.md) | How DirectX's texture formats work on a GPU without them, what they cost |
+| [Driver patches](driver/README.md), [CTS](tools/cts/README.md) | The Fedora driver series, its package, and conformance results |
+| [BC textures](tools/bcn-test/README.md) | How DirectX's texture formats work on a GPU without them, what they cost |
 | [Lessons](docs/LESSONS.md) | What went wrong on the way and why |
 
 ## Building

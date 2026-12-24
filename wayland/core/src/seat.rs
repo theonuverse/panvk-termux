@@ -48,7 +48,7 @@ pub enum Input {
     Gesture { time: u32, kind: crate::gestures::GestureKind, phase: crate::gestures::GesturePhase },
     /// A window manager command: "window:next", "workspace:2", "switcher:open" ... (see `windows::wm_command`).
     Wm(String),
-    /// a message from the X11 window manager (rootless Xwayland, docs/XWM.md)
+    /// a message from the X11 window manager (rootless Xwayland, wayland/README.md)
     Xwm(crate::xwm::ToComp),
     /// The keyboard layout (an id of `keymap::LAYOUTS`, e.g. "de"); unknown ids are ignored.
     Layout(String),

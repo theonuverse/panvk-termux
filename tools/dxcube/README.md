@@ -52,7 +52,7 @@ Direct3D 12. Fedora's vkd3d stays at 11_0 there, because the driver has no `pipe
 
 ## BC textures (`dxbc11`)
 
-Direct3D 11 through DXVK native without a window, for the BC formats (docs/BCN-2X.md):
+Direct3D 11 through DXVK native without a window, for the BC formats (tools/bcn-test/README.md):
 
 - `dxbc11 check`: 13 BC formats, random blocks: given at the creation, CopyResource, UpdateSubresource of a region,
   CopySubresourceRegion between textures and from a UINT texture, each read back and compared byte for byte.

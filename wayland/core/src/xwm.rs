@@ -1,6 +1,6 @@
 //! The logic of the built-in X11 window manager (rootless Xwayland), independent of any X library: it sees `XEvent`s, asks the X server for
 //! things through the `XConn` trait and reports to the compositor with `ToComp`; the compositor answers with `FromComp`. The real connection
-//! (x11rb) implements `XConn` and turns protocol events into `XEvent`s; the tests use a recording mock. See docs/XWM.md.
+//! (x11rb) implements `XConn` and turns protocol events into `XEvent`s; the tests use a recording mock. See wayland/README.md.
 
 use std::collections::HashMap;
 

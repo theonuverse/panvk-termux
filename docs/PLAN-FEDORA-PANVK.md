@@ -7,8 +7,8 @@ Written 2026-12-13 for the implementing model and the owner. Shortened 2026-12-2
 ## 0. How to use this document
 
 **For the implementing model:**
-1. Read `docs/STATUS.md` first, then §0, §14 and the section of your step here, then `docs/LESSONS.md` and `docs/CTS.md`.
-2. Work in the order of §14 (from 2026-12-23: [PROMPT-FINISH-DRIVER.md](PROMPT-FINISH-DRIVER.md)).
+1. Read `docs/STATUS.md` first, then §0, §14 and the section of your step here, then `docs/LESSONS.md` and `tools/cts/README.md`.
+2. Work in the order of §14.
 3. Every step has the same parts:
    - **What**: the change.
    - **Where**: the files.
@@ -67,7 +67,7 @@ Written 2026-12-13 for the implementing model and the owner. Shortened 2026-12-2
 | E6 | KWin composites on the GPU: `qdbus-qt6 org.kde.KWin /KWin org.kde.KWin.supportInformation` shows the OpenGL renderer as `zink Vulkan 1.4(Mali-… (PanVK))`, not llvmpipe. | (in the guest, set `DBUS_SESSION_BUS_ADDRESS` from KWin's `/proc/<pid>/environ` first)
 | E7 | Dolphin, Konsole, Kate, System Settings, Firefox and an X11 app (xterm, or Steam's UI) work as on a real Plasma desktop. |
 | E8 | BC1–BC7 textures decode exactly (CTS `dEQP-VK.texture.compressed.*bc*` passes). DXVK games show correct textures. |
-| E9 | In the Vulkan CTS (`vk-default`, first 1 test in 16, in Phase 6 all of it), at least 99.5 % of executed tests pass, with no device loss or crash. Remaining failures are listed in `docs/CTS.md`. |
+| E9 | In the Vulkan CTS (`vk-default`, first 1 test in 16, in Phase 6 all of it), at least 99.5 % of executed tests pass, with no device loss or crash. Remaining failures are listed in `tools/cts/README.md`. |
 | E10 | Windows games run through Wine/Proton ARM64EC with FEX: one DX11 title (DXVK) and one DX12 title (vkd3d-proton). A Steam client runs (see Phase 8 for which one). |
 | E11 | `grep -r LD_PRELOAD`, `ls /dev/dri` and a search for shim libraries in the guest and the session environment find nothing of ours. No fake device nodes, shims or wrapper libraries remain. |
 | E12 | Pave's floating controls match kvmdroid's `DisplayControls`: a 44 dp handle, a 3×2 tile panel, the same colours, motion, drag and back behaviour. There are no L/R mouse buttons. |
@@ -386,7 +386,7 @@ patches/mesa, packages/, scripts/build-*.sh, scripts/install.sh
 - **Pictures:** `adb exec-out screencap -p`. Motion: `adb shell screenrecord`.
 
 ### P0.7 The Vulkan CTS for the guest
-Built (`tools/cts/build-guest.sh`), in the guest's `~/cts`. How to run it: `docs/CTS.md`.
+Built (`tools/cts/build-guest.sh`), in the guest's `~/cts`. How to run it: `tools/cts/README.md`.
 
 ---
 
@@ -496,7 +496,7 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
 
 **Group D: conformance fixes**
 - D-0100 onwards: one patch per root cause found by the CTS. Each names the CTS tests it fixes.
-- Start with the open failures in `docs/CTS.md`.
+- Start with the open failures in `tools/cts/README.md`.
 
 ### 6.6 Group A in detail (done 2026-12-13 to 19)
 
@@ -519,11 +519,11 @@ The facts behind them (what kbase and the firmware really do) are in `docs/LESSO
 The Mali-G1 decodes no BC format (`TEXTURE_FEATURES_0`), so the driver does.
 - **D-0015:** `src/vulkan/runtime/bcn/` and `vk_texcompress_bcn.{c,h}`: compute decoders for BC1 to BC7, bit-exact by the Khronos Data Format spec, all our own code. BC1 to BC5 run at the speed of fetching and storing.
 - **D-0016:** a BC image has a hidden plane with the decoded texels, which its views sample. Every copy into the image decodes inside the same command. The blocks are kept only when the image has TRANSFER_SRC (`panvk_bcn.h`, `csf/panvk_vX_cmd_bcn*`).
-- **D-0017**, all measured in [BCN-2X.md](BCN-2X.md):
+- **D-0017**, all measured, see [tools/bcn-test](../tools/bcn-test/README.md):
   - **Exact, the default:** 5x of the blocks (BC1 without alpha and BC6H 7x), one less without TRANSFER_SRC.
   - **`panvk_bcn_pack`** (off; same pixels): the exact decode in AFBC packed to its real size.
   - **`panvk_bcn_lowmem`** (off; colours change a little): at most 2x of the blocks for every format but signed BC6H, in ASTC, ASTC HDR, EAC or AFRC.
-- **Open, for the owner:** the list under "State" in BCN-2X.md. The default changes only on the owner's word.
+- **Open, for the owner:** the four points in that README. The default changes only on the owner's word.
 - **Not tested:** a commercial DirectX game, hours of play, other GPUs.
 
 #### D-0018: geometry shaders and transform feedback on by default (done 2026-12-20, patches 0055 to 0066; fixes 0070, 0072 to 0077)
@@ -583,16 +583,16 @@ A render pass whose geometry does not fit in the tiler heap must be drawn in sev
 - **Termux:X11** offers DRI3 as it is. It copies the image itself.
 - **KWin's Xwayland** has DRI3 only with glamor, which needs a DRM device. `xwayland/0001` (against 24.1.15) gives it DRI3 without glamor and passes the images to KWin without a copy.
 - **An X server without DRI3** (Fedora's Xwayland as it comes) shows nothing from our driver: `vkCreateSwapchainKHR` is refused, honestly.
-- **Tests:** `tools/gfx-test/run.sh x11` (every pixel), `dEQP-VK.wsi.xcb.*`, `vkcube --wsi xcb`, `glxgears`, `glxinfo -B`. Results in `docs/FINISH-DRIVER.md`.
+- **Tests:** `tools/gfx-test/run.sh x11` (every pixel), `dEQP-VK.wsi.xcb.*`, `vkcube --wsi xcb`, `glxgears`, `glxinfo -B`. Results: `tools/cts/README.md`.
 - Left: Wine's X11 driver with DXVK (Phase 8).
 
 ### 6.9 Vulkan 1.4 conformance strategy (Phase 6 runs it)
-- **Where it stands, 2026-12-24** (`docs/CTS.md`): on the driver of `1.pave6`, every 16th case of all groups (200,809 cases): 61,402 pass, 0 fail, 139,407 not supported, 12 minutes in three parts. Also all 1,602 `spirv_assembly.*constant_data*` cases, which used to be left out: 0 fail. The full list has not been run: the owner put it off on 2026-12-24.
+- **Where it stands, 2026-12-24** (`tools/cts/README.md`): on the driver of `1.pave6`, every 16th case of all groups (200,809 cases): 61,402 pass, 0 fail, 139,407 not supported, 12 minutes in three parts. Also all 1,602 `spirv_assembly.*constant_data*` cases, which used to be left out: 0 fail. The full list has not been run: the owner put it off on 2026-12-24.
 - **Runs:**
   1. **The full list:** 3,212,943 cases of `vk-default`. At the sample's speed about 1 h 50 min in four parts on the phone. Resumable, one part per group, temperature and SystemUI's memory watched. It needs the owner's yes and a phone nobody uses.
   2. **Targeted runs** per Group B patch, as listed under each patch.
   3. **Again after every new feature:** a feature that is switched on makes thousands of cases run that were "not supported" before.
-- **Triage:** every failure becomes a D-01xx patch or a line in `docs/CTS.md` with a reason, such as "test expects sparse" or "known kbase limitation".
+- **Triage:** every failure becomes a D-01xx patch or a line in `tools/cts/README.md` with a reason, such as "test expects sparse" or "known kbase limitation".
 - **Exit criterion (E9):** at least 99.5 % pass of executed tests, 0 crashes and 0 device losses, in the full run.
 
 ### 6.10 Debugging playbook (for every driver step)
@@ -845,7 +845,7 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 | 8 | Games | §12 | **G8 (E10):** one DX11 and one DX12 title; a Steam client runs | our own D3D8 to D3D12 cubes run |
 | 9 | Termux native in line; cleanup | §13 | **G9 (E11):** no shim anywhere; the old series is retired | not started |
 
-**Order from 2026-12-23** (owner: "finish the driver", Phase 6 and incremental rendering): D-0027b, D-0022, D-0024, D-0023, D-0030, then Phase 6 with the full CTS, then a release. Then Phases 7, 8 and 9. The prompt for it is [PROMPT-FINISH-DRIVER.md](PROMPT-FINISH-DRIVER.md).
+**Order from 2026-12-23** (owner: "finish the driver", Phase 6 and incremental rendering): D-0027b, D-0022, D-0024, D-0023, D-0030, then Phase 6 with the full CTS, then a release. Then Phases 7, 8 and 9. Done on 2026-12-24 but for the full CTS and the release.
 
 ---
 
@@ -871,7 +871,7 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 
 ## 16. The task list for the implementing model
 
-[PROMPT-FINISH-DRIVER.md](PROMPT-FINISH-DRIVER.md) is done but for the full CTS list ([FINISH-DRIVER.md](FINISH-DRIVER.md)). For the next step, the first message needs: this plan's §0 and the step's section, `docs/STATUS.md`, `docs/LESSONS.md`, `docs/CTS.md`, and the rules R1 to R7. Reference trees are in `~/research/` (`mesa-main`, `kbase-r52`, `zenithblue-panvk`, `kwin`, `plasma-workspace`, `dxvk`, `vkd3d-proton`), kvmdroid's source in `KVMDROID` in `scripts/phone/phone.local`.
+For the next step, the first message needs: this plan's §0 and the step's section, `docs/STATUS.md`, `docs/LESSONS.md`, `tools/cts/README.md`, and the rules R1 to R7. Reference trees are in `~/research/` (`mesa-main`, `kbase-r52`, `zenithblue-panvk`, `kwin`, `plasma-workspace`, `dxvk`, `vkd3d-proton`), kvmdroid's source in `KVMDROID` in `scripts/phone/phone.local`.
 
 ### 16.1 Sessions, verification, and when to stop
 

@@ -3,7 +3,9 @@
 Only the current state, written 2026-12-24. The plan is [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md). How each step went, with all measurements, is in git: `git show ca5d9e7:docs/STATUS.md`.
 
 ## Next session: start here
-**The driver is finished as [PROMPT-FINISH-DRIVER.md](PROMPT-FINISH-DRIVER.md) asked, and installed as `1.pave6`.** Left of it is the full CTS list: the owner put it off on 2026-12-24, ask before running it. State and proof of every goal: [FINISH-DRIVER.md](FINISH-DRIVER.md). Next is the owner's choice: a push (CI then builds Fedora's `mesa` with patch 0137, to be installed after it), the full CTS overnight, a release, Phase 7 (speed) or Phase 8 (games).
+**The driver can do what was planned for it and is installed as `1.pave6`.** Next is the owner's choice: the full CTS overnight (put off on 2026-12-24, ask before running it), a release, Phase 7 (speed) or Phase 8 (games). Small and open: install Fedora's `mesa` with patch 0137 when CI has built it (ask first).
+
+Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git show 56ab472:docs/<name>` with `FINISH-DRIVER.md` (goals, proofs, errors found), `BCN-2X.md` (every BC measurement), `CTS.md`, `RELEASE-NOTES-DRAFT.md`, `XWM.md`, `PROMPT-FINISH-DRIVER.md`.
 
 ## Where it stands
 | Phase | State |
@@ -16,17 +18,26 @@ Only the current state, written 2026-12-24. The plan is [PLAN-FEDORA-PANVK.md](P
 | 7, 8, 9 (speed, games, Termux on the new series) | Not started. Our own D3D8 to D3D12 cubes run through DXVK and vkd3d; no game yet |
 
 ## What is on the phone
-- **Driver package `1.pave6`** (`driver/patches` 0001 to 0136; 0137 is EGL and not part of it; Mesa branch `pave/finish`), installed 2026-12-24. Tested as installed: Plasma, X11 programs, our Direct3D 8 to 12 programs, vkmark, glmark2, CTS sample and all BC cases (numbers in FINISH-DRIVER.md). `1.pave5` is kept in the guest's `~/pave-rpm/old`.
+- **Driver package `1.pave6`** (`driver/patches` 0001 to 0136; 0137 is EGL and not part of it; Mesa branch `pave/finish`), installed 2026-12-24. Tested as installed: Plasma, X11 programs, our Direct3D 8 to 12 programs, vkmark, glmark2, CTS sample and all BC cases ([results](../tools/cts/README.md)). Speed as before: vkmark 1202 (1179 with `1.pave5`), glmark2 735 (735). `1.pave5` is kept in the guest's `~/pave-rpm/old`.
 - Fedora's `mesa` 26.3.2 with patch 0037, `kwin` 6.8.4 with our two patches, and Xwayland 24.1.15 with our DRI3 patch (installed 2026-12-24); all three are excluded from updates in the guest's `dnf.conf`.
-- The Pave app and the `pave` command from this repository, neither released. No release has the Fedora packages yet: [RELEASE-NOTES-DRAFT.md](RELEASE-NOTES-DRAFT.md).
+- The Pave app and the `pave` command from this repository, neither released.
 - The installed driver is used by default. The dev driver only with `VK_DRIVER_FILES=~/.local/share/pave-dev/icd.json` (release options: `icd-rel.json`).
-- GitHub's `main` has everything up to `1.pave5` (pushed 2026-12-23); the commits after it are local until the owner says push. Its commits from 2026-12-13 on got new numbers that day: numbers noted before no longer match. The local branches `spike/bc1-speed` and `backup/*` still have the old ones: never push them.
+- GitHub's `main` has everything up to `1.pave6` and patch 0137 (`56ab472`, pushed 2026-12-24); commits after it are local until the owner says push. The commits from 2026-12-13 on got new numbers on 2026-12-23: numbers noted before no longer match. The local branches `spike/bc1-speed` and `backup/*` still have the old ones: never push them.
 
 ## The owner decides
-1. **BC textures:** the open points under "State" in [BCN-2X.md](BCN-2X.md), above all whether the packed exact mode becomes the default.
+1. **BC textures:** the four points in [tools/bcn-test](../tools/bcn-test/README.md), above all whether the packed exact mode becomes the default.
 2. **Firefox on the GPU:** its probe exits inside libpci, because Android's SELinux hides `/proc/bus/pci/devices`. A fix or a report upstream; no shim.
 3. **`plasmashell` after a KWin crash:** nothing restarts it; on a real system systemd does.
-4. **A release** with the Fedora packages.
+4. **A release** with the Fedora packages. None has them yet; the Termux release (`0.1.7`) stays as it is until the cut-over. For the notes:
+   - Use CI's files (`driver-rpm.yml`, `mesa-rpm.yml`) and record their SHA-256, not those built on the phone. The RPMs are unsigned. KWin and Xwayland have no CI build yet.
+   - Say plainly: not certified (conformance version 0.0.0.0), only every 16th CTS case was run, tested on one phone, no game yet, issue #1 is open, and the limits below.
+   - Plasma needs our KWin, Xwayland and Fedora's `mesa` with patches 0037 and 0137; the driver package alone does not have them.
+
+## Known limits of the driver
+- Overlapping viewports in one render pass: the order of the primitives is wrong (LESSONS).
+- A single patch, or a draw with a geometry shader, that needs more than its heap (64 MiB, 128 MiB) draws nothing.
+- Kernels with a kbase uAPI below 1.35 lose the device when the geometry of a render pass does not fit in 1 GiB.
+- Off, because nobody wrote them: `multiviewTessellationShader`, `multiviewGeometryShader`, `primitiveTopologyPatchListRestart`, `pipelineStatisticsQuery`, `shaderOutputViewportIndex`, subgroup operations outside of fragment and compute shaders.
 
 ## Open bugs
 | Bug | State |

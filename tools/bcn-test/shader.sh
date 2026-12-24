@@ -1,5 +1,5 @@
 #!/bin/sh
-# docs/BCN-2X.md, step 3: compiles the driver's transcoder shaders as build/mesa
+# Compiles the driver's transcoder shaders as build/mesa
 # has them (and any SPV files given in EXTRA), takes them and bcn_shader to the
 # guest and runs a command line there (cwd: the shaders, blocks in ../blk).
 # No driver build is needed. Usage:

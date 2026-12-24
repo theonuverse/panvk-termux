@@ -1,5 +1,5 @@
 #!/bin/sh
-# docs/BCN-2X.md: builds bcn_blocks.c in the guest (needs no Mesa tree) and
+# Builds bcn_blocks.c in the guest (needs no Mesa tree) and
 # runs it there with the given arguments on the release build of the driver.
 # Usage: PW_SSH=<from the owner> tools/bcn-test/blocks.sh spare [blocks]
 #   ICD=<file> another driver (default ~/.local/share/pave-dev/icd-rel.json)

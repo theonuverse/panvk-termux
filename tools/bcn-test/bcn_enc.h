@@ -1,5 +1,5 @@
 /*
- * docs/BCN-2X.md: BC encoders for test data, our own code. Not fast and not
+ * BC encoders for test data, our own code. Not fast and not
  * the best, but they use what the formats have, as a game's encoder does:
  * both modes of BC1 and BC4, all eight of BC7, all fourteen of BC6H (the
  * tables of the last two come with Mesa's decoder, texcompress_bptc_tmp.h,

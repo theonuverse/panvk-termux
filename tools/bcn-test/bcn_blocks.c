@@ -1,5 +1,5 @@
 /*
- * What the GPU's texture unit makes of compressed blocks (docs/BCN-2X.md).
+ * What the GPU's texture unit makes of compressed blocks.
  * Needs nothing but Vulkan, our own code.
  *
  *   bcn_blocks <device> spare [blocks-per-planned-layout]

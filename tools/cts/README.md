@@ -1,0 +1,34 @@
+# Vulkan CTS on the phone
+
+Goal: at least 99.5 % of the Vulkan 1.4 cases that run pass on the Mali-G1-Ultra, with no crash and no lost device (plan §6.9, E9). Certification is not a goal.
+
+## Results
+**The installed driver package `1.pave6`, 2026-12-24:** every 64th case and all 6,389 BC cases, 56,525 together: 20,010 pass, **0 fail**, 36,515 not supported, no crash.
+
+**The development build of the same sources, 2026-12-23 and 24:**
+
+| What | Pass | Fail | Not supported |
+|---|---|---|---|
+| Every 16th case of all groups: 200,809 cases, before the last commits (the groups they touch ran again) | 61,402 | **0** | 139,407 |
+| All 1,602 `spirv_assembly.*constant_data*` cases | 1,602 | **0** | 0 |
+| Synchronization, events, external memory, fences: 37,539 cases | 17,681 | **0** | 19,858 |
+| Stores in vertex shaders, robustness, subgroups, multiview: 31,250 cases | 22,098 | **0** | 9,152 |
+| Depth bounds, early tests, clip and cull distances: 33,701 cases | 12,396 | **0** | 21,305 |
+| `wsi.xcb` in Plasma (our Xwayland) / on Termux:X11: 4,029 cases each | 280 / 296 | **0** | 3,749 / 3,733 |
+| Another 64th and more of robustness, `ssbo`, compute, tessellation, with patch 0136: 59,523 cases | 18,824 | **0** | 40,699 |
+
+- **The full list (3,212,943 cases) has never been run.** The owner put it off on 2026-12-24: ask first. About 1 h 50 min in four parts at the sample's speed.
+- **Eight cases fail because of errors in the test itself:** `renderpasses.dynamic_rendering.*.local_read.max_remapped_attachments_with_gap_write_*` read cached memory without invalidating it. Leave them out (they can take 4 GB of memory), or run them with `PANVK_DEBUG=no_wb_mmap`: they pass then.
+- With `panvk_bcn_lowmem` 511 BC cases fail: that mode changes colours and the CTS compares exactly. It is off by default.
+- **Not supported on purpose:** sparse resources, separate transfer and compute queue families, `VK_EXT_filter_cubic`, 3D ASTC, ray tracing, mesh shaders, `shaderFloat64` (D-0025, optional).
+- The CTS draws little. Errors with many primitives are found by `tools/gs-test/run.sh check` and `raster` and by `tools/gfx-test`, errors in a pipeline's first picture by `dxbc11 first` (`tools/dxcube`).
+
+## How to run it
+In the Fedora guest, CTS 1.4.7.2 in `~/cts` (built by `build-guest.sh`):
+- **A list of cases:** `~/cts/one.sh <name> <list>` (`one.sh`), results in `~/cts/dev/<name>`. `MESA_SHADER_CACHE_DISABLE=true` saves memory and disk.
+- **At most two test programs at once, always with the memory watcher** (`memlog.sh <log>`): one bad case can fill the memory, and Android then ends Termux with everything in it.
+- **Which driver:** the dev driver, or the installed one with `CTS_ICD=/usr/share/vulkan/icd.d/pave_panvk.aarch64.json`. An empty `CTS_ICD=` means the dev driver.
+- **Whole groups:** `sh run_all.sh --guest [group ...]`, resumable, one process per group; a case that dies is written to `out/<group>/crashes.txt`. `CTS_FRACTION=0,16` takes every 16th case.
+- **The BC formats:** `tools/bcn-test/cts.sh <name>`.
+
+In Termux (the old series): `build.sh`, then `run_all.sh`.

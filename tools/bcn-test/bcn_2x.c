@@ -1,5 +1,5 @@
 /*
- * docs/BCN-2X.md, step 2, on the PC: proofs and quality of the encoders that
+ * On the PC: proofs and quality of the encoders that
  * keep BC textures at twice their blocks. Our own code.
  *   bcn_2x proof-bc1 | proof-bc4 [million random blocks]
  *   SPV=<directory> bcn_2x legal bc2 | bc3 | bc6 | bc7 [million random blocks]

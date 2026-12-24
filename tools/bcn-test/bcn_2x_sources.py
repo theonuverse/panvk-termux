@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""docs/BCN-2X.md: source images for the quality tests of bcn_2x.c.
+"""Source images for the quality tests of bcn_2x.c.
 
 Usage: bcn_2x_sources.py <outdir> <photo.jpg> ...
 Writes 512x512 raw images: <kind>_<name>.rgba (RGBA8) and hdr_<name>.rgbaf

@@ -1,5 +1,5 @@
 /*
- * docs/BCN-2X.md, Step 6: how fast the texture unit reads BC images the way
+ * How fast the texture unit reads BC images the way
  * games do, in Gtexel/s. Eight filtered reads per invocation, trilinear, 2048 x
  * 2048 invocations, in eight modes: 8 from eight images in turn (- one image), M
  * between two mips (- level 0), S at an angle and turned (- upright).

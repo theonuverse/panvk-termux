@@ -1,5 +1,5 @@
 /*
- * docs/BCN-2X.md: BC1 and BC4 in one ASTC 4x4 block each, from which the BC
+ * BC1 and BC4 in one ASTC 4x4 block each, from which the BC
  * block can be computed back bit for bit. Our own code; the CPU reference of
  * the shaders in Mesa (src/vulkan/runtime/bcn). Include after astc4x4.h.
  *
