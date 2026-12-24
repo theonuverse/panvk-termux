@@ -10,7 +10,7 @@ winsys that cannot present, and draws black windows (plan 7.9b, 7.9c).
   `scripts/driver/export.sh` changes 0037, copy it again.
 - `0137-egl-x11-keep-Zink-when-the-X-server-names-no-device.patch`: the same for EGL on X11 (`platform_x11.c`), a copy as
   well. An X server on Android opens no device either, and windows of programs that use EGL on X11 stayed empty. Applies to
-  26.3.2. Written 2026-12-24 and tested in a development build; the packages installed so far do not have it.
+  26.3.2. Installed and tested in Plasma on 2026-12-24 (`es2gears_x11`, `glmark2-es2`).
 
 **This is not part of `pave-mesa-vulkan-panvk`.** That package is built with `-Dgallium-drivers= -Degl=disabled`, so
 it contains no EGL and neither patch. They ship only in the rebuilt Fedora `mesa*` packages built here (`.pave1`).

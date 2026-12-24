@@ -3,7 +3,7 @@
 Only the current state, written 2026-12-24. The plan is [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md). How each step went, with all measurements, is in git: `git show ca5d9e7:docs/STATUS.md`.
 
 ## Next session: start here
-**The driver can do what was planned for it and is installed as `1.pave6`.** Next is the owner's choice: the full CTS overnight (put off on 2026-12-24, ask before running it), a release, Phase 7 (speed) or Phase 8 (games). Small and open: install Fedora's `mesa` with patch 0137 when CI has built it (ask first).
+**The driver can do what was planned for it and is installed as `1.pave6`.** Next is the owner's choice: the full CTS overnight (put off on 2026-12-24, ask before running it), a release, Phase 7 (speed) or Phase 8 (games).
 
 Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git show 56ab472:docs/<name>` with `FINISH-DRIVER.md` (goals, proofs, errors found), `BCN-2X.md` (every BC measurement), `CTS.md`, `RELEASE-NOTES-DRAFT.md`, `XWM.md`, `PROMPT-FINISH-DRIVER.md`.
 
@@ -19,10 +19,10 @@ Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git
 
 ## What is on the phone
 - **Driver package `1.pave6`** (`driver/patches` 0001 to 0136; 0137 is EGL and not part of it; Mesa branch `pave/finish`), installed 2026-12-24. Tested as installed: Plasma, X11 programs, our Direct3D 8 to 12 programs, vkmark, glmark2, CTS sample and all BC cases ([results](../tools/cts/README.md)). Speed as before: vkmark 1202 (1179 with `1.pave5`), glmark2 735 (735). `1.pave5` is kept in the guest's `~/pave-rpm/old`.
-- Fedora's `mesa` 26.3.2 with patch 0037, `kwin` 6.8.4 with our two patches, and Xwayland 24.1.15 with our DRI3 patch (installed 2026-12-24); all three are excluded from updates in the guest's `dnf.conf`.
+- Fedora's `mesa` 26.3.2 with patches 0037 and 0137 (CI's build of 2026-12-24; X11 programs with EGL show their picture in Plasma since then: `es2gears_x11`, `glmark2-es2` on the GPU), `kwin` 6.8.4 with our two patches, and Xwayland 24.1.15 with our DRI3 patch (installed 2026-12-24); all three are excluded from updates in the guest's `dnf.conf`.
 - The Pave app and the `pave` command from this repository, neither released.
 - The installed driver is used by default. The dev driver only with `VK_DRIVER_FILES=~/.local/share/pave-dev/icd.json` (release options: `icd-rel.json`).
-- GitHub's `main` has everything up to `1.pave6` and patch 0137 (`56ab472`, pushed 2026-12-24); commits after it are local until the owner says push. The commits from 2026-12-13 on got new numbers on 2026-12-23: numbers noted before no longer match. The local branches `spike/bc1-speed` and `backup/*` still have the old ones: never push them.
+- GitHub's `main` has everything up to the document cleanup (`3717b8e`, pushed 2026-12-24, CI green); commits after it are local until the owner says push. The commits from 2026-12-13 on got new numbers on 2026-12-23: numbers noted before no longer match. The local branches `spike/bc1-speed` and `backup/*` still have the old ones: never push them.
 
 ## The owner decides
 1. **BC textures:** the four points in [tools/bcn-test](../tools/bcn-test/README.md), above all whether the packed exact mode becomes the default.
@@ -42,7 +42,6 @@ Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git
 ## Open bugs
 | Bug | State |
 |---|---|
-| X11 programs that use EGL (not GLX) show an empty window in Plasma | Fixed by patch 0137, tested; not installed, because Fedora's `mesa` package has to be built again by CI. Until then such a program draws on the CPU with `env -u GALLIUM_DRIVER -u MESA_LOADER_DRIVER_OVERRIDE` before its name |
 | A render pass with overlapping viewports draws their primitives in the wrong order | LESSONS; no program known that does it |
 | More than 512 MiB of geometry in one render pass, while other programs start on the GPU: rarely a lost device | LESSONS; behind the firmware's interface |
 | KWin composites about 44 % slower on OpenGL ES 3.1 | Worked around: drirc keeps `kwin_wayland` on ES 2.0 (patch 0066). Cause unknown. Phase 7 |

@@ -83,7 +83,7 @@ Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 17). Last updat
 | Driver features (Fedora series) | BC1 to BC7 textures (the GPU has none: decoded exactly; two opt-in modes save memory), tessellation and geometry shaders, stores in vertex shaders, transform feedback, depth bounds, line and point polygon modes, clip and cull distances, 16 viewports. |
 | DirectX | DXVK reports Direct3D 11 feature level 11_1, vkd3d Direct3D 12 level 11_0. Our own Direct3D 8 to 12 test cubes run (`tools/dxcube`). No game yet. |
 | OpenGL | Zink on our driver: OpenGL 4.6 and OpenGL ES 3.2 for programs. |
-| KDE Plasma 6 | Runs nested in Pave on the GPU: wallpaper, panel, windows, X11 programs with Vulkan and OpenGL through GLX (with our [build of Xwayland](xwayland/README.md)), Firefox (software-rendered). 30 minutes of glmark2 inside Plasma with no crash. glmark2 and vkmark run inside Plasma. |
+| KDE Plasma 6 | Runs nested in Pave on the GPU: wallpaper, panel, windows, X11 programs with Vulkan and OpenGL (with our builds of [Xwayland](xwayland/README.md) and [Mesa](mesa/README.md)), Firefox (software-rendered). 30 minutes of glmark2 inside Plasma with no crash. glmark2 and vkmark run inside Plasma. |
 | Packaging | The driver as an RPM (`pave-mesa-vulkan-panvk`) built by CI and on the phone; installs beside Fedora's Mesa without touching it. |
 
 **Known problems**
@@ -92,7 +92,6 @@ Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 17). Last updat
 |---|---|
 | KWin composites about 44 % slower on OpenGL ES 3.1 | KWin is kept on ES 2.0 by a driver setting; cause unknown |
 | KWin's Overview runs at 12 to 29 fps, not the display rate | Performance work (plan Phase 7) |
-| X11 programs that use EGL show an empty window in Plasma | Fixed (patch 0137), waits for a new build of Fedora's Mesa package |
 | Firefox does not use the GPU | Its GPU probe fails under Android's SELinux |
 | Reboots on a Mali-G615 tablet under long Zink load (Issue #1) | Waiting for the reporter; not reproduced on our phone |
 
