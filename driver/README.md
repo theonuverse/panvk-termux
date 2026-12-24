@@ -34,6 +34,20 @@ dnf remove pave-mesa-vulkan-panvk
 `rpm.sh` needs the spec's build dependencies (`dnf builddep rpm/pave-mesa-vulkan-panvk.spec`) and
 network. After changing the patches without moving `mesa.lock`, raise `release` in `mesa.lock`.
 
+## DroidDeck (Steam on Android)
+[DroidDeck](https://github.com/Droid-Deck/DroidDeck) runs Steam, Proton and the games in an Ubuntu 26.04 inside the app, so the
+glibc half does the work. Its import also wants a bionic half for the app's own screen, although on Mali it normally uses the
+phone's driver there.
+```
+scripts/driver/droiddeck.sh             # on the PC: build/droiddeck/PanVK-Pave-<version>.zip, both halves
+scripts/driver/droiddeck.sh haltest     # a small test program for the bionic half
+```
+Checked on 2026-12-24 (Mali-G1-Ultra, from a test folder): the glibc half reports the same as the installed `1.pave6` and passes a
+sample of 3,534 CTS cases without a failure; the bionic half loads through Android's HAL entry and the GPU writes correctly.
+**Not tested in DroidDeck itself.** Open: its gamescope only takes GPU buffers from games when the driver names a DRM device
+(`VK_EXT_physical_device_drm`), and ours names none, because kbase has none. DroidDeck puts `/dev/mali0` at a
+`/dev/dri/renderD*` path and says so in `DD_DRM_STANDIN`; whether the driver may name that path is the owner's decision.
+
 ## Patches
 <!-- patches -->
 | Patch | Subject |

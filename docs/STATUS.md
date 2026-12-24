@@ -3,7 +3,7 @@
 Only the current state, written 2026-12-24. The plan is [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md). How each step went, with all measurements, is in git: `git show ca5d9e7:docs/STATUS.md`.
 
 ## Next session: start here
-**The driver can do what was planned for it and is installed as `1.pave6`.** Next is the owner's choice: the full CTS overnight (put off on 2026-12-24, ask before running it), a release, Phase 7 (speed) or Phase 8 (games).
+**The driver can do what was planned for it and is installed as `1.pave6`.** Next is the owner's choice: the full CTS overnight (put off on 2026-12-24, ask before running it), a release, Phase 7 (speed) or Phase 8 (games). For games there is a driver package for DroidDeck (Steam on Android), not tested in the app yet: [`driver/README.md`](../driver/README.md#droiddeck-steam-on-android).
 
 Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git show 56ab472:docs/<name>` with `FINISH-DRIVER.md` (goals, proofs, errors found), `BCN-2X.md` (every BC measurement), `CTS.md`, `RELEASE-NOTES-DRAFT.md`, `XWM.md`, `PROMPT-FINISH-DRIVER.md`.
 
