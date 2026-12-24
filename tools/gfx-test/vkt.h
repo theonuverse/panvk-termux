@@ -180,6 +180,7 @@ struct pipe {
    int ndyn;
    uint32_t views;                     /* mask, 0: no multiview */
    VkPolygonMode mode;
+   int depth_clamp;
 };
 static VkPipeline pipe_new(const struct pipe *p)
 {
@@ -207,7 +208,7 @@ static VkPipeline pipe_new(const struct pipe *p)
       .pViewportState = &(VkPipelineViewportStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = p->nvp ? p->nvp : 1,
          .pViewports = &(VkViewport){0, 0, p->w, p->h, 0, 1}, .scissorCount = p->nvp ? p->nvp : 1, .pScissors = &(VkRect2D){{0, 0}, {p->w, p->h}}},
       .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-         .rasterizerDiscardEnable = p->discard, .polygonMode = p->mode, .cullMode = p->cull, .lineWidth = 1},
+         .depthClampEnable = p->depth_clamp, .rasterizerDiscardEnable = p->discard, .polygonMode = p->mode, .cullMode = p->cull, .lineWidth = 1},
       .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = p->samples ? p->samples : 1,
          .pSampleMask = p->sample_mask, .alphaToCoverageEnable = p->alpha_to_coverage},
       .pDepthStencilState = &ds,

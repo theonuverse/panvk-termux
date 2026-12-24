@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:13:21 +0100
-Subject: [PATCH 064/147] poly, panvk/csf: dedicated primitives generated query
+Subject: [PATCH 064/148] poly, panvk/csf: dedicated primitives generated query
  counter
 
 What: struct poly_geometry_params gets pg_query_counter[4] and poly_pre_gs()

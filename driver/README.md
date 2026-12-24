@@ -255,4 +255,5 @@ have, and uses the missing type unchecked. DroidDeck's own gamescope checks it, 
 | [0145](patches/0145-panvk-VK_EXT_map_memory_placed-on-kbase.patch) | panvk: VK_EXT_map_memory_placed on kbase |
 | [0146](patches/0146-panvk-advertise-robustImageAccess2-on-v11-and-later.patch) | panvk: advertise robustImageAccess2 on v11 and later |
 | [0147](patches/0147-panvk-gl_ViewportIndex-and-gl_Layer-from-vertex-and-.patch) | panvk: gl_ViewportIndex and gl_Layer from vertex and tessellation shaders |
+| [0148](patches/0148-panvk-depth-bias-on-triangles-drawn-as-lines-or-poin.patch) | panvk: depth bias on triangles drawn as lines or points |
 <!-- /patches -->

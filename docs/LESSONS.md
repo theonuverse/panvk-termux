@@ -121,6 +121,12 @@ Mesa asks that AI tools do not change `src/panfrost`, `src/poly` or `src/gallium
 - **CTS has no case with several viewports and an indirect draw.** Drawing a second time needs the tables of the first time back, because an indirect draw moves on through them, and primitives must be counted once. `tools/gfx-test vport` checks both; it fails with 932 wrong pixels, or four times the primitives, when either is taken out of the driver.
 - vkd3d-proton's own messages cannot be seen in DroidDeck 0.8.0085: it sets `VKD3D_LOG_FILE` to a Linux path, which a Windows program cannot open.
 
+### Depth bias (2026-12-25, `tools/gfx-test bias`, patch 0148)
+- **Mali biases triangles only.** Real lines and points stay as they are, as Vulkan wants it. But a triangle that the driver itself turns into lines or points has to get its bias in the shader. For filled triangles the hardware follows Vulkan's formula exactly, clips against the depth range before the bias and clamps after it.
+- **Values for a draw do not belong into `cmdbuf->state.gfx.poly`:** `panvk_cmd_draw_inner()` clears it for each draw. The shader then read address 0 and the device was lost (exception 0xc1).
+- **The hardware rounds vertices to 1/256 pixel.** On steep triangles that alone moves the depth by up to 1.6 steps of slope/256, so a test needs a tolerance for it on edges that were cut.
+- lavapipe is no reference for biased lines and points, nor for D32 with cut triangles. It is one for flat values and polygon modes.
+
 ### Vertex shaders that write memory: two cases the first version forgot (2026-12-24, `tools/gfx-test view`)
 - **A draw that produces no position was skipped as a whole,** and with it the stores of its vertex shader. Skipping is only right if no stage writes memory.
 - **Multiview did not reach the driver's own geometry shaders** (polygon modes, vertex shaders with stores): they drew the first view into all of them. Such a draw now runs once per view.

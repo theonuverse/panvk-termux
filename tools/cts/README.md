@@ -9,6 +9,8 @@ Goal: at least 99.5 % of the Vulkan 1.4 cases that run pass on the Mali-G1-Ultra
 
 **Its successor `005fc7c5` (patches 0001 to 0147, glibc half), 2026-12-24**, only what the two new patches touch: all 96,080 cases about robustness: 39,856 pass, **0 fail** (every twelfth ran with patch 0146 alone). All cases about viewport index and layer plus every 14th about draws, tessellation, geometry, transform feedback, multiview and dynamic state, 13,533 together: 5,884 pass, **1 fail**, 7,648 not supported. The one that fails did so before: `draw.renderpass.depth_bias.depth_bias_triangle_list_line` (and `_point`, which was not in the sample); they are outside of the 1/64 and 1/16 samples. Our own tests: `tools/gfx-test/run.sh vport` 30, `view` 720 and `gs` 1,008 right, 0 wrong.
 
+**Patch 0148 (depth bias on triangles drawn as lines or points), 2026-12-25**, a bionic build over adb, not the package: all 8,569 cases with `depth_bias` in their name: 2,995 pass, **0 fail**. 29,798 more about depth range, depth clamp, polygon modes, draws, rasterization, geometry, tessellation, transform feedback and multiview: 7,032 pass, **0 fail**. So the failure above is gone (four cases had it: triangles and patches, as lines and as points). Our own tests: `tools/gfx-test bias` 2,600 (`-n 6`), `gs` 1,008, `view` 720 and `vport` 30 right, 0 wrong. `tess` has the same 0 wrong in the 711 cases that ran; the whole test takes more than two minutes. No new sixteenth yet: it comes with the package (`CTS_FRACTION=1,16`).
+
 **The development build of the same sources, 2026-12-23 and 24:**
 
 | What | Pass | Fail | Not supported |
@@ -36,3 +38,5 @@ In the Fedora guest, CTS 1.4.7.2 in `~/cts` (built by `build-guest.sh`):
 - **The BC formats:** `tools/bcn-test/cts.sh <name>`.
 
 In Termux (the old series): `build.sh`, then `run_all.sh`.
+
+**Over adb, without the guest and its password:** a bionic `deqp-vk` lies in `/data/local/tmp/cts` on the phone. It needs a bionic build of the driver with the usual ICD entry points (not the Android HAL one) and Termux's Vulkan loader with its libraries in one folder: `LD_LIBRARY_PATH=<folder> VK_DRIVER_FILES=<icd.json> ./deqp-vk --deqp-vk-library-path=<folder>/libvulkan.so.1 --deqp-caselist-file=<list> ...`. Make the lists on the PC, the phone's `grep` takes minutes for them.

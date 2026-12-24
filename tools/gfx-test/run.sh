@@ -1,7 +1,7 @@
 #!/bin/sh
 # Copy the tests to the guest, build one there and run it on the dev driver
 # (ICD=installed: on the installed one; ICD=<file>: on that one).
-#   PW_SSH=<from the owner> tools/gfx-test/run.sh <vs|gs|tess|depth|event|fence|view|vport|x11> [options] [filter ...]
+#   PW_SSH=<from the owner> tools/gfx-test/run.sh <vs|gs|tess|depth|bias|event|fence|view|vport|x11> [options] [filter ...]
 # x11 runs under kwin.sh, a KWin without a screen, with its Xwayland.
 # SHOW=<n>: lines of output, default 100. ENV="VAR=value ...": for the test.
 set -eu

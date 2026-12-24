@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 22:41:13 +0100
-Subject: [PATCH 146/147] panvk: advertise robustImageAccess2 on v11 and later
+Subject: [PATCH 146/148] panvk: advertise robustImageAccess2 on v11 and later
 
 What: The feature is on where robustBufferAccess2 is.
 Why: vkd3d-proton refuses a device without it, so no Direct3D 12 program could start.

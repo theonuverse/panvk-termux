@@ -1,0 +1,673 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:07:45 +0100
+Subject: [PATCH 148/148] panvk: depth bias on triangles drawn as lines or
+ points
+
+What: Depth bias works with VK_POLYGON_MODE_LINE and VK_POLYGON_MODE_POINT.
+Why: It had no effect there. The hardware biases triangles only, which is right for the
+ lines and points of an application, but our polygon mode GS makes lines and points out
+ of triangles.
+How: With a bias, the GS computes it from the whole triangle by Vulkan's formula and adds
+ it to z. The factors are dynamic state: they come from memory (panvk_polygon_bias), the
+ shader key only gets one bit. Vulkan clips against the depth range before the bias and
+ clamps after it, so the GS clips the edges too and the hardware's depth clipping is off
+ for such a draw. Each edge is a line of its own then, which keeps the number of vertices
+ constant; without a bias the line strip stays. The address of the factors is not in
+ state.gfx.poly, because panvk_cmd_draw_inner() clears that for each draw.
+Reference: Vulkan spec, "Depth Bias", "Primitive Clipping", "Polygon Mode".
+Tested: Mali-G1-Ultra (v14), Android 17: all 8569 CTS cases with depth_bias in their name:
+ 2995 pass, 0 fail; draw.renderpass.depth_bias.* lines and points (4 cases) failed
+ before. 29798 more cases about depth range, depth clamp, polygon modes, draws,
+ rasterization, geometry, tessellation, transform feedback and multiview: 7032 pass,
+ 0 fail. tools/gfx-test: gs 1008, view 720 and vport 30 right, 0 wrong.
+ A test of our own compares every pixel's depth of random triangles in 13 kinds of views
+ with 10 biases, on D16, D24, D24S8 and D32F, filled, as lines and as points: 2600 of
+ 2600 right, before the lines and points of every bias were wrong.
+No functional change on: draws without a depth bias or with VK_POLYGON_MODE_FILL.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c |  77 ++++++-
+ src/panfrost/vulkan/panvk_cmd_draw.h        |  52 +++++
+ src/panfrost/vulkan/panvk_shader.h          |  47 +++-
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c     |  43 +---
+ src/panfrost/vulkan/panvk_vX_shader.c       | 243 ++++++++++++++++++--
+ 5 files changed, 393 insertions(+), 69 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 7c1823be99d..09612f9039a 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -2843,7 +2843,8 @@ build_zsd(struct panvk_cmd_buffer *cmdbuf, struct pan_earlyzs_state earlyzs,
+       cfg.front_reference_value = ds->stencil.front.reference;
+       cfg.back_reference_value = ds->stencil.back.reference;
+ 
+-      cfg.depth_cull_enable = vk_rasterization_state_depth_clip_enable(rs);
++      cfg.depth_cull_enable = vk_rasterization_state_depth_clip_enable(rs) &&
++                              !cmdbuf->state.gfx.polygon_bias_addr;
+       if (rs->depth_clamp_enable)
+          cfg.depth_clamp_mode = MALI_DEPTH_CLAMP_MODE_BOUNDS;
+ 
+@@ -3375,7 +3376,8 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
+             : MALI_FIFO_FORMAT_BASIC;
+ 
+          cfg.low_depth_cull = cfg.high_depth_cull =
+-            vk_rasterization_state_depth_clip_enable(rs);
++            vk_rasterization_state_depth_clip_enable(rs) &&
++            !cmdbuf->state.gfx.polygon_bias_addr;
+ 
+          cfg.secondary_shader = vs->info.vs.secondary_enable && fs != NULL;
+          cfg.primitive_restart = cmdbuf->state.gfx.idvs.restart;
+@@ -4945,6 +4947,66 @@ launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
+ static void panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
+                                  struct panvk_draw_info draw);
+ 
++/* With a panvk_polygon_bias, the polygon-mode GS clips against the depth range
++ * and the hardware does not */
++static void
++set_polygon_bias_addr(struct panvk_cmd_buffer *cmdbuf, uint64_t addr)
++{
++   cmdbuf->state.gfx.polygon_bias_addr = addr;
++   BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
++              MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE);
++}
++
++static VkResult
++prepare_polygon_bias(struct panvk_cmd_buffer *cmdbuf)
++{
++   const struct vk_rasterization_state *rs =
++      &cmdbuf->vk.dynamic_graphics_state.rs;
++   const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
++   const float constant = rs->depth_bias.constant_factor;
++   const float clamp = rs->depth_bias.clamp;
++
++   struct pan_ptr mem = panvk_cmd_alloc_dev_mem(
++      cmdbuf, desc, sizeof(struct panvk_polygon_bias), 16);
++   if (!mem.gpu)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   struct panvk_polygon_bias bias = {
++      .slope = rs->depth_bias.slope_factor,
++      .min = clamp < 0.0f ? clamp : -INFINITY,
++      .max = clamp > 0.0f ? clamp : INFINITY,
++      .clip = vk_rasterization_state_depth_clip_enable(rs),
++      .near_w = vp->depth_clip_negative_one_to_one ? 1.0f : 0.0f,
++   };
++
++   /* The constant counts the smallest steps of the depth format: of a float,
++    * they are 2^-23 of the exponent's value */
++   const enum pipe_format zf = vk_format_to_pipe_format(
++      cmdbuf->state.gfx.render.z_attachment.fmt);
++   if (util_format_is_float(util_format_get_depth_only(zf)))
++      bias.constant_float = ldexpf(constant, -23);
++   else
++      bias.constant =
++         ldexpf(constant, -(int)util_format_get_component_bits(
++                             zf, UTIL_FORMAT_COLORSPACE_ZS, 0));
++
++   for (unsigned i = 0; i < vp->viewport_count; i++) {
++      const VkViewport *viewport = &vp->viewports[i];
++      float scale_z, offset_z;
++      panvk_viewport_depth_transform(rs, vp, viewport, &scale_z, &offset_z);
++
++      bias.viewports[i].slope_x = scale_z / (0.5f * viewport->width);
++      bias.viewports[i].slope_y = scale_z / (0.5f * viewport->height);
++      bias.viewports[i].scale_z = scale_z;
++      bias.viewports[i].offset_z = offset_z;
++   }
++
++   memcpy(mem.cpu, &bias, sizeof(bias));
++   set_polygon_bias_addr(cmdbuf, mem.gpu);
++
++   return VK_SUCCESS;
++}
++
+ /* A VS or TES with transform feedback and no GS draws through a passthrough GS
+  * while a transform feedback pass is active, and one that writes memory
+  * (single_run) always. It takes the GS slot for this draw. */
+@@ -4983,11 +5045,18 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    if (use_polygon_gs) {
+       const struct vk_viewport_state *vp =
+          &cmdbuf->vk.dynamic_graphics_state.vp;
++      const bool depth_bias =
++         rs->depth_bias.enable && has_depth_att(cmdbuf) &&
++         (rs->depth_bias.constant_factor != 0.0f ||
++          rs->depth_bias.slope_factor != 0.0f) &&
++         vs->xfb.vs_output_components[VARYING_SLOT_POS] == 4;
+       unsigned key = panvk_polygon_gs_key(
+          rs->cull_mode, rs->front_face,
+-         vp->viewport_count && vp->viewports[0].height < 0);
++         vp->viewport_count && vp->viewports[0].height < 0, depth_bias);
+       result = panvk_per_arch(get_polygon_mode_gs)(dev, vs, rs->polygon_mode,
+                                                    key, &gs);
++      if (result == VK_SUCCESS && depth_bias)
++         result = prepare_polygon_bias(cmdbuf);
+    } else {
+       result = panvk_per_arch(get_xfb_passthrough_gs)(
+          dev, vs, prim, &gs);
+@@ -5016,6 +5085,8 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    cmdbuf->state.gfx.gs.shader = NULL;
+    gfx_state_set_dirty(cmdbuf, GS);
+    gfx_state_set_dirty(cmdbuf, GS_PUSH_UNIFORMS);
++   if (cmdbuf->state.gfx.polygon_bias_addr)
++      set_polygon_bias_addr(cmdbuf, 0);
+ }
+ 
+ static void
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index 0f0aaf059df..5f6a135c64a 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -227,6 +227,11 @@ struct panvk_cmd_graphics_state {
+       uint64_t tess_addr;
+    } poly;
+ 
++   /* struct panvk_polygon_bias while a polygon-mode GS applies the depth bias,
++    * which then clips against the depth range too, else 0. Not in poly: that
++    * is cleared in every draw. */
++   uint64_t polygon_bias_addr;
++
+    struct {
+       const struct panvk_shader *shader;
+       struct panvk_shader_desc_state desc;
+@@ -317,6 +322,53 @@ struct panvk_device_draw_context {
+ };
+ #endif
+ 
++/* This value has been selected to get
++ * dEQP-VK.draw.renderpass.inverted_depth_ranges.nodepthclamp_deltazero passing.
++ */
++#define MIN_DEPTH_CLIP_RANGE 37.7E-06f
++
++/* The viewport transform of z: z / w * scale + offset */
++static inline void
++panvk_viewport_depth_transform(const struct vk_rasterization_state *rs,
++                               const struct vk_viewport_state *vp,
++                               const VkViewport *viewport,
++                               float *scale, float *offset)
++{
++   /* Doing the viewport transform in the vertex shader and then depth
++    * clipping with the viewport depth range gets a similar result to
++    * clipping in clip-space, but loses precision when the viewport depth
++    * range is very small. When minDepth == maxDepth, this completely
++    * flattens the clip-space depth and results in never clipping.
++    *
++    * To work around this, set a lower limit on depth range when clipping is
++    * enabled. This results in slightly incorrect fragment depth values, and
++    * doesn't help with the precision loss, but at least clipping isn't
++    * completely broken.
++    */
++   float z_min = viewport->minDepth;
++   float z_max = viewport->maxDepth;
++   if (vk_rasterization_state_depth_clip_enable(rs) &&
++       fabsf(z_max - z_min) < MIN_DEPTH_CLIP_RANGE) {
++      float z_sign = z_min <= z_max ? 1.0f : -1.0f;
++
++      float z_center = 0.5f * (z_max + z_min);
++      /* Bump offset off-center if necessary, to not go out of range */
++      z_center = CLAMP(z_center, 0.5f * MIN_DEPTH_CLIP_RANGE,
++                       1.0f - 0.5f * MIN_DEPTH_CLIP_RANGE);
++
++      z_min = z_center - 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
++      z_max = z_center + 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
++   }
++
++   if (vp->depth_clip_negative_one_to_one) {
++      *scale = 0.5f * (z_max - z_min);
++      *offset = 0.5f * (z_min + z_max);
++   } else {
++      *scale = z_max - z_min;
++      *offset = z_min;
++   }
++}
++
+ static inline void
+ panvk_depth_range(const struct panvk_cmd_graphics_state *state,
+                   const struct vk_viewport_state *vp,
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index 35171646579..1864ae2f139 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -163,6 +163,10 @@ struct panvk_graphics_sysvals {
+       /* Address of a panlib_tess_draw if tessellation is used, else 0 */
+       uint64_t tess_params;
+ 
++      /* Address of a panvk_polygon_bias, for a polygon mode GS that has to
++       * apply the depth bias, else 0 */
++      uint64_t polygon_bias;
++
+       /* Pipeline statistics queries. This is a base address with flags. */
+       uint64_t pipeline_stats;
+       VkQueryPipelineStatisticFlags pipeline_stats_flags;
+@@ -583,7 +587,7 @@ struct panvk_shader {
+    /* The same for VK_POLYGON_MODE_LINE/POINT and no GS: the
+     * polygon-mode GS ([0] lines, [1] points), indexed by
+     * panvk_polygon_gs_key(). Built on first use, freed with the VS. */
+-   struct panvk_shader *polygon_gs[2][16];
++   struct panvk_shader *polygon_gs[2][32];
+ 
+    /* Fragment shaders that a draw with the depth bounds test may use: the
+     * shader with the test, see get_internal_fs(). Built on first use, not
+@@ -798,17 +802,48 @@ VkResult panvk_per_arch(get_xfb_passthrough_gs)(
+    struct panvk_device *dev, struct panvk_shader *vs,
+    enum mesa_prim decomposed_prim, struct panvk_shader **gs_out);
+ 
+-/* Face culling state baked into a polygon-mode GS: cull mode (bits 0-1,
+- * VkCullModeFlags), counter-clockwise front face (bit 2), negative viewport
+- * height (bit 3). */
++/* State baked into a polygon-mode GS: cull mode (bits 0-1, VkCullModeFlags),
++ * counter-clockwise front face (bit 2), negative viewport height (bit 3),
++ * depth bias (bit 4). */
++#define PANVK_POLYGON_GS_BIAS 16
++
+ static inline unsigned
+-panvk_polygon_gs_key(VkCullModeFlags cull, VkFrontFace front, bool y_flip)
++panvk_polygon_gs_key(VkCullModeFlags cull, VkFrontFace front, bool y_flip,
++                     bool depth_bias)
+ {
+    return (cull & VK_CULL_MODE_FRONT_AND_BACK) |
+           (front == VK_FRONT_FACE_COUNTER_CLOCKWISE ? 4 : 0) |
+-          (y_flip ? 8 : 0);
++          (y_flip ? 8 : 0) | (depth_bias ? PANVK_POLYGON_GS_BIAS : 0);
+ }
+ 
++/* What a polygon-mode GS with depth bias reads, all of it dynamic state. The
++ * bias of a triangle is
++ *
++ *    constant + constant_float * 2^e + slope * m
++ *
++ * between min and max. m is the triangle's largest depth slope in window
++ * coordinates, e the exponent of its largest depth. */
++struct panvk_polygon_bias {
++   float constant;
++   float constant_float;
++   float slope;
++   float min;
++   float max;
++
++   /* With depth clipping, a point is inside if -near_w * w <= z <= w */
++   uint32_t clip;
++   float near_w;
++
++   float pad;
++
++   struct {
++      /* From clip space slopes dz/dx and dz/dy to window coordinates */
++      float slope_x, slope_y;
++      /* The viewport transform of z */
++      float scale_z, offset_z;
++   } viewports[MESA_VK_MAX_VIEWPORTS];
++};
++
+ VkResult panvk_per_arch(get_internal_fs)(struct panvk_device *dev,
+                                          struct panvk_shader *fs,
+                                          bool depth_bounds,
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 477f930f3ae..f51f84485e5 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -895,11 +895,6 @@ prepare_iam_sysvals(struct panvk_cmd_buffer *cmdbuf, BITSET_WORD *dirty_sysvals)
+       set_gfx_sysval(cmdbuf, dirty_sysvals, iam[i], iam[i]);
+ }
+ 
+-/* This value has been selected to get
+- * dEQP-VK.draw.renderpass.inverted_depth_ranges.nodepthclamp_deltazero passing.
+- */
+-#define MIN_DEPTH_CLIP_RANGE 37.7E-06f
+-
+ void
+ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+                                          const struct panvk_draw_info *info,
+@@ -980,31 +975,8 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+       const VkViewport *viewport =
+          &vp->viewports[cmdbuf->state.gfx.viewport_pass];
+ 
+-      /* Doing the viewport transform in the vertex shader and then depth
+-       * clipping with the viewport depth range gets a similar result to
+-       * clipping in clip-space, but loses precision when the viewport depth
+-       * range is very small. When minDepth == maxDepth, this completely
+-       * flattens the clip-space depth and results in never clipping.
+-       *
+-       * To work around this, set a lower limit on depth range when clipping is
+-       * enabled. This results in slightly incorrect fragment depth values, and
+-       * doesn't help with the precision loss, but at least clipping isn't
+-       * completely broken.
+-       */
+-      float z_min = viewport->minDepth;
+-      float z_max = viewport->maxDepth;
+-      if (vk_rasterization_state_depth_clip_enable(rs) &&
+-          fabsf(z_max - z_min) < MIN_DEPTH_CLIP_RANGE) {
+-         float z_sign = z_min <= z_max ? 1.0f : -1.0f;
+-
+-         float z_center = 0.5f * (z_max + z_min);
+-         /* Bump offset off-center if necessary, to not go out of range */
+-         z_center = CLAMP(z_center, 0.5f * MIN_DEPTH_CLIP_RANGE,
+-                          1.0f - 0.5f * MIN_DEPTH_CLIP_RANGE);
+-
+-         z_min = z_center - 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
+-         z_max = z_center + 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
+-      }
++      float scale_z, offset_z;
++      panvk_viewport_depth_transform(rs, vp, viewport, &scale_z, &offset_z);
+ 
+       /* Upload the viewport scale. Defined as (px/2, py/2, pz) at the start of
+        * section 24.5 ("Controlling the Viewport") of the Vulkan spec. At the
+@@ -1019,9 +991,7 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+                      0.5f * viewport->width);
+       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.scale.y,
+                      0.5f * viewport->height);
+-      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.scale.z,
+-                     vp->depth_clip_negative_one_to_one ?
+-                        0.5f * (z_max - z_min) : z_max - z_min);
++      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.scale.z, scale_z);
+ 
+       /* Upload the viewport offset. Defined as (ox, oy, oz) at the start of
+        * section 24.5 ("Controlling the Viewport") of the Vulkan spec. At the
+@@ -1036,10 +1006,7 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+                      (0.5f * viewport->width) + viewport->x);
+       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.y,
+                      (0.5f * viewport->height) + viewport->y);
+-      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.z,
+-                     vp->depth_clip_negative_one_to_one ?
+-                        0.5f * (z_min + z_max) : z_min);
+-
++      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.z, offset_z);
+    }
+ 
+    if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
+@@ -1051,6 +1018,8 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+                    cmdbuf->state.gfx.poly.gp_addr);
+     set_gfx_sysval(cmdbuf, dirty_sysvals, poly.tess_params,
+                    cmdbuf->state.gfx.poly.tess_addr);
++    set_gfx_sysval(cmdbuf, dirty_sysvals, poly.polygon_bias,
++                   cmdbuf->state.gfx.polygon_bias_addr);
+ 
+    if (dyn_gfx_state_dirty(cmdbuf, IA_PRIMITIVE_TOPOLOGY) ||
+        dyn_gfx_state_dirty(cmdbuf, RS_PROVOKING_VERTEX)) {
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index c6a60715c58..b75494e8d3b 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -4150,12 +4150,210 @@ VkResult panvk_per_arch(get_xfb_passthrough_gs)(
+ }
+ 
+ #if PAN_ARCH >= 10
++/* An input of the polygon mode GS as the VS wrote it */
++static nir_def *
++load_polygon_input(nir_builder *b, const struct panvk_xfb_info *xfb,
++                   unsigned location, unsigned vertex)
++{
++   const nir_alu_type type = xfb->vs_output_types[location];
++   nir_io_semantics sem = {.location = location, .num_slots = 1};
++
++   return nir_load_per_vertex_input(
++      b, xfb->vs_output_components[location], nir_alu_type_get_type_size(type),
++      nir_imm_int(b, vertex), nir_imm_int(b, 0), .io_semantics = sem,
++      .dest_type = type);
++}
++
++/* det(p, q, r) of three values at the three vertices. Computed from the
++ * differences between the vertices: the products of the values themselves
++ * would leave nothing of a small triangle. */
++static nir_def *
++build_vertex_det(nir_builder *b, nir_def *const p[3], nir_def *const q[3],
++                 nir_def *const r[3])
++{
++   nir_def *p1 = nir_fsub(b, p[1], p[0]), *p2 = nir_fsub(b, p[2], p[0]);
++   nir_def *q1 = nir_fsub(b, q[1], q[0]), *q2 = nir_fsub(b, q[2], q[0]);
++   nir_def *r1 = nir_fsub(b, r[1], r[0]), *r2 = nir_fsub(b, r[2], r[0]);
++   nir_def *qr = nir_fsub(b, nir_fmul(b, q1, r2), nir_fmul(b, q2, r1));
++   nir_def *rp = nir_fsub(b, nir_fmul(b, r1, p2), nir_fmul(b, r2, p1));
++   nir_def *pq = nir_fsub(b, nir_fmul(b, p1, q2), nir_fmul(b, p2, q1));
++
++   return nir_fadd(b, nir_fmul(b, p[0], qr),
++                   nir_fadd(b, nir_fmul(b, q[0], rp), nir_fmul(b, r[0], pq)));
++}
++
++/* The depth bias of the triangle and its clipping against the depth range, see
++ * struct panvk_polygon_bias */
++struct polygon_bias {
++   /* To add to z in clip space, for w = 1 */
++   nir_def *offset;
++   /* Distances of the vertices to the near and the far plane, all of them
++    * zero without depth clipping */
++   nir_def *dist[2][3];
++};
++
++static struct polygon_bias
++build_polygon_bias(nir_builder *b, const struct panvk_xfb_info *xfb)
++{
++   nir_def *addr = load_sysval(b, graphics, 64, poly.polygon_bias);
++#define LOAD_BIAS(field, comps)                                                \
++   nir_load_global_constant(                                                   \
++      b, comps, 32,                                                            \
++      nir_iadd_imm(b, addr, offsetof(struct panvk_polygon_bias, field)))
++   nir_def *constant = LOAD_BIAS(constant, 1);
++   nir_def *constant_float = LOAD_BIAS(constant_float, 1);
++   nir_def *slope = LOAD_BIAS(slope, 1);
++   nir_def *min = LOAD_BIAS(min, 1);
++   nir_def *max = LOAD_BIAS(max, 1);
++   nir_def *clip = nir_ine_imm(b, LOAD_BIAS(clip, 1), 0);
++   nir_def *near_w = LOAD_BIAS(near_w, 1);
++
++   /* The vertices of a triangle have to agree on their viewport */
++   nir_def *vp_addr =
++      nir_iadd_imm(b, addr, offsetof(struct panvk_polygon_bias, viewports));
++   if (xfb->vs_outputs & VARYING_BIT_VIEWPORT) {
++      const struct panvk_polygon_bias *t = NULL;
++      nir_def *vp = nir_u2u32(
++         b, nir_channel(
++               b, load_polygon_input(b, xfb, VARYING_SLOT_VIEWPORT, 0), 0));
++      vp = nir_umin_imm(b, vp, ARRAY_SIZE(t->viewports) - 1);
++      vp_addr = nir_iadd(
++         b, vp_addr, nir_u2u64(b, nir_imul_imm(b, vp, sizeof(t->viewports[0]))));
++   }
++   nir_def *vp = nir_load_global_constant(b, 4, 32, vp_addr);
++   nir_def *slope_x = nir_channel(b, vp, 0), *slope_y = nir_channel(b, vp, 1);
++   nir_def *scale_z = nir_channel(b, vp, 2), *offset_z = nir_channel(b, vp, 3);
++
++   struct polygon_bias bias;
++   nir_def *x[3], *y[3], *z[3], *w[3], *z_max = NULL;
++   nir_def *zero = nir_imm_float(b, 0.0);
++   for (unsigned i = 0; i < 3; i++) {
++      nir_def *pos = load_polygon_input(b, xfb, VARYING_SLOT_POS, i);
++      x[i] = nir_channel(b, pos, 0);
++      y[i] = nir_channel(b, pos, 1);
++      z[i] = nir_channel(b, pos, 2);
++      w[i] = nir_channel(b, pos, 3);
++
++      nir_def *depth = nir_fadd(
++         b, nir_fmul(b, nir_fdiv(b, z[i], w[i]), scale_z), offset_z);
++      z_max = z_max ? nir_fmax(b, z_max, depth) : depth;
++
++      bias.dist[0][i] = nir_bcsel(
++         b, clip, nir_fadd(b, z[i], nir_fmul(b, near_w, w[i])), zero);
++      bias.dist[1][i] = nir_bcsel(b, clip, nir_fsub(b, w[i], z[i]), zero);
++   }
++
++   /* The plane z = A * x + B * y + C * w through the triangle is also the one
++    * of z/w over x/w and y/w, and holds with vertices behind the viewer too.
++    * A triangle without an area has no slope. */
++   nir_def *det = build_vertex_det(b, x, y, w);
++   nir_def *rcp_det =
++      nir_bcsel(b, nir_feq_imm(b, det, 0.0), zero, nir_frcp(b, det));
++   nir_def *dzdx = nir_fmul(b, build_vertex_det(b, z, y, w), rcp_det);
++   nir_def *dzdy = nir_fmul(b, build_vertex_det(b, x, z, w), rcp_det);
++   nir_def *m = nir_fmax(b, nir_fabs(b, nir_fmul(b, dzdx, slope_x)),
++                         nir_fabs(b, nir_fmul(b, dzdy, slope_y)));
++
++   /* No depth is larger than 1 (no VK_EXT_depth_range_unrestricted) */
++   nir_def *exp = nir_iand_imm(b, nir_fsat(b, z_max), 0x7f800000);
++
++   nir_def *offset =
++      nir_fadd(b, nir_fadd(b, constant, nir_fmul(b, constant_float, exp)),
++               nir_fmul(b, slope, m));
++   offset = nir_fmin(b, nir_fmax(b, offset, min), max);
++
++   /* The viewport transform follows. If it maps every z to the same depth, the
++    * bias has no way through it. */
++   bias.offset = nir_bcsel(b, nir_feq_imm(b, scale_z, 0.0), zero,
++                           nir_fdiv(b, offset, scale_z));
++   return bias;
++#undef LOAD_BIAS
++}
++
++/* One vertex of the polygon mode GS: vertex v0 of the triangle or, if there is
++ * a t, the point at t between v0 and v1. Without a bias it is only copied. If
++ * visible is false, the primitive is not drawn. */
++static void
++emit_polygon_vertex(nir_builder *b, const struct panvk_xfb_info *xfb,
++                    unsigned v0, unsigned v1, nir_def *t,
++                    const struct polygon_bias *bias, nir_def *visible)
++{
++   u_foreach_bit64(loc, xfb->vs_outputs) {
++      if (!xfb->vs_output_components[loc])
++         continue;
++
++      nir_alu_type type = xfb->vs_output_types[loc];
++      nir_def *val = load_polygon_input(b, xfb, loc, v0);
++
++      /* Integers are flat, and the end of the edge keeps its own */
++      if (t && nir_alu_type_get_base_type(type) == nir_type_float) {
++         nir_def *other = load_polygon_input(b, xfb, loc, v1);
++         nir_def *ts = nir_f2fN(b, t, val->bit_size);
++         nir_def *mix =
++            nir_fadd(b, val, nir_fmul(b, nir_fsub(b, other, val), ts));
++         val = nir_bcsel(b, nir_feq_imm(b, t, 0.0), val, mix);
++      }
++
++      if (bias && loc == VARYING_SLOT_POS) {
++         nir_def *w = nir_channel(b, val, 3);
++         nir_def *nan = nir_imm_float(b, NAN);
++         val = nir_vec4(
++            b, nir_bcsel(b, visible, nir_channel(b, val, 0), nan),
++            nir_bcsel(b, visible, nir_channel(b, val, 1), nan),
++            nir_fadd(b, nir_channel(b, val, 2), nir_fmul(b, bias->offset, w)),
++            w);
++      }
++
++      nir_io_semantics sem = {.location = loc, .num_slots = 1};
++      for (unsigned c = 0; c < val->num_components; c++) {
++         nir_store_output(b, nir_channel(b, val, c), nir_imm_int(b, 0),
++                          .io_semantics = sem, .src_type = type,
++                          .component = c);
++      }
++   }
++
++   nir_emit_vertex(b, 0);
++}
++
++/* The part of the edge from v0 that is inside the depth range. t is the
++ * distance from v0, both for the end at v0 and, counted from the other vertex,
++ * for the end at v1: so a vertex that is inside is copied exactly. */
++static nir_def *
++build_clipped_edge(nir_builder *b, const struct polygon_bias *bias,
++                   unsigned v0, unsigned v1, nir_def *t[2])
++{
++   nir_def *visible = nir_imm_true(b);
++   t[0] = t[1] = nir_imm_float(b, 0.0);
++
++   for (unsigned plane = 0; plane < 2; plane++) {
++      nir_def *d0 = bias->dist[plane][v0], *d1 = bias->dist[plane][v1];
++      nir_def *out0 = nir_flt_imm(b, d0, 0.0), *out1 = nir_flt_imm(b, d1, 0.0);
++      nir_def *len = nir_fsub(b, d0, d1);
++
++      t[0] = nir_bcsel(b, out0, nir_fmax(b, t[0], nir_fdiv(b, d0, len)), t[0]);
++      t[1] = nir_bcsel(b, out1,
++                       nir_fmax(b, t[1], nir_fneg(b, nir_fdiv(b, d1, len))),
++                       t[1]);
++      visible = nir_iand(b, visible, nir_inot(b, nir_iand(b, out0, out1)));
++   }
++
++   return nir_iand(b, visible,
++                   nir_fle_imm(b, nir_fadd(b, t[0], t[1]), 1.0));
++}
++
+ /* VK_POLYGON_MODE_LINE/POINT: Mali rasterizes no polygon modes, so a VS-only
+  * triangle draw goes through this GS, which takes each triangle and emits its
+  * edges as one line strip (0, 1, 2, 0) or its three vertices as points,
+  * copying every VS output. Lines and points are never face-culled by the
+  * hardware, so the GS culls the triangle first with the state in the key
+- * (panvk_polygon_gs_key). */
++ * (panvk_polygon_gs_key).
++ *
++ * They get no depth bias from the hardware either, which is right for the
++ * lines and points of an application, but not for these: the GS adds it to z.
++ * Clipping comes before the bias, and what the bias moves out of the depth
++ * range is clamped, not clipped. So with a bias the GS clips the edges against
++ * the depth range too, and the hardware does not. Each edge is then a line of
++ * its own, and the number of vertices stays constant. */
+ static nir_shader *
+ build_polygon_mode_gs(const struct panvk_xfb_info *xfb, VkPolygonMode mode,
+                       unsigned key)
+@@ -4169,6 +4367,7 @@ build_polygon_mode_gs(const struct panvk_xfb_info *xfb, VkPolygonMode mode,
+    nir_shader *s = b->shader;
+    const bool lines = mode == VK_POLYGON_MODE_LINE;
+    const uint64_t outputs = xfb->vs_outputs;
++   const bool has_bias = key & PANVK_POLYGON_GS_BIAS;
+ 
+    s->info.outputs_written = s->info.inputs_read = outputs;
+    s->info.clip_distance_array_size = xfb->clip_distance_array_size;
+@@ -4176,7 +4375,7 @@ build_polygon_mode_gs(const struct panvk_xfb_info *xfb, VkPolygonMode mode,
+    s->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+    s->info.gs.output_primitive = lines ? MESA_PRIM_LINE_STRIP : MESA_PRIM_POINTS;
+    s->info.gs.vertices_in = 3;
+-   s->info.gs.vertices_out = lines ? 4 : 3;
++   s->info.gs.vertices_out = lines ? (has_bias ? 6 : 4) : 3;
+    s->info.gs.invocations = 1;
+    s->info.gs.active_stream_mask = 1;
+ 
+@@ -4220,32 +4419,30 @@ build_polygon_mode_gs(const struct panvk_xfb_info *xfb, VkPolygonMode mode,
+       nir_push_if(b, nir_inot(b, culled));
+    }
+ 
+-   static const unsigned line_order[] = {0, 1, 2, 0};
+-   static const unsigned point_order[] = {0, 1, 2};
+-   const unsigned *order = lines ? line_order : point_order;
++   if (has_bias) {
++      const struct polygon_bias bias = build_polygon_bias(b, xfb);
+ 
+-   for (unsigned v = 0; v < s->info.gs.vertices_out; v++) {
+-      nir_def *vertex = nir_imm_int(b, order[v]);
++      for (unsigned v = 0; v < 3; v++) {
++         if (lines) {
++            const unsigned next = (v + 1) % 3;
++            nir_def *t[2];
++            nir_def *visible = build_clipped_edge(b, &bias, v, next, t);
+ 
+-      u_foreach_bit64(loc, outputs) {
+-         unsigned comps = xfb->vs_output_components[loc];
+-         if (!comps)
+-            continue;
+-
+-         nir_alu_type type = xfb->vs_output_types[loc];
+-         nir_io_semantics sem = {.location = loc, .num_slots = 1};
+-         nir_def *val = nir_load_per_vertex_input(
+-            b, comps, nir_alu_type_get_type_size(type), vertex,
+-            nir_imm_int(b, 0), .io_semantics = sem, .dest_type = type);
+-
+-         for (unsigned c = 0; c < comps; c++) {
+-            nir_store_output(b, nir_channel(b, val, c), nir_imm_int(b, 0),
+-                             .io_semantics = sem, .src_type = type,
+-                             .component = c);
++            emit_polygon_vertex(b, xfb, v, next, t[0], &bias, visible);
++            emit_polygon_vertex(b, xfb, next, v, t[1], &bias, visible);
++            nir_end_primitive(b, 0);
++         } else {
++            nir_def *visible =
++               nir_iand(b, nir_fge_imm(b, bias.dist[0][v], 0.0),
++                        nir_fge_imm(b, bias.dist[1][v], 0.0));
++            emit_polygon_vertex(b, xfb, v, v, NULL, &bias, visible);
+          }
+       }
++   } else {
++      static const unsigned order[] = {0, 1, 2, 0};
+ 
+-      nir_emit_vertex(b, 0);
++      for (unsigned v = 0; v < s->info.gs.vertices_out; v++)
++         emit_polygon_vertex(b, xfb, order[v], order[v], NULL, NULL, NULL);
+    }
+ 
+    if (cull && (outputs & VARYING_BIT_POS))

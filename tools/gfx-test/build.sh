@@ -2,7 +2,7 @@
 # Compile the shaders and the tests here: build.sh [test ...]
 set -eu
 cd "$(dirname "$0")"
-for t in ${*:-vs gs tess depth event fence view vport x11}; do
+for t in ${*:-vs gs tess depth bias event fence view vport x11}; do
     [ -f ${t}_test.c ] || continue
     x=; [ $t != x11 ] || x=-lxcb
     : >${t}_shaders.h

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 05:41:02 +0100
-Subject: [PATCH 088/147] panvk: panvk_bcn_lowmem BC6H UFLOAT in ASTC HDR
+Subject: [PATCH 088/148] panvk: panvk_bcn_lowmem BC6H UFLOAT in ASTC HDR
 
 What: With panvk_bcn_lowmem, BC6H UFLOAT images are ASTC 4x4 HDR, next to the
  blocks if they may be copied out of, instead of RGB9E5.
