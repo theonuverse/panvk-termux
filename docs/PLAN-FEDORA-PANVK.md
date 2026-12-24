@@ -589,7 +589,7 @@ A render pass whose geometry does not fit in the tiler heap must be drawn in sev
 ### 6.9 Vulkan 1.4 conformance strategy (Phase 6 runs it)
 - **Where it stands, 2026-12-24** (`tools/cts/README.md`): on the driver of `1.pave6`, every 16th case of all groups (200,809 cases): 61,402 pass, 0 fail, 139,407 not supported, 12 minutes in three parts. Also all 1,602 `spirv_assembly.*constant_data*` cases, which used to be left out: 0 fail. The full list has not been run: the owner put it off on 2026-12-24.
 - **Runs:**
-  1. **The full list:** 3,212,943 cases of `vk-default`. At the sample's speed about 1 h 50 min in four parts on the phone. Resumable, one part per group, temperature and SystemUI's memory watched. It needs the owner's yes and a phone nobody uses.
+  1. **The full list:** 3,212,943 cases of `vk-default`. At the sample's speed about 3.5 to 5 hours with two programs at once (more are not allowed, LESSONS "Test runs"). Resumable, one part per group, temperature and SystemUI's memory watched. It needs the owner's yes and a phone nobody uses.
   2. **Targeted runs** per Group B patch, as listed under each patch.
   3. **Again after every new feature:** a feature that is switched on makes thousands of cases run that were "not supported" before.
 - **Triage:** every failure becomes a D-01xx patch or a line in `tools/cts/README.md` with a reason, such as "test expects sparse" or "known kbase limitation".

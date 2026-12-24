@@ -21,7 +21,7 @@ Goal: at least 99.5 % of the Vulkan 1.4 cases that run pass on the Mali-G1-Ultra
 | `wsi.xcb` in Plasma (our Xwayland) / on Termux:X11: 4,029 cases each | 280 / 296 | **0** | 3,749 / 3,733 |
 | Another 64th and more of robustness, `ssbo`, compute, tessellation, with patch 0136: 59,523 cases | 18,824 | **0** | 40,699 |
 
-- **The full list (3,212,943 cases) has never been run.** The owner put it off on 2026-12-24: ask first. About 1 h 50 min in four parts at the sample's speed.
+- **The full list (3,212,943 cases) has never been run.** The owner put it off on 2026-12-24: ask first. About 3.5 to 5 hours with two programs at once, estimated from the sample. `run_all.sh` skips groups that have a `DONE` in `~/cts/out`: rename an old `out` before.
 - **Eight cases fail because of errors in the test itself:** `renderpasses.dynamic_rendering.*.local_read.max_remapped_attachments_with_gap_write_*` read cached memory without invalidating it. Leave them out (they can take 4 GB of memory), or run them with `PANVK_DEBUG=no_wb_mmap`: they pass then.
 - With `panvk_bcn_lowmem` 511 BC cases fail: that mode changes colours and the CTS compares exactly. It is off by default.
 - **Not supported on purpose:** sparse resources, separate transfer and compute queue families, `VK_EXT_filter_cubic`, 3D ASTC, ray tracing, mesh shaders, `shaderFloat64` (D-0025, optional).

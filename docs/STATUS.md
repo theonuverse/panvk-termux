@@ -3,7 +3,12 @@
 Only the current state, written 2026-12-24. The plan is [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md). How each step went, with all measurements, is in git: `git show ca5d9e7:docs/STATUS.md`.
 
 ## Next session: start here
-**The driver can do what was planned for it and is installed as `1.pave6`. Phase 8 (games) is done** (see "Games" below). Next is the owner's choice: the full CTS overnight (put off on 2026-12-24, ask before running it), a release, which would need a new package (`1.pave6` has none of the patches from 0138 on), or Phase 7 (speed).
+**The driver can do what was planned for it and is installed as `1.pave6`. Phase 8 (games) is done** (see "Games" below). Recommended order, one session each:
+
+1. The depth bias bug (see "Open bugs"), then the new package in Fedora (Opus, high). CI built `1.pave7` with patches 0001 to 0147 on 2026-12-24; it is not installed.
+2. The full CTS in one night, 3.5 to 5 hours with two programs at once (Sonnet, medium; failures: Opus, high). The owner put it off on 2026-12-24: ask first.
+3. A release (Sonnet, medium): **not with a `v` tag**. `release.yml` would publish the old Termux driver, and nothing of KWin, Xwayland and Mesa for Fedora. A pre-release made by hand keeps `v0.1.7` as the latest, which the installer downloads.
+4. Phase 7, KWin first (Opus, high). 5. Phase 9 (Sonnet, medium).
 
 Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git show 56ab472:docs/<name>` with `FINISH-DRIVER.md` (goals, proofs, errors found), `BCN-2X.md` (every BC measurement), `CTS.md`, `RELEASE-NOTES-DRAFT.md`, `XWM.md`, `PROMPT-FINISH-DRIVER.md`.
 
@@ -66,7 +71,7 @@ Wicked Engine is an editor, not a game. No commercial game with Direct3D 12 has 
 | **Issue #1: reboot or kernel panic on a Mali-G615 tablet under long Zink load** | Plan §6.11. Not reproduced here in two 30-minute runs; questions asked 2026-12-18, waiting for the reporter |
 | Android's SystemUI grew to 8.5 GB after GPU test runs (2026-12-16) | Not reproduced; cause unknown. Check it after every GPU run |
 | Steam's menu took up to 3.6 GB of graphics memory while it drew without a pause, right after Half-Life 2 (2026-12-24, 20:55) | Not reproduced the same evening in about 25 minutes: home, library and game page, by touch and by buttons, after Half-Life 2 at 47 C and after How to Fish. It stayed under 0.65 GB. All of it was freed when the picture stood still. Cause unknown, ours or zink's |
-| Depth bias is wrong on triangles drawn as lines or points (`VK_POLYGON_MODE_LINE`, `POINT`): `draw.*.depth_bias.depth_bias_triangle_list_line` and `_point` fail | Found 2026-12-24, older than that day's patches. It was in none of the samples. Cause not looked for |
+| Depth bias is wrong on triangles drawn as lines or points (`VK_POLYGON_MODE_LINE`, `POINT`): `draw.*.depth_bias.depth_bias_triangle_list_line` and `_point` fail | Found 2026-12-24, older than that day's patches. It was in none of the samples. Already a constant bias has no effect. Likely, not proven: the hardware biases triangles only, and our polygon mode shader makes lines and points of them (`build_polygon_mode_gs()`), so it has to add the bias itself |
 | How to Fish stood still right after its first picture (2026-12-24, 23:15, the first start after a driver import) | Once in 14 starts; 7 with a warm and 6 without a shader cache ran. All threads waited, no GPU fault. In the good runs gamescope's layer next says "Swapchain received new refresh cycle"; here that never came, so it hung while handing pictures to gamescope. Whose fault is open |
 | Steam's store page showed black bars left and right for about 15 s after a dialog closed (evening of 2026-12-24) | Seen once; cause unknown |
 | zink keeps finished batches after one stall: 38 instead of 5, until something waits | A flaw in upstream's `post_submit()` (it asks for `last_finished + 1` only), shown with a small GL program on the PC. Holds some 38 frames of memory, so it does not explain the 3.6 GB above |
