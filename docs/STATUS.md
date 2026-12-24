@@ -3,7 +3,7 @@
 Only the current state, written 2026-12-24. The plan is [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md). How each step went, with all measurements, is in git: `git show ca5d9e7:docs/STATUS.md`.
 
 ## Next session: start here
-**The driver can do what was planned for it and is installed as `1.pave6`.** Next is the owner's choice: the full CTS overnight (put off on 2026-12-24, ask before running it), a release, Phase 7 (speed) or Phase 8 (games). For games there is a driver package for DroidDeck (Steam on Android): Steam's menu, Half-Life and Half-Life 2 run well with it: [`driver/README.md`](../driver/README.md#droiddeck-steam-on-android).
+**The driver can do what was planned for it and is installed as `1.pave6`.** Phase 8 (games) lacks one thing: a program with Direct3D 12 (see "Games" below). After it comes the owner's choice: the full CTS overnight (put off on 2026-12-24, ask before running it), a release or Phase 7 (speed).
 
 Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git show 56ab472:docs/<name>` with `FINISH-DRIVER.md` (goals, proofs, errors found), `BCN-2X.md` (every BC measurement), `CTS.md`, `RELEASE-NOTES-DRAFT.md`, `XWM.md`, `PROMPT-FINISH-DRIVER.md`.
 
@@ -15,14 +15,27 @@ Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git
 | 5 (driver features) | Done, D-0015 to D-0024 and D-0030. All of it is in the installed package |
 | Incremental rendering | Done: every sample compared (D-0027b) |
 | 6 (conformance) | Every 16th CTS case: 0 failures. The full list was never run; the owner put it off |
-| 7, 8, 9 (speed, games, Termux on the new series) | Not started. Our own D3D8 to D3D12 cubes run through DXVK and vkd3d; no game yet |
+| 7 (speed) | Not started |
+| 8 (games) | Steam and three games run, in DroidDeck. Missing for E10: a title with Direct3D 12 |
+| 9 (Termux on the new series) | Not started, but the series builds for Termux (vkmark runs on Pave with it) |
+
+## Games (Phase 8, E10)
+Not with our own Wine in Fedora as the plan had it, but in DroidDeck 0.8.0085 (Steam's arm64 client, Proton with FEX) with our driver package `f80a5b32`, patches 0001 to 0145. Details, settings and known faults: [`driver/README.md`](../driver/README.md#droiddeck-steam-on-android).
+
+| What | Goes through | Result, 2026-12-24 |
+|---|---|---|
+| Steam's client | zink | logs in, starts games; menu 80 to 130 fps |
+| Half-Life | OpenGL, zink | 124 fps on average |
+| Half-Life 2 (32-bit) | Direct3D 9, DXVK | 81 fps on average, about 42 in heavy scenes |
+| How to Fish | Direct3D 11, DXVK | 51 to 69 fps |
+| A title with Direct3D 12 | vkd3d-proton | **missing.** Only our own cube ran, in Fedora. The owner has no small one; proposed: Wicked Engine (free on Steam, 400 MB, needs Direct3D 12) |
 
 ## What is on the phone
 - **Driver package `1.pave6`** (`driver/patches` 0001 to 0136; 0137 is EGL and not part of it; 0138 to 0145, mostly for DroidDeck, are newer and not installed; Mesa branch `pave/finish`), since the afternoon of 2026-12-24 the file CI built (SHA-256 `b68e500b26f30abec02b9136916e9f737abc6f51817489258f66ddc0b96409b9`). It passes the same 56,525 CTS cases as the one built on the phone, is as fast and offers the same features. It links three libraries less (libdisplay-info, libudev, xcb-keysyms: Mesa takes them when they are there, and the phone does not need them). Tested: Plasma, X11 programs, our Direct3D 8 to 12 programs, vkmark, glmark2, CTS sample and all BC cases ([results](../tools/cts/README.md)). Speed as before: vkmark 1202 (1179 with `1.pave5`), glmark2 735 (735). The phone-built `1.pave6` and `1.pave5` are kept in the guest's `~/pave-rpm/old`. Our Direct3D programs ran on the phone-built one only.
 - Fedora's `mesa` 26.3.2 with patches 0037 and 0137 (CI's build of 2026-12-24; X11 programs with EGL show their picture in Plasma since then: `es2gears_x11`, `glmark2-es2` on the GPU), `kwin` 6.8.4 with our two patches, and Xwayland 24.1.15 with our DRI3 patch (installed 2026-12-24); all three are excluded from updates in the guest's `dnf.conf`.
 - The Pave app and the `pave` command from this repository, neither released.
 - The installed driver is used by default. The dev driver only with `VK_DRIVER_FILES=~/.local/share/pave-dev/icd.json` (release options: `icd-rel.json`).
-- GitHub's `main` has everything up to the document cleanup (`3717b8e`, pushed 2026-12-24, CI green); commits after it are local until the owner says push. The commits from 2026-12-13 on got new numbers on 2026-12-23: numbers noted before no longer match. The local branches `spike/bc1-speed` and `backup/*` still have the old ones: never push them.
+- GitHub's `main` has everything up to `cdd0b5f` (patches 0141 and 0142); commits after it are local until the owner says push. The commits from 2026-12-13 on got new numbers on 2026-12-23: numbers noted before no longer match. The local branches `spike/bc1-speed` and `backup/*` still have the old ones: never push them.
 
 ## The owner decides
 1. **BC textures:** the four points in [tools/bcn-test](../tools/bcn-test/README.md), above all whether the packed exact mode becomes the default.
@@ -48,6 +61,7 @@ Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git
 | Fatal queue fault 0x88 with a slow full-screen client on a Pave build without fence waiting | 4 of 4 then, not reproduced since; cause unknown |
 | **Issue #1: reboot or kernel panic on a Mali-G615 tablet under long Zink load** | Plan §6.11. Not reproduced here in two 30-minute runs; questions asked 2026-12-18, waiting for the reporter |
 | Android's SystemUI grew to 8.5 GB after GPU test runs (2026-12-16) | Not reproduced; cause unknown. Check it after every GPU run |
+| Steam's menu took up to 3.6 GB of graphics memory while it drew without a pause, right after Half-Life 2 (2026-12-24, 20:55) | Not reproduced the same evening in about 25 minutes: home, library and game page, by touch and by buttons, after Half-Life 2 at 47 C and after How to Fish. It stayed under 0.65 GB. All of it was freed when the picture stood still. Cause unknown, ours or zink's |
 | Android logs `BLASTBufferQueue ... Can't acquire next buffer` while vkcube runs | Not investigated |
 
 ## Working on the phone

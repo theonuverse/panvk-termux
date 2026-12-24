@@ -812,6 +812,7 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 
 ### 12.3 Done when (E10)
 - One DX11 title and one DX12 title run, with names and fps recorded in `docs/STATUS.md`.
+  State 2026-12-24: DX11 done (How to Fish), DX12 missing. Steam and Proton come from DroidDeck, not from 12.2.
 - A Steam client (S1, S2 or S3) logs in and starts a game.
 
 ---
@@ -842,7 +843,7 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 | – | Incremental rendering | D-0027b | right pictures, proven | done 2026-12-23 |
 | 6 | Conformance | §6.9 | **G6 (E9):** ≥ 99.5 % of the full CTS, no crash or device loss | the 1/16 sample has 0 failures; the owner put off the full run |
 | 7 | Performance | §11 | **G7:** the display rate is held in the reference scenario | not started |
-| 8 | Games | §12 | **G8 (E10):** one DX11 and one DX12 title; a Steam client runs | our own D3D8 to D3D12 cubes run |
+| 8 | Games | §12 | **G8 (E10):** one DX11 and one DX12 title; a Steam client runs | Steam, a D3D9 and a D3D11 title run in DroidDeck; the D3D12 title is missing |
 | 9 | Termux native in line; cleanup | §13 | **G9 (E11):** no shim anywhere; the old series is retired | not started |
 
 **Order from 2026-12-23** (owner: "finish the driver", Phase 6 and incremental rendering): D-0027b, D-0022, D-0024, D-0023, D-0030, then Phase 6 with the full CTS, then a release. Then Phases 7, 8 and 9. Done on 2026-12-24 but for the full CTS and the release.

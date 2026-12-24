@@ -5,6 +5,8 @@ Goal: at least 99.5 % of the Vulkan 1.4 cases that run pass on the Mali-G1-Ultra
 ## Results
 **The installed driver package `1.pave6`, 2026-12-24:** every 64th case and all 6,389 BC cases, 56,525 together: 20,010 pass, **0 fail**, 36,515 not supported, no crash. The same with the package built on the phone and with CI's. (The cases of `wsi.wayland` need a running Pave or Plasma, else they count as not supported.)
 
+**The DroidDeck package `f80a5b32` (patches 0001 to 0145, glibc half), 2026-12-24:** the same 56,525 cases, each with the same result as `1.pave6` from CI: 20,004 pass, **0 fail**, 36,521 not supported. All 6,736 cases about memory (mapping, `map2`, placed maps, external memory): 5,625 pass, **0 fail**. `tools/ir-test/run.sh ms2ss`: 96 of 96 right.
+
 **The development build of the same sources, 2026-12-23 and 24:**
 
 | What | Pass | Fail | Not supported |

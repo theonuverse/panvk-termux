@@ -83,6 +83,14 @@ patches, and runs with them. Ten minutes: 81 fps on average (63 to 103) with the
 CPU core does nothing but run the game's main thread. At 48.5 C it is 54 fps: the phone then lets that thread run at 2.1 GHz on
 average instead of 4.0. The game takes 1.6 GB, all GPU memory together was at most 2.2 GB.
 
+**How to Fish** (64-bit, Unity, Direct3D 11 through DXVK, same day) runs at 61 to 69 fps in its menu, battery 42 to 43 C. Its start option
+`-force-d3d12` does nothing: DXVK still draws it, so it is no test for Direct3D 12. No game with Direct3D 12 has run yet.
+
+**Seen once: Steam closes itself about two seconds after its start** (DroidDeck 0.8.0085, 2026-12-24, 21:29 to 21:37: 6 of 6 starts, with the driver that had
+worked before). gamescope ended without an error while Steam's start script still ran. The next start had `DD_SPAWN_DAEMONS=0` in `droiddeck-env`, which keeps
+DroidDeck from giving programs an Android process of their own, and Steam ran. Since then it starts without that line too (4 of 4). So the cause is not known; the session
+before the failures had been killed. If it comes back: that line for one start, then take it out again, because Android may end Steam for having too many processes.
+
 Known: a screenshot in plain gamescope crashes it. It asks for memory that is both coherent and cached, which this GPU does not
 have, and uses the missing type unchecked. DroidDeck's own gamescope checks it, so there only the screenshot should fail.
 
