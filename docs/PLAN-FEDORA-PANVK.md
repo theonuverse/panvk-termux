@@ -176,7 +176,7 @@ Checked on the phone and in the sources on 2026-12-12 and 2026-12-13, the phone 
 - `EXT_physical_device_drm` is always advertised (`panvk_vX_physical_device.c:196`).
 - Mesa's Wayland WSI sets `same_gpu = true` when the driver reports neither a DRM render node nor a primary node (`wsi_common_wayland.c:1721–1775`). It then shares dma-bufs directly.
 - Mesa's WSI implicit sync uses `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` and `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`, with SYNC_FD semaphores (`wsi_common_drm.c`).
-- Mesa's X11 WSI refuses non-software drivers when the X server has no DRI3 (`wsi_common_x11.c:677, 752`). `MESA_VK_WSI_DEBUG=sw` forces the software (MIT-SHM) present path (`wsi_common.c:90`).
+- Mesa's X11 WSI refuses non-software drivers when the X server has no DRI3 (`wsi_common_x11.c:677, 752`). An X server that has DRI3 but fails `DRI3Open` is fine: Mesa then takes the GPU to be the same (`wsi_x11_check_dri3_compatible()`) and shares linear dma-bufs.
 
 **Zink:**
 - With no DRM device, Zink takes the first Vulkan device that is not a CPU device.
@@ -241,8 +241,8 @@ Checked on the phone and in the sources on 2026-12-12 and 2026-12-13, the phone 
 | `multiViewport` | no | D-0021: done |
 | `shaderCullDistance` | no | D-0020: done |
 | `geometryShader` | behind drirc `panvk_enable_gs_xfb` | D-0018: done, on by default |
-| `depthBounds` | no | optional in DXVK; **D-0023, open** |
-| `tessellationShader` | no | optional, but needed for FL 11_0: **D-0022, open** |
+| `depthBounds` | no | optional in DXVK; D-0023: done |
+| `tessellationShader` | no | optional, but needed for FL 11_0; D-0022: done |
 
 Every other hard requirement is already exposed upstream, at least on v10+:
 - Core features: `depthBiasClamp`, `depthClamp`, `dualSrcBlend`, `fragmentStoresAndAtomics`, `fullDrawIndexUint32`, `imageCubeArray`, `independentBlend`, `multiDrawIndirect`, `occlusionQueryPrecise`, `robustBufferAccess`, `sampleRateShading`, `samplerAnisotropy`, `shaderClipDistance`, `shaderImageGatherExtended`, `shaderInt16` and `shaderInt64`.
@@ -344,14 +344,14 @@ Android
 | **EGL for KWin** | `EGL_MESA_device_software` with `MESA_LOADER_DRIVER_OVERRIDE=zink`, so the software device runs Zink. |
 | **EGL for apps** | Wayland platform, swrast path with kopper. `MESA_LOADER_DRIVER_OVERRIDE=zink` and `GALLIUM_DRIVER=zink`, and patch 0037 in Fedora's `mesa` (without it Zink cannot present when there is no render node). |
 | **KWin** | Software render device keyed by the dma-heap `dev_t`. Pave advertises that same `dev_t` as the linux-dmabuf `main_device`, so `compatibleRenderDevice(main_device)` finds it. |
-| **Xwayland** | Started by KWin with no glamor (there is no GBM). X11 apps use SHM. X11 Vulkan apps use Mesa's X11 WSI software-present path (D-0030). |
+| **Xwayland** | Started by KWin with no glamor (there is no GBM). With our patch (`xwayland/`) it takes dma-bufs through DRI3 all the same and hands them to KWin without a copy (D-0030). Other X11 apps use SHM. |
 
 **New code needed for all of this:**
 - The PanVK kbase backend (like Turnip's KGSL backend).
 - One KWin allocator (like its own `UDmabufAllocator`).
 - Pave changes.
 - One Mesa EGL patch for Wayland without a render node (0037, `mesa/`).
-- One Mesa WSI patch for X11 without DRI3 (D-0030, open).
+- One Mesa WSI patch for X servers with DRI3 but without a device, and one Xwayland patch that makes KWin's such a server (D-0030, `xwayland/`).
 
 There are no shims.
 
@@ -363,7 +363,7 @@ kwin/              two KWin patches for Fedora's kwin; upstream/ has them for KD
 mesa/              patch 0037 (EGL) for Fedora's own mesa packages
 scripts/driver/    fetch.sh apply.sh export.sh phone-sync.sh rpm.sh
 scripts/phone/     guest.sh (one command in the guest, from the PC), farm.sh
-scripts/guest/     mesa-dev.sh, mesa-install.sh, kwin-rebuild.sh, farm.sh, pave (the Termux launcher)
+scripts/guest/     mesa-dev.sh, mesa-install.sh, fedora-rebuild.sh (KWin, Xwayland), farm.sh, pave (the Termux launcher)
 scripts/ci/        mesa-rebuild.sh, used by .github/workflows/mesa-rpm.yml
 wayland/           Pave: core (compositor), app, cli, smoke (tests on the phone), shim (Termux only, goes in Phase 9)
 tools/             cts, bcn-test, gs-test, dxcube, fence-check
@@ -492,7 +492,7 @@ Every row becomes one patch, sometimes two. IDs are `D-NNNN`, and the patch file
 
 | ID | Title |
 |---|---|
-| D-0030 | vulkan/wsi/x11: present through MIT-SHM when the X server has no DRI3 |
+| D-0030 | vulkan/wsi/x11: wait for the GPU when the X server has no device |
 
 **Group D: conformance fixes**
 - D-0100 onwards: one patch per root cause found by the CTS. Each names the CTS tests it fixes.
@@ -538,39 +538,21 @@ The Mali-G1 decodes no BC format (`TEXTURE_FEATURES_0`), so the driver does.
 - **D-0021 `multiViewport`:** 16 viewports. A draw that writes `gl_ViewportIndex` is rasterized once per viewport, so the cost grows with the viewports.
 - **Tested 2026-12-22:** the 256 CTS cases of these features, twice with one shader cache: 189 pass, 0 fail, 67 not supported (most need tessellation). `tools/gs-test/run.sh raster`: 2,376 images, 0 wrong.
 
-#### D-0022: tessellation through `src/poly`
-- **State 2026-12-23: not started.** `tessellationShader = false` in `panvk_vX_physical_device.c`. `src/poly` has what is needed: `nir/poly_nir_lower_tess.c`, `cl/tessellation.cl`, `cl/tessellator.h`.
-- **Model:** Honeykrisp, to study, not to copy (the owner's rule; `src/poly` itself is Mesa's shared library and may be used). Read `src/asahi/vulkan/hk_cmd_draw.c` (`hk_upload_tess_params()`, `hk_launch_tess()`: VS and TCS as compute, count, prefix sum, tessellate, indexed indirect draw), `hk_shader.c`.
-- **The draw becomes compute work followed by a draw:**
-  1. Run VS and TCS as compute (poly lowers the VS to "VS as compute" with outputs in memory; the TCS runs per patch).
-  2. The poly tessellator (CL, run as compute) generates the domain points and an index buffer.
-  3. The TES runs as the hardware vertex shader over the generated vertices, indexed draw.
-  4. A GS, if present, goes through the existing poly GS path.
-- **PanVK already runs poly's GS path**, so the compute pre-pass exists: precompiled kernels in `libpan` (`src/panfrost/libpan/geometry.cl`), poly sysvals, the poly heap per queue, indirect draws. Tessellation adds the TCS and tessellator stages to it.
-- **Traps, paid for once already** (LESSONS, "Geometry path"): `src/poly`'s scans assume 32 lanes per subgroup, Mali has 16; `panlib_1d(n)` counts workgroups; everything that selects a shader variant belongs in `panvk_hash_state()`; large memory comes from the poly heap, not from the command buffer.
-- **Expose:** `tessellationShader = true`, `maxTessellationGenerationLevel = 64`, `maxTessellationPatchSize = 32`, and the other limits as Honeykrisp does. Also `shaderTessellationAndGeometryPointSize` if point size works through it.
-- **Done when:**
-  - `dEQP-VK.tessellation.*` passes (sample 1/2).
-  - DXVK reports feature level 11_0 (`tools/dxcube`), vkd3d-proton 11_0 or higher without the override.
-  - A test of our own draws patches in all modes and spacings, with and without a geometry shader and transform feedback, against a CPU reference (as `tools/gs-test` does).
-  - A DX11 game that uses tessellation renders (DXVK): Phase 8.
+#### D-0022: tessellation through `src/poly` (done 2026-12-23, patches 0111 to 0116 and 0119)
+- **The draw becomes compute work followed by a draw:** the vertex and the control shader run as compute shaders, three kernels do what the fixed tessellator does (`src/poly/cl`), and the evaluation shader is the hardware's vertex shader of an indexed draw. A geometry shader after it takes the path of D-0018.
+- **Draws that need more than the heap** (128 MiB per queue) are drawn in rounds, as many as it takes. Only a single patch that is larger than the heap draws nothing.
+- **Tested:** `dEQP-VK.tessellation.*` 847 pass, 0 fail; `tools/gfx-test tess` compares all modes, spacings and partitions with a model on the CPU, with and without geometry shaders and transform feedback: 1,008 cases, 0 wrong.
+- Left: a DirectX 11 game that uses tessellation (Phase 8). Stay off because nobody wrote them: `multiviewTessellationShader`, `primitiveTopologyPatchListRestart`.
 
-#### D-0023: `depthBounds`
-- **State 2026-12-23: not started** (`depthBounds = false`).
-- **Emulation:** in the fragment shader, read the stored depth of the current pixel and discard when it is outside `[minDepthBounds, maxDepthBounds]`.
-  - The stored depth is the **attachment** value, not the fragment's own value.
-  - Read it through tile-buffer reads (PanVK supports framebuffer fetch of depth via `nir_load_output` on depth / `VK_EXT_rasterization_order_attachment_access` paths).
-  - Exactness is per spec: the test uses the value already in the attachment.
-  - Costs: only pipelines with `depthBoundsTestEnable` pay.
-- **Optional:** DXVK and vkd3d use it only when the game asks. Do it after the others.
-- **Done when:** `dEQP-VK.pipeline.*.depth.*depth_bounds*` (or the current group) passes.
+#### D-0023: `depthBounds` (done 2026-12-23, patches 0121 to 0127)
+- Mali has no such test. A second version of the fragment shader reads the stored depth from the tile and drops the samples outside of the bounds. It is made on first use, so pipelines that never use it pay nothing but the memory of the kept NIR.
+- On the way three older errors were fixed: early fragment tests did not keep a fragment from writing memory, clip and cull distances were ignored without a fragment shader, and "early" tests came before them.
+- **Tested:** `tools/gfx-test depth` (3,360 cases against a model on the CPU: D16, D24S8, D32, D32S8, 1 to 16 samples), 33,701 CTS cases: 0 wrong.
 
-#### D-0024: `vertexPipelineStoresAndAtomics` on v10+
-- **State 2026-12-23: off by default.** `vertexPipelineStoresAndAtomics` is true on v13+ (so on our v14) with the drirc option `pan_enable_vertex_pipeline_stores_atomics`, which only ANGLE gets today. The comment in `panvk_vX_physical_device.c`: v13+ hardware no longer reads invalid indices speculatively.
-- v10 to v12 are excluded for that speculation. Vertex shaders can also run more than once per vertex under IDVS, so stores and atomics can happen twice: check what v14 does before relying on the option.
-- **Fix:** for pipelines whose VS writes memory, turn off IDVS position/varying splitting (`Secondary Shader` off; run the VS once as a combined shader).
-- Then turn it on by default on v13+, and on v10+ only if the fix above is proven there.
-- **Done when:** `dEQP-VK.binding_model.*vertex*` / `dEQP-VK.memory_model.*vertex*` (sample) pass, and vkd3d-proton reports FL 11_1.
+#### D-0024: `vertexPipelineStoresAndAtomics` (done 2026-12-24, patches 0117, 0118, 0120 and 0133, on without an option from v13 on)
+- v14 runs the vertex shader of a visible vertex twice, so one that writes memory runs as a compute shader, once per vertex and view, and a pass-through geometry shader of the driver feeds the rasterizer. Evaluation and geometry shaders that write memory run once as well.
+- v10 to v12 stay off: they read invalid indices speculatively, and nobody here has one.
+- **Tested:** `tools/gfx-test vs` (1,995 cases), `gs` (1,008) and `view` (720) count every run: 0 wrong. 31,250 CTS cases: 0 fail.
 
 #### D-0025: `shaderFloat64` (optional)
 - Mesa has `nir_lower_doubles` with soft-fp64 (`nir_lower_fp64_full_software`), used by drivers without fp64 (Intel Gen12+ uses it in ANV).
@@ -588,28 +570,24 @@ The Mali-G1 decodes no BC format (`TEXTURE_FEATURES_0`), so the driver does.
 #### D-0027: incremental rendering on kbase
 A render pass whose geometry does not fit in the tiler heap must be drawn in several parts: the firmware raises an out-of-memory event, PanVK's handler draws what is there so far, stores the tile buffer, and goes on.
 - **D-0027a, feasibility: done 2026-12-19 (patches 0038 to 0041).** It works on kbase when all three queues are one kernel group (uAPI 1.35 and later: queue n at `n * 0x10` in the shared pages, `csi_handlers` = tiler OOM; the handler runs on the fragment stream). glmark2 terrain at 2 and 3 heap chunks: 15 of 15 runs each, peak = cap, so the heap did overflow. One chunk cannot make progress (a livelock in one pass); the test knob refuses it. LESSONS, "Heavy frames lost the device", has the evidence.
-- **D-0027b, finish it: open. Before Phase 8.** What is known is that nothing crashed. What is **not** known is whether the pictures are right.
-  1. **A test program of our own** (`tools/ir-test`, in the style of `tools/gs-test`): one render pass with far more geometry than the heap holds, drawn with the normal heap and with `PANVK_TILER_MAX_CHUNKS=2` and `3`, every pixel compared with each other and with a CPU reference. Count the handler runs (`tiler_oom_ctx.counter`) so that a run that never overflowed does not count as a pass.
-  2. **Cases:** each colour format class and 1 to 8 render targets, depth and stencil load, clear and store, 4x and 8x MSAA with resolve, layers and multiview, `LOAD_OP_LOAD`, `STORE_OP_DONT_CARE` attachments (they must survive between the parts), AFBC, AFRC and linear targets, blending order across the parts, occlusion queries (summed over the parts, not counted twice), fragment shader stores and atomics (once per fragment), discard and depth written by the shader, input attachments and framebuffer fetch, geometry shaders and transform feedback, secondary command buffers, suspend and resume of dynamic rendering, several frames in flight.
-  3. **The CTS with a small heap:** the 1/16 sample with `PANVK_TILER_MAX_CHUNKS=2` must fail nothing that passes with the normal heap. This can lose the device while it is broken: **ask the owner first.**
-  4. **The real limit:** more geometry than the normal heap holds (64 chunks of 2 MiB), without the knob. Then the cost: frame time and memory against a larger heap.
-  5. **Older kernels** (uAPI below 1.35, and `PANVK_KBASE_SPLIT=1`) keep the split layout, where an overflow is fatal at 512 chunks. Say so in the release notes, or fix it if a cheap way exists.
-  - **Done when:** 1 to 4 pass, `dEQP-VK.memory.pipeline_barrier.graphics.*` still passes, no device loss, and SystemUI's memory is unchanged after the runs.
+- **D-0027b, proven picture by picture: done 2026-12-23 (patches 0107 to 0110).** `tools/ir-test` overflows the heap on purpose and compares every sample with a CPU reference and with the picture drawn at once: 570 of 572 cases right, the two others (overlapping viewports) are wrong with every heap size. Three errors in the driver were found and fixed.
+  - The limit is 256 chunks (512 MiB of geometry in one render pass), so that a real program hardly ever needs the handler. Not slower.
+  - **Left, and not solvable from outside:** the tiler can lose a chunk when the handler runs while other programs create GPU contexts: a lost device, rarely, and only past 512 MiB (LESSONS).
+  - **Older kernels** (uAPI below 1.35) keep one group per queue: 1 GiB of geometry in a render pass, then a lost device. A cheap way probably exists from uAPI 1.12 on (LESSONS, "Older kernels could draw in parts too"), but it needs somebody with such a kernel to test it.
 
 ### 6.8 Group C in detail: the window system
 
-#### D-0030: X11 without DRI3
-- **Problem:** Xwayland without glamor offers no DRI3. Mesa's X11 WSI then refuses drivers that are not software drivers (`wsi_common_x11.c`, two `if (!wsi_device->sw)` checks, lines 677 and 752 at the pin).
-- **Upstream already has a software present path** for `wsi_device->sw` (CPU image and MIT-SHM or PutImage), and `MESA_VK_WSI_DEBUG=sw` forces it for *all* surfaces. Try that first: it shows what the path does with our driver.
-- **The patch makes the choice per connection:** when `!wsi_conn->has_dri3`, use the software image type for that X11 swapchain only: the GPU-rendered image is copied into a host-visible linear buffer (`wsi_configure_cpu_image` with a blit), then sent with MIT-SHM. At the pin `has_mit_shm` is only looked for when DRI3 is there too (`wsi_x11_connection_create()`), and about ten places ask `wsi->sw` for the whole device: they need the connection's or the chain's answer.
-- This is the correct behaviour for an X server without DRI3.
-- **Done when:**
-  - `vkcube --wsi xcb` under KWin's Xwayland renders, and `glxgears` and `glxinfo -B` say zink.
-  - `dEQP-VK.wsi.xcb.*` (sample) passes under Xwayland.
-  - Wine's X11 driver works with DXVK (Phase 8).
+#### D-0030: X11 through DRI3, without a DRM device
+- **The owner's decision (2026-12-23): no MIT-SHM in the driver, not even as a fallback.** X11 works through DRI3 only, for Termux:X11 and for Pave.
+- **How it works:** the swapchain images are linear dma-bufs from `/dev/dma_heap/system`. They go to the X server with `PixmapFromBuffers`, and a shared-memory fence (xshmfence) tells when one is free again. Mesa did this already when `DRI3Open` fails. What was missing: such a server reads with the CPU and does not know a dma-buf's fences, so FIFO and IMMEDIATE showed images that were not finished. Now the present thread waits for the image and cleans the caches first.
+- **Termux:X11** offers DRI3 as it is. It copies the image itself.
+- **KWin's Xwayland** has DRI3 only with glamor, which needs a DRM device. `xwayland/0001` (against 24.1.15) gives it DRI3 without glamor and passes the images to KWin without a copy.
+- **An X server without DRI3** (Fedora's Xwayland as it comes) shows nothing from our driver: `vkCreateSwapchainKHR` is refused, honestly.
+- **Tests:** `tools/gfx-test/run.sh x11` (every pixel), `dEQP-VK.wsi.xcb.*`, `vkcube --wsi xcb`, `glxgears`, `glxinfo -B`. Results in `docs/FINISH-DRIVER.md`.
+- Left: Wine's X11 driver with DXVK (Phase 8).
 
 ### 6.9 Vulkan 1.4 conformance strategy (Phase 6 runs it)
-- **Where it stands, 2026-12-23** (`docs/CTS.md`): every 16th case of all groups, 200,809 cases, 53,150 pass, 0 fail, 147,659 not supported, under 7 minutes in four parts. Left out: `spirv_assembly.*constant_data*`, whose cases run into the GPU watchdog. So E9's number is reached; what is missing is the rest of the list and the cases left out.
+- **Where it stands, 2026-12-24** (`docs/CTS.md`): on the driver of `pave/finish`, every 16th case of all groups (200,809 cases): 61,402 pass, 0 fail, 139,407 not supported, 12 minutes in three parts. Also all 1,602 `spirv_assembly.*constant_data*` cases, which used to be left out: 0 fail. The full list has not been run yet.
 - **Runs:**
   1. **The full list:** 3,212,943 cases of `vk-default`. At the sample's speed about 1 h 50 min in four parts on the phone. Resumable, one part per group, temperature and SystemUI's memory watched. It needs the owner's yes and a phone nobody uses.
   2. **Targeted runs** per Group B patch, as listed under each patch.
@@ -683,7 +661,7 @@ Issue [#1](https://github.com/theonuverse/panvk-termux/issues/1), opened 2026-12
 - `0001`: KWin's software render device allocates from `/dev/dma_heap/system` when `/dev/udmabuf` cannot be opened. `0002`: no crash without a udev monitor. `kwin/upstream/` has both on KDE's master; not submitted.
 
 ### 8.2 Building Fedora's KWin with the patches
-- `scripts/guest/kwin-rebuild.sh` does it; `kwin-6.8.4-2.fc45.pave1` is installed and `kwin*` excluded from updates. When Fedora updates KWin, build again, then lift the exclusion for that update.
+- `scripts/guest/fedora-rebuild.sh kwin` does it; `kwin-6.8.4-2.fc45.pave1` is installed and `kwin*` excluded from updates. When Fedora updates KWin, build again, then lift the exclusion for that update.
 - On the phone it takes about an hour with the compile helpers (`scripts/phone/farm.sh`); the owner does not want more of that. A CI job on the arm64 runner, like `mesa-rpm.yml`, is the way for the next one. It does not exist yet.
 
 ---
@@ -726,14 +704,14 @@ QT_QPA_PLATFORM=wayland                     # Plasma sets this itself; listed fo
 ### 9.4 Xwayland
 - **Done 2026-12-19.** KWin needs `/tmp/.X11-unix` (sticky, owned by root or the user) before it makes sockets; the guest has no systemd-tmpfiles at boot, so `pave` creates it at session start (LESSONS, "Xwayland socket directory"). Seen on the phone: sockets `X0`, `X1`; `xdpyinfo` answers; an `xmessage` window shows in Plasma.
 - KWin starts Xwayland itself (`--xwayland`). Without GBM it runs **without glamor**, so X11 windows are SHM-backed. That is correct and stable, and X11 apps that do 2D look normal.
-- **X11 GL apps:** Mesa's GLX falls back to DRISW. With Zink and kopper, it presents through Vulkan's X11 WSI, which needs D-0030. Check `glxgears` and `glxinfo -B` after D-0030; it must say zink.
-- **X11 Vulkan apps** (Wine without the Wayland driver, older games): D-0030.
+- **X11 GL apps:** Mesa's GLX with Zink and kopper presents through Vulkan's X11 WSI (D-0030). `glxinfo -B` says zink and OpenGL 4.6.
+- **X11 Vulkan apps** (Wine without the Wayland driver, older games): through DRI3 (D-0030).
 
 
 ### 9.5 Done when (Gate G4)
 - E2, E5, E6 and E7 pass; KWin's effects run at the display rate; Plasma starts in under 30 s; issue #1 is settled (§6.11).
 - **State 2026-12-19: open.** E6 passes, and E2 and E7 apart from Firefox on the GPU. Left:
-  - `vkcube` and GL under Xwayland: D-0030.
+  - The Xwayland package with DRI3 (D-0030, `xwayland/`) is tested but not installed: the owner decides.
   - KWin's Overview runs at 12 to 29 fps: Phase 7, P-6.
   - Firefox draws in software: its GPU probe exits inside libpci, because Android's SELinux hides `/proc/bus/pci/devices`. Needs a fix or a report upstream; the owner decides (LESSONS, "KWin's frozen frame-callback clock, and Firefox inside KWin").
 
@@ -860,9 +838,9 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 | 1 | Driver core (Group A) | §6.1–6.6 | **G1:** PanVK 1.4 on kbase in `vulkaninfo`; `api.smoke`, sync groups, `vkcube` on Pave | done |
 | 2 | Driver packaging and CI | §6.4, §10 | **G2 (E3):** RPM installs and removes cleanly, CI builds it | done |
 | 3 | Pave: compositor, app, CLI | §7 | **G3 (E12)** | done |
-| 4 | KWin patch and the Plasma session | §8, §9 | **G4 (E2, E5, E6, E7)** | open: D-0030, Overview fps, Firefox, issue #1 (§9.5) |
-| 5 | Driver features (Groups B, C) | §6.7, §6.8 | **G5 (E4, E8):** BC exact; GS, tessellation, non-solid fill, multi-viewport and cull distance exposed and tested; X11 Vulkan works | D-0015 to D-0021 done. **Open: D-0022, D-0023, D-0024, D-0030** |
-| – | Incremental rendering | D-0027b | its "Done when" | **open, next** |
+| 4 | KWin patch and the Plasma session | §8, §9 | **G4 (E2, E5, E6, E7)** | open: Overview fps, Firefox, issue #1 (§9.5) |
+| 5 | Driver features (Groups B, C) | §6.7, §6.8 | **G5 (E4, E8):** BC exact; GS, tessellation, non-solid fill, multi-viewport and cull distance exposed and tested; X11 Vulkan works | **done 2026-12-24** (D-0015 to D-0024, D-0030); not in a package yet |
+| – | Incremental rendering | D-0027b | right pictures, proven | done 2026-12-23 |
 | 6 | Conformance | §6.9 | **G6 (E9):** ≥ 99.5 % of the full CTS, no crash or device loss | the 1/16 sample has 0 failures; the full run is open |
 | 7 | Performance | §11 | **G7:** the display rate is held in the reference scenario | not started |
 | 8 | Games | §12 | **G8 (E10):** one DX11 and one DX12 title; a Steam client runs | our own D3D8 to D3D12 cubes run |
@@ -885,7 +863,7 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 | R-7 | Zink on the EGL software device misses something KWin needs (`EGL_EXT_image_dma_buf_import_modifiers`, `EGL_ANDROID_native_fence_sync`) | low–medium | Zink on a Vulkan driver with dma-buf export and import and SYNC_FD provides both. If not, fix it in Zink or PanVK (upstream), not in KWin. |
 | R-8 | No sound device in proot | certain | PipeWire runs with no sink. Real fix: Termux's `pulseaudio` with AAudio/SLES output (Termux packages that exist), and Fedora's PipeWire connects to it through `PULSE_SERVER=unix:$PREFIX/tmp/pulse/native`. That is the standard PulseAudio protocol, not a shim. Do it in Phase 4 if the owner wants sound, and ask first. |
 | R-9 | FEX ARM64EC cannot run a given game (anti-cheat, AVX-512, VA) | certain for some titles | Record each title and move on. EAC and BattlEye titles are out of scope. |
-| R-10 | Fedora updates KWin and the excluded package falls behind | certain over time | `kwin-rebuild.sh` and CI (§8.2). Send the patch upstream so it disappears in time. |
+| R-10 | Fedora updates KWin and the excluded package falls behind | certain over time | `fedora-rebuild.sh` and CI (§8.2). Send the patch upstream so it disappears in time. |
 | R-11 | Kraid (Rust) has a v14 bug | low (the CTS sample passes with it) | Compare with the C backend (`PAN_USE_KRAID=`), report upstream, carry a fix as D-01xx. |
 | R-12 | Upstream Mesa refactors PanVK CSF queue code during the work | medium | Rebase at most monthly (§6.2). Keep D-0006/7 small and mechanical so they rebase easily. Consider sending D-0001/D-0006/D-0007 upstream early, since they are useful to everyone. |
 | R-13 | The driver or kbase takes the whole device down (reboot, kernel panic) under sustained Zink load; reported in issue #1 | **reported** | §6.11: collect, reproduce, narrow, fix. Gate G4 waits for it. Never run fault tests without the owner's yes. |
@@ -920,12 +898,12 @@ The next session starts from [PROMPT-FINISH-DRIVER.md](PROMPT-FINISH-DRIVER.md).
 
 Phases 0 to 3, 8.x, 9.1 to 9.4, D-0001 to D-0021 and D-0027a are done.
 
-- [ ] D-0027b incremental rendering: right pictures, proven (§6.7)
-- [ ] D-0022 tessellation
-- [ ] D-0024 stores and atomics in vertex shaders
-- [ ] D-0023 depth bounds
-- [ ] D-0030 X11 without DRI3
-- [ ] Phase 6: the full CTS, the `constant_data` cases, D-01xx fixes, E9
+- [x] D-0027b incremental rendering: right pictures, proven (§6.7)
+- [x] D-0022 tessellation
+- [x] D-0024 stores and atomics in vertex shaders
+- [x] D-0023 depth bounds
+- [x] D-0030 X11 through DRI3 without a device
+- [ ] Phase 6: the full CTS, E9 (every 16th case and all `constant_data` cases: 0 fail)
 - [ ] D-0025 fp64 (optional)
 - [ ] Issue #1: I-1 answer of the reporter, I-3, I-4 (§6.11)
 - [ ] 9.5 gate G4

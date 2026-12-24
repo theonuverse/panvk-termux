@@ -16,6 +16,14 @@ The released Termux version (`0.1.7`) stays as it is until the cut-over. Updated
 - **Line and point polygon modes, clip and cull distances, 16 viewports**: DXVK and vkd3d accept the GPU.
 - **Render passes larger than the tiler's memory** are drawn in parts instead of losing the device (kernels with kbase uAPI 1.35 and later).
 
+## Written and tested, but not in this package
+On the Mesa branch `pave/finish`, for the next package ([FINISH-DRIVER.md](FINISH-DRIVER.md)):
+- **Tessellation and stores in vertex shaders:** DXVK reports Direct3D feature level 11_1 instead of 10_1, Zink OpenGL 4.6 instead of 3.3.
+- **Depth bounds.**
+- **X11 programs on the GPU** through DRI3, on Termux:X11 and in Plasma. Plasma needs our build of Xwayland (`xwayland/`).
+- Render passes with up to 512 MiB of geometry are drawn at once, larger ones in parts, every sample checked.
+- Fixes: `vkCmdWaitEvents` with only `HOST`, memory from `/dev/dma_heap` between shader cores, clipping without a fragment shader, early fragment tests, copied fences, compile times and memory for shaders with tens of thousands of stores.
+
 ## New since `1.pave4` (patches 0081 to 0106)
 - BC textures at 2x (`panvk_bcn_lowmem`), including BC6H (HDR), and the packed exact mode (`panvk_bcn_pack`).
 - Exact BC textures take less memory and are uploaded faster.
@@ -31,7 +39,7 @@ The released Termux version (`0.1.7`) stays as it is until the cut-over. Updated
 
 ## Caveats
 - The RPM is **unsigned** (`dnf` skips the OpenPGP check).
-- **Conformance version is 0.0.0.0**: this is not a conformant implementation. Only every 16th CTS case was run, without the `spirv_assembly.*constant_data*` cases, some of which run into the GPU watchdog.
+- **Conformance version is 0.0.0.0**: this is not a conformant implementation. Only every 16th CTS case was run, without the `spirv_assembly.*constant_data*` cases, some of which take this package's compiler minutes.
 - **No tessellation, depth bounds or stores in vertex shaders** yet: DXVK reports feature level 10_1.
 - **Issue #1** (reboot or kernel panic on a Mali-G615 tablet under sustained Zink load) is not settled.
 - Kernels with a kbase uAPI below 1.35 lose the device when a render pass does not fit in the tiler's memory (1 GiB there).

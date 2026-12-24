@@ -14,5 +14,5 @@ X11 programs appear as windows of the compositor (title bars, move and resize, t
 
 ## Not checked, or missing
 - Keyboard and pointer input into X windows, menus, the clipboard between X and Wayland programs, and scaling (one X pixel is one logical unit) were not checked on the phone.
-- No GPU acceleration for X clients: the accelerated server stalls inside Xwayland. Vulkan for X11 programs without DRI3 is plan step D-0030.
+- No GPU acceleration for X clients: Termux's Xwayland stalls with glamor, and without it offers no DRI3. The patch in [`xwayland/`](../xwayland/) solves that for Fedora's Xwayland under KWin (plan, D-0030); a Termux package with it does not exist yet. Termux:X11 has DRI3 and needs nothing.
 - `zwp_xwayland_keyboard_grab_v1` is not implemented.

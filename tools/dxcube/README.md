@@ -42,6 +42,14 @@ Vsync is off by default (D3D12: IMMEDIATE or MAILBOX present mode; DXVK: `dxgi.s
 and `d3d9.presentInterval = 0` through `DXVK_CONFIG`), so the printed rate is what the GPU and
 the compositor allow. `DXCUBE_VSYNC=1` turns vsync on.
 
+## Feature levels (`dxfeat11`)
+
+Without a window: prints the highest Direct3D 11 feature level that DXVK offers, then checks what it promises.
+Tessellation (11_0): a square in 16 pairs of tessellation factors against the same square as two triangles, each pixel
+exactly once. Stores in vertex shaders (11_1): 30,000 vertices, each counted exactly once. `dxbc12` prints the level of
+Direct3D 12. Fedora's vkd3d stays at 11_0 there, because the driver has no `pipelineStatisticsQuery` and says 0
+`viewportSubPixelBits`; vkd3d-proton, which Proton uses, does not ask for these two.
+
 ## BC textures (`dxbc11`)
 
 Direct3D 11 through DXVK native without a window, for the BC formats (docs/BCN-2X.md):

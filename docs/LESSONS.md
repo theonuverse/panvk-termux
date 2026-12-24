@@ -58,6 +58,7 @@ Mesa asks that AI tools do not change `src/panfrost`, `src/poly` or `src/gallium
 
 ## CSF queues and rings
 - **One queue per kernel group is wrong since uAPI 1.35.** A group has one pair of USER_IO pages, and queue n sits at `n * 0x10` in it; every queue's cookie must be mapped once or it does not run. We first took the shared pages for a MediaTek bug. Kernels older than 1.35 need one group per queue (`PANVK_KBASE_SPLIT=1`).
+- **Older kernels could draw in parts too, but nobody here can test it.** On uAPI 1.12 to 1.34 each queue of a group has its own USER_IO pages (they were made at `CS_QUEUE_BIND`; 1.35 moved them to the group), and the flag for the out-of-memory handler exists since 1.12. So one group for all queues should work there with `io_block_offset = 0` and `csi_handlers` also set in the 1.18 request, about ten lines in `kbase_kmod.c`. Read in the interface header only, never run: this phone has a newer kernel, and `PANVK_KBASE_SPLIT=1` does not imitate an old one. Until somebody with such a kernel tests it, the driver keeps one group per queue there, with 1 GiB of geometry per render pass and a lost device beyond.
 - A ring entry must start on a 64-byte line the firmware has not fetched yet: pad every entry to 64 bytes.
 - **A completely full ring faults** (`CS_CONFIG_FAULT`, 0x40). `CS_EXTRACT` points at the instruction being run, and the firmware counts by lines: round it down to 64 bytes and keep one line free (patch 0026).
 - After a fatal error `CS_INSERT` and `CS_EXTRACT` are no record of what happened. The progress objects are.
@@ -104,8 +105,46 @@ Mesa asks that AI tools do not change `src/panfrost`, `src/poly` or `src/gallium
 - To read what the GPU wrote into a pool from the CPU, invalidate the cache first; else a dump shows old zeros.
 - The heap for geometry is one allocation with 128 MiB per queue. The kernel commits from its start on, so using the second queue's part takes the first one's memory too.
 
+### Depth bounds, early tests, clip distances (2026-12-23, `tools/gfx-test depth`)
+- **Early fragment tests do not stop a shader from running:** the GPU shades whole quads, so a covered pixel's neighbour runs too, and its stores happened. Such a shader now asks the depth unit itself first (ATEST at its start) and ends the thread if it fails.
+- **With clip or cull distances in the fragment shader, "early" must come after them:** a pixel that is clipped may neither store nor count nor write depth. So the depth test moves into the shader in that case.
+- **A draw without a fragment shader was not clipped at all:** nothing asked the distances. It gets a small shader of the driver's own; so do depth bounds without a fragment shader.
+- Depth bounds do not exist in the GPU. The shader reads the stored depth from the tile and drops the samples outside. Only pipelines that use them get this second shader, made on first use.
+
+### Vertex shaders that write memory: two cases the first version forgot (2026-12-24, `tools/gfx-test view`)
+- **A draw that produces no position was skipped as a whole,** and with it the stores of its vertex shader. Skipping is only right if no stage writes memory.
+- **Multiview did not reach the driver's own geometry shaders** (polygon modes, vertex shaders with stores): they drew the first view into all of them. Such a draw now runs once per view.
+
+### Memory and events shared with the CPU (2026-12-23)
+- **Imported memory needs `BASE_MEM_COHERENT_LOCAL`:** without it one shader core does not see what another wrote. It failed `memory.dma_heap_memory.shader_access*`.
+- **`vkCmdWaitEvents` with only `HOST`:** the driver waits per queue for the stages that set the event, and the CPU is no queue. Now each event has an entry for the CPU.
+- **A copied fence is late:** a payload copied to another fence is written by a KCPU queue, and copies on two queues can arrive in the wrong order. The present fences of a swapchain are such copies. The CPU now looks at the original (`tools/gfx-test fence`).
+
+### Shader cache and compile times (2026-12-24)
+- **A list that grows by 8 slots at a time ate 3.7 GB:** Mesa's queue for writing the shader cache runs at the lowest priority, and proot makes files slow. 1.7 million old slots stayed in the allocator's holes. It doubles now. Found by looking at what the grown memory contained: always the same two function pointers.
+- **"The GPU hangs" can be the compiler.** `spirv_assembly.constant_data` writes an array of up to 262,128 elements at once, so the shader has one store per element. Three passes of Mesa compared every store with every other (minutes), and the scheduler of the Mali compiler kept a bitset of n bits for instruction n (more than 4 GB: Android killed the program). CTS calls that a watchdog timeout, and our list of open bugs blamed the GPU's watchdog. It is the CTS's own, on the CPU.
+- **How it was found:** a library in `LD_PRELOAD` that takes the call stack of the main thread every 20 ms from a second thread, and counts the functions. `ITIMER_PROF` does not fire under proot. Watch `RssAnon` next to it.
+- CTS runs do not need the cache: `MESA_SHADER_CACHE_DISABLE=true` saves memory and disk (it had reached 1.1 GB).
+
+## X11 through DRI3 without a DRM device (2026-12-23)
+- **A failing `DRI3Open` is no obstacle:** Mesa then takes the X server's GPU to be the same and sends linear dma-bufs. Do not go back to MIT-SHM: the owner's decision.
+- **Such an X server reads with the CPU and knows no fences of a dma-buf.** So the driver waits for the image and cleans the caches before it presents. Without that, FIFO and IMMEDIATE showed unfinished images (11 of 21 cases wrong), MAILBOX not, because Mesa waits there anyway.
+- **An X server without glamor needs `miSyncShmScreenInit()`.** Glamor calls it otherwise. Without it `FenceFromFD` fails without a word, and no image ever appears.
+- In Xwayland, ask for the `wl_buffer` with `create`, not `create_immed`: if the compositor refuses the image, `create_immed` ends the connection, and the whole X server with it. Until the answer comes, the image is copied.
+- **Termux:X11 resets itself when its last program goes.** One that connects at that moment is told "does not support presentation" (3 % of short CTS cases). Keep another program connected while testing.
+- KWin without a screen (`--virtual`, `KWIN_COMPOSE=Q`) takes no dma-bufs and answers frame callbacks about twice a second: good for comparing pixels, not for speed. A second KWin on the GPU inside Plasma hangs at start, also with the older driver; not looked at.
+- To try another Xwayland: put its directory first in `PATH` when the session starts. Start the session through Termux's `proot-distro login ... --no-kill-on-exit`: a login over SSH ends its children when it ends.
+
 ### Test runs
 - **At most three CTS processes at once.** Eleven at the same time filled the memory, and Android ended Termux with everything in it (`LOW_MEMORY`, 2026-12-23). The phone went on.
+- **Ten CTS cases can take the phone's whole memory:** `renderpasses.dynamic_rendering.*.local_read.max_remapped_attachments_with_gap_write_*` (CTS 1.4.7.2, `vktDynamicRenderingLocalReadTests.cpp`). Two errors in the test, none in the driver:
+  - It reads its image buffers from `HOST_CACHED` memory that is not coherent, without `vkInvalidateMappedMemoryRanges` (it invalidates only the other buffers). So it sometimes sees old lines of the CPU's cache: whole rows of 64 bytes, about 1 of 15 runs. `1.pave5` and older drivers fail the same way.
+  - When it prints the difference, the padding of the last row is computed from the rows before it. If the last row is the longest, the number wraps, and it builds a text of 4 GB. Android ended Termux twice on 2026-12-24.
+  - Run them with `PANVK_DEBUG=no_wb_mmap` (the driver then offers no cached memory), and leave them out of other lists.
+- **A loop over test cases needs the memory watcher too,** not only the large runs.
+- **Big cases one at a time:** three programs that each need gigabytes for one shader leave Android without memory. Run a watcher that ends the largest one below 1 GB of free memory: it was needed.
+- A new clone does not have this repository's `user.email`: set the noreply address before the first commit there.
+- Mesa's own list has cases twice. `sort -u` first, or two of the parts run the same case.
 - A CTS case that ends with "touch interval" is often only slow: run it alone before looking for a bug.
 
 ## Device loss

@@ -97,11 +97,10 @@ Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 17). Last updat
 
 **Coming next** (from the [plan](docs/PLAN-FEDORA-PANVK.md))
 
-1. The rest of the driver: incremental rendering proven picture by picture (D-0027b), tessellation, depth bounds, vertex-stage
-   stores (D-0022 to D-0024), Vulkan for X11 programs without DRI3 (D-0030).
-2. Conformance: the full Vulkan CTS at 99.5 % or better. Then a release of the Fedora/Plasma path.
-3. Performance (Plasma effects at the display rate), then games: Steam, Proton, FEX, DXVK and vkd3d-proton.
-4. The Termux path brought in line with the new driver.
+1. Conformance: the full Vulkan CTS at 99.5 % or better. Then a release of the Fedora/Plasma path with the features that are
+   written and tested but not packaged yet: tessellation, depth bounds, stores in vertex shaders, X11 programs through DRI3.
+2. Performance (Plasma effects at the display rate), then games: Steam, Proton, FEX, DXVK and vkd3d-proton.
+3. The Termux path brought in line with the new driver.
 
 What is known to be missing from the Termux desktop is in the [user guide](docs/USER-GUIDE.md#known-limits).
 

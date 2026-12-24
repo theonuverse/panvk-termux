@@ -91,8 +91,8 @@ Jeder Schritt hat eine Schranke. Erst wenn sie erfüllt ist, geht es weiter. Neu
 - Fragment-Shader liest die **gespeicherte** Tiefe des Pixels aus der Kachel und verwirft außerhalb der Grenzen. Achte auf MSAA, auf die frühe Tiefenprüfung und auf dynamische Grenzen.
 - *Schranke:* Ziel D.
 
-### Schritt 5: X11 ohne DRI3 (D-0030)
-- `src/vulkan/wsi/wsi_common_x11.c`: Der Weg über den Prozessor (MIT-SHM) hängt an `wsi->sw` für das ganze Gerät, an etwa zehn Stellen. Er muss je **Verbindung** gelten, wenn der X-Server kein DRI3 hat. Probiere zuerst `MESA_VK_WSI_DEBUG=sw`, um zu sehen, was der Weg mit unserem Treiber macht.
+### Schritt 5: X11 über reines DRI3 (D-0030)
+- Entscheidung vom 2026-12-23: **kein MIT-SHM im Treiber, auch nicht als Ersatzweg.** Ein X-Server ohne `/dev/dri/renderD128` bekommt die Bilder trotzdem als dma-buf (`xcb_dri3_pixmap_from_buffers`, `xshmfence`). Für Termux:X11 und Pave.
 - *Schranke:* Ziel E, `dEQP-VK.wsi.xcb.*` (Stichprobe) ohne neue Fehler.
 
 ### Schritt 6: Phase 6, die ganze CTS
