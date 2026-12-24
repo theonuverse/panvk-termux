@@ -271,9 +271,11 @@ mod tests {
             });
         }
         let child = c.spawn().unwrap();
-        // let the shell start its children
+        // let the shell start its children: until its exec, a new one is still called "sh"
+        let sleeps = script.matches("sleep").count();
+        let started = |g| members(g).iter().filter(|p| p.comm == "sleep").count();
         let t0 = Instant::now();
-        while members(child.id() as i32).len() < 2 && t0.elapsed() < Duration::from_secs(3) {
+        while started(child.id() as i32) < sleeps && t0.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(10));
         }
         child
