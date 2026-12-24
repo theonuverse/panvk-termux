@@ -75,6 +75,14 @@ the battery went from 36.0 to 39.4 C. "Create server" ended the game once with g
 driver, and Steam networking chosen, a server runs. So it is probably not the driver: single-player maps load too, and this driver with
 Zink shows no memory error under ASan in a similar test program (on a PC, without the kbase back end).
 
+**32-bit DirectX games** need `VK_EXT_map_memory_placed`: Wine must get graphics memory below 4 GB, and without the extension it
+answers DXVK with an error. Patches 0143 to 0145 add it on Mali's kernel driver.
+
+**Half-Life 2** (32-bit, Direct3D 9 through DXVK, same day) closed 0.3 s after its window opened with the driver before these
+patches, and runs with them. Ten minutes: 81 fps on average (63 to 103) with the battery at 43 to 45 C, about 42 fps in heavy scenes, where one
+CPU core does nothing but run the game's main thread. At 48.5 C it is 54 fps: the phone then lets that thread run at 2.1 GHz on
+average instead of 4.0. The game takes 1.6 GB, all GPU memory together was at most 2.2 GB.
+
 Known: a screenshot in plain gamescope crashes it. It asks for memory that is both coherent and cached, which this GPU does not
 have, and uses the missing type unchecked. DroidDeck's own gamescope checks it, so there only the screenshot should fail.
 
@@ -224,4 +232,7 @@ have, and uses the missing type unchecked. DroidDeck's own gamescope checks it, 
 | [0140](patches/0140-panvk-android-linear-swapchain-buffers-when-gralloc-.patch) | panvk/android: linear swapchain buffers when gralloc tells no layout |
 | [0141](patches/0141-panvk-allocate-the-images-of-multisampled-to-single-.patch) | panvk: allocate the images of multisampled to single-sampled passes when used |
 | [0142](patches/0142-panfrost-kmod-kbase-read-PANVK_KBASE_SPLIT-once-per-.patch) | panfrost/kmod: kbase: read PANVK_KBASE_SPLIT once per device |
+| [0143](patches/0143-panfrost-kmod-kbase-memory-for-CPU-mappings-at-a-giv.patch) | panfrost/kmod: kbase: memory for CPU mappings at a given address |
+| [0144](patches/0144-panvk-make-shareable-memory-as-coherent-as-its-memor.patch) | panvk: make shareable memory as coherent as its memory type says |
+| [0145](patches/0145-panvk-VK_EXT_map_memory_placed-on-kbase.patch) | panvk: VK_EXT_map_memory_placed on kbase |
 <!-- /patches -->

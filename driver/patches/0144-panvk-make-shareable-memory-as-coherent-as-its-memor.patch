@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 20:25:54 +0100
+Subject: [PATCH 144/145] panvk: make shareable memory as coherent as its
+ memory type says
+
+What: Exportable memory of a type the CPU can see is allocated with PLACED_MMAP where
+ the kernel driver has it: uncached for HOST_COHERENT types, cached for the others.
+Why: On kbase all shareable memory came from the cached heap. An application that
+ trusts HOST_COHERENT does not flush, and the GPU reads what was there before.
+How: panvk_AllocateMemory() sets the flag, and WB_MMAP by the memory type.
+Reference: Vulkan spec, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.
+Tested: Mali-G1-Ultra, Android 17, tools/hal-test/place_test: the CPU writes 3 MB of
+ exported coherent memory, the GPU copies it, eight times. Before: 5415808 of
+ 6291456 words wrong, now none.
+No functional change on: panthor and panfrost, which do not list the flag.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_device_memory.c | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+index da0d8f6ac5b..907ba0257c5 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -108,10 +108,22 @@ panvk_AllocateMemory(VkDevice _device,
+    } else {
+       uint32_t bo_flags = 0;
+ 
+-      /* We don't do cached on exported buffers to keep the pre-WB_MMAP
+-       * behavior.
++      /* Where shareable memory is cached by default, only this makes it as
++       * coherent as its memory type says.
+        */
+-      if (!can_be_exported &&
++      bool placed_mmap =
++         (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
++         (device->kmod.dev->props.supported_bo_flags &
++          PAN_KMOD_BO_FLAG_PLACED_MMAP) &&
++         can_be_exported;
++
++      if (placed_mmap)
++         bo_flags |= PAN_KMOD_BO_FLAG_PLACED_MMAP;
++
++      /* Otherwise we don't do cached on exported buffers to keep the
++       * pre-WB_MMAP behavior.
++       */
++      if ((!can_be_exported || placed_mmap) &&
+           (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+          bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
+ 

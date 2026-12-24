@@ -3,7 +3,7 @@
 Only the current state, written 2026-12-24. The plan is [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md). How each step went, with all measurements, is in git: `git show ca5d9e7:docs/STATUS.md`.
 
 ## Next session: start here
-**The driver can do what was planned for it and is installed as `1.pave6`.** Next is the owner's choice: the full CTS overnight (put off on 2026-12-24, ask before running it), a release, Phase 7 (speed) or Phase 8 (games). For games there is a driver package for DroidDeck (Steam on Android), not tested in the app yet: [`driver/README.md`](../driver/README.md#droiddeck-steam-on-android).
+**The driver can do what was planned for it and is installed as `1.pave6`.** Next is the owner's choice: the full CTS overnight (put off on 2026-12-24, ask before running it), a release, Phase 7 (speed) or Phase 8 (games). For games there is a driver package for DroidDeck (Steam on Android): Steam's menu, Half-Life and Half-Life 2 run well with it: [`driver/README.md`](../driver/README.md#droiddeck-steam-on-android).
 
 Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git show 56ab472:docs/<name>` with `FINISH-DRIVER.md` (goals, proofs, errors found), `BCN-2X.md` (every BC measurement), `CTS.md`, `RELEASE-NOTES-DRAFT.md`, `XWM.md`, `PROMPT-FINISH-DRIVER.md`.
 
@@ -18,7 +18,7 @@ Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git
 | 7, 8, 9 (speed, games, Termux on the new series) | Not started. Our own D3D8 to D3D12 cubes run through DXVK and vkd3d; no game yet |
 
 ## What is on the phone
-- **Driver package `1.pave6`** (`driver/patches` 0001 to 0136; 0137 is EGL and not part of it; 0138 to 0140, for DroidDeck, are newer and not installed; Mesa branch `pave/finish`), since the afternoon of 2026-12-24 the file CI built (SHA-256 `b68e500b26f30abec02b9136916e9f737abc6f51817489258f66ddc0b96409b9`). It passes the same 56,525 CTS cases as the one built on the phone, is as fast and offers the same features. It links three libraries less (libdisplay-info, libudev, xcb-keysyms: Mesa takes them when they are there, and the phone does not need them). Tested: Plasma, X11 programs, our Direct3D 8 to 12 programs, vkmark, glmark2, CTS sample and all BC cases ([results](../tools/cts/README.md)). Speed as before: vkmark 1202 (1179 with `1.pave5`), glmark2 735 (735). The phone-built `1.pave6` and `1.pave5` are kept in the guest's `~/pave-rpm/old`. Our Direct3D programs ran on the phone-built one only.
+- **Driver package `1.pave6`** (`driver/patches` 0001 to 0136; 0137 is EGL and not part of it; 0138 to 0145, mostly for DroidDeck, are newer and not installed; Mesa branch `pave/finish`), since the afternoon of 2026-12-24 the file CI built (SHA-256 `b68e500b26f30abec02b9136916e9f737abc6f51817489258f66ddc0b96409b9`). It passes the same 56,525 CTS cases as the one built on the phone, is as fast and offers the same features. It links three libraries less (libdisplay-info, libudev, xcb-keysyms: Mesa takes them when they are there, and the phone does not need them). Tested: Plasma, X11 programs, our Direct3D 8 to 12 programs, vkmark, glmark2, CTS sample and all BC cases ([results](../tools/cts/README.md)). Speed as before: vkmark 1202 (1179 with `1.pave5`), glmark2 735 (735). The phone-built `1.pave6` and `1.pave5` are kept in the guest's `~/pave-rpm/old`. Our Direct3D programs ran on the phone-built one only.
 - Fedora's `mesa` 26.3.2 with patches 0037 and 0137 (CI's build of 2026-12-24; X11 programs with EGL show their picture in Plasma since then: `es2gears_x11`, `glmark2-es2` on the GPU), `kwin` 6.8.4 with our two patches, and Xwayland 24.1.15 with our DRI3 patch (installed 2026-12-24); all three are excluded from updates in the guest's `dnf.conf`.
 - The Pave app and the `pave` command from this repository, neither released.
 - The installed driver is used by default. The dev driver only with `VK_DRIVER_FILES=~/.local/share/pave-dev/icd.json` (release options: `icd-rel.json`).
@@ -30,7 +30,7 @@ Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git
 3. **`plasmashell` after a KWin crash:** nothing restarts it; on a real system systemd does.
 4. **A release** with the Fedora packages. None has them yet; the Termux release (`0.1.7`) stays as it is until the cut-over. For the notes:
    - Use CI's files (`driver-rpm.yml`, `mesa-rpm.yml`) and record their SHA-256, not those built on the phone. The RPMs are unsigned. KWin and Xwayland have no CI build yet.
-   - Say plainly: not certified (conformance version 0.0.0.0), only every 16th CTS case was run, tested on one phone, no game yet, issue #1 is open, and the limits below.
+   - Say plainly: not certified (conformance version 0.0.0.0), only every 16th CTS case was run, tested on one phone, three games so far (in DroidDeck), issue #1 is open, and the limits below.
    - Plasma needs our KWin, Xwayland and Fedora's `mesa` with patches 0037 and 0137; the driver package alone does not have them.
 
 ## Known limits of the driver

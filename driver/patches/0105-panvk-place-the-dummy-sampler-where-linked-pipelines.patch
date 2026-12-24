@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 13:11:43 +0100
-Subject: [PATCH 105/142] panvk: place the dummy sampler where linked pipelines
+Subject: [PATCH 105/145] panvk: place the dummy sampler where linked pipelines
  read it
 
 What: A fragment shader's varying descriptors are counted before its

@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 20:25:54 +0100
+Subject: [PATCH 143/145] panfrost/kmod: kbase: memory for CPU mappings at a
+ given address
+
+What: PAN_KMOD_BO_FLAG_PLACED_MMAP asks for a buffer object that
+ pan_kmod_bo_mmap() can map at any address, cached only with WB_MMAP. The kbase
+ back-end takes such memory from the dma-heap, private memory too, and from
+ Android's "system-uncached" heap if it is not to be cached.
+Why: kbase refuses MAP_FIXED, and mremap() of its mappings: a region of its own can
+ only be mapped where the kernel likes. A dma-buf can be mapped anywhere.
+How: kbase_kmod_bo_alloc() picks the heap; kbase_bo_from_dmabuf() no longer forces
+ WB_MMAP on such memory. The flag is in supported_bo_flags if both heaps open.
+Reference: kbase r52, kbase_cpu_mmap() (VM_DONTEXPAND).
+Tested: compiled for kbase and panthor. Mali-G1-Ultra, Android 17: MAP_FIXED and
+ mremap() of a kbase region give EINVAL, both heaps map at 0x30000000. The two
+ patches after this one use the flag, and tools/hal-test/place_test tests it.
+No functional change on: any device; nothing sets the flag yet.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 39 ++++++++++++++++++++++--------
+ src/panfrost/lib/kmod/pan_kmod.h   |  6 +++++
+ 2 files changed, 35 insertions(+), 10 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index a2f1963d5cc..f06dff3706a 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -80,8 +80,11 @@ struct kbase_kmod_dev {
+    /* CSF USER register page; its first word is LATEST_FLUSH. */
+    const uint32_t *user_reg_page;
+ 
+-   /* Source of shareable buffers, or -1. */
++   /* Sources of shareable buffers, or -1: the CPU's mappings of the second one's
++    * are uncached.
++    */
+    int dma_heap_fd;
++   int dma_heap_uncached_fd;
+ 
+    /* BO handles. kbase has none, and handle_to_bo wants small numbers. */
+    struct util_idalloc handles;
+@@ -435,6 +438,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+       return NULL;
+    }
+    kbase_dev->dma_heap_fd = -1;
++   kbase_dev->dma_heap_uncached_fd = -1;
+ 
+    /* The kernel needs the tracking page before any memory operation. */
+    kbase_dev->tracking_page = os_mmap(NULL, getpagesize(), PROT_NONE,
+@@ -523,6 +527,12 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+       mesa_logw("kbase: no dma-heap (err=%d), memory cannot be shared", errno);
+    props->can_export_bos = kbase_dev->dma_heap_fd >= 0;
+ 
++   /* Android's kernels have this one too. */
++   kbase_dev->dma_heap_uncached_fd =
++      open("/dev/dma_heap/system-uncached", O_RDONLY | O_CLOEXEC);
++   if (kbase_dev->dma_heap_fd >= 0 && kbase_dev->dma_heap_uncached_fd >= 0)
++      props->supported_bo_flags |= PAN_KMOD_BO_FLAG_PLACED_MMAP;
++
+    kbase_log_device(kbase_dev);
+    return &kbase_dev->base;
+ 
+@@ -545,6 +555,8 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
+ 
+    if (kbase_dev->dma_heap_fd >= 0)
+       close(kbase_dev->dma_heap_fd);
++   if (kbase_dev->dma_heap_uncached_fd >= 0)
++      close(kbase_dev->dma_heap_uncached_fd);
+ 
+    util_idalloc_fini(&kbase_dev->handles);
+    simple_mtx_destroy(&kbase_dev->handles_lock);
+@@ -696,7 +708,7 @@ kbase_bo_init(struct kbase_kmod_bo *bo, struct pan_kmod_dev *dev,
+  *    yes           any but GPU_UNCACHED  the hardware: COHERENT_SYSTEM
+  *    yes           GPU_UNCACHED          neither side caches it
+  *    no            native                MEM_SYNC, for WB_MMAP mappings
+- *    no            dma-buf               DMA_BUF_IOCTL_SYNC
++ *    no            dma-buf               DMA_BUF_IOCTL_SYNC, for WB_MMAP mappings
+  *
+  * pan_kmod_bo_init() marks every BO of an IO coherent device IO_COHERENT, and
+  * then nobody does cache maintenance, so the kernel must fail rather than
+@@ -990,10 +1002,11 @@ kbase_bo_from_dmabuf(struct pan_kmod_dev *dev,
+    }
+    bo->dmabuf_fd = dmabuf_fd;
+ 
+-   /* The dma-buf's CPU mapping may be cached: without IO coherency its users
+-    * must do the cache maintenance, which WB_MMAP asks of them.
++   /* The CPU mapping of a dma-buf may be cached: without IO coherency its users
++    * must do the cache maintenance, which WB_MMAP asks of them. With
++    * PLACED_MMAP the caller has said which it is.
+     */
+-   if (!dev->props.is_io_coherent)
++   if (!dev->props.is_io_coherent && !(flags & PAN_KMOD_BO_FLAG_PLACED_MMAP))
+       flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
+ 
+    kbase_bo_init(bo, dev, exclusive_vm, size, flags);
+@@ -1014,12 +1027,16 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+    struct kbase_kmod_dev *kbase_dev =
+       container_of(dev, struct kbase_kmod_dev, base);
+ 
++   const bool placed_mmap = flags & PAN_KMOD_BO_FLAG_PLACED_MMAP;
++
+    /* Private memory is never exported, so kbase can allocate it. */
+-   if (exclusive_vm)
++   if (exclusive_vm && !placed_mmap)
+       return kbase_bo_alloc_native(dev, exclusive_vm, size, flags);
+ 
+    /* kbase cannot export its own memory: what may be shared comes from the
+-    * dma-heap and is imported, as Turnip does on KGSL.
++    * dma-heap and is imported, as Turnip does on KGSL. So does what the CPU
++    * maps at an address of its choice: kbase refuses MAP_FIXED, and mremap() of
++    * its mappings.
+     */
+    if (flags & PAN_KMOD_BO_FLAG_EXECUTABLE) {
+       mesa_loge("kbase: executable memory cannot be shared");
+@@ -1040,13 +1057,15 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+       .len = ALIGN_POT(size, 4096),
+       .fd_flags = O_RDWR | O_CLOEXEC,
+    };
+-   if (kbase_dev->dma_heap_fd < 0 ||
+-       pan_kmod_ioctl(kbase_dev->dma_heap_fd, DMA_HEAP_IOCTL_ALLOC, &heap)) {
++   int heap_fd = placed_mmap && !(flags & PAN_KMOD_BO_FLAG_WB_MMAP)
++                    ? kbase_dev->dma_heap_uncached_fd
++                    : kbase_dev->dma_heap_fd;
++   if (heap_fd < 0 || pan_kmod_ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &heap)) {
+       mesa_loge("kbase: no shareable memory from the dma-heap (err=%d)", errno);
+       return NULL;
+    }
+ 
+-   return kbase_bo_from_dmabuf(dev, NULL, heap.fd, flags);
++   return kbase_bo_from_dmabuf(dev, exclusive_vm, heap.fd, flags);
+ }
+ 
+ /* The kernel unmaps the pages it takes back, waits until the GPU does not use
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 1f05712284a..d6f7d453898 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -152,6 +152,12 @@ enum pan_kmod_bo_flags {
+     * PAN_KMOD_BO_FLAG_UNINITIALIZED: new memory holds anything.
+     */
+    PAN_KMOD_BO_FLAG_RESERVE = BITFIELD_BIT(10),
++
++   /* pan_kmod_bo_mmap() works at any address, also with MAP_FIXED, and WB_MMAP
++    * alone says whether such a mapping is cached. Back-ends that do not list it
++    * in supported_bo_flags do this for all memory, or cannot do it at all.
++    */
++   PAN_KMOD_BO_FLAG_PLACED_MMAP = BITFIELD_BIT(11),
+ };
+ 
+ /* Allowed group priority flags. */

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 00:48:44 +0100
-Subject: [PATCH 072/142] panvk: transform feedback of adjacency draws without
+Subject: [PATCH 072/145] panvk: transform feedback of adjacency draws without
  a geometry shader
 
 What: the passthrough geometry shader for transform feedback also exists

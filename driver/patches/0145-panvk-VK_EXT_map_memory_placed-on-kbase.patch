@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 20:25:54 +0100
+Subject: [PATCH 145/145] panvk: VK_EXT_map_memory_placed on kbase
+
+What: The extension, with memoryMapPlaced and memoryUnmapReserve, wherever the kernel
+ driver has PAN_KMOD_BO_FLAG_PLACED_MMAP. Once an application enables
+ memoryMapPlaced, all memory the CPU can see is allocated that way.
+Why: 32-bit Windows programs need mapped memory below 4 GB. Without the extension
+ Wine fails vkMapMemory() for them ("does not fit 32-bit pointer"), which leaves
+ DXVK and vkd3d nothing to work with.
+How: panvk_can_place_memory_maps() says when. The memory must be chosen at
+ allocation, since a mapping can be asked for at any time after it.
+Reference: Vulkan spec, VK_EXT_map_memory_placed; Wine 11.0, dlls/win32u/vulkan.c.
+Tested: Mali-G1-Ultra, Android 17, tools/hal-test/place_test: both memory types, 64 KB
+ to 40 MB, mapped below 4 GB, unmapped with the address kept, mapped elsewhere;
+ the CPU writes and the GPU copies, no wrong word. With the feature on, allocating,
+ mapping and freeing costs 0.05 instead of 0.02 ms for 64 KB and 0.21 instead of
+ 0.05 ms for 1 MB; CPU writes and GPU copies are as fast as before.
+No functional change on: panthor, and applications that do not enable the feature.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_device_memory.c      |  5 +++--
+ src/panfrost/vulkan/panvk_physical_device.h    | 10 ++++++++++
+ src/panfrost/vulkan/panvk_vX_physical_device.c |  6 +++---
+ 3 files changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+index 907ba0257c5..e3fba6783d6 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -109,13 +109,14 @@ panvk_AllocateMemory(VkDevice _device,
+       uint32_t bo_flags = 0;
+ 
+       /* Where shareable memory is cached by default, only this makes it as
+-       * coherent as its memory type says.
++       * coherent as its memory type says. Any memory may be mapped at a given
++       * address once the application has enabled that.
+        */
+       bool placed_mmap =
+          (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+          (device->kmod.dev->props.supported_bo_flags &
+           PAN_KMOD_BO_FLAG_PLACED_MMAP) &&
+-         can_be_exported;
++         (can_be_exported || device->vk.enabled_features.memoryMapPlaced);
+ 
+       if (placed_mmap)
+          bo_flags |= PAN_KMOD_BO_FLAG_PLACED_MMAP;
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index 382591ce264..1d0e9665ae8 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -167,6 +167,16 @@ panvk_get_external_memory_handle_types(
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+ }
+ 
++/* Whether memory can be mapped at an address the application chooses. */
++static inline bool
++panvk_can_place_memory_maps(const struct panvk_physical_device *device)
++{
++   const struct pan_kmod_dev_props *props = &device->kmod.dev->props;
++
++   return props->has_explicit_va ||
++          (props->supported_bo_flags & PAN_KMOD_BO_FLAG_PLACED_MMAP);
++}
++
+ float panvk_get_gpu_system_timestamp_period(
+    const struct panvk_physical_device *device);
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 6d6287d6db7..bdc61a240ff 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -190,7 +190,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_legacy_dithering = true,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
+-      .EXT_map_memory_placed = device->kmod.dev->props.has_explicit_va,
++      .EXT_map_memory_placed = panvk_can_place_memory_maps(device),
+       .EXT_nested_command_buffer = PAN_ARCH >= 10,
+       .EXT_memory_budget = true,
+       .EXT_non_seamless_cube_map = true,
+@@ -747,9 +747,9 @@ panvk_per_arch(get_physical_device_features)(
+       .nestedCommandBufferSimultaneousUse = PAN_ARCH >= 10,
+ 
+       /* VK_EXT_map_memory_placed */
+-      .memoryMapPlaced = device->kmod.dev->props.has_explicit_va,
++      .memoryMapPlaced = panvk_can_place_memory_maps(device),
+       .memoryMapRangePlaced = false,
+-      .memoryUnmapReserve = device->kmod.dev->props.has_explicit_va,
++      .memoryUnmapReserve = panvk_can_place_memory_maps(device),
+ 
+       /* VK_EXT_non_seamless_cube_map */
+       .nonSeamlessCubeMap = true,

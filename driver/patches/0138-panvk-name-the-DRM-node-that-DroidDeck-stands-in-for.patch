@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 15:55:19 +0100
-Subject: [PATCH 138/142] panvk: name the DRM node that DroidDeck stands in for
+Subject: [PATCH 138/145] panvk: name the DRM node that DroidDeck stands in for
  kbase
 
 What: VK_EXT_physical_device_drm names the kbase device when DD_DRM_STANDIN is

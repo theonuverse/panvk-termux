@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 00:48:47 +0100
-Subject: [PATCH 079/142] panvk: the polygon mode belongs in the shader cache
+Subject: [PATCH 079/145] panvk: the polygon mode belongs in the shader cache
  key
 
 What: panvk_hash_state() hashes whether the polygon mode is something else
