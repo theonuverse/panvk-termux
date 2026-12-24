@@ -222,8 +222,8 @@ EOF
 # Loads the bionic half the way Android does and lets the GPU write something.
 haltest() {
     source_tree
-    "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" -O2 -Wall \
-        -I"$src/include" -I"$src/include/android_stub" "$root/tools/hal-test/hal_test.c" -o "$out/hal_test" -ldl
+    "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" -O2 -Wall -DVK_USE_PLATFORM_ANDROID_KHR -DANDROID_API_LEVEL=30 \
+        -I"$src/include" -I"$src/include/android_stub" "$root/tools/hal-test/hal_test.c" -o "$out/hal_test" -ldl -lnativewindow
 }
 
 [ $# -gt 0 ] || set -- tools linux android pack

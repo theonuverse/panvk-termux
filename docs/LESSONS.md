@@ -41,6 +41,8 @@ Mesa asks that AI tools do not change `src/panfrost`, `src/poly` or `src/gallium
 - `VK_EXT_map_memory_placed` cannot work on private kbase memory.
 - `RAW_COHERENCY_MODE` is 0 (ACE-Lite), which is **not** coherent for GPU writes: the CPU keeps reading a stale line until `dc civac`, or the memory is `GPU_UNCACHED`. Objects in CSF event memory are always fine.
 - `MEM_ALLOC` turns every bad-flags error into ENOMEM. `COHERENT_SYSTEM | COHERENT_LOCAL` is refused.
+- A gralloc handle on this phone holds three files: one that is no dma-buf (importing it fails with ENOMEM), the pixels, metadata. With only GPU usage the pixels are AFBC, with any CPU usage linear. An NDK build of Mesa cannot ask which it is.
+- Test a bionic driver with buffers from gralloc, not only with its own: "loads and draws" said nothing about Android's swapchain, and the app crashed on the first one.
 - `MEM_IMPORT` answers ENOTTY to Arm's 24-byte request: MediaTek's kbase takes 40 bytes (zeroed hint fields). `MEM_ALLOC_EX` has a larger MediaTek layout too (72 bytes).
 - Imports come back `NEED_MMAP`: the mmap through the mali fd gives the GPU address, the CPU maps the dma-buf fd itself. kbase mappings are not inherited by `fork()`.
 - kbase does not zero recycled pages (Panthor's GEM does).

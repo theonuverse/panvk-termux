@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:11:28 +0100
+Subject: [PATCH 140/140] panvk/android: linear swapchain buffers when gralloc
+ tells no layout
+
+What: Without a gralloc API for the layout of a buffer, the driver asks for
+ swapchain buffers the CPU may write, takes those as linear, and refuses others.
+ VK_ANDROID_external_memory_android_hardware_buffer and
+ VK_ANDROID_external_format_resolve are not reported then.
+Why: u_gralloc's fallback answers DRM_FORMAT_MOD_INVALID. There is no handler for
+ it, and pan_image_layout_init() crashed on the first swapchain image. This is
+ what a driver built with the NDK gets on a phone with a current gralloc.
+How: gralloc keeps buffers with CPU usage linear; vk_android.c relies on the same
+ for compression control. Every AHardwareBuffer with GPU usage has to be
+ importable, which cannot be kept when some are AFBC and nothing tells.
+Reference: Vulkan specification, VK_ANDROID_external_memory_android_hardware_buffer;
+ hardware/gralloc.h.
+Tested: Mali-G1-Ultra, Android 17, tools/hal-test: six swapchain buffers in
+ RGBA8, RGB10A2 and RGBA16F, acquired and released with fences, have the right
+ pixels; an AFBC buffer is refused. It crashed before.
+No functional change on: a gralloc with a mapper API; Linux.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_android.c           | 62 ++++++++++++++++++-
+ src/panfrost/vulkan/panvk_android.h           |  8 +++
+ .../vulkan/panvk_vX_physical_device.c         | 11 ++--
+ 3 files changed, 76 insertions(+), 5 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_android.c b/src/panfrost/vulkan/panvk_android.c
+index d4ae130b991..1b1347d41ce 100644
+--- a/src/panfrost/vulkan/panvk_android.c
++++ b/src/panfrost/vulkan/panvk_android.c
+@@ -6,16 +6,64 @@
+ #include "panvk_android.h"
+ 
+ #include "panvk_device.h"
++#include "panvk_entrypoints.h"
+ #include "panvk_image.h"
+ 
++#include "drm-uapi/drm_fourcc.h"
++#include "hardware/gralloc.h"
++#include "hardware/gralloc1.h"
++#include "util/u_gralloc/u_gralloc.h"
+ #include "vndk/hardware_buffer.h"
+ #include "vulkan/vk_android_native_buffer.h"
+ 
+ #include "vk_alloc.h"
+ #include "vk_android.h"
++#include "vk_common_entrypoints.h"
+ #include "vk_device_memory.h"
+ #include "vk_util.h"
+ 
++/* The fallback of u_gralloc cannot ask gralloc how a buffer is laid out. */
++bool
++panvk_android_knows_layouts(void)
++{
++   struct u_gralloc *gralloc = vk_android_get_ugralloc();
++
++   return gralloc && u_gralloc_get_type(gralloc) != U_GRALLOC_TYPE_FALLBACK;
++}
++
++/* gralloc keeps buffers that the CPU may write linear. Ask for that when the
++ * layout of a swapchain buffer cannot be queried later.
++ */
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_GetSwapchainGrallocUsageANDROID(VkDevice device, VkFormat format,
++                                      VkImageUsageFlags imageUsage,
++                                      int *grallocUsage)
++{
++   VkResult result = vk_common_GetSwapchainGrallocUsageANDROID(
++      device, format, imageUsage, grallocUsage);
++
++   if (result == VK_SUCCESS && !panvk_android_knows_layouts())
++      *grallocUsage |= GRALLOC_USAGE_SW_WRITE_RARELY;
++
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_GetSwapchainGrallocUsage2ANDROID(
++   VkDevice device, VkFormat format, VkImageUsageFlags imageUsage,
++   VkSwapchainImageUsageFlagsANDROID swapchainImageUsage,
++   uint64_t *grallocConsumerUsage, uint64_t *grallocProducerUsage)
++{
++   VkResult result = vk_common_GetSwapchainGrallocUsage2ANDROID(
++      device, format, imageUsage, swapchainImageUsage, grallocConsumerUsage,
++      grallocProducerUsage);
++
++   if (result == VK_SUCCESS && !panvk_android_knows_layouts())
++      *grallocProducerUsage |= GRALLOC1_PRODUCER_USAGE_CPU_WRITE;
++
++   return result;
++}
++
+ bool
+ panvk_android_is_gralloc_image(const VkImageCreateInfo *pCreateInfo)
+ {
+@@ -118,12 +166,24 @@ panvk_android_anb_init(struct panvk_device *dev,
+ 
+    VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info;
+    VkSubresourceLayout layouts[PANVK_MAX_PLANES];
+-   assert(vk_find_struct_const(create_info->pNext, NATIVE_BUFFER_ANDROID));
++   const VkNativeBufferANDROID *anb =
++      vk_find_struct_const(create_info->pNext, NATIVE_BUFFER_ANDROID);
++   assert(anb);
+    result = vk_android_get_anb_layout(create_info, &mod_info, layouts,
+                                       PANVK_MAX_PLANES);
+    if (result != VK_SUCCESS)
+       return result;
+ 
++   if (mod_info.drmFormatModifier == DRM_FORMAT_MOD_INVALID) {
++      /* See panvk_GetSwapchainGrallocUsage2ANDROID(). */
++      if (!(anb->usage &
++            (GRALLOC_USAGE_SW_READ_MASK | GRALLOC_USAGE_SW_WRITE_MASK))) {
++         return panvk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
++                             "The layout of a gralloc buffer is unknown");
++      }
++      mod_info.drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
++   }
++
+    mod_info.pNext = create_info->pNext;
+    const VkExternalMemoryImageCreateInfo external_info = {
+       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+diff --git a/src/panfrost/vulkan/panvk_android.h b/src/panfrost/vulkan/panvk_android.h
+index c7edc1ae5a4..19e3f4e31fb 100644
+--- a/src/panfrost/vulkan/panvk_android.h
++++ b/src/panfrost/vulkan/panvk_android.h
+@@ -15,6 +15,8 @@ struct panvk_device;
+ 
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+ 
++bool panvk_android_knows_layouts(void);
++
+ bool panvk_android_is_gralloc_image(const VkImageCreateInfo *pCreateInfo);
+ 
+ VkResult panvk_android_create_gralloc_image(
+@@ -33,6 +35,12 @@ VkResult panvk_android_allocate_ahb_memory(
+ 
+ #else /* VK_USE_PLATFORM_ANDROID_KHR */
+ 
++static inline bool
++panvk_android_knows_layouts(void)
++{
++   return false;
++}
++
+ static inline bool
+ panvk_android_is_gralloc_image(const VkImageCreateInfo *pCreateInfo)
+ {
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 9da5e78eab6..6d6287d6db7 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -20,6 +20,7 @@
+ 
+ #include "panvk_instance.h"
+ #include "panvk_buffer.h"
++#include "panvk_android.h"
+ #include "panvk_cmd_draw.h"
+ #include "panvk_descriptor_set_layout.h"
+ #include "panvk_physical_device.h"
+@@ -40,6 +41,8 @@ panvk_per_arch(get_physical_device_extensions)(
+    struct vk_device_extension_table *ext)
+ {
+    bool has_gralloc = vk_android_get_ugralloc() != NULL;
++   /* Any buffer with GPU usage must be importable, whatever its layout. */
++   bool has_ahb = has_gralloc && panvk_android_knows_layouts();
+ 
+    *ext = (struct vk_device_extension_table){
+       .KHR_8bit_storage = true,
+@@ -240,8 +243,8 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_ycbcr_image_arrays = PAN_ARCH >= 10,
+       .EXT_zero_initialize_device_memory = true,
+       .EXT_inline_uniform_block = true,
+-      .ANDROID_external_format_resolve = has_gralloc && PAN_ARCH >= 10,
+-      .ANDROID_external_memory_android_hardware_buffer = has_gralloc,
++      .ANDROID_external_format_resolve = has_ahb && PAN_ARCH >= 10,
++      .ANDROID_external_memory_android_hardware_buffer = has_ahb,
+       .ANDROID_native_buffer = has_gralloc,
+       .GOOGLE_decorate_string = true,
+ #ifdef PANVK_USE_WSI_PLATFORM
+@@ -308,7 +311,7 @@ panvk_per_arch(get_physical_device_features)(
+    const struct panvk_instance *instance,
+    const struct panvk_physical_device *device, struct vk_features *features)
+ {
+-   const bool has_gralloc = vk_android_get_ugralloc() != NULL;
++   const bool has_ahb = panvk_android_knows_layouts();
+    /* Sparse binding maps at chosen addresses. */
+    bool has_sparse = PAN_ARCH >= 10 && device->kmod.dev->props.has_explicit_va;
+ 
+@@ -817,7 +820,7 @@ panvk_per_arch(get_physical_device_features)(
+       .rasterizationOrderStencilAttachmentAccess = PAN_ARCH >= 10,
+ 
+       /* VK_ANDROID_external_format_resolve */
+-      .externalFormatResolve = has_gralloc && PAN_ARCH >= 10,
++      .externalFormatResolve = has_ahb && PAN_ARCH >= 10,
+ 
+       /* VK_KHR_extended_flags */
+       .extendedFlags = true,

@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:11:28 +0100
+Subject: [PATCH 139/140] vulkan/android: find the dma-buf in a gralloc handle
+
+What: vk_android_get_dma_buf_fd() returns the first file of a native handle that
+ has a size. The import of swapchain buffers and AHardwareBuffers uses it in
+ place of the first file.
+Why: MediaTek's gralloc hands over three files: one that is not a dma-buf, the
+ pixels, and metadata. The kernel refuses to import the first one, so no
+ swapchain image could be created.
+How: lseek(SEEK_END) gives the size of a dma-buf and fails on the other kind of
+ file. The pixels come before the metadata. If no file has a size, the first one
+ is used as before.
+Reference: Linux, Documentation/driver-api/dma-buf.rst (llseek).
+Tested: Mali-G1-Ultra, Android 17, tools/hal-test together with the next patch.
+No functional change on: handles whose first file is a dma-buf; Linux.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_android.c |  2 +-
+ src/vulkan/runtime/vk_android.c     | 22 +++++++++++++++++++---
+ src/vulkan/runtime/vk_android.h     |  2 ++
+ 3 files changed, 22 insertions(+), 4 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_android.c b/src/panfrost/vulkan/panvk_android.c
+index 362c6f2c1f5..d4ae130b991 100644
+--- a/src/panfrost/vulkan/panvk_android.c
++++ b/src/panfrost/vulkan/panvk_android.c
+@@ -258,7 +258,7 @@ panvk_android_import_ahb_memory(VkDevice device,
+    VK_FROM_HANDLE(vk_device, dev, device);
+    const native_handle_t *handle = AHardwareBuffer_getNativeHandle(ahb);
+    assert(handle && handle->numFds > 0);
+-   int dma_buf_fd = handle->data[0];
++   int dma_buf_fd = vk_android_get_dma_buf_fd(handle);
+    VkResult result;
+ 
+    VkImage img_handle = VK_NULL_HANDLE;
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+index 11b85641096..665edd38ec9 100644
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -70,6 +70,21 @@ vk_android_get_ugralloc(void)
+    return _gralloc;
+ }
+ 
++/* The pixels of a gralloc buffer. They are usually the first file, but
++ * MediaTek's gralloc puts one before them that is not a dma-buf. Of the files in
++ * a handle only a dma-buf knows its size, and the pixels come before metadata.
++ */
++int
++vk_android_get_dma_buf_fd(const native_handle_t *handle)
++{
++   for (int i = 0; i < handle->numFds; i++) {
++      if (lseek(handle->data[i], 0, SEEK_END) > 0)
++         return handle->data[i];
++   }
++
++   return handle->data[0];
++}
++
+ static int vk_android_hal_open(const struct hw_module_t *mod, const char *id,
+                                struct hw_device_t **dev);
+ 
+@@ -216,7 +231,7 @@ vk_android_import_anb_memory(struct vk_device *device,
+ {
+    assert(anb && anb->handle && anb->handle->numFds > 0);
+ 
+-   int dma_buf_fd = anb->handle->data[0];
++   int dma_buf_fd = vk_android_get_dma_buf_fd(anb->handle);
+ 
+    /* Query image memory requirements for size and supported memory types */
+    VkMemoryRequirements mem_reqs;
+@@ -1258,13 +1273,14 @@ vk_common_GetAndroidHardwareBufferPropertiesANDROID(
+ 
+    const native_handle_t *handle = AHardwareBuffer_getNativeHandle(buffer);
+    assert(handle && handle->numFds > 0);
+-   pProperties->allocationSize = lseek(handle->data[0], 0, SEEK_END);
++   const int dma_buf_fd = vk_android_get_dma_buf_fd(handle);
++   pProperties->allocationSize = lseek(dma_buf_fd, 0, SEEK_END);
+ 
+    VkMemoryFdPropertiesKHR fd_props = {
+       .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+    };
+    result = device->dispatch_table.GetMemoryFdPropertiesKHR(
+-      device_h, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, handle->data[0],
++      device_h, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dma_buf_fd,
+       &fd_props);
+    if (result != VK_SUCCESS)
+       return result;
+diff --git a/src/vulkan/runtime/vk_android.h b/src/vulkan/runtime/vk_android.h
+index dd42c22a4ca..6c926fc0957 100644
+--- a/src/vulkan/runtime/vk_android.h
++++ b/src/vulkan/runtime/vk_android.h
+@@ -43,6 +43,8 @@ struct vk_image;
+ 
+ struct u_gralloc *vk_android_get_ugralloc(void);
+ 
++int vk_android_get_dma_buf_fd(const native_handle_t *handle);
++
+ VkResult vk_android_import_anb(struct vk_device *device,
+                                const VkImageCreateInfo *pCreateInfo,
+                                const VkAllocationCallbacks *alloc,

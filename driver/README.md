@@ -36,8 +36,8 @@ network. After changing the patches without moving `mesa.lock`, raise `release` 
 
 ## DroidDeck (Steam on Android)
 [DroidDeck](https://github.com/Droid-Deck/DroidDeck) runs Steam, Proton and the games in an Ubuntu 26.04 inside the app, so the
-glibc half does the work. Its import also wants a bionic half for the app's own screen, although on Mali it normally uses the
-phone's driver there.
+glibc half does the work. The bionic half draws the app's own screen: DroidDeck 0.8.0085 uses it after an import. Later versions
+keep the phone's driver there on a Mali (their change f65910f0).
 ```
 scripts/driver/droiddeck.sh             # on the PC: build/droiddeck/PanVK-Pave-<version>.zip, both halves
 scripts/driver/droiddeck.sh haltest     # a small test program for the bionic half
@@ -52,7 +52,11 @@ buffers from games, and their windows stay black.
 Checked on 2026-12-24 (Mali-G1-Ultra, from a test folder, nothing installed): the glibc half reports the same as the installed
 `1.pave6` and passes a sample of 3,534 CTS cases without a failure (1,266 pass, the others are not supported); in gamescope
 3.16.31, with DroidDeck's device path rebuilt, `vkcube` runs on Wayland and on X11 through gamescope's WSI layer. The bionic
-half loads through Android's HAL entry and the GPU writes correctly. **Not tested in DroidDeck itself.**
+half loads through Android's HAL entry and the GPU writes correctly.
+
+The first package crashed DroidDeck as soon as Steam was opened: the bionic half could not read the layout of Android's screen
+buffers. Patches 0139 and 0140 fix that, and `haltest` now goes through the swapchain steps too (six buffers in three formats,
+all pixels right; the old package crashes there as the app did). **A game in DroidDeck itself has not been seen yet.**
 
 Known: a screenshot in plain gamescope crashes it. It asks for memory that is both coherent and cached, which this GPU does not
 have, and uses the missing type unchecked. DroidDeck's own gamescope checks it, so there only the screenshot should fail.
@@ -199,4 +203,6 @@ have, and uses the missing type unchecked. DroidDeck's own gamescope checks it, 
 | [0136](patches/0136-nir-opt_gcm-do-not-move-a-load-above-the-condition-t.patch) | nir/opt_gcm: do not move a load above the condition that guards it |
 | [0137](patches/0137-egl-x11-keep-Zink-when-the-X-server-names-no-device.patch) | egl/x11: keep Zink when the X server names no device |
 | [0138](patches/0138-panvk-name-the-DRM-node-that-DroidDeck-stands-in-for.patch) | panvk: name the DRM node that DroidDeck stands in for kbase |
+| [0139](patches/0139-vulkan-android-find-the-dma-buf-in-a-gralloc-handle.patch) | vulkan/android: find the dma-buf in a gralloc handle |
+| [0140](patches/0140-panvk-android-linear-swapchain-buffers-when-gralloc-.patch) | panvk/android: linear swapchain buffers when gralloc tells no layout |
 <!-- /patches -->
