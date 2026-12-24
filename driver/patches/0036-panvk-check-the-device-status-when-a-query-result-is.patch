@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 00:59:11 +0100
-Subject: [PATCH 036/137] panvk: check the device status when a query result is
+Subject: [PATCH 036/138] panvk: check the device status when a query result is
  not available
 
 What: vkGetQueryPoolResults calls vk_device_check_status() when one of

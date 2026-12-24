@@ -34,6 +34,11 @@ common="--buildtype=release -Db_ndebug=true -Db_lto=false --wrap-mode=default
 
 source_tree() {
     [ -d "$src/.git" ] || git clone -q --shared "$root/build/mesa" "$src"
+    # What is committed in build/mesa. Changes in $src itself stay, for a quick try.
+    [ -n "$(git -C "$src" status --porcelain -uno)" ] || {
+        git -C "$src" fetch -q origin "$(git -C "$root/build/mesa" rev-parse --abbrev-ref HEAD)"
+        [ "$(git -C "$src" rev-parse HEAD)" = "$(git -C "$src" rev-parse FETCH_HEAD)" ] || git -C "$src" checkout -q FETCH_HEAD
+    }
 }
 
 # The arm64 cross compiler and Ubuntu 26.04's arm64 libraries, unpacked and not installed.

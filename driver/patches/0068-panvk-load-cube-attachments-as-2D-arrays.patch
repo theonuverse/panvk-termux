@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 00:48:43 +0100
-Subject: [PATCH 068/137] panvk: load cube attachments as 2D arrays
+Subject: [PATCH 068/138] panvk: load cube attachments as 2D arrays
 
 What: the preload shader's texture descriptor of a cube view is a 2D one.
 

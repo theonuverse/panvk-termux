@@ -42,11 +42,17 @@ phone's driver there.
 scripts/driver/droiddeck.sh             # on the PC: build/droiddeck/PanVK-Pave-<version>.zip, both halves
 scripts/driver/droiddeck.sh haltest     # a small test program for the bionic half
 ```
-Checked on 2026-12-24 (Mali-G1-Ultra, from a test folder): the glibc half reports the same as the installed `1.pave6` and passes a
-sample of 3,534 CTS cases without a failure; the bionic half loads through Android's HAL entry and the GPU writes correctly.
-**Not tested in DroidDeck itself.** Open: its gamescope only takes GPU buffers from games when the driver names a DRM device
-(`VK_EXT_physical_device_drm`), and ours names none, because kbase has none. DroidDeck puts `/dev/mali0` at a
-`/dev/dri/renderD*` path and says so in `DD_DRM_STANDIN`; whether the driver may name that path is the owner's decision.
+DroidDeck puts `/dev/mali0` at a `/dev/dri/renderD*` path and says so in `DD_DRM_STANDIN`. Only then the driver names that
+device in `VK_EXT_physical_device_drm` (patch 0138, the owner's decision of 2026-12-24): without it gamescope takes no GPU
+buffers from games, and their windows stay black.
+
+Checked on 2026-12-24 (Mali-G1-Ultra, from a test folder, nothing installed): the glibc half reports the same as the installed
+`1.pave6` and passes a sample of 3,534 CTS cases without a failure (1,266 pass, the others are not supported); in gamescope
+3.16.31, with DroidDeck's device path rebuilt, `vkcube` runs on Wayland and on X11 through gamescope's WSI layer. The bionic
+half loads through Android's HAL entry and the GPU writes correctly. **Not tested in DroidDeck itself.**
+
+Known: a screenshot in plain gamescope crashes it. It asks for memory that is both coherent and cached, which this GPU does not
+have, and uses the missing type unchecked. DroidDeck's own gamescope checks it, so there only the screenshot should fail.
 
 ## Patches
 <!-- patches -->
@@ -189,4 +195,5 @@ sample of 3,534 CTS cases without a failure; the bionic half loads through Andro
 | [0135](patches/0135-kraid-schedule-keep-the-dependencies-in-lists-not-in.patch) | kraid/schedule: keep the dependencies in lists, not in bitsets |
 | [0136](patches/0136-nir-opt_gcm-do-not-move-a-load-above-the-condition-t.patch) | nir/opt_gcm: do not move a load above the condition that guards it |
 | [0137](patches/0137-egl-x11-keep-Zink-when-the-X-server-names-no-device.patch) | egl/x11: keep Zink when the X server names no device |
+| [0138](patches/0138-panvk-name-the-DRM-node-that-DroidDeck-stands-in-for.patch) | panvk: name the DRM node that DroidDeck stands in for kbase |
 <!-- /patches -->

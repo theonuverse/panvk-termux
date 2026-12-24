@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 21:13:42 +0100
-Subject: [PATCH 066/137] panvk: keep KWin on OpenGL ES 2.0 through drirc
+Subject: [PATCH 066/138] panvk: keep KWin on OpenGL ES 2.0 through drirc
 
 What: a drirc entry turns panvk_enable_gs_xfb off for kwin_wayland.
 Why: with geometry shaders and transform feedback, Zink offers OpenGL ES 3.1

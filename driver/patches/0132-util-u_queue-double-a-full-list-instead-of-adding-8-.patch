@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 00:24:24 +0100
-Subject: [PATCH 132/137] util/u_queue: double a full list instead of adding 8
+Subject: [PATCH 132/138] util/u_queue: double a full list instead of adding 8
  slots
 
 What: The list of a queue with UTIL_QUEUE_INIT_RESIZE_IF_FULL doubles when it

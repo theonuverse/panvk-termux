@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:55:19 +0100
+Subject: [PATCH 138/138] panvk: name the DRM node that DroidDeck stands in for
+ kbase
+
+What: VK_EXT_physical_device_drm names the kbase device when DD_DRM_STANDIN is
+ set, the file it names is this device, and libdrm finds a render node for it.
+ In every other case the extension stays away.
+Why: gamescope offers linux-dmabuf only when the driver names a DRM device.
+ Without it a game has no way to hand its images over, and its window stays
+ black.
+How: kbase has no DRM node. DroidDeck (Steam on Android) puts /dev/mali0 at a
+ /dev/dri/renderD* path as well, describes it in /sys/dev/char, answers the DRM
+ calls a compositor makes there, and says so in DD_DRM_STANDIN. There is one
+ file, so the primary node is the same: gamescope asks for one, but only
+ compares its number.
+Reference: gamescope, CVulkanDevice::createDevice() and
+ wlr_renderer_init_wl_display(). DroidDeck, LinuxRuntime.bindGpuNode().
+Tested: Mali-G1-Ultra, gamescope 3.16.31 with DroidDeck's layout rebuilt in a
+ test folder: vkcube on Wayland, and on X11 through gamescope's WSI layer, hands
+ dma-bufs over and shows the right picture; without the variable the window is
+ black. vulkaninfo: no extension without the variable, with another device in
+ it, or without the node.
+No functional change on: everything that does not set DD_DRM_STANDIN; panthor.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_physical_device.c | 40 ++++++++++++++++++++-
+ 1 file changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index e2be4c2103c..83655801206 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -665,6 +665,41 @@ panvk_physical_device_init_drm(struct panvk_physical_device *device,
+    return init_common(device, instance);
+ }
+ 
++/* kbase has no DRM node. DroidDeck puts the device file at a DRM render node
++ * path as well, answers the DRM calls of a compositor there, and names the
++ * device in DD_DRM_STANDIN. Report the node only then, and only if it is this
++ * device and libdrm finds it.
++ */
++static void
++get_drm_standin_ids(struct panvk_physical_device *device, const char *path)
++{
++   const char *standin = os_get_option("DD_DRM_STANDIN");
++   struct stat dev_st, node_st;
++   drmDevicePtr drm_device;
++
++   if (!standin || !*standin)
++      return;
++
++   if (stat(path, &dev_st) || stat(standin, &node_st) ||
++       !S_ISCHR(node_st.st_mode) || node_st.st_rdev != dev_st.st_rdev ||
++       drmGetDeviceFromDevId(dev_st.st_rdev, 0, &drm_device)) {
++      mesa_logw("DD_DRM_STANDIN is set, but %s has no DRM node", path);
++      return;
++   }
++
++   if ((drm_device->available_nodes & (1 << DRM_NODE_RENDER)) &&
++       !stat(drm_device->nodes[DRM_NODE_RENDER], &node_st) &&
++       node_st.st_rdev == dev_st.st_rdev) {
++      /* There is one device file for both. gamescope asks for a primary node,
++       * but only compares its number.
++       */
++      device->drm.render_rdev = node_st.st_rdev;
++      device->drm.primary_rdev = node_st.st_rdev;
++   }
++
++   drmFreeDevice(&drm_device);
++}
++
+ VkResult
+ panvk_physical_device_init_kbase(struct panvk_physical_device *device,
+                                  struct panvk_instance *instance, int fd,
+@@ -674,7 +709,10 @@ panvk_physical_device_init_kbase(struct panvk_physical_device *device,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   /* No DRM node: drm.primary_rdev and drm.render_rdev stay 0. */
++   /* No DRM node: drm.primary_rdev and drm.render_rdev stay 0, unless the
++    * environment stands in for one.
++    */
++   get_drm_standin_ids(device, path);
+    device->kmod.path = path;
+    device->linear_shared_images = true;
+ 
