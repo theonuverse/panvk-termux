@@ -42,6 +42,9 @@ phone's driver there.
 scripts/driver/droiddeck.sh             # on the PC: build/droiddeck/PanVK-Pave-<version>.zip, both halves
 scripts/driver/droiddeck.sh haltest     # a small test program for the bionic half
 ```
+In the app (read in the source of 0.8.0085): import the zip under Components, GPU drivers. Then turn **"Mali bridge" and "Mali
+(Venus)" off** in Settings. The bridge is on by default on a Mali, it wins over an imported driver, and the import leaves it on.
+
 DroidDeck puts `/dev/mali0` at a `/dev/dri/renderD*` path and says so in `DD_DRM_STANDIN`. Only then the driver names that
 device in `VK_EXT_physical_device_drm` (patch 0138, the owner's decision of 2026-12-24): without it gamescope takes no GPU
 buffers from games, and their windows stay black.
