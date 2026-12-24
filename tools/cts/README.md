@@ -3,7 +3,7 @@
 Goal: at least 99.5 % of the Vulkan 1.4 cases that run pass on the Mali-G1-Ultra, with no crash and no lost device (plan §6.9, E9). Certification is not a goal.
 
 ## Results
-**The installed driver package `1.pave6`, 2026-12-24:** every 64th case and all 6,389 BC cases, 56,525 together: 20,010 pass, **0 fail**, 36,515 not supported, no crash.
+**The installed driver package `1.pave6`, 2026-12-24:** every 64th case and all 6,389 BC cases, 56,525 together: 20,010 pass, **0 fail**, 36,515 not supported, no crash. The same with the package built on the phone and with CI's. (The cases of `wsi.wayland` need a running Pave or Plasma, else they count as not supported.)
 
 **The development build of the same sources, 2026-12-23 and 24:**
 
