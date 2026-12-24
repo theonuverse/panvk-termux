@@ -6,9 +6,10 @@ Only the current state, written 2026-12-24. The plan is [PLAN-FEDORA-PANVK.md](P
 **The driver can do what was planned for it and is installed as `1.pave6`. Phase 8 (games) is done** (see "Games" below). Recommended order, one session each:
 
 1. The depth bias bug (see "Open bugs"), then the new package in Fedora (Opus, high). CI built `1.pave7` with patches 0001 to 0147 on 2026-12-24; it is not installed.
-2. The full CTS in one night, 3.5 to 5 hours with two programs at once (Sonnet, medium; failures: Opus, high). The owner put it off on 2026-12-24: ask first.
-3. A release (Sonnet, medium): **not with a `v` tag**. `release.yml` would publish the old Termux driver, and nothing of KWin, Xwayland and Mesa for Fedora. A pre-release made by hand keeps `v0.1.7` as the latest, which the installer downloads.
-4. Phase 7, KWin first (Opus, high). 5. Phase 9 (Sonnet, medium).
+2. A pre-release made by hand (Sonnet, medium), **not with a `v` tag**: `release.yml` would publish the old Termux driver, and nothing of KWin, Xwayland and Mesa for Fedora. A pre-release keeps `v0.1.7` as the latest, which the installer downloads.
+3. Phase 7, KWin first (Opus, high).
+4. Phase 9 (Sonnet, medium).
+5. The full CTS in one night, 3.5 to 5 hours with two programs at once (Sonnet, medium; failures: Opus, high), then the real release. Last, because its result only counts for the driver that was tested. Ask first. Until then every step that changes the driver runs another sixteenth (`CTS_FRACTION=1,16`, then `2,16` and so on; `0,16` is done).
 
 Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git show 56ab472:docs/<name>` with `FINISH-DRIVER.md` (goals, proofs, errors found), `BCN-2X.md` (every BC measurement), `CTS.md`, `RELEASE-NOTES-DRAFT.md`, `XWM.md`, `PROMPT-FINISH-DRIVER.md`.
 

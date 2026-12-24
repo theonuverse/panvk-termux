@@ -848,7 +848,7 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 | 8 | Games | §12 | **G8 (E10):** one DX11 and one DX12 title; a Steam client runs | **done 2026-12-24**, in DroidDeck: Steam, a title each with D3D9, D3D11 and D3D12 |
 | 9 | Termux native in line; cleanup | §13 | **G9 (E11):** no shim anywhere; the old series is retired | not started |
 
-**Order from 2026-12-23** (owner: "finish the driver", Phase 6 and incremental rendering): D-0027b, D-0022, D-0024, D-0023, D-0030, then Phase 6 with the full CTS, then a release. Then Phases 7, 8 and 9. Done on 2026-12-24 but for the full CTS and the release.
+**Order from 2026-12-23** (owner: "finish the driver", Phase 6 and incremental rendering): D-0027b, D-0022, D-0024, D-0023, D-0030, then Phase 6 with the full CTS, then a release. Then Phases 7, 8 and 9. Done on 2026-12-24 but for the full CTS and the release. Since that evening the full CTS comes after Phases 7 and 9, right before the real release (`docs/STATUS.md`).
 
 ---
 
