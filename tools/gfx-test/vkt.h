@@ -175,6 +175,7 @@ struct pipe {
    int alpha_to_coverage;
    VkPipelineDepthStencilStateCreateInfo ds;
    const VkPipelineVertexInputStateCreateInfo *vi;
+   uint32_t nvp;                       /* viewports, 0: one; more than one only with dynamic viewports and scissors */
    const VkDynamicState *dyn;
    int ndyn;
    uint32_t views;                     /* mask, 0: no multiview */
@@ -203,8 +204,8 @@ static VkPipeline pipe_new(const struct pipe *p)
       .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
          .topology = p->topo, .primitiveRestartEnable = p->restart},
       .pTessellationState = &(VkPipelineTessellationStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, .patchControlPoints = p->patch ? p->patch : 1},
-      .pViewportState = &(VkPipelineViewportStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1,
-         .pViewports = &(VkViewport){0, 0, p->w, p->h, 0, 1}, .scissorCount = 1, .pScissors = &(VkRect2D){{0, 0}, {p->w, p->h}}},
+      .pViewportState = &(VkPipelineViewportStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = p->nvp ? p->nvp : 1,
+         .pViewports = &(VkViewport){0, 0, p->w, p->h, 0, 1}, .scissorCount = p->nvp ? p->nvp : 1, .pScissors = &(VkRect2D){{0, 0}, {p->w, p->h}}},
       .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
          .rasterizerDiscardEnable = p->discard, .polygonMode = p->mode, .cullMode = p->cull, .lineWidth = 1},
       .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = p->samples ? p->samples : 1,

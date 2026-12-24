@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 22:41:13 +0100
+Subject: [PATCH 146/147] panvk: advertise robustImageAccess2 on v11 and later
+
+What: The feature is on where robustBufferAccess2 is.
+Why: vkd3d-proton refuses a device without it, so no Direct3D 12 program could start.
+How: Nothing to add. LD_TEX and LEA_TEX check every coordinate, pan_nir_lower_image()
+ passes them the upper half of 32-bit ones, and the values that come back for a read
+ outside already have the alpha the feature asks for: 0 if the format has one, else 1.
+Reference: Vulkan spec, "Robust Image Access"; vkd3d-proton, libs/vkd3d/device.c.
+Tested: Mali-G1-Ultra (v14), Android 17: every twelfth of the 96080 CTS cases about
+ robustness, 8007 cases: 4667 pass, 0 fail. The cases with images were skipped before.
+No functional change on: v10 and earlier.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index bdc61a240ff..e09f863aff4 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -663,7 +663,7 @@ panvk_per_arch(get_physical_device_features)(
+ 
+       /* VK_KHR_robustness2 */
+       .robustBufferAccess2 = PAN_ARCH >= 11,
+-      .robustImageAccess2 = false,
++      .robustImageAccess2 = PAN_ARCH >= 11,
+       .nullDescriptor = PAN_ARCH >= 10,
+ 
+       /* VK_EXT_shader_tile_image */

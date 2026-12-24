@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 05:41:03 +0100
-Subject: [PATCH 095/145] panvk: PANVK_DEBUG=bcn_measure_native_wrong_colours
+Subject: [PATCH 095/147] panvk: PANVK_DEBUG=bcn_measure_native_wrong_colours
 
 What: A debug flag, only for measuring, that has the GPU read the blocks of
  emulated BC images as they are, as a format it samples natively whose blocks

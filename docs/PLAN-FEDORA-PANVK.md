@@ -772,6 +772,8 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 | P-4 GPU frequency | Mali DVFS under Pave + KWin + app load. | Nothing to tweak without root. Make sure work is batched (fewer, bigger submits) so DVFS sees real load. |
 | P-5 Memory | RSS of KWin, plasmashell and apps against `heapBudget`. | Turn off unneeded Plasma services, use smaller font caches, and the lossy BCn option (D-0017) for games. |
 | P-6 Zink overhead | KWin's GL → Zink → PanVK cost per frame. | Upstream Zink tuning env vars only if measured, e.g. `ZINK_DESCRIPTORS`. Report bugs upstream. |
+| P-7 Handing frames to Pave | vkmark in Termux itself, 2026-12-24: 5,600 fps without a window, 1,620 on Pave whatever the size, FIFO 121. The old driver package had 4,500 to 5,000 with 8 images and a present thread. | Pave waits for the GPU on nearly every commit and vkmark gets 4 images. Find out which of the two costs more, then change that one. Matters only for programs with far more frames than the display shows. |
+| P-8 Heavy Direct3D 12 scenes | Wicked Engine's Sponza: 16 fps at 2772x1280 with the default effects, processor half idle. | Find out which pass costs the time (GPU counters or fewer effects one by one), and whether the driver does something needlessly there. |
 
 **Done when:** a Plasma desktop with Firefox playing a 1080p video holds the display rate, with Pave's frame time under 8 ms. Measure the 120 Hz case and record the results.
 
@@ -812,7 +814,7 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 
 ### 12.3 Done when (E10)
 - One DX11 title and one DX12 title run, with names and fps recorded in `docs/STATUS.md`.
-  State 2026-12-24: DX11 done (How to Fish), DX12 missing. Steam and Proton come from DroidDeck, not from 12.2.
+  Done 2026-12-24: How to Fish (DX11), Wicked Engine (DX12, an editor, no game). Steam and Proton come from DroidDeck, not from 12.2.
 - A Steam client (S1, S2 or S3) logs in and starts a game.
 
 ---
@@ -843,7 +845,7 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 | – | Incremental rendering | D-0027b | right pictures, proven | done 2026-12-23 |
 | 6 | Conformance | §6.9 | **G6 (E9):** ≥ 99.5 % of the full CTS, no crash or device loss | the 1/16 sample has 0 failures; the owner put off the full run |
 | 7 | Performance | §11 | **G7:** the display rate is held in the reference scenario | not started |
-| 8 | Games | §12 | **G8 (E10):** one DX11 and one DX12 title; a Steam client runs | Steam, a D3D9 and a D3D11 title run in DroidDeck; the D3D12 title is missing |
+| 8 | Games | §12 | **G8 (E10):** one DX11 and one DX12 title; a Steam client runs | **done 2026-12-24**, in DroidDeck: Steam, a title each with D3D9, D3D11 and D3D12 |
 | 9 | Termux native in line; cleanup | §13 | **G9 (E11):** no shim anywhere; the old series is retired | not started |
 
 **Order from 2026-12-23** (owner: "finish the driver", Phase 6 and incremental rendering): D-0027b, D-0022, D-0024, D-0023, D-0030, then Phase 6 with the full CTS, then a release. Then Phases 7, 8 and 9. Done on 2026-12-24 but for the full CTS and the release.
@@ -907,8 +909,8 @@ Phases 0 to 3, 8.x, 9.1 to 9.4, D-0001 to D-0021 and D-0027a are done.
 - [ ] D-0025 fp64 (optional)
 - [ ] Issue #1: I-1 answer of the reporter, I-3, I-4 (§6.11)
 - [ ] 9.5 gate G4
-- [ ] Phase 7: P-1 to P-6
-- [ ] Phase 8: Wine ARM64EC, FEX modules, DXVK and vkd3d, samples, Steam, E10
+- [ ] Phase 7: P-1 to P-8
+- [x] Phase 8: E10, with DroidDeck's Steam, Wine, FEX, DXVK and vkd3d-proton instead of our own
 - [ ] Phase 9: Termux on the new series, shim deleted, docs
 
 ---

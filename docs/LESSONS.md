@@ -94,7 +94,7 @@ Mesa asks that AI tools do not change `src/panfrost`, `src/poly` or `src/gallium
   - Tried without effect: zeroing the tiler contexts before the release; the release as the last instruction; pauses before (worse: up to 47 per 1,000) and after it; `FINISH_FRAGMENT` deferred, with a wait; drawing and releasing in two runs of the handler. Not allowed in the handler: `REQ_RESOURCE` (0x49), `PROT_REGION`; releasing chunk by chunk faults, because a chunk's header is not a plain pointer to the next.
   - What we did instead: the limit is 256 chunks (512 MiB) since patch 0110, so that a real program hardly ever needs the handler. That is not slower.
 - **`PANVK_TILER_MAX_CHUNKS=2` tests must have the GPU for themselves.** `ir_test` takes a lock for its GPU part, so its four parts still share the CPU work.
-- **Overlapping viewports: the order of the primitives is wrong, with every heap size** (2 of 572 cases of `ir-test`). A draw that writes `gl_ViewportIndex` is rasterized once for each viewport, so in a pixel that belongs to two viewports the later viewport wins, not the later primitive. That is a limit of D-0021; programs rarely let viewports overlap.
+- **Overlapping viewports: the order of the primitives is wrong, with every heap size** (2 of 572 cases of `ir-test`). A draw that writes `gl_ViewportIndex` is rasterized once for each viewport, so in a pixel that belongs to two viewports the later viewport wins, not the later primitive. That is a limit of D-0021, since patch 0147 for vertex and tessellation shaders too; programs rarely let viewports overlap.
 
 ### Shaders that write memory, and tessellation (2026-12-23, `tools/gfx-test`)
 - **v14 runs the vertex shader of a visible vertex twice** (position, then varyings), and may start a run over while other programs use the GPU. So a counter in a vertex shader ended at twice the number, and even stores that only the position run may do happened twice now and then (6 processes at once show it). Such a shader has to run as a compute shader.
@@ -113,6 +113,13 @@ Mesa asks that AI tools do not change `src/panfrost`, `src/poly` or `src/gallium
 - **With clip or cull distances in the fragment shader, "early" must come after them:** a pixel that is clipped may neither store nor count nor write depth. So the depth test moves into the shader in that case.
 - **A draw without a fragment shader was not clipped at all:** nothing asked the distances. It gets a small shader of the driver's own; so do depth bounds without a fragment shader.
 - Depth bounds do not exist in the GPU. The shader reads the stored depth from the tile and drops the samples outside. Only pipelines that use them get this second shader, made on first use.
+
+### Direct3D 12 through vkd3d-proton (2026-12-24, patches 0146 and 0147)
+- **A feature bit alone can keep a whole API out.** The driver did robust image reads right all along, but said no to `robustImageAccess2`. Compare the bits with the hard requirements of DXVK and vkd3d-proton (`device.c`) after each driver change, not once.
+- **vkd3d-proton refuses single pipelines too** (`d3d12_device_validate_shader_meta()`, error 0x80070057): a shader that writes the layer *or* the viewport index needs both features. The program starts, but parts of the picture are missing: read its log before believing a picture.
+- **On this hardware `gl_ViewportIndex` has no place of its own among the varyings**: Mesa's table gives it the byte of `gl_Layer`. The driver draws once for each viewport, so the fragment shader takes the index from there.
+- **CTS has no case with several viewports and an indirect draw.** Drawing a second time needs the tables of the first time back, because an indirect draw moves on through them, and primitives must be counted once. `tools/gfx-test vport` checks both; it fails with 932 wrong pixels, or four times the primitives, when either is taken out of the driver.
+- vkd3d-proton's own messages cannot be seen in DroidDeck 0.8.0085: it sets `VKD3D_LOG_FILE` to a Linux path, which a Windows program cannot open.
 
 ### Vertex shaders that write memory: two cases the first version forgot (2026-12-24, `tools/gfx-test view`)
 - **A draw that produces no position was skipped as a whole,** and with it the stores of its vertex shader. Skipping is only right if no stage writes memory.
@@ -281,3 +288,14 @@ Results: [tools/bcn-test](../tools/bcn-test/README.md). What to remember for the
 - The border colour is used in the channels the *BC format* has. When BC1_RGB is kept as RGBA8, the view's swizzle must put 1 into alpha. CTS did not notice; `tools/bcn-test/bcn_border.c` does.
 - vkd3d-proton does not clear new memory. A test that expects zeros finds "errors" of its own.
 - A test copy whose result nobody reads is not a test.
+
+## Steam and games in DroidDeck (2026-12-24)
+- **A still menu sends no frames.** A low number in the app's `[stats]` lines means slow only while something moves.
+- **8 fps in Steam's menu was software compositing**, not the driver: one thread (`VizCompositorTh`) took 120 ms per frame. `DD_STEAM_SOFT_COMPOSITING=0` gave 100 and more.
+- **The phone caps the CPU clock by the name of the app in front:** 1.85 of 4.21 GHz for DroidDeck and Termux, all of it for benchmark names (the same busy loop from adb). The variant `com.ludashi.benchmark` therefore runs faster and gets hot: 45 C after a few minutes.
+- **ANGLE's Vulkan back end cannot draw Steam's windows on X11:** it offers only the visual of the root window (depth 24), Chromium's windows have depth 32, and Chromium goes back to the CPU without a word (`EGL_BAD_CONFIG` in its log). Seen with lavapipe on the PC too, so no driver can fix it. ANGLE on OpenGL through zink is the way that works.
+- **Memory for something that may be used is not free.** Every image with the flag of `VK_EXT_multisampled_render_to_single_sampled` got hidden 2x to 16x images: 27 to 30 times its size, and the phone froze (patch 0141).
+- **32-bit programs under Wine need graphics memory below 4 GB.** kbase refuses `MAP_FIXED` and `mremap()` of its own mappings; dma-bufs can be mapped anywhere (patches 0143 to 0145).
+- Read an app's source at the tag that is installed, not at `main`: they differed twice.
+- simpleperf and `run-as` are refused for the app. What works from adb: `atrace` (sched, freq, sync), `dumpsys gpu --gpumem` (graphics memory of each program), `/proc/meminfo`, `logcat`.
+- After an app was left hot, look at what still runs before blaming the last test: here it was the app's own shader translation in the background.

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: theonuverse <93664486+theonuverse@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 20:25:54 +0100
-Subject: [PATCH 143/145] panfrost/kmod: kbase: memory for CPU mappings at a
+Subject: [PATCH 143/147] panfrost/kmod: kbase: memory for CPU mappings at a
  given address
 
 What: PAN_KMOD_BO_FLAG_PLACED_MMAP asks for a buffer object that

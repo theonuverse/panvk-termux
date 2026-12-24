@@ -84,7 +84,17 @@ CPU core does nothing but run the game's main thread. At 48.5 C it is 54 fps: th
 average instead of 4.0. The game takes 1.6 GB, all GPU memory together was at most 2.2 GB.
 
 **How to Fish** (64-bit, Unity, Direct3D 11 through DXVK, same day) runs at 61 to 69 fps in its menu, battery 42 to 43 C. Its start option
-`-force-d3d12` does nothing: DXVK still draws it, so it is no test for Direct3D 12. No game with Direct3D 12 has run yet.
+`-force-d3d12` does nothing: DXVK still draws it, so it is no test for Direct3D 12.
+
+After every import DroidDeck translates the shaders of the installed games again in the background, with four processes at full load: the
+battery went past 46 C on the home screen. It stops when the app is ended; whether it ends by itself was not waited for.
+
+**Direct3D 12** (vkd3d-proton) needed two features that the driver could do but did not have. `robustImageAccess2` was only not
+switched on (patch 0146): without it vkd3d-proton refuses the device, and the program says it found no graphics card. And a vertex
+shader that writes the layer needs `shaderOutputViewportIndex` as well, or the pipeline is refused with 0x80070057 (patch 0147).
+**Wicked Engine** (Steam app 1967460, free, 591 MB, needs Direct3D 12; same day) runs with them and refuses no pipeline: its scene Sponza is
+drawn right at 16 fps (2772x1280, default effects, battery 38 to 43 C in two minutes), a burning figure at 80 fps. All its graphics memory was
+at most 1.5 GB and did not grow; 2.1 GB stayed free. In its window the red book opens the log: red lines are errors.
 
 **Seen once: Steam closes itself about two seconds after its start** (DroidDeck 0.8.0085, 2026-12-24, 21:29 to 21:37: 6 of 6 starts, with the driver that had
 worked before). gamescope ended without an error while Steam's start script still ran. The next start had `DD_SPAWN_DAEMONS=0` in `droiddeck-env`, which keeps
@@ -243,4 +253,6 @@ have, and uses the missing type unchecked. DroidDeck's own gamescope checks it, 
 | [0143](patches/0143-panfrost-kmod-kbase-memory-for-CPU-mappings-at-a-giv.patch) | panfrost/kmod: kbase: memory for CPU mappings at a given address |
 | [0144](patches/0144-panvk-make-shareable-memory-as-coherent-as-its-memor.patch) | panvk: make shareable memory as coherent as its memory type says |
 | [0145](patches/0145-panvk-VK_EXT_map_memory_placed-on-kbase.patch) | panvk: VK_EXT_map_memory_placed on kbase |
+| [0146](patches/0146-panvk-advertise-robustImageAccess2-on-v11-and-later.patch) | panvk: advertise robustImageAccess2 on v11 and later |
+| [0147](patches/0147-panvk-gl_ViewportIndex-and-gl_Layer-from-vertex-and-.patch) | panvk: gl_ViewportIndex and gl_Layer from vertex and tessellation shaders |
 <!-- /patches -->

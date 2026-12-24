@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theonuverse <93664486+theonuverse@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 22:54:10 +0100
+Subject: [PATCH 147/147] panvk: gl_ViewportIndex and gl_Layer from vertex and
+ tessellation shaders
+
+What: shaderOutputViewportIndex and VK_EXT_shader_viewport_index_layer on v14.
+Why: vkd3d-proton refuses every pipeline whose vertex shader writes the layer or the
+ viewport index if the device lacks one of the two. Wicked Engine's objects, lights and
+ particles do so.
+How: The draw already runs once per viewport when a geometry shader writes the index,
+ and panvk_nir_lower_viewport_filter() drops the vertices of the other viewports. Both
+ now look at the hardware vertex shader, whichever stage it comes from. Primitives are
+ counted in the first pass only, and an indirect draw gets its tables back before the
+ next pass. The fragment shader takes the index from the pass: stored as a varying it
+ had the place of gl_Layer, and the compiler stopped at its 8-bit format.
+Reference: Vulkan spec, "Controlling the Viewport"; vkd3d-proton, libs/vkd3d/state.c.
+Tested: Mali-G1-Ultra (v14), Android 17: 13533 CTS cases, all about viewport index and
+ layer plus every fourteenth about draws, tessellation, geometry, transform feedback,
+ multiview and dynamic state: 5884 pass, 1 fails, and did so before (depth bias on
+ triangles drawn as lines). Wicked Engine (Direct3D 12) refuses no pipeline any more;
+ its Sponza scene is drawn right.
+No functional change on: v10 to v13, where the features stay off.
+Generated-by: LLM
+
+Signed-off-by: theonuverse <93664486+theonuverse@users.noreply.github.com>
+---
+ src/panfrost/compiler/pan_compiler.h          |  6 +--
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   | 16 ++++---
+ .../vulkan/panvk_vX_physical_device.c         |  5 ++-
+ src/panfrost/vulkan/panvk_vX_shader.c         | 44 ++++++++++++++++---
+ 4 files changed, 56 insertions(+), 15 deletions(-)
+
+diff --git a/src/panfrost/compiler/pan_compiler.h b/src/panfrost/compiler/pan_compiler.h
+index d2632957061..b18acd20509 100644
+--- a/src/panfrost/compiler/pan_compiler.h
++++ b/src/panfrost/compiler/pan_compiler.h
+@@ -476,9 +476,9 @@ struct pan_shader_info {
+          uint8_t clip_distances;
+          uint8_t cull_distances;
+ 
+-         /* panvk: GS rasterization shader that writes gl_ViewportIndex; it
+-          * only keeps the primitives of viewport sysval vs.viewport_pass, and
+-          * the draw runs once per viewport. */
++         /* panvk: hardware vertex stage that writes gl_ViewportIndex; it only
++          * keeps the primitives of viewport sysval vs.viewport_pass, and the
++          * draw runs once per viewport. */
+          bool viewport_filter;
+ 
+          /* True if this shader needs the extended FIFO format for
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 726e95c6775..7c1823be99d 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -5236,12 +5236,12 @@ panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
+    if (skip_raster)
+       goto out;
+ 
+-   /* A GS that writes gl_ViewportIndex: one rasterization pass per viewport
+-    * (see panvk_nir_lower_viewport_filter). */
++   /* The last geometry stage writes gl_ViewportIndex: one rasterization pass
++    * per viewport (see panvk_nir_lower_viewport_filter). */
+    const struct vk_viewport_state *vps = &cmdbuf->vk.dynamic_graphics_state.vp;
+    const unsigned passes =
+-      gs && panvk_rast_gs_variant(gs)->info.vs.viewport_filter &&
+-            vps->viewport_count > 1 ? vps->viewport_count : 1;
++      get_hw_vs(cmdbuf)->info.vs.viewport_filter && vps->viewport_count > 1
++         ? vps->viewport_count : 1;
+ 
+    for (unsigned pass = 0; pass < passes; pass++) {
+       if (pass > 0) {
+@@ -5251,6 +5251,12 @@ panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
+          BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
+                     MESA_VK_DYNAMIC_VP_SCISSORS);
+          panvk_per_arch(cmd_prepare_draw_sysvals)(cmdbuf, &draw, fs);
++
++         /* launch_indirect_draw() moved VERTEX_SRT and VERTEX_FAU on */
++         if (draw.indirect.buffer_dev_addr) {
++            gfx_state_set_dirty(cmdbuf, DESC_STATE);
++            gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
++         }
+       }
+ 
+       result = prepare_draw(cmdbuf, &draw);
+@@ -5258,7 +5264,7 @@ panvk_cmd_draw_inner(struct panvk_cmd_buffer *cmdbuf,
+          break;
+ 
+       /* With a geometry shader the pre-GS kernel counts the primitives */
+-      if (!gs)
++      if (!gs && pass == 0)
+          update_prims_generated_query(cmdbuf, &draw);
+ 
+       if (draw.indirect.buffer_dev_addr)
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index e09f863aff4..4b68660827f 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -228,6 +228,8 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_shader_subgroup_vote = true,
+       .EXT_shader_tile_image = PAN_ARCH >= 9,
+       .EXT_shader_uniform_buffer_unsized_array = true,
++      .EXT_shader_viewport_index_layer =
++         PAN_ARCH >= 14 && instance->drirc.misc.enable_gs_xfb,
+       .EXT_subgroup_size_control = true,
+ #ifdef PANVK_USE_WSI_PLATFORM
+       .EXT_swapchain_maintenance1 = true,
+@@ -446,7 +448,8 @@ panvk_per_arch(get_physical_device_features)(
+       .vulkanMemoryModel = true,
+       .vulkanMemoryModelDeviceScope = true,
+       .vulkanMemoryModelAvailabilityVisibilityChains = true,
+-      .shaderOutputViewportIndex = false,
++      .shaderOutputViewportIndex =
++         PAN_ARCH >= 14 && instance->drirc.misc.enable_gs_xfb,
+       .shaderOutputLayer = PAN_ARCH >= 10,
+       .subgroupBroadcastDynamicId = true,
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 1228b038af2..c6a60715c58 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1400,12 +1400,17 @@ panvk_fs_info_with_clip_discard(const struct pan_shader_info *info)
+ }
+ 
+ /* Multiple viewports: Mali has one viewport transform, viewport box and
+- * scissor per draw. A GS draw that writes gl_ViewportIndex runs once per
++ * scissor per draw. A draw that writes gl_ViewportIndex runs once per
+  * viewport (sysval vs.viewport_pass, with that viewport's transform and
+- * scissor); the GS rasterization shader kills the vertices of other
+- * viewports by making x and y NaN, so their primitives are dropped. (w alone
+- * is not enough: the viewport transform clamps 1/w to a number.) poly's rast
+- * shader stores all outputs in one block at its end.
++ * scissor); the hardware vertex shader (of a geometry shader, that is the
++ * rasterization shader) kills the vertices of other viewports by making x and
++ * y NaN, so their primitives are dropped. (w alone is not enough: the viewport
++ * transform clamps 1/w to a number.) All outputs are stored in one block at
++ * the end of the shader: poly does it, and nir_lower_io_vars_to_temporaries()
++ * for vertex shaders.
++ *
++ * The index itself is not stored. The hardware has no use for it, its place is
++ * the one of gl_Layer, and the fragment shader knows it from the pass.
+  */
+ static bool
+ panvk_nir_lower_viewport_filter(nir_shader *nir)
+@@ -1457,9 +1462,27 @@ panvk_nir_lower_viewport_filter(nir_shader *nir)
+       b.cursor = nir_after_instr(&store->instr);
+    }
+ 
++   nir_instr_remove(&vp_store->instr);
++   nir->info.outputs_written &= ~VARYING_BIT_VIEWPORT;
++
+    return nir_progress(true, impl, nir_metadata_control_flow);
+ }
+ 
++/* gl_ViewportIndex in a fragment shader: 0 if no stage before writes it */
++static bool
++panvk_nir_lower_fs_viewport_index(nir_builder *b, nir_intrinsic_instr *intr,
++                                  UNUSED void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_input ||
++       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_VIEWPORT)
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *pass = load_sysval(b, graphics, 32, vs.viewport_pass);
++   nir_def_replace(&intr->def, nir_u2uN(b, pass, intr->def.bit_size));
++   return true;
++}
++
+ #endif
+ 
+ static VkResult
+@@ -2564,8 +2587,11 @@ panvk_compile_shader(struct panvk_device *dev,
+ #if PAN_ARCH >= 10
+          const unsigned clip_dists = nir->info.clip_distance_array_size;
+          const unsigned cull_dists = nir->info.cull_distance_array_size;
+-         if (v == PANVK_VS_VARIANT_HW)
++         bool viewport_filter = false;
++         if (v == PANVK_VS_VARIANT_HW) {
+             panvk_nir_lower_clip_cull_vs(nir, clip_dists, cull_dists);
++            NIR_PASS(viewport_filter, nir, panvk_nir_lower_viewport_filter);
++         }
+ #endif
+ 
+          /* TODO: mediump IO with SW VS and libpoly */
+@@ -2616,6 +2642,7 @@ panvk_compile_shader(struct panvk_device *dev,
+          if (v == PANVK_VS_VARIANT_HW) {
+             variant->info.vs.clip_distances = clip_dists;
+             variant->info.vs.cull_distances = cull_dists;
++            variant->info.vs.viewport_filter = viewport_filter;
+          }
+ #endif
+       }
+@@ -2824,6 +2851,11 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+       nir_assign_io_var_locations(nir, nir_var_shader_out);
+       panvk_lower_nir_io(nir);
++#if PAN_ARCH >= 10
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
++               panvk_nir_lower_fs_viewport_index, nir_metadata_control_flow,
++               NULL);
++#endif
+       pan_nir_lower_mediump_io(nir);
+ 
+       struct panvk_fs_late_info late = {

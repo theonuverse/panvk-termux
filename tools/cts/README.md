@@ -7,6 +7,8 @@ Goal: at least 99.5 % of the Vulkan 1.4 cases that run pass on the Mali-G1-Ultra
 
 **The DroidDeck package `f80a5b32` (patches 0001 to 0145, glibc half), 2026-12-24:** the same 56,525 cases, each with the same result as `1.pave6` from CI: 20,004 pass, **0 fail**, 36,521 not supported. All 6,736 cases about memory (mapping, `map2`, placed maps, external memory): 5,625 pass, **0 fail**. `tools/ir-test/run.sh ms2ss`: 96 of 96 right.
 
+**Its successor `005fc7c5` (patches 0001 to 0147, glibc half), 2026-12-24**, only what the two new patches touch: all 96,080 cases about robustness: 39,856 pass, **0 fail** (every twelfth ran with patch 0146 alone). All cases about viewport index and layer plus every 14th about draws, tessellation, geometry, transform feedback, multiview and dynamic state, 13,533 together: 5,884 pass, **1 fail**, 7,648 not supported. The one that fails did so before: `draw.renderpass.depth_bias.depth_bias_triangle_list_line` (and `_point`, which was not in the sample); they are outside of the 1/64 and 1/16 samples. Our own tests: `tools/gfx-test/run.sh vport` 30, `view` 720 and `gs` 1,008 right, 0 wrong.
+
 **The development build of the same sources, 2026-12-23 and 24:**
 
 | What | Pass | Fail | Not supported |
