@@ -18,13 +18,17 @@ It was called `panvk-termux` before 2026-12-25. Termux is only one of the places
 
 | Where | What you get | State |
 |---|---|---|
-| **Termux** | XFCE and Wayland programs straight in Termux, no proot | Released: the quick start below |
+| **Termux** | XFCE and Wayland programs straight in Termux, no proot | Released, for now with a temporary driver (see below) |
 | **Fedora 45 in `proot-distro`** | KDE Plasma 6 in Pave, OpenGL through Zink, the driver as an RPM | In development |
 | **[DroidDeck](driver/README.md#droiddeck-steam-on-android)** | Steam and Windows games with DXVK and vkd3d-proton; the driver as a zip to import | In development |
 
-Fedora and DroidDeck use this project's own patch series on upstream Mesa ([`driver/`](driver/README.md)). The Termux release still
-uses zenithblue's [panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android) with our patches on top
-([`patches/`](patches/mesa)). PanVKbase is not made by them, nor by Mesa or Arm: please report problems with it here.
+Fedora and DroidDeck use this project's own driver, a patch series on upstream Mesa ([`driver/`](driver/README.md)).
+
+> **The driver in the Termux release is temporary.** It is a quick solution to have something that works: zenithblue's
+> [panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android) with our patches on top ([`patches/`](patches/mesa)).
+> It will not stay. The goal is to port our own driver to Termux properly and replace it; the new driver already builds there.
+
+PanVKbase is not made by zenithblue, Mesa or Arm: please report problems with it here.
 
 ## Quick start (Termux)
 
@@ -107,7 +111,7 @@ Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 17). Last updat
 
 1. A pre-release of the new driver for Fedora and DroidDeck.
 2. Performance: Plasma's effects at the display rate, then games.
-3. The Termux path brought in line with the new driver.
+3. Our own driver in Termux too, in place of the temporary one.
 
 What is known to be missing from the Termux desktop is in the [user guide](docs/USER-GUIDE.md#known-limits).
 
