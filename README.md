@@ -1,35 +1,41 @@
 <p align="center">
-  <img src="docs/images/banner.svg" width="100%" alt="panvk-termux: a Linux desktop on your phone's GPU. No root.">
+  <img src="docs/images/banner.svg" width="100%" alt="PanVKbase: Vulkan and a Linux desktop on Mali phones. No root.">
 </p>
 
 <p align="center">
-  <a href="https://github.com/theonuverse/panvk-termux/releases/latest"><img src="https://img.shields.io/github/v/release/theonuverse/panvk-termux?color=212121&label=release" alt="Latest release"></a>
-  <a href="https://github.com/theonuverse/panvk-termux/actions/workflows/ci.yml"><img src="https://github.com/theonuverse/panvk-termux/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/theonuverse/panvkbase/releases/latest"><img src="https://img.shields.io/github/v/release/theonuverse/panvkbase?color=212121&label=release" alt="Latest release"></a>
+  <a href="https://github.com/theonuverse/panvkbase/actions/workflows/ci.yml"><img src="https://github.com/theonuverse/panvkbase/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/Android-10%2B-212121" alt="Android 10 or newer">
   <img src="https://img.shields.io/badge/GPU-Mali%20(kbase)-424242" alt="Mali GPUs">
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/theonuverse/panvk-termux?color=424242" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/theonuverse/panvkbase?color=424242" alt="License"></a>
 </p>
 
-Run Linux desktop programs on a phone, drawn by the phone's own GPU. A Wayland compositor (Pave) with windows, a panel, a
-keyboard, touch and clipboard, plus a Vulkan driver (PanVK) for Mali GPUs that talks to the phone's own `mali_kbase` kernel driver.
-No root and no virtual machine.
+**PanVKbase** (PanVK + kbase) is Vulkan for Android phones with a Mali GPU: Mesa's PanVK driver, running on `mali_kbase`, the
+kernel driver these phones already have. No root, no other kernel, no virtual machine. With it comes **Pave**, an Android app that shows a whole Linux
+desktop drawn by that driver: windows, a panel, a keyboard, touch and clipboard.
 
-There are two ways to use it:
+It was called `panvk-termux` before 2026-12-25. Termux is only one of the places it runs in now:
 
-- **In Termux** (released): XFCE and Wayland programs run straight in Termux, no proot. This is what the quick start installs.
-- **KDE Plasma in a Fedora guest** (in development, not released yet): a Fedora 45 `proot-distro` container runs Plasma 6, with
-  KWin nested in Pave, OpenGL through Zink and our driver as a Fedora RPM. See [Status](#status).
+| Where | What you get | State |
+|---|---|---|
+| **Termux** | XFCE and Wayland programs straight in Termux, no proot | Released: the quick start below |
+| **Fedora 45 in `proot-distro`** | KDE Plasma 6 in Pave, OpenGL through Zink, the driver as an RPM | In development |
+| **[DroidDeck](driver/README.md#droiddeck-steam-on-android)** | Steam and Windows games with DXVK and vkd3d-proton; the driver as a zip to import | In development |
 
-## Quick start
+Fedora and DroidDeck use this project's own patch series on upstream Mesa ([`driver/`](driver/README.md)). The Termux release still
+uses zenithblue's [panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android) with our patches on top
+([`patches/`](patches/mesa)). PanVKbase is not made by them, nor by Mesa or Arm: please report problems with it here.
+
+## Quick start (Termux)
 
 In Termux:
 
 ```sh
-curl -fsSL theonuverse.github.io/panvk-termux/setup | bash
+curl -fsSL theonuverse.github.io/panvkbase/setup | bash
 ```
 
 The script enables Termux's x11 repository, installs the driver and the `pave` command, and allows external apps. Then install the
-Pave app (the Wayland compositor), a file of the [latest release](https://github.com/theonuverse/panvk-termux/releases/latest) (`pave.apk`;
+Pave app (the Wayland compositor), a file of the [latest release](https://github.com/theonuverse/panvkbase/releases/latest) (`pave.apk`;
 Android asks you to confirm). Run `pave` for a small menu: `d` picks an installed desktop, `s` starts it. `pave start xfce`
 starts a whole XFCE desktop (`pkg install xfce4` first); `pave run <program>` runs any Wayland program. The [user guide](docs/USER-GUIDE.md) covers the app: windows, keys, touch and what to do when something goes wrong.
 
@@ -66,22 +72,24 @@ starts a whole XFCE desktop (`pkg install xfce4` first); `pave run <program>` ru
 
 - A 64-bit ARM phone with a **Mali** GPU and the `mali_kbase` kernel driver, Android 10 or newer. Tested on one phone only: Xiaomi 17T Pro
   (Mali-G1-Ultra, Android 17; Android 16 before).
+- For the new driver (Fedora, DroidDeck): a Mali with a command stream frontend (CSF), the generation of the Mali-G710 or newer.
 - **Termux from GitHub** (or F-Droid builds with the same signature). The app shares Termux's user id, so it installs only next to a
   Termux signed with the same key. The Google Play build does not work.
 - A few Termux packages; the guide lists them.
 
 ## Status
 
-Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 17). Last updated 2026-12-24.
+Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 17). Last updated 2026-12-25.
 
 **Works and is tested**
 
 | Area | State |
 |---|---|
 | Termux desktop | XFCE, GTK 4, Chromium, X11 programs, input, clipboard, rotation, background and foreground cycles: a suite of 40 tests on a real phone. |
-| Driver (Fedora series, `driver/`) | PanVK on `mali_kbase` (CSF): Vulkan 1.4, not certified. Every 16th case of the Vulkan CTS (200,809 cases): 61,402 pass, 0 fail, the rest not supported. The full list has not been run. |
+| Driver (Fedora series, `driver/`) | PanVK on `mali_kbase` (CSF): Vulkan 1.4, not certified. The full Vulkan CTS ran with package `1.pave7`: 3,214,535 cases, 1,036,540 pass, [3 fail](tools/cts/README.md), the rest not supported, no crash. |
 | Driver features (Fedora series) | BC1 to BC7 textures (the GPU has none: decoded exactly; two opt-in modes save memory), tessellation and geometry shaders, stores in vertex shaders, transform feedback, depth bounds, line and point polygon modes, clip and cull distances, 16 viewports. |
-| DirectX | DXVK reports Direct3D 11 feature level 11_1, vkd3d Direct3D 12 level 11_0. Our own Direct3D 8 to 12 test cubes run (`tools/dxcube`). No game yet. |
+| DirectX | DXVK reports Direct3D 11 feature level 11_1, vkd3d Direct3D 12 level 11_0. Our own Direct3D 8 to 12 test programs run (`tools/dxcube`). |
+| Games | In DroidDeck: Steam, Half-Life, Half-Life 2, How to Fish, and the 3D editor Wicked Engine (Direct3D 12). [Frame rates](docs/STATUS.md#games-phase-8-e10). |
 | OpenGL | Zink on our driver: OpenGL 4.6 and OpenGL ES 3.2 for programs. |
 | KDE Plasma 6 | Runs nested in Pave on the GPU: wallpaper, panel, windows, X11 programs with Vulkan and OpenGL (with our builds of [Xwayland](xwayland/README.md) and [Mesa](mesa/README.md)), Firefox (software-rendered). 30 minutes of glmark2 inside Plasma with no crash. glmark2 and vkmark run inside Plasma. |
 | Packaging | The driver as an RPM (`pave-mesa-vulkan-panvk`) built by CI and on the phone; installs beside Fedora's Mesa without touching it. |
@@ -97,8 +105,8 @@ Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 17). Last updat
 
 **Coming next** (from the [plan](docs/PLAN-FEDORA-PANVK.md))
 
-1. Conformance: the full Vulkan CTS at 99.5 % or better. Then a release of the Fedora/Plasma path.
-2. Performance (Plasma effects at the display rate), then games: Steam, Proton, FEX, DXVK and vkd3d-proton.
+1. A pre-release of the new driver for Fedora and DroidDeck.
+2. Performance: Plasma's effects at the display rate, then games.
 3. The Termux path brought in line with the new driver.
 
 What is known to be missing from the Termux desktop is in the [user guide](docs/USER-GUIDE.md#known-limits).

@@ -1,4 +1,4 @@
-# Publishes the landing page and the one-line setup script (theonuverse.github.io/panvk-termux/setup).
+# Publishes the landing page and the one-line setup script (theonuverse.github.io/panvkbase/setup).
 # Needs Settings -> Pages -> Source: GitHub Actions.
 name: pages
 on:

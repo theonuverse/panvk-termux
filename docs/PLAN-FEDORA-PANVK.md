@@ -614,7 +614,7 @@ A render pass whose geometry does not fit in the tiler heap must be drawn in sev
 
 ### 6.11 Field report: kernel crash under sustained Zink rendering (GitHub issue #1)
 
-Issue [#1](https://github.com/theonuverse/panvk-termux/issues/1), opened 2026-12-15 by an outside user, taken seriously by the owner. A driver bug that reboots the device is worse than any missing feature, and Plasma through Zink (§9) is the same workload.
+Issue [#1](https://github.com/theonuverse/panvkbase/issues/1), opened 2026-12-15 by an outside user, taken seriously by the owner. A driver bug that reboots the device is worse than any missing feature, and Plasma through Zink (§9) is the same workload.
 
 **What was reported (not yet verified by us):**
 - Samsung SM-X230, MT6878, Mali-G615 MC2, Android 16, kernel 6.1.145, kbase CSF uAPI 1.21. Driver: PanVK 26.3.1-2 (Mesa 26.3.0-devel p0175), which looks like the existing Termux-side series, not the new one from §6. Confirm which build it was.

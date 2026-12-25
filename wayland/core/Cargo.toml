@@ -2,7 +2,7 @@
 name = "twl-core"
 version = "0.1.0"
 edition = "2021"
-description = "Wayland compositor core for panvk-termux"
+description = "Wayland compositor core of Pave (PanVKbase)"
 
 [lib]
 name = "twl_core"

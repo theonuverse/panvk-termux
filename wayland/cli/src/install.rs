@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-const DEFAULT_URL: &str = "https://github.com/theonuverse/panvk-termux/releases/latest/download";
+const DEFAULT_URL: &str = "https://github.com/theonuverse/panvkbase/releases/latest/download";
 
 pub struct Bundle {
     pub name: &'static str,

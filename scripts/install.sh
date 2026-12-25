@@ -1,14 +1,14 @@
 #!/data/data/com.termux/files/usr/bin/sh
 # Installs the Termux side of Pave from the latest release: the PanVK driver package, the pave command and the
 # render-node shim. The Android app is not installed by this script: it is a file of the same release that you install yourself.
-#   curl -fsSL theonuverse.github.io/panvk-termux/setup | bash
+#   curl -fsSL theonuverse.github.io/panvkbase/setup | bash
 #   bash install.sh <folder>    from a folder that already holds the release files
 # TWL_RELEASE_URL: another place to download from (a tag's download URL, a mirror).
 # Everything runs inside main so that a cut-off download of this script does nothing.
 set -eu
 
 main() {
-  url=${TWL_RELEASE_URL:-https://github.com/theonuverse/panvk-termux/releases/latest/download}
+  url=${TWL_RELEASE_URL:-https://github.com/theonuverse/panvkbase/releases/latest/download}
   files="panvk.deb pave libtwl-drm.so libgbm.so.1 libtwl-udev.so libEGL_twl.so"
   [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/bin" ] || die "this is not Termux (PREFIX is not set)"
   [ "$(uname -m)" = aarch64 ] || die "only 64-bit ARM phones are supported"

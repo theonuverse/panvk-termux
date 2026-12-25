@@ -1,6 +1,6 @@
 # Status and handoff
 
-Only the current state, written 2026-12-25. The plan is [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md). How each step went, with all measurements, is in git: `git show ca5d9e7:docs/STATUS.md`.
+Only the current state, written 2026-12-25. The project is called PanVKbase since that day (before: `panvk-termux`); the app and its command stay Pave, the packages keep their names. The plan is [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md). How each step went, with all measurements, is in git: `git show ca5d9e7:docs/STATUS.md`.
 
 ## Next session: start here
 **The driver can do what was planned for it and is installed as `1.pave7`. Phase 8 (games) is done** (see "Games" below). Recommended order, one session each:

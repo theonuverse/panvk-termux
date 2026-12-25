@@ -1,6 +1,6 @@
 # wayland/
 
-Wayland compositor for panvk-termux. `core/` is Rust (wayland-server + a Vulkan renderer, JNI for Android); `app/` is the Kotlin shell
+Pave, the Wayland compositor and Android app of PanVKbase. `core/` is Rust (wayland-server + a Vulkan renderer, JNI for Android); `app/` is the Kotlin shell
 (one SurfaceView, input forwarding, a Jetpack Compose Material 3 Expressive settings screen), built with Gradle by `build.sh`.
 
 | Protocol | Status |
