@@ -5,11 +5,11 @@ Only the current state, written 2026-12-24. The plan is [PLAN-FEDORA-PANVK.md](P
 ## Next session: start here
 **The driver can do what was planned for it and is installed as `1.pave6`. Phase 8 (games) is done** (see "Games" below). Recommended order, one session each:
 
-1. The new package in Fedora (Opus, high). The depth bias bug is fixed (patch 0148, 2026-12-25), committed but not pushed. CI has to build the package again: its `1.pave7` of 2026-12-24 has patches 0001 to 0147 only and was never installed.
+1. Install the new package in Fedora (Opus, high; ask first). CI built `1.pave7` with patches 0001 to 0148 on 2026-12-25 (run 51686431330, SHA-256 `cb34a5560cb48126dc82b0c9192bfa5c2df642239820502dc14146899f5457f4`; not the `1.pave7` of the day before, which ends at 0147). It is unpacked in the guest's `~/pave-rpm/t7` and tested from there: CTS, Direct3D 11 and 12, speed as before ([results](../tools/cts/README.md)). Left: the installation, then Plasma and an X11 program on it.
 2. A pre-release made by hand (Sonnet, medium), **not with a `v` tag**: `release.yml` would publish the old Termux driver, and nothing of KWin, Xwayland and Mesa for Fedora. A pre-release keeps `v0.1.7` as the latest, which the installer downloads.
 3. Phase 7, KWin first (Opus, high).
 4. Phase 9 (Sonnet, medium).
-5. The full CTS in one night, 3.5 to 5 hours with two programs at once (Sonnet, medium; failures: Opus, high), then the real release. Last, because its result only counts for the driver that was tested. Ask first. Until then every step that changes the driver runs another sixteenth (`CTS_FRACTION=1,16`, then `2,16` and so on; `0,16` is done).
+5. The full CTS in one night, 3.5 to 5 hours with two programs at once (Sonnet, medium; failures: Opus, high), then the real release. Last, because its result only counts for the driver that was tested. Ask first. Until then every step that changes the driver runs another sixteenth; [tools/cts](../tools/cts/README.md) says which ones are done.
 
 Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git show 56ab472:docs/<name>` with `FINISH-DRIVER.md` (goals, proofs, errors found), `BCN-2X.md` (every BC measurement), `CTS.md`, `RELEASE-NOTES-DRAFT.md`, `XWM.md`, `PROMPT-FINISH-DRIVER.md`.
 
@@ -45,7 +45,7 @@ Wicked Engine is an editor, not a game. No commercial game with Direct3D 12 has 
 - Fedora's `mesa` 26.3.2 with patches 0037 and 0137 (CI's build of 2026-12-24; X11 programs with EGL show their picture in Plasma since then: `es2gears_x11`, `glmark2-es2` on the GPU), `kwin` 6.8.4 with our two patches, and Xwayland 24.1.15 with our DRI3 patch (installed 2026-12-24); all three are excluded from updates in the guest's `dnf.conf`.
 - The Pave app and the `pave` command from this repository, neither released.
 - The installed driver is used by default. The dev driver only with `VK_DRIVER_FILES=~/.local/share/pave-dev/icd.json` (release options: `icd-rel.json`).
-- GitHub's `main` has everything up to patch 0147 (pushed 2026-12-24); commits after it are local until the owner says push. The commits from 2026-12-13 on got new numbers on 2026-12-23: numbers noted before no longer match. The local branches `spike/bc1-speed` and `backup/*` still have the old ones: never push them.
+- GitHub's `main` has everything up to patch 0148 (pushed 2026-12-25); commits after it are local until the owner says push. The commits from 2026-12-13 on got new numbers on 2026-12-23: numbers noted before no longer match. The local branches `spike/bc1-speed` and `backup/*` still have the old ones: never push them.
 
 ## The owner decides
 1. **BC textures:** the four points in [tools/bcn-test](../tools/bcn-test/README.md), above all whether the packed exact mode becomes the default.
