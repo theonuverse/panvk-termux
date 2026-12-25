@@ -153,7 +153,7 @@ Mesa asks that AI tools do not change `src/panfrost`, `src/poly` or `src/gallium
 - To try another Xwayland: put its directory first in `PATH` when the session starts. Start the session through Termux's `proot-distro login ... --no-kill-on-exit`: a login over SSH ends its children when it ends.
 
 ### Test runs
-- **At most three CTS processes at once.** Eleven at the same time filled the memory, and Android ended Termux with everything in it (`LOW_MEMORY`, 2026-12-23). The phone went on.
+- **At most two CTS processes at once.** Eleven at the same time filled the memory, and Android ended Termux with everything in it (`LOW_MEMORY`, 2026-12-23). The phone went on.
 - **Eight CTS cases can take the phone's whole memory:** `renderpasses.dynamic_rendering.*.local_read.max_remapped_attachments_with_gap_write_*` (CTS 1.4.7.2, `vktDynamicRenderingLocalReadTests.cpp`). Two errors in the test, none in the driver:
   - It reads its image buffers from `HOST_CACHED` memory that is not coherent, without `vkInvalidateMappedMemoryRanges` (it invalidates only the other buffers). So it sometimes sees old lines of the CPU's cache: whole rows of 64 bytes. Four of the eight fail almost every time when they run together, one of them about 1 of 15 times in a longer list; `1.pave5` the same.
   - When it prints the difference, the padding of the last row is computed from the rows before it. If the last row is the longest, the number wraps, and it builds a text of 4 GB. Android ended Termux twice on 2026-12-24.

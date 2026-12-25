@@ -9,7 +9,7 @@ Only the current state, written 2026-12-25. The plan is [PLAN-FEDORA-PANVK.md](P
 2. A pre-release made by hand (Sonnet, medium), **not with a `v` tag**: `release.yml` would publish the old Termux driver, and nothing of KWin, Xwayland and Mesa for Fedora. A pre-release keeps `v0.1.7` as the latest, which the installer downloads.
 3. Phase 7, KWin first (Opus, high).
 4. Phase 9 (Sonnet, medium).
-5. The full CTS in one night, 3.5 to 5 hours with two programs at once (Sonnet, medium; failures: Opus, high), then the real release. Last, because its result only counts for the driver that was tested. Ask first. Until then every step that changes the driver runs another sixteenth; [tools/cts](../tools/cts/README.md) says which ones are done.
+5. The real release, with the full CTS once more right before it if the driver has changed (one night, 4 hours with `tools/cts/full.sh`; ask first). It passed with `1.pave7` on 2026-12-25; that result only counts for this driver. Every step that changes the driver runs the groups it touches and one sixteenth ([tools/cts](../tools/cts/README.md)).
 
 Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git show 56ab472:docs/<name>` with `FINISH-DRIVER.md` (goals, proofs, errors found), `BCN-2X.md` (every BC measurement), `CTS.md`, `RELEASE-NOTES-DRAFT.md`, `XWM.md`, `PROMPT-FINISH-DRIVER.md`.
 
@@ -20,7 +20,7 @@ Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git
 | 4 (KWin, Plasma) | Plasma runs on the GPU, nested in Pave. Gate G4 (plan §9.5) waits for KWin's Overview (12 to 29 fps, Phase 7) and Firefox on the GPU |
 | 5 (driver features) | Done, D-0015 to D-0024 and D-0030. All of it is in the installed package |
 | Incremental rendering | Done: every sample compared (D-0027b) |
-| 6 (conformance) | Two sixteenths of the CTS: 0 failures but the missing certification. The full list was never run; the owner put it off |
+| 6 (conformance) | **Done 2026-12-25** (E9): the full CTS with `1.pave7`, 3,214,535 cases: 99.9997 % of those that ran pass, 3 fail, no crash ([which](../tools/cts/README.md)) |
 | 7 (speed) | Not started |
 | 8 (games) | **Done 2026-12-24** (E10), in DroidDeck: Steam, and one title each with OpenGL, Direct3D 9, 11 and 12 |
 | 9 (Termux on the new series) | Not started, but the series builds for Termux (vkmark runs on Pave with it) |
@@ -41,7 +41,7 @@ Steam, How to Fish and Half-Life 2 ran again with `005fc7c5`: 95 to 130 fps in S
 Wicked Engine is an editor, not a game. No commercial game with Direct3D 12 has been tried; what limits Sponza to 16 fps was not measured (Phase 7).
 
 ## What is on the phone
-- **Driver package `1.pave7`** (`driver/patches` 0001 to 0148; 0037 and 0137 are EGL and not part of it; Mesa branch `pave/finish`), installed 2026-12-25, the file CI built (run 51686431330, SHA-256 `cb34a5560cb48126dc82b0c9192bfa5c2df642239820502dc14146899f5457f4`). Not to be confused with the `1.pave7` CI built the day before, which ends at patch 0147. Tested: Plasma, X11 programs (`vkcube --wsi xcb`, `glxgears`), our Direct3D 11 and 12 programs, 257,434 CTS cases, one expected failure for want of a certification ([results](../tools/cts/README.md)). As fast as `1.pave6`: +1.7 % ± 1.9 in vkmark's cube, +1.1 % ± 3.9 in its desktop scene. To go back: `1.pave6` is in the guest's `~/pave-rpm/ci` (CI's file) and `old`.
+- **Driver package `1.pave7`** (`driver/patches` 0001 to 0148; 0037 and 0137 are EGL and not part of it; Mesa branch `pave/finish`), installed 2026-12-25, the file CI built (run 51686431330, SHA-256 `cb34a5560cb48126dc82b0c9192bfa5c2df642239820502dc14146899f5457f4`). Not to be confused with the `1.pave7` CI built the day before, which ends at patch 0147. Tested: Plasma, X11 programs (`vkcube --wsi xcb`, `glxgears`), our Direct3D 11 and 12 programs, the full CTS with 3 known failures ([results](../tools/cts/README.md)). As fast as `1.pave6`: +1.7 % ± 1.9 in vkmark's cube, +1.1 % ± 3.9 in its desktop scene. To go back: `1.pave6` is in the guest's `~/pave-rpm/ci` (CI's file) and `old`.
 - Fedora's `mesa` 26.3.2 with patches 0037 and 0137 (CI's build of 2026-12-24; X11 programs with EGL show their picture in Plasma since then: `es2gears_x11`, `glmark2-es2` on the GPU), `kwin` 6.8.4 with our two patches, and Xwayland 24.1.15 with our DRI3 patch (installed 2026-12-24); all three are excluded from updates in the guest's `dnf.conf`.
 - The Pave app and the `pave` command from this repository, neither released.
 - The installed driver is used by default. The dev driver only with `VK_DRIVER_FILES=~/.local/share/pave-dev/icd.json` (release options: `icd-rel.json`).
@@ -53,7 +53,7 @@ Wicked Engine is an editor, not a game. No commercial game with Direct3D 12 has 
 3. **`plasmashell` after a KWin crash:** nothing restarts it; on a real system systemd does.
 4. **A release** with the Fedora packages. None has them yet; the Termux release (`0.1.7`) stays as it is until the cut-over. For the notes:
    - Use CI's files (`driver-rpm.yml`, `mesa-rpm.yml`) and record their SHA-256, not those built on the phone. The RPMs are unsigned. KWin and Xwayland have no CI build yet.
-   - Say plainly: not certified (conformance version 0.0.0.0), only two sixteenths of the CTS were run, tested on one phone, three games and one 3D editor so far (in DroidDeck), issue #1 is open, and the limits below.
+   - Say plainly: not certified (conformance version 0.0.0.0), the full CTS ran with `1.pave7` (3 of 1,036,545 cases fail; say which), tested on one phone, three games and one 3D editor so far (in DroidDeck), issue #1 is open, and the limits below.
    - Plasma needs our KWin, Xwayland and Fedora's `mesa` with patches 0037 and 0137; the driver package alone does not have them.
 
 ## Known limits of the driver
@@ -71,7 +71,7 @@ Wicked Engine is an editor, not a game. No commercial game with Direct3D 12 has 
 | KWin composites about 44 % slower on OpenGL ES 3.1 | Worked around: drirc keeps `kwin_wayland` on ES 2.0 (patch 0066). Cause unknown. Phase 7 |
 | Fatal queue fault 0x88 with a slow full-screen client on a Pave build without fence waiting | 4 of 4 then, not reproduced since; cause unknown |
 | **Issue #1: reboot or kernel panic on a Mali-G615 tablet under long Zink load** | Plan §6.11. Not reproduced here in two 30-minute runs; questions asked 2026-12-18, waiting for the reporter |
-| Android's SystemUI grew to 8.5 GB after GPU test runs (2026-12-16) | Not reproduced; cause unknown. Check it after every GPU run |
+| Android's SystemUI grew to 8.5 GB after GPU test runs (2026-12-16) | Not reproduced; cause unknown. Before and after the full CTS (2026-12-25): 472 and 598 MB, no such growth. Check it after every GPU run |
 | Steam's menu took up to 3.6 GB of graphics memory while it drew without a pause, right after Half-Life 2 (2026-12-24, 20:55) | Not reproduced the same evening in about 25 minutes: home, library and game page, by touch and by buttons, after Half-Life 2 at 47 C and after How to Fish. It stayed under 0.65 GB. All of it was freed when the picture stood still. Cause unknown, ours or zink's |
 | Flat values are wrong on triangles drawn as lines or points (`VK_POLYGON_MODE_LINE`, `POINT`): every edge and point takes the value of its own vertex, Vulkan wants the one of the triangle's first vertex | Found 2026-12-25 with a throwaway test, right on lavapipe. No case of our CTS samples fails because of it. Our polygon mode shader (`build_polygon_mode_gs()`) copies each vertex as it is; it would have to take flat values from the provoking vertex |
 | How to Fish stood still right after its first picture (2026-12-24, 23:15, the first start after a driver import) | Once in 14 starts; 7 with a warm and 6 without a shader cache ran. All threads waited, no GPU fault. In the good runs gamescope's layer next says "Swapchain received new refresh cycle"; here that never came, so it hung while handing pictures to gamescope. Whose fault is open |

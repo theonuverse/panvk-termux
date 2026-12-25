@@ -587,9 +587,9 @@ A render pass whose geometry does not fit in the tiler heap must be drawn in sev
 - Left: Wine's X11 driver with DXVK (Phase 8).
 
 ### 6.9 Vulkan 1.4 conformance strategy (Phase 6 runs it)
-- **Where it stands, 2026-12-24** (`tools/cts/README.md`): on the driver of `1.pave6`, every 16th case of all groups (200,809 cases): 61,402 pass, 0 fail, 139,407 not supported, 12 minutes in three parts. Also all 1,602 `spirv_assembly.*constant_data*` cases, which used to be left out: 0 fail. The full list has not been run: the owner put it off on 2026-12-24.
+- **Where it stands, 2026-12-25** (`tools/cts/README.md`): the full list ran with `1.pave7`: 3,214,535 cases, 1,036,540 pass, 3 fail, 2,177,990 not supported, no crash, no lost device. E9 is reached for this driver.
 - **Runs:**
-  1. **The full list:** 3,212,943 cases of `vk-default`. At the sample's speed about 3.5 to 5 hours with two programs at once (more are not allowed, LESSONS "Test runs"). Resumable, one part per group, temperature and SystemUI's memory watched. It needs the owner's yes and a phone nobody uses.
+  1. **The full list:** 3,214,543 cases of `vk-default`, about 4 hours with two programs at once (more are not allowed, LESSONS "Test runs"): `tools/cts/full.sh`. It needs the owner's yes and a phone nobody uses. Again for the driver of the real release.
   2. **Targeted runs** per Group B patch, as listed under each patch.
   3. **Again after every new feature:** a feature that is switched on makes thousands of cases run that were "not supported" before.
 - **Triage:** every failure becomes a D-01xx patch or a line in `tools/cts/README.md` with a reason, such as "test expects sparse" or "known kbase limitation".
@@ -843,12 +843,12 @@ Measure before changing anything. Use the tools: `pave status` (fps and frame ti
 | 4 | KWin patch and the Plasma session | §8, §9 | **G4 (E2, E5, E6, E7)** | open: Overview fps, Firefox, issue #1 (§9.5) |
 | 5 | Driver features (Groups B, C) | §6.7, §6.8 | **G5 (E4, E8):** BC exact; GS, tessellation, non-solid fill, multi-viewport and cull distance exposed and tested; X11 Vulkan works | **done 2026-12-24** (D-0015 to D-0024, D-0030), in the package `1.pave6` |
 | – | Incremental rendering | D-0027b | right pictures, proven | done 2026-12-23 |
-| 6 | Conformance | §6.9 | **G6 (E9):** ≥ 99.5 % of the full CTS, no crash or device loss | the 1/16 sample has 0 failures; the owner put off the full run |
+| 6 | Conformance | §6.9 | **G6 (E9):** ≥ 99.5 % of the full CTS, no crash or device loss | **done 2026-12-25** with `1.pave7`: 99.9997 %, no crash |
 | 7 | Performance | §11 | **G7:** the display rate is held in the reference scenario | not started |
 | 8 | Games | §12 | **G8 (E10):** one DX11 and one DX12 title; a Steam client runs | **done 2026-12-24**, in DroidDeck: Steam, a title each with D3D9, D3D11 and D3D12 |
 | 9 | Termux native in line; cleanup | §13 | **G9 (E11):** no shim anywhere; the old series is retired | not started |
 
-**Order from 2026-12-23** (owner: "finish the driver", Phase 6 and incremental rendering): D-0027b, D-0022, D-0024, D-0023, D-0030, then Phase 6 with the full CTS, then a release. Then Phases 7, 8 and 9. Done on 2026-12-24 but for the full CTS and the release. Since that evening the full CTS comes after Phases 7 and 9, right before the real release (`docs/STATUS.md`).
+**Order from 2026-12-23** (owner: "finish the driver", Phase 6 and incremental rendering): D-0027b, D-0022, D-0024, D-0023, D-0030, then Phase 6 with the full CTS, then a release. Then Phases 7, 8 and 9. Done on 2026-12-24 but for the full CTS and the release. The full CTS ran on 2026-12-25; the driver of the real release needs it again (`docs/STATUS.md`).
 
 ---
 
@@ -905,7 +905,7 @@ Phases 0 to 3, 8.x, 9.1 to 9.4, D-0001 to D-0021 and D-0027a are done.
 - [x] D-0024 stores and atomics in vertex shaders
 - [x] D-0023 depth bounds
 - [x] D-0030 X11 through DRI3 without a device
-- [ ] Phase 6: the full CTS, E9 (every 16th case and all `constant_data` cases: 0 fail)
+- [x] Phase 6: the full CTS, E9 (2026-12-25, `1.pave7`: 3 of 1,036,545 fail)
 - [ ] D-0025 fp64 (optional)
 - [ ] Issue #1: I-1 answer of the reporter, I-3, I-4 (§6.11)
 - [ ] 9.5 gate G4
