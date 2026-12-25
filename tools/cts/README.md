@@ -19,6 +19,8 @@ The two warnings (`Allocation callbacks not called`) are not errors.
 
 **`1.pave7` against `1.pave6`:** the same 56,525 cases give the same results, but 53 that were skipped before now pass (mostly the layer written by a vertex shader, some `wayland` cases because a display was there). `dxbc11 first`, `dxbc11 check`, `dxbc12` and `dxfeat11`: 0 wrong.
 
+**The DroidDeck package `ed5a6540` (patches 0001 to 0148, glibc half; the one in the pre-release), 2026-12-25:** the same 56,525 cases and all about depth bias, 64,959 together: 23,004 pass, **0 fail**, 41,955 not supported, each with the same result as `1.pave7`. The bionic half ran only `hal_test` and `place_test`; no game was started with it.
+
 **The DroidDeck package `f80a5b32` (patches 0001 to 0145, glibc half), 2026-12-24:** the same 56,525 cases, each with the same result as `1.pave6` from CI: 20,004 pass, **0 fail**, 36,521 not supported. All 6,736 cases about memory (mapping, `map2`, placed maps, external memory): 5,625 pass, **0 fail**. `tools/ir-test/run.sh ms2ss`: 96 of 96 right.
 
 **Its successor `005fc7c5` (patches 0001 to 0147, glibc half), 2026-12-24**, only what the two new patches touch: all 96,080 cases about robustness: 39,856 pass, **0 fail** (every twelfth ran with patch 0146 alone). All cases about viewport index and layer plus every 14th about draws, tessellation, geometry, transform feedback, multiview and dynamic state, 13,533 together: 5,884 pass, **1 fail**, 7,648 not supported. The one that fails did so before: `draw.renderpass.depth_bias.depth_bias_triangle_list_line` (and `_point`, which was not in the sample); they are outside of the 1/64 and 1/16 samples. Our own tests: `tools/gfx-test/run.sh vport` 30, `view` 720 and `gs` 1,008 right, 0 wrong.

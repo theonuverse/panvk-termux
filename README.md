@@ -14,13 +14,13 @@
 kernel driver these phones already have. No root, no other kernel, no virtual machine. With it comes **Pave**, an Android app that shows a whole Linux
 desktop drawn by that driver: windows, a panel, a keyboard, touch and clipboard.
 
-It was called `panvk-termux` before 2026-12-25. Termux is only one of the places it runs in now:
+It runs in three places:
 
 | Where | What you get | State |
 |---|---|---|
 | **Termux** | XFCE and Wayland programs straight in Termux, no proot | Released, for now with a temporary driver (see below) |
-| **Fedora 45 in `proot-distro`** | KDE Plasma 6 in Pave, OpenGL through Zink, the driver as an RPM | In development |
-| **[DroidDeck](driver/README.md#droiddeck-steam-on-android)** | Steam and Windows games with DXVK and vkd3d-proton; the driver as a zip to import | In development |
+| **Fedora 45 in `proot-distro`** | KDE Plasma 6 in Pave, OpenGL through Zink, the driver as an RPM | Driver: [pre-release](https://github.com/theonuverse/panvkbase/releases/tag/driver-1.pave7). The Plasma desktop: in development |
+| **[DroidDeck](driver/README.md#droiddeck-steam-on-android)** | Steam and Windows games with DXVK and vkd3d-proton; the driver as a zip to import | Driver: [pre-release](https://github.com/theonuverse/panvkbase/releases/tag/driver-1.pave7) |
 
 Fedora and DroidDeck use this project's own driver, a patch series on upstream Mesa ([`driver/`](driver/README.md)).
 
@@ -109,9 +109,8 @@ Tested on one phone: Xiaomi 17T Pro (Mali-G1-Ultra MC12, Android 17). Last updat
 
 **Coming next** (from the [plan](docs/PLAN-FEDORA-PANVK.md))
 
-1. A pre-release of the new driver for Fedora and DroidDeck.
-2. Performance: Plasma's effects at the display rate, then games.
-3. Our own driver in Termux too, in place of the temporary one.
+1. Performance: Plasma's effects at the display rate, then games.
+2. Our own driver in Termux too, in place of the temporary one.
 
 What is known to be missing from the Termux desktop is in the [user guide](docs/USER-GUIDE.md#known-limits).
 

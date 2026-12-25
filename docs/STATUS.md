@@ -1,12 +1,12 @@
 # Status and handoff
 
-Only the current state, written 2026-12-25. The project is called PanVKbase since that day (before: `panvk-termux`); the app and its command stay Pave, the packages keep their names. The plan is [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md). How each step went, with all measurements, is in git: `git show ca5d9e7:docs/STATUS.md`.
+Only the current state, written 2026-12-25. The project is PanVKbase; its Android app and command are called Pave, and the packages have `pave` in their names. The plan is [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md). How each step went, with all measurements, is in git: `git show ca5d9e7:docs/STATUS.md`.
 
 ## Next session: start here
 **The driver can do what was planned for it and is installed as `1.pave7`. Phase 8 (games) is done** (see "Games" below). Recommended order, one session each:
 
 1. Done 2026-12-25: the depth bias bug is fixed (patch 0148) and the package `1.pave7` is installed.
-2. A pre-release made by hand (Sonnet, medium), **not with a `v` tag**: `release.yml` would publish the old Termux driver, and nothing of KWin, Xwayland and Mesa for Fedora. A pre-release keeps `v0.1.7` as the latest, which the installer downloads.
+2. Done 2026-12-25: the [pre-release `driver-1.pave7`](https://github.com/theonuverse/panvkbase/releases/tag/driver-1.pave7), made by hand: the driver RPM, Fedora's `mesa` with our two patches, the DroidDeck zip `ed5a6540`. For the next one: **no `v` tag** (`release.yml` would publish the old Termux driver), mark it as a pre-release (the installer downloads from the latest release, `v0.1.7`), and give `gh release create --target` the full commit number.
 3. Phase 7, KWin first (Opus, high).
 4. Phase 9 (Sonnet, medium).
 5. The real release, with the full CTS once more right before it if the driver has changed (one night, 4 hours with `tools/cts/full.sh`; ask first). It passed with `1.pave7` on 2026-12-25; that result only counts for this driver. Every step that changes the driver runs the groups it touches and one sixteenth ([tools/cts](../tools/cts/README.md)).
@@ -51,7 +51,7 @@ Wicked Engine is an editor, not a game. No commercial game with Direct3D 12 has 
 1. **BC textures:** the four points in [tools/bcn-test](../tools/bcn-test/README.md), above all whether the packed exact mode becomes the default.
 2. **Firefox on the GPU:** its probe exits inside libpci, because Android's SELinux hides `/proc/bus/pci/devices`. A fix or a report upstream; no shim.
 3. **`plasmashell` after a KWin crash:** nothing restarts it; on a real system systemd does.
-4. **A release** with the Fedora packages. None has them yet; the Termux release (`0.1.7`) stays as it is until the cut-over. For the notes:
+4. **The real release** with the Fedora packages (only the pre-release `driver-1.pave7` has them, without KWin and Xwayland); the Termux release (`0.1.7`) stays as it is until the cut-over. For the notes:
    - Use CI's files (`driver-rpm.yml`, `mesa-rpm.yml`) and record their SHA-256, not those built on the phone. The RPMs are unsigned. KWin and Xwayland have no CI build yet.
    - Say plainly: not certified (conformance version 0.0.0.0), the full CTS ran with `1.pave7` (3 of 1,036,545 cases fail; say which), tested on one phone, three games and one 3D editor so far (in DroidDeck), issue #1 is open, and the limits below.
    - Plasma needs our KWin, Xwayland and Fedora's `mesa` with patches 0037 and 0137; the driver package alone does not have them.
