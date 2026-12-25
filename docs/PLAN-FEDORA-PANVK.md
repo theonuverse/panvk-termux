@@ -363,7 +363,7 @@ kwin/              two KWin patches for Fedora's kwin; upstream/ has them for KD
 mesa/              patches 0037 and 0137 (EGL) for Fedora's own mesa packages
 scripts/driver/    fetch.sh apply.sh export.sh phone-sync.sh rpm.sh
 scripts/phone/     guest.sh (one command in the guest, from the PC), farm.sh
-scripts/guest/     mesa-dev.sh, mesa-install.sh, fedora-rebuild.sh (KWin, Xwayland), farm.sh, pave (the Termux launcher)
+scripts/guest/     mesa-dev.sh, setup.sh (installs a release), fedora-rebuild.sh (KWin, Xwayland), farm.sh, pave (the Termux launcher)
 scripts/ci/        mesa-rebuild.sh, used by .github/workflows/mesa-rpm.yml
 wayland/           Pave: core (compositor), app, cli, smoke (tests on the phone), shim (Termux only, goes in Phase 9)
 tools/             cts, bcn-test, gs-test, dxcube, fence-check

@@ -26,11 +26,11 @@ without debuginfo, and uploads the RPMs with a `SHA256SUMS`. Not built on the ph
 
 All `mesa*` subpackages of one build carry the same `version-release`, and `mesa-libEGL`, `mesa-dri-drivers` and
 `mesa-libgbm` require each other at exactly that, so **install every `mesa*` package that is installed**, not
-`mesa-libEGL` alone (`scripts/guest/mesa-install.sh`).
+`mesa-libEGL` alone. `scripts/guest/setup.sh <folder>` does that, and installs the driver package if it is in the folder.
 
 ## Keeping it
 
-`scripts/guest/mesa-install.sh` adds `excludepkgs=mesa*` to the guest's `/etc/dnf/dnf.conf` (like `kwin*`), so a Fedora
+`scripts/guest/setup.sh` adds `excludepkgs=mesa*` to the guest's `/etc/dnf/dnf.conf` (like `kwin*`), so a Fedora
 update cannot replace the patched packages. The pattern also holds back `mesa-demos` and `mesa-libGLU` (other source packages, not rebuilt here): update them with `--setopt=disable_excludes=*`. `pave-mesa-vulkan-panvk` does not match `mesa*` (its name starts with
-`pave`), so it stays updatable. When Fedora updates `mesa`, run the workflow again, then lift the exclusion for that
-update: `dnf --setopt=disable_excludes=* upgrade ...` with the new `.pave1` RPMs.
+`pave`), so it stays updatable. When Fedora updates `mesa`, run the workflow again, then
+`setup.sh` with the new `.pave1` RPMs.

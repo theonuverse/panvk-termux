@@ -43,6 +43,17 @@ Pave app (the Wayland compositor), a file of the [latest release](https://github
 Android asks you to confirm). Run `pave` for a small menu: `d` picks an installed desktop, `s` starts it. `pave start xfce`
 starts a whole XFCE desktop (`pkg install xfce4` first); `pave run <program>` runs any Wayland program. The [user guide](docs/USER-GUIDE.md) covers the app: windows, keys, touch and what to do when something goes wrong.
 
+## Quick start (Fedora)
+
+For the new driver, in a Fedora 45 guest (in Termux: `proot-distro login fedora`). This is a pre-release:
+
+```sh
+curl -fsSL https://github.com/theonuverse/panvkbase/releases/download/driver-1.pave7/fedora-setup.sh | sh
+```
+
+It downloads one archive with the driver and Fedora's Mesa with our [two patches](mesa/README.md), checks it and installs what
+the guest needs for Vulkan and OpenGL. The KDE Plasma desktop needs more than that and is not released yet.
+
 ## What you get
 
 | | |
@@ -130,7 +141,7 @@ What is known to be missing from the Termux desktop is in the [user guide](docs/
 Releases are built by GitHub Actions ([`release.yml`](.github/workflows/release.yml)); a push builds and tests nothing you have to run
 yourself. To build locally, see [`wayland/README.md`](wayland/README.md) (app, compositor, command); the driver package is built by
 `scripts/build-package.sh` (needs Docker). The Fedora driver RPM is built by CI (`driver-rpm.yml`) or with
-`scripts/driver/rpm.sh` on aarch64 Fedora. `scripts/test.sh` runs every test that needs no phone.
+`scripts/driver/rpm.sh` on aarch64 Fedora; `scripts/driver/bundle.sh` packs the archive of a release. `scripts/test.sh` runs every test that needs no phone.
 
 ## License
 
