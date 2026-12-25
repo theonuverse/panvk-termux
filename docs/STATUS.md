@@ -1,11 +1,11 @@
 # Status and handoff
 
-Only the current state, written 2026-12-24. The plan is [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md). How each step went, with all measurements, is in git: `git show ca5d9e7:docs/STATUS.md`.
+Only the current state, written 2026-12-25. The plan is [PLAN-FEDORA-PANVK.md](PLAN-FEDORA-PANVK.md). How each step went, with all measurements, is in git: `git show ca5d9e7:docs/STATUS.md`.
 
 ## Next session: start here
-**The driver can do what was planned for it and is installed as `1.pave6`. Phase 8 (games) is done** (see "Games" below). Recommended order, one session each:
+**The driver can do what was planned for it and is installed as `1.pave7`. Phase 8 (games) is done** (see "Games" below). Recommended order, one session each:
 
-1. Install the new package in Fedora (Opus, high; ask first). CI built `1.pave7` with patches 0001 to 0148 on 2026-12-25 (run 51686431330, SHA-256 `cb34a5560cb48126dc82b0c9192bfa5c2df642239820502dc14146899f5457f4`; not the `1.pave7` of the day before, which ends at 0147). It is unpacked in the guest's `~/pave-rpm/t7` and tested from there: CTS, Direct3D 11 and 12, speed as before ([results](../tools/cts/README.md)). Left: the installation, then Plasma and an X11 program on it.
+1. Done 2026-12-25: the depth bias bug is fixed (patch 0148) and the package `1.pave7` is installed.
 2. A pre-release made by hand (Sonnet, medium), **not with a `v` tag**: `release.yml` would publish the old Termux driver, and nothing of KWin, Xwayland and Mesa for Fedora. A pre-release keeps `v0.1.7` as the latest, which the installer downloads.
 3. Phase 7, KWin first (Opus, high).
 4. Phase 9 (Sonnet, medium).
@@ -20,7 +20,7 @@ Documents were cleaned up on 2026-12-24. The ones that are gone are in git: `git
 | 4 (KWin, Plasma) | Plasma runs on the GPU, nested in Pave. Gate G4 (plan §9.5) waits for KWin's Overview (12 to 29 fps, Phase 7) and Firefox on the GPU |
 | 5 (driver features) | Done, D-0015 to D-0024 and D-0030. All of it is in the installed package |
 | Incremental rendering | Done: every sample compared (D-0027b) |
-| 6 (conformance) | Every 16th CTS case: 0 failures. The full list was never run; the owner put it off |
+| 6 (conformance) | Two sixteenths of the CTS: 0 failures but the missing certification. The full list was never run; the owner put it off |
 | 7 (speed) | Not started |
 | 8 (games) | **Done 2026-12-24** (E10), in DroidDeck: Steam, and one title each with OpenGL, Direct3D 9, 11 and 12 |
 | 9 (Termux on the new series) | Not started, but the series builds for Termux (vkmark runs on Pave with it) |
@@ -41,7 +41,7 @@ Steam, How to Fish and Half-Life 2 ran again with `005fc7c5`: 95 to 130 fps in S
 Wicked Engine is an editor, not a game. No commercial game with Direct3D 12 has been tried; what limits Sponza to 16 fps was not measured (Phase 7).
 
 ## What is on the phone
-- **Driver package `1.pave6`** (`driver/patches` 0001 to 0136; 0137 is EGL and not part of it; 0138 to 0148 are newer, mostly for DroidDeck, and not installed; without 0146 no program with vkd3d-proton starts; Mesa branch `pave/finish`), since the afternoon of 2026-12-24 the file CI built (SHA-256 `b68e500b26f30abec02b9136916e9f737abc6f51817489258f66ddc0b96409b9`). It passes the same 56,525 CTS cases as the one built on the phone, is as fast and offers the same features. It links three libraries less (libdisplay-info, libudev, xcb-keysyms: Mesa takes them when they are there, and the phone does not need them). Tested: Plasma, X11 programs, our Direct3D 8 to 12 programs, vkmark, glmark2, CTS sample and all BC cases ([results](../tools/cts/README.md)). Speed as before: vkmark 1202 (1179 with `1.pave5`), glmark2 735 (735). The phone-built `1.pave6` and `1.pave5` are kept in the guest's `~/pave-rpm/old`. Our Direct3D programs ran on the phone-built one only.
+- **Driver package `1.pave7`** (`driver/patches` 0001 to 0148; 0037 and 0137 are EGL and not part of it; Mesa branch `pave/finish`), installed 2026-12-25, the file CI built (run 51686431330, SHA-256 `cb34a5560cb48126dc82b0c9192bfa5c2df642239820502dc14146899f5457f4`). Not to be confused with the `1.pave7` CI built the day before, which ends at patch 0147. Tested: Plasma, X11 programs (`vkcube --wsi xcb`, `glxgears`), our Direct3D 11 and 12 programs, 257,434 CTS cases, one expected failure for want of a certification ([results](../tools/cts/README.md)). As fast as `1.pave6`: +1.7 % ± 1.9 in vkmark's cube, +1.1 % ± 3.9 in its desktop scene. To go back: `1.pave6` is in the guest's `~/pave-rpm/ci` (CI's file) and `old`.
 - Fedora's `mesa` 26.3.2 with patches 0037 and 0137 (CI's build of 2026-12-24; X11 programs with EGL show their picture in Plasma since then: `es2gears_x11`, `glmark2-es2` on the GPU), `kwin` 6.8.4 with our two patches, and Xwayland 24.1.15 with our DRI3 patch (installed 2026-12-24); all three are excluded from updates in the guest's `dnf.conf`.
 - The Pave app and the `pave` command from this repository, neither released.
 - The installed driver is used by default. The dev driver only with `VK_DRIVER_FILES=~/.local/share/pave-dev/icd.json` (release options: `icd-rel.json`).
@@ -53,7 +53,7 @@ Wicked Engine is an editor, not a game. No commercial game with Direct3D 12 has 
 3. **`plasmashell` after a KWin crash:** nothing restarts it; on a real system systemd does.
 4. **A release** with the Fedora packages. None has them yet; the Termux release (`0.1.7`) stays as it is until the cut-over. For the notes:
    - Use CI's files (`driver-rpm.yml`, `mesa-rpm.yml`) and record their SHA-256, not those built on the phone. The RPMs are unsigned. KWin and Xwayland have no CI build yet.
-   - Say plainly: not certified (conformance version 0.0.0.0), only every 16th CTS case was run, tested on one phone, three games and one 3D editor so far (in DroidDeck), issue #1 is open, and the limits below.
+   - Say plainly: not certified (conformance version 0.0.0.0), only two sixteenths of the CTS were run, tested on one phone, three games and one 3D editor so far (in DroidDeck), issue #1 is open, and the limits below.
    - Plasma needs our KWin, Xwayland and Fedora's `mesa` with patches 0037 and 0137; the driver package alone does not have them.
 
 ## Known limits of the driver
